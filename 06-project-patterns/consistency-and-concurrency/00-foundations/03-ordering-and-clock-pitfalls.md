@@ -1,14 +1,14 @@
 # Ordering and Clock Pitfalls
 
-> **Intent:** Never rely on client timestamps or wall-clock `now()` across distributed nodes for ordering or lock correctness.
+> **Intent:** Never rely on client timestamps or wall-clock `Date.now()` across distributed nodes for event ordering or lock TTLs; use monotonic clocks for durations and monotonic sequence numbers (`event_seq` / `version`) for ordering.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [02-at-least-once-and-duplicates](./02-at-least-once-and-duplicates.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [At-Least-Once Delivery and Duplicates](./02-at-least-once-and-duplicates.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis, Client State |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,295 @@
 ---
 
 ## 1. Problem
-In production systems, **Ordering and Clock Pitfalls** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Distributed systems have no shared physical clock. Relying on wall-clock timestamps (`Date.now()`, `System.currentTimeMillis()`, or client-supplied `updatedAt`) causes two insidious production bugs:
+
+1. **Out-of-order state regression:** An order transitions `CREATED` (seq 1) → `PAID` (seq 2) → `CANCELLED` (seq 3). Due to network jitter or queue partition lag, `PAID` arrives *after* `CANCELLED`. If you blindly apply `UPDATE orders SET status = $1` (or compare skewed server wall clocks), a `CANCELLED` order regresses back to `PAID` and ships for free!
+2. **NTP / Wall-clock jumps:** NTP slewing or step adjustments can jump a server's `Date.now()` **backward** by seconds or **forward** by minutes. Using `Date.now()` to measure lock TTLs or rate-limit windows can prematurely expire an active lock or freeze a rate limiter.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: uses wall-clock Date.now() for both ordering and TTL measurement
+export async function naiveApplyOrderEvent(db, event) {
+  // Bug 1: Blind overwrite or comparing skewed wall-clock timestamps
+  await db.query(
+    `UPDATE orders
+     SET status = $2, updated_at = $3
+     WHERE id = $1 AND updated_at < $3`,
+    [event.orderId, event.status, new Date(event.wallClockMs)]
+  );
+}
+
+export async function naiveMeasureLeaseElapsed(workFn) {
+  const start = Date.now(); // Bug 2: Wall clock can jump backward via NTP!
+  await workFn();
+  return Date.now() - start; // Can be negative or wildly inaccurate
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+- **Clock skew between producers:** Node A's clock is 400ms ahead of Node B's clock. Even though Node B's `CANCELLED` event happened *after* Node A's `PAID` event, Node B's `wallClockMs` is smaller, so `updated_at < $3` rejects the newer `CANCELLED` event—or accepts an older one.
+- **Ties at millisecond resolution:** Two rapid transitions in the same millisecond have identical `wallClockMs`, making `updated_at < $3` drop valid updates.
+- **Negative durations:** If NTP steps the OS clock backward during `workFn()`, `Date.now() - start` returns a negative number, breaking lease-expiry checks.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **No global synchronized clock:** Even with NTP, server clocks drift by tens of milliseconds; client device clocks can be off by hours or years.
+- **At-least-once + out-of-order delivery:** Multi-partition queues and webhook retries do not guarantee FIFO delivery across retries.
+- **Monotonicity per entity:** Ordering only needs to be strict *per aggregate/entity* (e.g., per `order_id` or `account_id`), which a single-writer sequence or `version` column provides cheaply.
+- **Elapsed time vs. calendar time:** Measuring *how long* a lock has been held requires a **monotonic clock** (`process.hrtime.bigint()` / `performance.now()`), never a wall clock (`Date.now()`).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Separate **duration measurement** from **event ordering**:
+1. **Durations & TTLs → Monotonic Clock:** Use `performance.now()` or `process.hrtime.bigint()` for elapsed-time checks inside a process, and server-side `NOW() + INTERVAL` (or Redis `PX` TTL) for datastore expirations.
+2. **State Ordering → Monotonic Sequence / Version:** Attach a producer-assigned `event_seq` (or DB `version`) and guard every update with `WHERE last_applied_seq < $event_seq`. Stale/out-of-order events match `0` rows and are safely ignored.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Evt["Incoming Event<br/>(orderId, status, event_seq)"] --> Update["UPDATE orders<br/>SET status = $status, last_applied_seq = $seq<br/>WHERE id = $id AND last_applied_seq < $seq"]
+    Update --> Check{"rowCount == 1?"}
+    Check -->|Yes| Applied["State Advanced<br/>(200 OK)"]
+    Check -->|No| Stale["Stale or Duplicate Event<br/>(0 rows updated -> Safely Ignored)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+INTERFACE SequenceGuardedOrderStore
+    FUNCTION applyIfNewer(orderId, status, eventSeq) -> "APPLIED" | "STALE_IGNORED"
+END INTERFACE
+
+INTERFACE MonotonicClock
+    FUNCTION elapsedMsSince(startNanos) -> Number
+END INTERFACE
+
+FUNCTION handleOrderEvent(store, event)
+    result = CALL store.applyIfNewer(event.orderId, event.status, event.eventSeq)
+    RETURN status(200, { result })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+export class MonotonicTimer {
+  static start() {
+    return process.hrtime.bigint();
+  }
+
+  static elapsedMs(startNs) {
+    const diffNs = process.hrtime.bigint() - startNs;
+    return Number(diffNs / 1_000_000n);
+  }
+}
+
+export class PostgresSequenceGuardedStore {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  // Rejects out-of-order and duplicate events in a single atomic statement
+  async applyIfNewer({ orderId, status, eventSeq }) {
+    const sql = `
+      UPDATE orders
+      SET status = $2,
+          last_applied_seq = $3,
+          updated_at = NOW()
+      WHERE id = $1
+        AND last_applied_seq < $3
+      RETURNING id, status, last_applied_seq
+    `;
+    const { rows } = await this.pool.query(sql, [orderId, status, eventSeq]);
+    if (rows.length === 0) {
+      return { outcome: 'STALE_IGNORED' };
+    }
+    return { outcome: 'APPLIED', order: rows[0] };
+  }
+}
+
+export async function processOrderEventWithLeaseCheck(store, event, leaseBudgetMs = 5000) {
+  const startedAt = MonotonicTimer.start();
+
+  // Reject work early if monotonic elapsed time already exceeded lease budget
+  if (MonotonicTimer.elapsedMs(startedAt) > leaseBudgetMs) {
+    return { status: 503, body: { error: 'Lease budget exhausted before DB write' } };
+  }
+
+  const result = await store.applyIfNewer(event);
+  return { status: 200, body: result };
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **`MonotonicTimer` uses `process.hrtime.bigint()`:** Unlike `Date.now()`, `hrtime.bigint()` reads the OS monotonic clock (`CLOCK_MONOTONIC`), which never jumps backward when NTP adjusts system time.
+2. **`WHERE id = $1 AND last_applied_seq < $3`:** PostgreSQL acquires the row lock on `orders(id)` and checks `last_applied_seq < $3` atomically.
+3. **Out-of-order safety:** If `seq = 3 (CANCELLED)` arrives first, `last_applied_seq` becomes `3`. When `seq = 2 (PAID)` arrives late, `3 < 2` is false, `0` rows are updated, and the stale event is cleanly ignored without regressing state.
+4. **Duplicate safety:** If `seq = 3 (CANCELLED)` is redelivered, `3 < 3` is false, so duplicates are also ignored automatically.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Q as Event Stream
+    participant W as Worker
+    participant DB as PostgreSQL (last_applied_seq=1)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over Q: Network reorders seq=3 ahead of seq=2
+    Q->>W: Deliver {status: CANCELLED, seq: 3}
+    W->>DB: UPDATE orders SET status=CANCELLED, last_applied_seq=3 WHERE id=10 AND last_applied_seq < 3
+    DB-->>W: 1 row updated (seq=3)
+
+    Q->>W: Deliver {status: PAID, seq: 2} (Late!)
+    W->>DB: UPDATE orders SET status=PAID, last_applied_seq=2 WHERE id=10 AND last_applied_seq < 2
+    DB-->>W: 0 rows updated (3 < 2 is false -> STALE_IGNORED)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE orders (
+    id               BIGINT PRIMARY KEY,
+    status           TEXT NOT NULL,
+    last_applied_seq BIGINT NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Optional audit/history table if you need to inspect rejected out-of-order events
+CREATE TABLE order_event_log (
+    order_id   BIGINT NOT NULL,
+    event_seq  BIGINT NOT NULL,
+    status     TEXT NOT NULL,
+    applied    BOOLEAN NOT NULL,
+    logged_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (order_id, event_seq)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Wall-Clock `updated_at < $3` with 500ms clock skew):**
+| Step | Event | `orders.status` | `orders.updated_at` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `CANCELLED` (Node B, clock `10:00:00.000`) | `CANCELLED` | `10:00:00.000` | Applied |
+| 2 | `PAID` (Node A, clock `10:00:00.500`, actually older!) | `CANCELLED → PAID` | `10:00:00.500` | **State regressed to PAID!** |
+
+**Fixed (Monotonic `last_applied_seq < $3`):**
+| Step | Event | `orders.status` | `last_applied_seq` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `CANCELLED` (`seq = 3`) | `CANCELLED` | `1 → 3` | Applied |
+| 2 | `PAID` (`seq = 2`, late) | `CANCELLED` | `3` | `3 < 2` false → **Safely ignored!** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 1–2 (unsafe).
+- **Fixed round trips:** 1 (`UPDATE ... WHERE last_applied_seq < $3 RETURNING`).
+- **Locking / Isolation:** Single-row lock under `READ COMMITTED` is sufficient. Concurrent events for the same `order_id` serialize on the row lock, and whichever commits first advances `last_applied_seq`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Gaps in `event_seq`** | If `seq 3` arrives before `seq 2`, `seq 2` is ignored when it arrives | Acceptable for "latest state wins" (LWW-register); if *every* intermediate step must run (e.g., ledger entries), require `last_applied_seq + 1 = $3` and retry `seq 3` later |
+| **Multiple producers without shared sequence** | Two nodes both emit `seq = 2` | Generate `event_seq` from a single database `SEQUENCE`, Kafka partition offset, or entity `version` |
+| **Client-supplied timestamps** | User's phone clock is set to year 2099 | Never trust client timestamps for ordering or expiry; always assign sequence/time on the server |
+| **Long GC pause after monotonic check** | Worker passes `elapsedMs` check, then pauses 10s before DB write | Use **fencing tokens** at the DB layer (`last_applied_seq < $seq`) so even a paused worker cannot overwrite newer state |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Client clock tampering:** Attackers can set device clocks backward to bypass client-side TTLs or forward to win naive timestamp-based "latest wins" races. Always generate authoritative sequence numbers and expiration timestamps on the server.
+- **Sequence enumeration:** Do not expose raw global auto-incrementing sequences as public URLs if business volume is sensitive; keep `event_seq` scoped per entity or internal.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE ... SET seq = $2 WHERE id = $1 AND seq < $2` | Single atomic round trip under `READ COMMITTED` |
+| **MySQL (InnoDB)** | `UPDATE ... SET seq = ? WHERE id = ? AND seq < ?` | Check `affectedRows === 1` |
+| **SQLite** | `UPDATE ... SET seq = ? WHERE id = ? AND seq < ? RETURNING *` | Supported since SQLite 3.35+ |
+| **Redis** | Lua script comparing `tonumber(redis.call('HGET', k, 'seq')) < newSeq` | Atomic; use `PEXPIRE` (server monotonic) for TTLs |
+| **MongoDB** | `updateOne({ _id: id, seq: { $lt: newSeq } }, { $set: { status, seq: newSeq } })` | Check `modifiedCount === 1` |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "seq < :newSeq"` | Handle `ConditionalCheckFailedException` as `STALE_IGNORED` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| In-order events | Apply `seq=1`, `seq=2`, `seq=3` | All 3 return `APPLIED`; final `seq=3` |
+| Out-of-order events | Apply `seq=3`, then `seq=2` | `seq=3` returns `APPLIED`; `seq=2` returns `STALE_IGNORED` |
+| Duplicate event | Apply `seq=3` twice | First `APPLIED`, second `STALE_IGNORED` |
+| Monotonic timer | Measure elapsed time across async work | Always `>= 0`, immune to wall-clock changes |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Strict sequential state machines where gaps cannot be skipped:** If `PAID` (`seq=2`) triggers a mandatory invoice before `CANCELLED` (`seq=3`), don't skip `seq=2`—either partition by `order_id` in Kafka for FIFO order or enforce `WHERE last_applied_seq = $3 - 1` and nack/retry out-of-order messages.
+- **Append-only immutable logs:** Where every event is stored as a separate row rather than mutating a current-state row.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [At-Least-Once Delivery and Duplicates](./02-at-least-once-and-duplicates.md)
+- [Idempotent Webhooks](../01-idempotency/04-idempotent-webhooks.md)
+- [Fencing Tokens](../02-locking/03-fencing-tokens.md)
+- [State Machines for Orders and Payments](../04-workflows/03-state-machines-for-orders-and-payments.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why does `Date.now()` fail for both distributed event ordering and local lock-TTL measurement?</summary>
+Across nodes, `Date.now()` suffers from **clock skew** (Node A and Node B disagree by milliseconds or seconds), so an older event from a fast clock beats a newer event from a slow clock. Locally, `Date.now()` is a **wall clock** that can jump backward during NTP adjustments, causing `end - start` duration checks to go negative or miscalculate remaining TTL.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What is the difference between `WHERE last_applied_seq < $seq` and `WHERE last_applied_seq = $seq - 1`?</summary>
+`< $seq` implements **Last-Write-Wins by sequence**: if `seq=3` arrives first, `seq=2` is dropped. `= $seq - 1` implements **strict gapless ordering**: `seq=3` is rejected/retried until `seq=2` has been applied. Choose `<` for state snapshots (e.g., latest user profile) and `= $seq - 1` for ledgers or strict workflows.
+</details>
+
+<details>
+<summary>3. How do fencing tokens relate to monotonic sequence numbers?</summary>
+A fencing token is a monotonically increasing number issued by a lock service every time a lock is granted. By checking `WHERE last_token < $token` on every storage write, the database rejects stale writes from a paused lock holder whose lease already expired.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Ordering and Clock Pitfalls</summary>
+<summary>Exercise 1: Fix an out-of-order user profile sync worker</summary>
+A sync worker receives profile updates `{ userId, displayName, version }` from a message bus that may reorder messages. Write the pseudocode and SQL to ensure an older `version` never overwrites a newer `version`.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Ordering and Clock Pitfalls
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION syncUserProfile(db, msg)
+    row = CALL db.query("
+        INSERT INTO user_profiles (user_id, display_name, version)
+        VALUES (:uid, :name, :ver)
+        ON CONFLICT (user_id) DO UPDATE
+            SET display_name = EXCLUDED.display_name,
+                version = EXCLUDED.version
+        WHERE user_profiles.version < EXCLUDED.version
+        RETURNING user_id, version
+    ", { uid: msg.userId, name: msg.displayName, ver: msg.version })
+
+    IF row IS EMPTY THEN RETURN "STALE_IGNORED"
+    RETURN "APPLIED"
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Ordering and Clock Pitfalls:** Never rely on client timestamps or wall-clock `now()` across distributed nodes for ordering or lock correctness.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Never trust client timestamps or cross-node wall clocks (`Date.now()`, `NOW()`) for ordering events.
+- Use **monotonic clocks** (`process.hrtime.bigint()`, `performance.now()`) for measuring elapsed durations and TTLs.
+- Use **monotonic sequence numbers / versions** (`WHERE last_applied_seq < $seq`) to reject stale, out-of-order, and duplicate updates atomically.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [Martin Kleppmann — How to do distributed locking (Fencing Tokens & Clocks)](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)
+- [Node.js Documentation: `process.hrtime.bigint()`](https://nodejs.org/api/process.html#processhrtimebigint)
+- [Google Cloud Spanner: TrueTime and External Consistency](https://cloud.google.com/spanner/docs/true-time-external-consistency)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-at-least-once-and-duplicates](./02-at-least-once-and-duplicates.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: At-Least-Once Delivery and Duplicates](./02-at-least-once-and-duplicates.md) | [Section Index](./README.md) | —

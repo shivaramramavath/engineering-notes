@@ -1,14 +1,14 @@
 # Outbox and Inbox
 
-> **Intent:** - **Producer (Outbox):** `INSERT` business entity + `INSERT INTO outbox` in **1 ACID transaction**; relay asynchronously to broker.
+> **Intent:** Guarantee reliable event publishing (Producer Outbox) and duplicate-free event consumption (Consumer Inbox) by writing domain state and messaging tables inside the same local ACID transaction.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [00-saga-in-project-terms](./00-saga-in-project-terms.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [At-Least-Once and Duplicates](../00-foundations/02-at-least-once-and-duplicates.md), [Idempotent Consumers](../01-idempotency/05-idempotent-consumers.md) |
+| **Datastores** | PostgreSQL, MySQL, SQLite, MongoDB, DynamoDB |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,337 @@
 ---
 
 ## 1. Problem
-In production systems, **Outbox and Inbox** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A service needs to update its own PostgreSQL database (e.g., create an `Order`) and notify downstream services via Kafka/RabbitMQ/SQS (`OrderCreated`). Writing to two independent systems—a database and a message broker—creates the classic **dual-write problem**:
+- If you commit the DB first and then publish to Kafka, a crash or broker outage leaves an `Order` in the DB with no `OrderCreated` event ever published.
+- If you publish to Kafka first and then commit the DB, a DB rollback leaves downstream services processing a phantom `OrderCreated` event for an order that does not exist.
+
+On the receiving side, because brokers deliver messages **at-least-once**, consumers will inevitably receive the same `message_id` more than once during rebalances or retries.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive Producer: dual-write without Outbox
+async function createOrderNaive(db, broker, order) {
+  await db.query('INSERT INTO orders (id, total) VALUES ($1, $2)', [order.id, order.total]);
+  // Crash or network timeout here = order exists, event LOST forever!
+  await broker.publish('order.created', { messageId: order.id, total: order.total });
+}
+
+// Naive Consumer: processes every broker delivery without Inbox deduplication
+async function handleOrderCreatedNaive(db, msg) {
+  await db.query('UPDATE loyalty_points SET points = points + 10 WHERE user_id = $1', [msg.userId]);
+  // If worker crashes before acking broker, redelivery awards +10 points TWICE!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+- **Producer dual-write:** Two separate network systems cannot commit atomically without 2PC.
+- **Consumer duplicate delivery:** At-least-once delivery means any crash before `ACK` causes a redelivery that re-applies the side effect.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Single-database atomicity:** Both `INSERT INTO orders` and `INSERT INTO outbox` must live in the **same** database and commit in **1 ACID transaction**.
+- **At-least-once relay:** The outbox relay may crash after publishing to the broker and before marking `published_at`, so consumers **must** tolerate duplicate deliveries.
+- **Effectively-once consumer state:** Inserting `message_id` into `inbox` (`ON CONFLICT DO NOTHING`) inside the **same** transaction as the business mutation guarantees each `message_id` mutates business state at most once.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+- **Producer (Outbox):** `INSERT` business entity + `INSERT INTO outbox` in **1 ACID transaction**; relay asynchronously to broker.
+- **Consumer (Inbox):** `INSERT INTO inbox (message_id) ON CONFLICT DO NOTHING RETURNING` + apply effect in **1 ACID transaction**.
+- Together they deliver **at-least-once transport + effectively-once business state**.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    subgraph Producer["Producer Service (1 ACID TX)"]
+        O1["INSERT INTO orders"] --> O2["INSERT INTO outbox"]
+    end
+    O2 -->|"Async Relay (Poll / CDC)"| Broker["Message Broker (At-Least-Once)"]
+    Broker -->|"Deliver message_id"| C1
+    subgraph Consumer["Consumer Service (1 ACID TX)"]
+        C1["INSERT INTO inbox (message_id) ON CONFLICT DO NOTHING"] -->|"Inserted"| C2["Apply business update"]
+    end
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+// PRODUCER
+FUNCTION createOrderWithOutbox(txRunner, order)
+    RETURN txRunner.withTransaction(tx =>
+        tx.execute("INSERT INTO orders (id, user_id, total) VALUES ($1, $2, $3)", order.id, order.userId, order.total)
+        tx.execute("INSERT INTO outbox (id, topic, payload) VALUES ($1, 'order.created', $2)", newUUID(), JSON(order))
+    )
+END FUNCTION
+
+// CONSUMER
+FUNCTION consumeOrderCreated(txRunner, message)
+    RETURN txRunner.withTransaction(tx =>
+        claimed = tx.queryOne("
+            INSERT INTO inbox (message_id, topic) VALUES ($1, $2)
+            ON CONFLICT (message_id) DO NOTHING
+            RETURNING message_id
+        ", message.id, message.topic)
+
+        IF claimed IS NULL THEN
+            RETURN { duplicate: true } // Already processed!
+        END IF
+
+        tx.execute("UPDATE loyalty_points SET points = points + 10 WHERE user_id = $1", message.payload.userId)
+        RETURN { duplicate: false }
+    )
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+import { randomUUID } from 'node:crypto';
+
+/**
+ * Producer: persists order + outbox event in a single ACID transaction.
+ */
+export async function createOrderWithOutbox(txRunner, { orderId, userId, totalCents }) {
+  const eventId = randomUUID();
+  const payload = JSON.stringify({ orderId, userId, totalCents });
+
+  return txRunner.withTransaction(async (tx) => {
+    const order = await tx.queryOne(
+      `INSERT INTO orders (id, user_id, total_cents, status)
+       VALUES ($1, $2, $3, 'CREATED')
+       RETURNING *`,
+      [orderId, userId, totalCents]
+    );
+
+    await tx.execute(
+      `INSERT INTO outbox (id, aggregate_id, topic, payload)
+       VALUES ($1, $2, $3, $4)`,
+      [eventId, orderId, 'order.created', payload]
+    );
+
+    return { order, eventId };
+  });
+}
+
+/**
+ * Relay worker: polls unpublished outbox rows with SKIP LOCKED and publishes to broker.
+ */
+export async function relayOutboxBatch(txRunner, broker, batchSize = 50) {
+  return txRunner.withTransaction(async (tx) => {
+    const rows = await tx.queryAll(
+      `SELECT id, topic, payload
+       FROM outbox
+       WHERE published_at IS NULL
+       ORDER BY created_at ASC
+       FOR UPDATE SKIP LOCKED
+       LIMIT $1`,
+      [batchSize]
+    );
+
+    for (const row of rows) {
+      await broker.publish(row.topic, { messageId: row.id, payload: row.payload });
+      await tx.execute(`UPDATE outbox SET published_at = NOW() WHERE id = $1`, [row.id]);
+    }
+
+    return rows.length;
+  });
+}
+
+/**
+ * Consumer: deduplicates via inbox PK + applies business effect in 1 ACID transaction.
+ */
+export async function handleOrderCreatedWithInbox(txRunner, message) {
+  return txRunner.withTransaction(async (tx) => {
+    const inserted = await tx.queryOne(
+      `INSERT INTO inbox (message_id, topic)
+       VALUES ($1, $2)
+       ON CONFLICT (message_id) DO NOTHING
+       RETURNING message_id`,
+      [message.messageId, message.topic]
+    );
+
+    if (!inserted) {
+      return { processed: false, reason: 'DUPLICATE_MESSAGE' };
+    }
+
+    const { userId } =
+      typeof message.payload === 'string' ? JSON.parse(message.payload) : message.payload;
+
+    await tx.execute(
+      `UPDATE loyalty_accounts SET points = points + 10 WHERE user_id = $1`,
+      [userId]
+    );
+
+    return { processed: true };
   });
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **`createOrderWithOutbox`** writes both `orders` and `outbox` in one local transaction: either both commit or neither exists.
+2. **`relayOutboxBatch`** claims unpublished outbox rows using `FOR UPDATE SKIP LOCKED`, publishes each to the broker, and sets `published_at = NOW()`. If the relay crashes after `broker.publish` but before `COMMIT`, the row is re-published on the next sweep (at-least-once).
+3. **`handleOrderCreatedWithInbox`** inserts `message.messageId` into `inbox` with `ON CONFLICT (message_id) DO NOTHING RETURNING message_id`. If `null` is returned, the message was already processed in an earlier delivery, so the consumer skips the `loyalty_accounts` update and ACKs cleanly.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Producer API
+    participant PDB as Producer DB (orders + outbox)
+    participant Relay as Outbox Relay
+    participant MQ as Message Broker
+    participant Cons as Consumer Worker
+    participant CDB as Consumer DB (inbox + loyalty)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    API->>PDB: BEGIN; INSERT orders; INSERT outbox(id=e1); COMMIT
+    Relay->>PDB: SELECT ... FROM outbox WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
+    PDB-->>Relay: [e1]
+    Relay->>MQ: Publish(messageId=e1)
+    Relay->>PDB: UPDATE outbox SET published_at = NOW() WHERE id=e1
+
+    MQ->>Cons: Deliver(e1)
+    Cons->>CDB: BEGIN; INSERT INTO inbox(e1) ON CONFLICT DO NOTHING
+    CDB-->>Cons: Inserted!
+    Cons->>CDB: UPDATE loyalty +10; COMMIT
+
+    Note over MQ,Cons: Network glitch -> Broker redelivers e1!
+    MQ->>Cons: Redeliver(e1)
+    Cons->>CDB: BEGIN; INSERT INTO inbox(e1) ON CONFLICT DO NOTHING
+    CDB-->>Cons: 0 rows (duplicate!) -> COMMIT & ACK without re-applying
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+-- Producer Outbox Table
+CREATE TABLE outbox (
+    id            UUID PRIMARY KEY,
+    aggregate_id  TEXT NOT NULL,
+    topic         TEXT NOT NULL,
+    payload       JSONB NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at  TIMESTAMPTZ
+);
+
+CREATE INDEX idx_outbox_unpublished
+    ON outbox (created_at ASC)
+    WHERE published_at IS NULL;
+
+-- Consumer Inbox Table
+CREATE TABLE inbox (
+    message_id    UUID PRIMARY KEY,
+    topic         TEXT NOT NULL,
+    processed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Dual-Write + No Inbox):**
+| Step | Producer | Broker | Consumer | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `INSERT orders` (committed) | — | — | Order saved |
+| 2 | Process crashes before `publish()` | *(never receives)* | *(never runs)* | **Lost event:** downstream never notified |
+| 3 | *(On another request)* `publish()` succeeds | Delivers `m1` twice | Applies `+10` points twice | **Duplicate side effect:** `+20` points |
+
+**Fixed (Outbox + Inbox):**
+| Step | Producer DB | Relay / Broker | Consumer DB (`inbox`, `loyalty`) | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `orders` + `outbox(e1)` commit | — | — | Atomic; event cannot be lost |
+| 2 | `e1` published | Delivers `e1` (#1) | `inbox` inserts `e1`, `+10` points | Applied once |
+| 3 | — | Redelivers `e1` (#2) | `inbox` `ON CONFLICT DO NOTHING` → 0 rows | **Duplicate ignored;** points stay `+10` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Producer round trips:** 1 transaction (`INSERT orders` + `INSERT outbox`).
+- **Consumer round trips:** 1 transaction (`INSERT inbox ON CONFLICT` + business `UPDATE`).
+- **Locking / Isolation:** `inbox` uses the primary key unique index lock; `relayOutboxBatch` uses `FOR UPDATE SKIP LOCKED` so multiple relay instances don't block each other. Safe at `READ COMMITTED`.
+- **Observed verification:** Because `inbox` and the business mutation share the same `COMMIT`, a consumer crash rolls back *both* the `inbox` record and the business mutation together.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Relay crashes after `broker.publish` before `UPDATE published_at`** | Message is published twice | Handled automatically by Consumer Inbox deduplication |
+| **Outbox/Inbox tables grow unboundedly** | Table bloat slows vacuum and indexes | Partition by week/month or run a periodic retention purge (`DELETE WHERE published_at < NOW() - INTERVAL '7 days'`) |
+| **Out-of-order events for same aggregate** | `OrderCancelled` processed before `OrderCreated` | Include monotonic `aggregate_version` in payload and guard consumer `UPDATE` with `WHERE version < $incoming` |
+| **Relay holds DB TX open while calling slow broker** | Connection pool pressure if batch is large | Keep `batchSize` small (e.g., 50) or use CDC (Debezium) tailing the Postgres WAL |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **PII in `outbox.payload`:** Because outbox rows often live for days before retention cleanup, avoid storing raw PII or credentials in `outbox.payload`; prefer entity IDs and fetch/decrypt only when authorized, or purge promptly after `published_at`.
+- **Message ID spoofing:** Validate broker authentication/HMAC signatures before trusting `message_id` in `inbox`.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `outbox` + `FOR UPDATE SKIP LOCKED` (or Debezium WAL CDC); `inbox` with `ON CONFLICT DO NOTHING` | Partial index `WHERE published_at IS NULL` keeps polling fast |
+| **MySQL (8.0+)** | Same pattern with `FOR UPDATE SKIP LOCKED` and `INSERT IGNORE INTO inbox` | `INSERT IGNORE` also ignores other errors (like `NOT NULL`); prefer `ON DUPLICATE KEY UPDATE message_id = message_id` + `affectedRows` |
+| **SQLite** | Same `outbox` + `inbox` tables in single TX | Only 1 writer at a time; relay should batch small reads |
+| **MongoDB** | Multi-document ACID transaction writing entity + `outbox` doc; Change Streams for relay | Requires replica set for transactions and Change Streams |
+| **DynamoDB** | `TransactWriteItems` (entity + `outbox` item) + DynamoDB Streams | `inbox` check via `PutItem` with `ConditionExpression: "attribute_not_exists(message_id)"` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Producer atomicity | Force `INSERT INTO outbox` to fail inside TX | `orders` row is also rolled back (no orphan order) |
+| Relay crash recovery | Publish succeeds, simulate crash before `UPDATE published_at` | Next relay run re-publishes; consumer Inbox deduplicates |
+| Consumer redelivery | Deliver exact same `messageId` 3 times concurrently | `loyalty_accounts.points` increases by `+10` exactly once |
+| Consumer failure rollback | Force `loyalty_accounts` update to throw | `inbox` insert rolls back so next redelivery retries cleanly |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **In-process synchronous work:** If no external broker or cross-service boundary exists, a single local ACID transaction is simpler.
+- **Ephemeral/lossy metrics or logs:** If dropping an occasional analytics event on crash is acceptable, the outbox table adds unnecessary write amplification.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Saga in Project Terms](./00-saga-in-project-terms.md)
+- [At-Least-Once and Duplicates](../00-foundations/02-at-least-once-and-duplicates.md)
+- [Idempotent Consumers](../01-idempotency/05-idempotent-consumers.md)
+- [Row and Advisory Locks](../02-locking/01-row-and-advisory-locks.md)
 
 ## 16. Interview Questions
+
+1. **Why must `INSERT INTO orders` and `INSERT INTO outbox` happen in the exact same database transaction?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+If they were separate transactions, a crash between them would leave an order saved with no outbox event (or an outbox event for a non-existent order). Sharing one ACID transaction guarantees all-or-nothing atomicity without 2PC.
 </details>
 
+2. **Does the Transactional Outbox pattern give you exactly-once delivery?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+No—the transport/relay is **at-least-once**, because the relay can crash after publishing to the broker and before marking `published_at`. You achieve **effectively-once business state** by pairing the Producer Outbox with a **Consumer Inbox** (`ON CONFLICT DO NOTHING` in the consumer's ACID transaction).
+</details>
+
+3. **How do you scale an Outbox Relay across multiple worker instances without publishing duplicates on every poll?**
+<details>
+<summary>Answer</summary>
+Use `SELECT ... FROM outbox WHERE published_at IS NULL ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 50` (so parallel relay workers claim disjoint batches), or replace polling entirely with Change Data Capture (e.g., Debezium reading the PostgreSQL WAL).
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Outbox and Inbox</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Outbox and Inbox
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Per-aggregate ordering:** Add an `aggregate_version` column to `outbox` and `inbox` (or the consumer's target table) so out-of-order deliveries for the same `order_id` never overwrite newer state with older state.
+2. **Retention cleanup:** Write a batched `DELETE` query (`LIMIT 1000`) to purge `outbox` rows older than 7 days without causing long table locks.
 
 ## 18. Summary
-- **Outbox and Inbox:** - **Producer (Outbox):** `INSERT` business entity + `INSERT INTO outbox` in **1 ACID transaction**; relay asynchronously to broker.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Outbox:** Write domain entity + `outbox` row in 1 ACID transaction; relay asynchronously.
+- **Inbox:** Write `message_id` (`ON CONFLICT DO NOTHING`) + business mutation in 1 ACID transaction.
+- **Result:** At-least-once transport + effectively-once business state, with zero distributed 2PC locks.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [Microservices.io: Transactional Outbox](https://microservices.io/patterns/data/transactional-outbox.html)
+- [Debezium: Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [00-saga-in-project-terms](./00-saga-in-project-terms.md) | [Module README](./README.md) | [02-compensation-and-undo](./02-compensation-and-undo.md) |
+**Navigation:** [Previous: Saga in Project Terms](./00-saga-in-project-terms.md) | [Section Index](./README.md) | [Next: Compensation and Undo](./02-compensation-and-undo.md)

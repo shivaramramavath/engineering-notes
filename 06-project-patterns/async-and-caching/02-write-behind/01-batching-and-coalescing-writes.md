@@ -1,13 +1,13 @@
 # Batching and Coalescing Writes
 
-> **Intent:** - If 1 user triggers 500 `last_seen` or cursor updates in 10 seconds, storing them in a Redis Hash (`HSET last_seen <userId> <ts>`) **coalesces** 500 writes into **1 latest timesta
+> **Intent:** Collapse hundreds of repeated state overwrites or increments for the same entity within a flush window into a single latest value or net delta, and cap SQL batch sizes to avoid long-held locks.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [00-non-urgent-database-updates-via-redis](./00-non-urgent-database-updates-via-redis.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Prerequisites** | [Non-Urgent Database Updates via Redis](./00-non-urgent-database-updates-via-redis.md) |
+| **Datastores** | Redis, Primary SQL DB (PostgreSQL / MySQL / SQLite) |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,276 @@
 ---
 
 ## 1. Problem
-In production systems, **Batching and Coalescing Writes** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+A single active user in a chat app, collaborative editor, or dashboard often triggers 500 `last_seen_at` heartbeats, cursor-position updates, or scroll-progress saves within 10 seconds. Even if you push every event into a queue (like a Redis List or SQS) and process them asynchronously, the worker still has to execute 500 SQL `UPDATE` statements—499 of which are immediately overwritten by the 500th.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Conversely, if you flush 50,000 distinct users in one giant SQL `UPDATE` transaction, that single statement holds thousands of row locks for several seconds, stalling unrelated queries and risking lock timeouts or replication lag spikes.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Appending every update to a Redis List (no coalescing) and flushing unbounded
+export async function recordLastSeenNaive(redis, userId, timestampMs) {
+  await redis.rPush("last_seen_queue", JSON.stringify({ userId, timestampMs }));
+}
+
+export async function flushAllNaive(redis, db) {
+  const items = await redis.lRange("last_seen_queue", 0, -1); // Unbounded!
+  for (const raw of items) {
+    const { userId, timestampMs } = JSON.parse(raw);
+    await db.query("UPDATE users SET last_seen_at = $1 WHERE id = $2", [timestampMs, userId]);
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **Zero coalescing:** If `userId = 7` sends 500 updates in 10 seconds, the list stores 500 JSON strings and the worker runs 500 redundant SQL `UPDATE`s.
+- **Unbounded memory & lock duration:** `LRANGE 0 -1` can pull 200,000 items into Node.js heap at once, causing OOM crashes or multi-second DB transactions.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Last-write-wins coalescing:** For idempotent state like `last_seen_at` or `cursor_pos`, storing in a Hash (`HSET key <entityId> <value>`) automatically overwrites older values in O(1), keeping only the latest state.
+- **Bounded batch size:** Cap every SQL flush statement (e.g., `500` rows per SQL `UPDATE`) so each transaction completes in `< 20 ms` and releases locks promptly.
+- **Deterministic lock ordering:** Sort entity IDs inside each batch before issuing `UPDATE` so concurrent flushers never deadlock on overlapping rows.
+- **Monotonicity:** Out-of-order network arrivals must not overwrite a newer `last_seen_at` with an older timestamp.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Combine **in-buffer coalescing** with **chunked batch execution**:
+1. **Coalesce in Redis Hash:** On every request, run `HSET last_seen_buf <userId> <isoOrEpochMs>`. 500 updates for `userId = 7` collapse into **1 hash field**.
+2. **Chunked Flush:** Atomically swap `last_seen_buf` to `:flushing:<runId>`, read entries, sort by `userId`, and slice into chunks of `batchSize = 500`. Execute 1 parameterized SQL `UPDATE` per chunk (using `GREATEST(users.last_seen_at, v.ts)` to guard against out-of-order timestamps).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    U1["500 updates for user 7"] -->|"HSET last_seen_buf 7 ts"| Hash["Redis Hash (1 entry for user 7)"]
+    Hash -->|"RENAME & HGETALL"| Chunker["Sort by userId & Chunk (max 500)"]
+    Chunker -->|"Chunk 1 (500 rows)"| DB["Primary SQL DB"]
+    Chunker -->|"Chunk 2 (500 rows)"| DB
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT MAX_BATCH_SIZE = 500
+
+FUNCTION coalesceLastSeen(redis, userId, epochMs)
+    // Hash overwrites previous value for userId in O(1)
+    CALL redis.hSet("last_seen_buf", STRING(userId), STRING(epochMs))
+END FUNCTION
+
+FUNCTION flushCoalesced(redis, repo, runId)
+    flushingKey = "last_seen_buf:flushing:" + runId
+    IF NOT CALL redis.renameIfExists("last_seen_buf", flushingKey) THEN
+        RETURN 0
+    END IF
+
+    entries = CALL redis.hGetAll(flushingKey)
+    rows = SORT entries BY userId ASCENDING
+
+    FOR EACH chunk OF SIZE MAX_BATCH_SIZE IN rows DO
+        CALL repo.batchUpdateLastSeen(chunk)
+    END FOR
+
+    CALL redis.del(flushingKey)
+    RETURN LENGTH(rows)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Coalescing write-behind buffer with bounded SQL batching (ES2024+)
+export class CoalescingLastSeenFlusher {
+  #redis;
+  #userRepo;
+  #activeKey;
+  #batchSize;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({ redis, userRepo, activeKey = "last_seen_buf", batchSize = 500 }) {
+    this.#redis = redis;
+    this.#userRepo = userRepo;
+    this.#activeKey = activeKey;
+    this.#batchSize = batchSize;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async recordLastSeen(userId, epochMs = Date.now()) {
+    // Coalesces N updates for the same userId into 1 latest timestamp
+    await this.#redis.hSet(this.#activeKey, String(userId), String(epochMs));
+  }
+
+  async flushOnce(runId = crypto.randomUUID()) {
+    const flushingKey = `${this.#activeKey}:flushing:${runId}`;
+    const renamed = await this.#redis.renameIfExists(this.#activeKey, flushingKey);
+    if (!renamed) {
+      return { usersUpdated: 0, batchesExecuted: 0 };
+    }
+
+    const raw = await this.#redis.hGetAll(flushingKey);
+    const rows = Object.entries(raw)
+      .map(([userId, ts]) => ({ userId, lastSeenMs: Number(ts) }))
+      .filter((r) => Number.isFinite(r.lastSeenMs))
+      // Deterministic order prevents deadlocks if multiple workers flush
+      .sort((a, b) => a.userId.localeCompare(b.userId));
+
+    let batchesExecuted = 0;
+    for (let i = 0; i < rows.length; i += this.#batchSize) {
+      const chunk = rows.slice(i, i + this.#batchSize);
+      await this.#userRepo.batchUpdateLastSeen(chunk);
+      batchesExecuted += 1;
+    }
+
+    await this.#redis.del(flushingKey);
+    return { usersUpdated: rows.length, batchesExecuted };
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`recordLastSeen(userId, epochMs)`** writes to a Redis Hash keyed by `userId`. Regardless of whether a user triggers 1 or 500 requests in 10 seconds, Redis stores exactly one field for that `userId`.
+2. **`renameIfExists`** isolates the snapshot for the worker without blocking incoming `HSET` calls.
+3. **`rows.sort(...)`** orders all updates by `userId` so row locks are always acquired in a consistent order across transactions.
+4. **Chunking (`slice(i, i + batchSize)`)** caps each SQL `UPDATE` at `500` rows, keeping lock hold time and WAL spikes predictable even if 50,000 users were active in the same window.
+5. **`del(flushingKey)`** runs only after all chunks succeed.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C as Client (User 7)
+    participant A as API Server
+    participant R as Redis Hash
+    participant W as Flush Worker
+    participant D as Primary SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>A: Request 1 (t=1000)
+    A->>R: HSET last_seen_buf 7 1000
+    C->>A: Request 2..500 (t=1001..1500)
+    A->>R: HSET last_seen_buf 7 1500
+    Note over R: Only { "7": "1500" } stored!
+
+    W->>R: RENAME last_seen_buf last_seen_buf:flushing:r1
+    W->>R: HGETALL last_seen_buf:flushing:r1
+    R-->>W: 1,200 distinct users
+    W->>D: Chunk 1: UPDATE 500 rows (GREATEST)
+    W->>D: Chunk 2: UPDATE 500 rows (GREATEST)
+    W->>D: Chunk 3: UPDATE 200 rows (GREATEST)
+    W->>R: DEL last_seen_buf:flushing:r1
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE users (
+    id           TEXT PRIMARY KEY,
+    last_seen_at BIGINT NOT NULL DEFAULT 0 -- Epoch ms
 );
+
+-- Monotonic batch update (PostgreSQL): never regress last_seen_at on out-of-order delivery
+UPDATE users AS u
+SET    last_seen_at = GREATEST(u.last_seen_at, v.ts)
+FROM   (VALUES ($1::text, $2::bigint), ($3::text, $4::bigint)) AS v(id, ts)
+WHERE  u.id = v.id
+  AND  v.ts > u.last_seen_at; -- Skip no-op writes to avoid dead tuples!
+```
+```redis
+# Coalesced Hash buffer
+HSET last_seen_buf "user_7" "1733400001500"
+
+# Optional monotonic HSET via Lua if out-of-order API nodes write concurrently
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Redis List, No Coalescing, Unbounded Flush):**
+| Step | User 7 Events | Queue Length | SQL Statements Executed | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | 500 requests in 10s | 500 items | 0 | 500 JSON blobs in Redis |
+| 2 | Worker flushes | 500 items | 500 individual `UPDATE`s | 499 wasted DB round trips & WAL writes |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Redis Hash Coalescing + 500-Row Chunking):**
+| Step | User 7 Events | Redis Hash Size | SQL Statements Executed | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | 500 requests in 10s | 1 field (`7 -> t500`) | 0 | 99.8% write reduction in memory |
+| 2 | Worker flushes | 0 (swapped to `:flushing`) | 1 batched `UPDATE` (with up to 499 other users) | Single fast transaction; `< 20 ms` locks |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** `N` Redis pushes + `N` SQL `UPDATE`s (where `N` = total raw events).
+- **Fixed round trips:** `N` Redis `HSET`s + `ceil(U / 500)` SQL `UPDATE`s (where `U` = unique active entities, `U << N`).
+- **Locking / Isolation:** Each chunk of 500 rows runs in its own short `READ COMMITTED` transaction, releasing locks before the next chunk begins. Sorting by `id` eliminates deadlock cycles.
+- **Monotonic guard:** `AND v.ts > u.last_seen_at` prevents PostgreSQL from rewriting a row (and generating a dead tuple) if the timestamp hasn't advanced.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Chunk 2 of 3 fails mid-flush** | Chunk 1 is committed; `:flushing` key is not deleted. | Re-running `:flushing` is safe because `GREATEST(u.last_seen_at, v.ts)` + `v.ts > u.last_seen_at` makes Chunk 1 idempotent. |
+| **Out-of-order `HSET` across API servers** | Server A (clock skew or slow request) writes `t=1000` after Server B wrote `t=1500`. | Use a 3-line Lua script in Redis that only `HSET`s if `newTs > currentTs`, or rely on `GREATEST` in SQL. |
+| **Massive hash (>100k users in 10s)** | `HGETALL` can block Redis briefly while serializing megabytes. | Reduce flush interval (e.g., every 2s) or use `HSCAN` on `:flushing` in batches of 500. |
+| **Client clock used for timestamp** | User device with wrong clock sets `last_seen_at` to year 2099. | Always generate `Date.now()` on the server, never trust client timestamps. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Server-generated timestamps:** Never accept `last_seen_at` from request bodies; a malicious client could forge future timestamps that freeze `GREATEST` comparisons forever.
+- **No sensitive payloads in flush buffers:** Keep buffer values strictly to scalar IDs, counts, or timestamps—avoid caching PII or session tokens in long-lived flush hashes.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE users u SET last_seen_at = GREATEST(u.last_seen_at, v.ts) FROM (VALUES ...) v(id, ts) WHERE u.id = v.id AND v.ts > u.last_seen_at` | `AND v.ts > u.last_seen_at` skips no-op tuple writes and reduces autovacuum load. |
+| **MySQL** | `UPDATE users u JOIN (SELECT ? AS id, ? AS ts UNION ALL ...) v ON u.id = v.id SET u.last_seen_at = GREATEST(u.last_seen_at, v.ts)` | Cap `UNION ALL` list at 500 rows to stay well below `max_allowed_packet`. |
+| **SQLite** | `WITH v(id, ts) AS (VALUES (?, ?), ...) UPDATE users SET last_seen_at = MAX(last_seen_at, (SELECT ts FROM v WHERE v.id = users.id)) WHERE id IN (SELECT id FROM v)` | SQLite uses `MAX(a, b)` for scalar greatest; keep chunks `<= 250` rows to avoid blocking concurrent writes. |
+| **Redis (Buffer)** | `HSET` for last-write-wins coalescing; `HINCRBY` for additive counters | Never mix `HSET` and `HINCRBY` semantics in the same hash. |
+| **MongoDB** | `bulkWrite` with `$max: { lastSeenAt: ts }` in chunks of 500 | `$max` guarantees monotonicity even on out-of-order retries. |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "last_seen_at < :ts OR attribute_not_exists(last_seen_at)"` | Must handle `ConditionalCheckFailedException` as a benign no-op. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **Coalescing** | Call `recordLastSeen("u1", 100)` then `recordLastSeen("u1", 200)`. | `batchUpdateLastSeen` receives `"u1"` once with `200`. |
+| **Chunking** | Insert 1,250 unique users into buffer; `batchSize = 500`. | `batchUpdateLastSeen` is called 3 times (500, 500, 250). |
+| **Partial failure idempotency** | Chunk 2 throws an error; retry flush on `:flushing` key. | Chunk 1's `GREATEST` update is a safe no-op; Chunk 2 & 3 complete. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Audit logs or event sourcing:** When every individual event must be preserved as a distinct historical row, coalescing would destroy required history.
+- **Unordered multi-field mutations:** If two requests update *different* columns of the same row, a single scalar `HSET` overwrite will drop one column unless you store per-field keys or JSON merges.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Non-Urgent Database Updates via Redis](./00-non-urgent-database-updates-via-redis.md) — Core Redis write-behind architecture.
+- [Debounced Writes](./02-debounced-writes.md) — Waiting until activity stops before writing once.
+- [Backpressure and Concurrency Limits](../01-queues-and-workers/07-backpressure-and-concurrency-limits.md) — Bounding worker throughput.
+- [Giant Transactions](../../anti-patterns-and-decisions/11-giant-transactions.md) — Why unbounded batch updates cause lock storms.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. What is the difference between batching and coalescing?</summary>
+Batching groups multiple operations (possibly for different entities or even duplicate entities) into fewer network/SQL round trips. Coalescing specifically merges multiple updates for the **same** entity into one net operation (e.g., 500 `last_seen` updates become 1 latest timestamp, or 500 `+1` increments become `+500`).
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why cap SQL batch sizes (e.g., 500 rows) instead of flushing all 50,000 rows in one query?</summary>
+A 50,000-row `UPDATE` holds locks on 50,000 rows for the entire duration of the statement, blocking other transactions, risking deadlocks, and causing a spike in WAL generation and replica lag. Chunking into 500-row batches keeps each transaction under ~20 ms.
+</details>
+
+<details>
+<summary>3. How do you make chunked flushes safe if chunk 2 fails after chunk 1 committed?</summary>
+Use idempotent, monotonic SQL updates such as `SET last_seen_at = GREATEST(last_seen_at, v.ts)` and only delete the `:flushing` key after all chunks succeed. Re-running chunk 1 on retry becomes a harmless no-op.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Batching and Coalescing Writes</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Batching and Coalescing Writes
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Write a Lua script for monotonic HSET in Redis</summary>
+```redis
+-- Lua script for monotonic HSET in Redis
+-- KEYS[1] = hashKey, ARGV[1] = userId, ARGV[2] = newTs
+local cur = tonumber(redis.call("HGET", KEYS[1], ARGV[1]) or "0")
+local nxt = tonumber(ARGV[2])
+if nxt > cur then
+  redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
+  return 1
+end
+return 0
 ```
 </details>
 
 ## 18. Summary
-- **Batching and Coalescing Writes:** - If 1 user triggers 500 `last_seen` or cursor updates in 10 seconds, storing them in a Redis Hash (`HSET last_seen <userId> <ts>`) **coalesces** 500 writes into **1 latest timesta
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Use Redis Hashes (`HSET` / `HINCRBY`) to coalesce repeated writes per entity in O(1) before touching SQL.
+- Always bound SQL batch sizes (e.g., 500 rows/query) and sort IDs to prevent lock storms and deadlocks.
+- Make batched updates monotonic (`GREATEST` + `WHERE v.ts > u.last_seen_at`) so retries are idempotent and no-op writes are skipped.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis Hash Data Type](https://redis.io/docs/latest/develop/data-types/hashes/)
+- [PostgreSQL `GREATEST` and `LEAST`](https://www.postgresql.org/docs/current/functions-conditional.html#FUNCTIONS-GREATEST-LEAST)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [00-non-urgent-database-updates-via-redis](./00-non-urgent-database-updates-via-redis.md) | [Module README](./README.md) | [02-debounced-writes](./02-debounced-writes.md) |
+**Navigation:** [Previous: Non-Urgent Database Updates via Redis](./00-non-urgent-database-updates-via-redis.md) | [Section Index](./README.md) | [Next: Debounced Writes](./02-debounced-writes.md)

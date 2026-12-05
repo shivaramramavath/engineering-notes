@@ -1,14 +1,14 @@
 # Lock-Free Alternatives
 
-> **Intent:** Before reaching for explicit locks, check if a **1-statement atomic SQL pattern** solves it lock-free:
+> **Intent:** Replace explicit multi-step locks with 1-statement atomic SQL predicates (`ON CONFLICT`, conditional `UPDATE`, `WHERE version = :v`) to eliminate lock queues and deadlocks.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [03-fencing-tokens](./03-fencing-tokens.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Optimistic vs Pessimistic Locking Decision Guide](./00-optimistic-vs-pessimistic-decision-guide.md), [Atomicity vs Isolation vs Idempotency](../00-foundations/01-atomicity-vs-isolation-vs-idempotency.md) |
+| **Datastores** | PostgreSQL, MySQL, SQLite, Redis, MongoDB, DynamoDB |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,288 @@
 ---
 
 ## 1. Problem
-In production systems, **Lock-Free Alternatives** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Engineers often reach for `SELECT ... FOR UPDATE`, advisory locks, or Redis distributed locks for routine operations like:
+- Registering a unique username or email
+- Decrementing product inventory (`stock >= qty`)
+- Transitioning an order from `PENDING` to `PAID`
+- Saving a versioned document edit
+
+Using explicit multi-round-trip locks for these cases adds unnecessary network round trips (`BEGIN` → `SELECT ... FOR UPDATE` → `UPDATE` → `COMMIT`), increases connection hold time, and introduces deadlock risk when multiple rows are touched.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: 3-round-trip explicit lock or check-then-act for a simple stock decrement
+async function reserveStockWithExplicitLock(db, sku, qty) {
+  await db.query('BEGIN');
+  const { rows } = await db.query('SELECT stock FROM inventory WHERE sku = $1 FOR UPDATE', [sku]);
+  if (rows[0].stock < qty) {
+    await db.query('ROLLBACK');
+    return false;
+  }
+  await db.query('UPDATE inventory SET stock = $1 WHERE sku = $2', [rows[0].stock - qty, sku]);
+  await db.query('COMMIT');
+  return true;
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it is suboptimal (or fails without `FOR UPDATE`):**
+- Without `FOR UPDATE`, two concurrent requests both read `stock = 5` and oversell.
+- *With* `FOR UPDATE`, you pay 4 database round trips (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) and hold a row lock across application-level network latency—when a single atomic SQL statement can do the entire check-and-update inside the database engine in 1 round trip.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Latency & pool efficiency:** Fewer round trips mean shorter connection hold time and higher throughput under load.
+- **Single-statement atomicity:** Moving the invariant (`stock >= :qty`, `status = 'PENDING'`, `version = :v`) into the SQL `WHERE` clause or `UNIQUE` constraint lets the database evaluate and mutate the row atomically.
+- **Scope limit:** 1-statement atomic SQL works when all required invariants live in a single statement (one table/row or CTE); multi-row transfers or external API calls still need transactions or sagas.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Before reaching for explicit locks, check if a **1-statement atomic SQL pattern** solves it lock-free:
+- **Uniqueness** → `UNIQUE` index + `ON CONFLICT DO NOTHING`
+- **Counters / Stock** → `UPDATE ... SET stock = stock - :qty WHERE stock >= :qty`
+- **State machine** → `UPDATE ... SET status = 'PAID' WHERE status = 'PENDING'`
+- **Optimistic edits** → `WHERE version = :v`
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Q["Need concurrency control in SQL?"] --> U{"Prevent duplicate insert?"}
+    U -- Yes --> OC["UNIQUE index + ON CONFLICT DO NOTHING"]
+    U -- No --> C{"Decrement stock / quota?"}
+    C -- Yes --> Stock["UPDATE ... SET stock = stock - qty WHERE stock >= qty"]
+    C -- No --> S{"Transition workflow status?"}
+    S -- Yes --> State["UPDATE ... SET status = 'PAID' WHERE id = :id AND status = 'PENDING'"]
+    S -- No --> V["Optimistic: WHERE version = :v"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+FUNCTION registerUserIdempotent(db, email, name)
+    RETURN db.queryOne("
+        INSERT INTO users (email, name) VALUES ($1, $2)
+        ON CONFLICT (email) DO NOTHING
+        RETURNING *
+    ", email, name)
+END FUNCTION
+
+FUNCTION reserveInventoryAtomic(db, sku, qty)
+    RETURN db.queryOne("
+        UPDATE inventory SET stock = stock - $1
+        WHERE sku = $2 AND stock >= $1
+        RETURNING sku, stock
+    ", qty, sku)
+END FUNCTION
+
+FUNCTION markOrderPaidAtomic(db, orderId)
+    RETURN db.queryOne("
+        UPDATE orders SET status = 'PAID', paid_at = NOW()
+        WHERE id = $1 AND status = 'PENDING'
+        RETURNING *
+    ", orderId)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+
+export async function claimCouponOnce(db, { userId, couponCode }) {
+  // 1. Uniqueness via UNIQUE(user_id, coupon_code) + ON CONFLICT DO NOTHING
+  const claimed = await db.queryOne(
+    `INSERT INTO coupon_redemptions (user_id, coupon_code)
+     VALUES ($1, $2)
+     ON CONFLICT (user_id, coupon_code) DO NOTHING
+     RETURNING id, redeemed_at`,
+    [userId, couponCode]
+  );
+  return { alreadyClaimed: claimed === null, redemption: claimed };
+}
+
+export async function decrementStockAtomic(db, { sku, quantity }) {
+  if (!Number.isInteger(quantity) || quantity <= 0) {
+    throw new Error('quantity must be a positive integer');
+  }
+
+  // 2. Conditional counter/stock update in 1 round trip
+  const updated = await db.queryOne(
+    `UPDATE inventory
+     SET stock = stock - $1, updated_at = NOW()
+     WHERE sku = $2 AND stock >= $1
+     RETURNING sku, stock`,
+    [quantity, sku]
+  );
+
+  if (!updated) {
+    return { reserved: false, reason: 'INSUFFICIENT_STOCK_OR_UNKNOWN_SKU' };
+  }
+  return { reserved: true, remainingStock: updated.stock };
+}
+
+export async function transitionOrderStatusAtomic(db, { orderId, fromStatus, toStatus }) {
+  // 3. Guarded state-machine transition in 1 round trip
+  const updated = await db.queryOne(
+    `UPDATE orders
+     SET status = $1, updated_at = NOW()
+     WHERE id = $2 AND status = $3
+     RETURNING id, status`,
+    [toStatus, orderId, fromStatus]
+  );
+  return updated; // null means order did not exist or was not in fromStatus
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **`claimCouponOnce`** relies on a composite `UNIQUE (user_id, coupon_code)` constraint and `ON CONFLICT DO NOTHING RETURNING ...`. No `SELECT` check is needed; if two requests race, one inserts and gets the row back while the other gets `null`.
+2. **`decrementStockAtomic`** pushes `stock >= $1` directly into the `UPDATE ... WHERE` predicate. The database evaluates `stock >= $1` and subtracts `$1` atomically on the latest committed row version.
+3. **`transitionOrderStatusAtomic`** enforces valid state-machine transitions (`PENDING -> PAID`) in a single statement, preventing double-processing when two payment webhooks arrive simultaneously.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant R1 as Request 1 (qty=3)
+    participant R2 as Request 2 (qty=3)
+    participant DB as Database (stock=4)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    R1->>DB: UPDATE inventory SET stock = stock - 3 WHERE sku='A' AND stock >= 3 RETURNING *
+    R2->>DB: UPDATE inventory SET stock = stock - 3 WHERE sku='A' AND stock >= 3 RETURNING *
+    Note over DB: R1 acquires brief internal row latch first
+    DB-->>R1: { sku: 'A', stock: 1 } (1 row updated)
+    Note over DB: R2 re-evaluates WHERE stock >= 3 against stock=1 -> false!
+    DB-->>R2: 0 rows (null)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE coupon_redemptions (
+    id           BIGSERIAL PRIMARY KEY,
+    user_id      BIGINT NOT NULL,
+    coupon_code  TEXT NOT NULL,
+    redeemed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (user_id, coupon_code)
+);
+
+CREATE TABLE inventory (
+    sku         TEXT PRIMARY KEY,
+    stock       INTEGER NOT NULL CHECK (stock >= 0),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE orders (
+    id          BIGINT PRIMARY KEY,
+    status      TEXT NOT NULL CHECK (status IN ('PENDING', 'PAID', 'CANCELLED', 'REFUNDED')),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`SELECT stock` then `UPDATE stock` without lock):**
+| Step | Request 1 (`qty=3`) | Request 2 (`qty=3`) | `inventory.stock` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `SELECT stock` → `4` | `SELECT stock` → `4` | `4` | Both see `4 >= 3` |
+| 2 | `UPDATE SET stock = 1` | — | `1` | R1 succeeds |
+| 3 | — | `UPDATE SET stock = 1` | `1` | **Oversell:** 6 units sold from 4 in stock! |
+
+**Fixed (1-Statement Atomic `UPDATE ... WHERE stock >= $1`):**
+| Step | Request 1 (`qty=3`) | Request 2 (`qty=3`) | `inventory.stock` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `UPDATE ... WHERE stock >= 3` | — | `1` | R1 succeeds (`stock = 1`) |
+| 2 | — | `UPDATE ... WHERE stock >= 3` | `1` | Evaluates `1 >= 3` → `0 rows` → rejected |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 2 (check-then-act, racy) or 4 (`BEGIN` + `FOR UPDATE` + `UPDATE` + `COMMIT`).
+- **Fixed round trips:** **1** single auto-committed statement.
+- **Locking / Isolation:** No application-held locks; the database engine takes an internal row latch only for the microsecond duration of the single statement. Safe under `READ COMMITTED`.
+- **Observed verification:** In PostgreSQL, MySQL, and SQLite, a single `UPDATE ... WHERE` statement never suffers from lost updates under `READ COMMITTED` because concurrent writers serialize at the row and re-evaluate the `WHERE` predicate on the newly committed row.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **`0 rows` ambiguity** | `UPDATE ... WHERE id = $1 AND status = 'PENDING'` returns `0` rows for both "not found" and "already PAID" | Run a lightweight `SELECT status` only on the rare `0`-row path to return `404` vs `409` |
+| **PostgreSQL `SERIAL` gap on `ON CONFLICT DO NOTHING`** | Skipped insert still increments the `BIGSERIAL` sequence | Expected behavior; never rely on gapless auto-increment IDs |
+| **Lost response on client timeout** | Client retries `decrementStockAtomic`, decrementing stock twice! | Pair with an [Idempotency Key](../01-idempotency/00-idempotency-keys-end-to-end.md) (`idempotency_key` `UNIQUE` insert + stock update in one TX) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Negative quantity injection:** Always validate `quantity > 0` in application code **and** add `CHECK (stock >= 0)` in SQL; otherwise passing `quantity = -100` turns `stock - (-100)` into a free stock/credit top-up!
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `ON CONFLICT DO NOTHING RETURNING *`; `UPDATE ... WHERE ... RETURNING *` | `RETURNING *` avoids a second `SELECT` |
+| **MySQL** | `INSERT IGNORE` or `ON DUPLICATE KEY UPDATE`; `UPDATE ... WHERE ...` + `affectedRows` | No `RETURNING` on `UPDATE` (use `affectedRows === 1`) |
+| **SQLite (3.35+)** | `ON CONFLICT DO NOTHING RETURNING *`; `UPDATE ... WHERE ... RETURNING *` | Full `RETURNING` support in modern SQLite |
+| **Redis** | `DECRBY` in Lua script checking `tonumber(val) >= qty` | Standard `DECRBY` alone can go negative without a Lua guard |
+| **MongoDB** | `findOneAndUpdate({ sku, stock: { $gte: qty } }, { $inc: { stock: -qty } })` | Single-document atomic; returns updated doc |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "stock >= :q"` and `ADD stock :neg_q` | Throws `ConditionalCheckFailedException` if insufficient |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Concurrent stock race | `stock = 4`; fire 5 parallel requests for `qty = 3` | Exactly 1 succeeds (`remainingStock = 1`); 4 return `reserved: false` |
+| Duplicate coupon claim | Fire 10 parallel `claimCouponOnce` calls for same `(user, code)` | Exactly 1 has `alreadyClaimed: false`; 9 have `alreadyClaimed: true` |
+| Negative quantity guard | Call `decrementStockAtomic` with `quantity = -5` | Throws validation error before hitting DB |
+| Guarded state transition | Order is `PAID`; call `transitionOrderStatusAtomic` from `PENDING` to `CANCELLED` | Returns `null`; status remains `PAID` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Multi-row invariants:** Transferring money between two accounts (`from` and `to`) or reserving 3 different SKUs in one cart cannot be expressed as one simple `WHERE` check on a single row; use a transaction with [Lock Ordering and Deadlock Avoidance](./05-lock-ordering-and-deadlock-avoidance.md).
+- **Complex business rules requiring external data:** If validation depends on calling an external fraud API mid-decision, use [State Machines for Orders and Payments](../04-workflows/03-state-machines-for-orders-and-payments.md) or [Saga in Project Terms](../04-workflows/00-saga-in-project-terms.md).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Optimistic vs Pessimistic Locking Decision Guide](./00-optimistic-vs-pessimistic-decision-guide.md)
+- [Inventory Reservation and Oversell Prevention](../03-limits-and-quotas/03-inventory-reservation-and-oversell-prevention.md)
+- [State Machines for Orders and Payments](../04-workflows/03-state-machines-for-orders-and-payments.md)
+- [Lock Ordering and Deadlock Avoidance](./05-lock-ordering-and-deadlock-avoidance.md)
 
 ## 16. Interview Questions
+
+1. **Why is `UPDATE inventory SET stock = stock - 1 WHERE sku = $1 AND stock >= 1` safe under `READ COMMITTED` without `SELECT ... FOR UPDATE`?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+When two transactions execute that `UPDATE` concurrently, the first acquires the row lock. The second waits for the first to commit, then re-evaluates `WHERE stock >= 1` against the newly committed value. If stock dropped to `0`, the second `UPDATE` matches 0 rows and cannot oversell.
 </details>
 
+2. **What is the difference between `ON CONFLICT DO NOTHING` and `SELECT` followed by `INSERT`?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+`SELECT` followed by `INSERT` has a TOCTOU race window where two concurrent callers both see no existing row and then one crashes with a `23505` unique violation error. `ON CONFLICT DO NOTHING` handles the race atomically inside the database in 1 round trip without raising an exception.
+</details>
+
+3. **When does a 1-statement atomic `UPDATE` still need an idempotency key?**
+<details>
+<summary>Answer</summary>
+When the client might retry due to a lost HTTP response! A conditional `UPDATE ... WHERE stock >= 1` prevents stock from going negative, but if stock is `10` and a client retries a timed-out `POST /orders`, it will decrement stock twice (`10 -> 9 -> 8`) unless deduplicated by an idempotency key.
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Lock-Free Alternatives</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Lock-Free Alternatives
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Multi-item cart reservation:** Write a single PostgreSQL CTE or `UPDATE ... FROM (VALUES ...)` statement that decrements multiple SKUs only if *all* SKUs have sufficient stock (hint: check `COUNT(*) = expectedCount`).
+2. **Redis Lua equivalent:** Write the Redis Lua script that atomically checks `tonumber(redis.call('GET', KEYS[1])) >= tonumber(ARGV[1])` and executes `DECRBY`.
 
 ## 18. Summary
-- **Lock-Free Alternatives:** Before reaching for explicit locks, check if a **1-statement atomic SQL pattern** solves it lock-free:
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Default to 1-statement atomic SQL** before reaching for explicit `FOR UPDATE` or distributed locks.
+- **Four workhorses:** `ON CONFLICT DO NOTHING`, `WHERE stock >= :qty`, `WHERE status = :expected`, and `WHERE version = :v`.
+- **Always add `CHECK` constraints** in the schema as a defense-in-depth safety net.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [PostgreSQL `INSERT ... ON CONFLICT` Documentation](https://www.postgresql.org/docs/current/sql-insert.html)
+- [PostgreSQL `READ COMMITTED` Concurrency Rules](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [03-fencing-tokens](./03-fencing-tokens.md) | [Module README](./README.md) | [05-lock-ordering-and-deadlock-avoidance](./05-lock-ordering-and-deadlock-avoidance.md) |
+**Navigation:** [Previous: Fencing Tokens](./03-fencing-tokens.md) | [Section Index](./README.md) | [Next: Lock Ordering and Deadlock Avoidance](./05-lock-ordering-and-deadlock-avoidance.md)

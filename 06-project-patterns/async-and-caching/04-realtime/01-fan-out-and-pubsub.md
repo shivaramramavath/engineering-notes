@@ -1,14 +1,14 @@
 # Fan-Out and Pub/Sub
 
-> **Intent:** - Multiple WebSocket gateway instances subscribe to Redis Pub/Sub (`channel:<id>`); when any API node commits a message, it publishes to Redis Pub/Sub and each gateway forwards to
+> **Intent:** Decouple stateful WebSocket/SSE gateway instances from message producers by having each gateway maintain reference-counted subscriptions to a shared Redis Pub/Sub backplane (`channel:<id>`) and forward incoming events only to its locally connected sockets.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [00-polling-sse-or-websocket-decision](./00-polling-sse-or-websocket-decision.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Polling, SSE, or WebSocket Decision](./00-polling-sse-or-websocket-decision.md), [Queue vs Cache vs Database Decision](../00-foundations/02-queue-vs-cache-vs-database-decision.md) |
+| **Datastores** | Redis (Pub/Sub / Sharded Pub/Sub), SQL (PostgreSQL/MySQL/SQLite for durable commit) |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -24,7 +24,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +37,325 @@
 ---
 
 ## 1. Problem
-In production systems, **Fan-Out and Pub/Sub** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+A single Node.js or Go server can hold tens of thousands of WebSockets in memory and broadcast messages with a simple `for (const ws of roomSockets) ws.send(payload)`. The moment you scale horizontally to multiple gateway instances behind a load balancer—or separate your REST API workers from your WebSocket gateways—that in-memory map breaks:
+- Alice's socket is terminated on **Gateway A**.
+- Bob's socket is terminated on **Gateway B**.
+- Charlie posts a message via an HTTP `POST /channels/42/messages` handled by **API Pod C**.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+API Pod C has no direct reference to Alice's or Bob's TCP sockets. Without a cross-node fan-out backplane, Alice and Bob never receive Charlie's message in real time.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: process-local socket registry without a shared Pub/Sub backplane
+const localRooms = new Map(); // channelId -> Set<WebSocket>
+
+function onPostMessageNaive(channelId, message) {
+  const sockets = localRooms.get(channelId) ?? [];
+  for (const ws of sockets) {
+    ws.send(JSON.stringify(message));
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+Why this fails in production:
+- **Split-brain delivery:** Only users who happen to land on the exact same pod as the writer receive the broadcast. Users on other pods experience silent message loss until a manual refresh.
+- **Naive "1 Redis connection per socket" anti-pattern:** A second common mistake is opening a dedicated Redis `SUBSCRIBE` client for every connected user socket. At 50,000 sockets, that creates 50,000 idle Redis connections and exhausts `maxclients`.
+- **Unbounded send buffers:** Broadcasting synchronously to a slow mobile client without checking `bufferedAmount` causes the gateway's Node.js heap to balloon until OOM.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Horizontal Scaling:** Gateways must be stateless with respect to *which* node holds *which* user—any gateway can accept any user's socket.
+- **Connection Multiplexing:** Each gateway should hold **one** shared Redis subscriber connection (or a small shard pool) regardless of how many thousands of local sockets are connected.
+- **Commit-Before-Publish:** Never broadcast a message over Pub/Sub before the database transaction commits; otherwise clients see "phantom" messages that later roll back.
+- **Fire-and-Forget Semantics:** Redis Pub/Sub is at-most-once and ephemeral—if a gateway is disconnected during a publish, that message is not retained by Pub/Sub (which is why durable storage + [Reconnect and Resume](./04-reconnect-and-resume.md) remain mandatory).
+- **Backpressure:** One slow consumer must never stall fan-out to healthy sockets in the same room.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Separate **durable write** from **ephemeral fan-out** using a shared Pub/Sub backplane (`channel:<id>`):
+1. **Gateway Reference Counting:** Each gateway maintains a local `Map<channelId, Set<Socket>>`. When the *first* local socket joins `channel:42`, the gateway calls `SUBSCRIBE channel:42` on its shared Redis subscriber connection. When the *last* local socket leaves, it calls `UNSUBSCRIBE channel:42`.
+2. **Publish After Commit:** When any API node commits a message to PostgreSQL/DB, it calls `PUBLISH channel:42 <json>` on Redis.
+3. **Local Fan-Out:** Redis delivers the message to every gateway subscribed to `channel:42`. Each gateway loops over its local `Set<Socket>`, enforces a per-socket `bufferedAmount` cap, and writes the frame.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    API["API Node\n(Commits to DB)"] -->|PUBLISH channel:42| Redis["Redis Pub/Sub\nBackplane"]
+    Redis -->|Deliver| GW1["Gateway 1\n(Local Map)"]
+    Redis -->|Deliver| GW2["Gateway 2\n(Local Map)"]
+    GW1 --> S1["Socket: Alice"]
+    GW1 --> S2["Socket: Dave"]
+    GW2 --> S3["Socket: Bob"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+INTERFACE PubSubPort
+    FUNCTION subscribe(topic, handler)
+    FUNCTION unsubscribe(topic)
+    FUNCTION publish(topic, payload)
+END INTERFACE
+
+CLASS GatewayFanOut
+    FIELD channels = Map<ChannelId, Set<Socket>>()
+
+    FUNCTION join(channelId, socket)
+        topic = "channel:" + channelId
+        IF NOT channels.has(channelId) THEN
+            channels.set(channelId, Set())
+            pubsub.subscribe(topic, (payload) => deliverLocal(channelId, payload))
+        END IF
+        channels.get(channelId).add(socket)
+    END FUNCTION
+
+    FUNCTION leave(channelId, socket)
+        IF NOT channels.has(channelId) THEN RETURN
+        channels.get(channelId).delete(socket)
+        IF channels.get(channelId).isEmpty() THEN
+            channels.delete(channelId)
+            pubsub.unsubscribe("channel:" + channelId)
+        END IF
+    END FUNCTION
+
+    FUNCTION deliverLocal(channelId, payload)
+        FOR EACH socket IN channels.get(channelId) DO
+            IF socket.bufferedBytes > MAX_BUFFER_BYTES THEN
+                socket.closeSlowConsumer()
+            ELSE
+                socket.send(payload)
+            END IF
+        END FOR
+    END FUNCTION
+END CLASS
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters Gateway Fan-Out (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class GatewayFanOut {
+  #pubsub;
+  #maxBufferedBytes;
+  #channels = new Map(); // channelId -> Set<SocketPort>
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor(pubsubPort, { maxBufferedBytes = 1024 * 1024 } = {}) {
+    this.#pubsub = pubsubPort;
+    this.#maxBufferedBytes = maxBufferedBytes;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async join(channelId, socket) {
+    let sockets = this.#channels.get(channelId);
+    const isFirstLocalSubscriber = !sockets;
+
+    if (isFirstLocalSubscriber) {
+      sockets = new Set();
+      this.#channels.set(channelId, sockets);
+      await this.#pubsub.subscribe(`channel:${channelId}`, (rawPayload) => {
+        this.#deliverLocal(channelId, rawPayload);
+      });
+    }
+
+    sockets.add(socket);
+  }
+
+  async leave(channelId, socket) {
+    const sockets = this.#channels.get(channelId);
+    if (!sockets) return;
+
+    sockets.delete(socket);
+    if (sockets.size === 0) {
+      this.#channels.delete(channelId);
+      await this.#pubsub.unsubscribe(`channel:${channelId}`);
+    }
+  }
+
+  async broadcastAfterCommit(channelId, event) {
+    const serialized = JSON.stringify(event);
+    await this.#pubsub.publish(`channel:${channelId}`, serialized);
+  }
+
+  #deliverLocal(channelId, rawPayload) {
+    const sockets = this.#channels.get(channelId);
+    if (!sockets) return;
+
+    for (const socket of sockets) {
+      if (!socket.isOpen()) {
+        sockets.delete(socket);
+        continue;
+      }
+      if (socket.bufferedAmount() > this.#maxBufferedBytes) {
+        socket.close(4008, "Slow consumer");
+        sockets.delete(socket);
+        continue;
+      }
+      socket.send(rawPayload);
+    }
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Ports & Adapters:** `GatewayFanOut` depends only on `pubsubPort` (`subscribe`, `unsubscribe`, `publish`) and `SocketPort` (`isOpen`, `bufferedAmount`, `send`, `close`), making it trivial to unit-test with in-memory fakes.
+2. **Reference-counted `subscribe`:** `join()` only calls `pubsub.subscribe('channel:<id>')` when `isFirstLocalSubscriber` is true, avoiding duplicate Redis subscriptions when 500 users on the same gateway join the same room.
+3. **Reference-counted `unsubscribe`:** `leave()` removes the socket and only unsubscribes from Redis when `sockets.size === 0`, preventing premature unsubscription for other local users.
+4. **Single serialization:** `broadcastAfterCommit()` serializes the event to JSON once before publishing, so gateways forward `rawPayload` verbatim without re-serializing per socket.
+5. **Slow-consumer protection:** `#deliverLocal()` checks `socket.bufferedAmount() > maxBufferedBytes` and disconnects stalled clients with code `4008` so a single dead mobile connection cannot exhaust gateway memory.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Alice as Alice (GW 1)
+    participant Bob as Bob (GW 2)
+    participant API as API Node
+    participant DB as PostgreSQL
+    participant Redis as Redis Pub/Sub
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Alice->>GW1: Join channel:42
+    GW1->>Redis: SUBSCRIBE channel:42
+    Bob->>GW2: Join channel:42
+    GW2->>Redis: SUBSCRIBE channel:42
+
+    Alice->>API: POST /channels/42/messages
+    API->>DB: BEGIN; INSERT INTO messages ...; COMMIT;
+    DB-->>API: Committed (seq=108)
+    API->>Redis: PUBLISH channel:42 {"seq":108,...}
+    API-->>Alice: 201 Created
+
+    Redis-->>GW1: message(channel:42, {"seq":108,...})
+    Redis-->>GW2: message(channel:42, {"seq":108,...})
+    GW1-->>Alice: WS Frame (seq=108)
+    GW2-->>Bob: WS Frame (seq=108)
 ```
 
 ## 7. Data Model & Constraints Required
+Durable messages live in SQL; Redis Pub/Sub only carries ephemeral notifications referencing the committed sequence:
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE channel_messages (
+    channel_id  UUID NOT NULL,
+    seq         BIGINT NOT NULL,
+    sender_id   UUID NOT NULL,
+    body        TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (channel_id, seq)
 );
+```
+Redis Pub/Sub topic convention:
+```text
+Topic:   channel:<channelId>
+Payload: {"type":"message.created","channelId":"...","seq":108,"senderId":"...","body":"Hello"}
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Process-local Map across 2 nodes):**
+| Step | Action | Node 1 Local Map | Node 2 Local Map | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Alice connects to Node 1 | `{42: [Alice]}` | `{}` | Alice subscribed locally |
+| 2 | Bob connects to Node 2 | `{42: [Alice]}` | `{42: [Bob]}` | Bob subscribed locally |
+| 3 | API Node 1 broadcasts to `42` | Sends to `[Alice]` | Never notified | **Bob misses the message** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Redis Pub/Sub backplane):**
+| Step | Action | Redis Subscriptions | Gateways Notified | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Alice joins `42` on GW 1 | `channel:42 -> [GW1]` | — | GW1 subscribed |
+| 2 | Bob joins `42` on GW 2 | `channel:42 -> [GW1, GW2]` | — | GW2 subscribed |
+| 3 | API commits & `PUBLISH channel:42` | Fans out to `GW1, GW2` | GW1 → Alice, GW2 → Bob | **Both receive frame** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Write path:** 1 DB transaction (`COMMIT`) + 1 Redis `PUBLISH` round trip.
+- **Fan-out path:** `O(G)` Redis pushes (where `G` = gateways with at least 1 local subscriber to `channel:<id>`), then `O(S_local)` non-blocking socket writes per gateway.
+- **Locking:** Zero database locks held during Pub/Sub or socket delivery.
+- **Consistency:** Eventual real-time delivery (at-most-once over Pub/Sub); clients reconcile any missed frames using `seq` against the durable DB.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Publish before DB commit** | Subscribers receive a message that subsequently rolls back | Publish only **after** `COMMIT` succeeds (or use the [Transactional Outbox](../01-queues-and-workers/00-enqueue-via-outbox.md) for critical events) |
+| **Redis subscriber reconnect** | Gateway loses its Redis connection briefly and misses `PUBLISH` events | Re-subscribe to all active keys in `#channels` on Redis `ready` event and trigger a client resync/resume |
+| **Mega-channel ("celebrity room")** | 100k users in 1 channel saturate a single gateway's event loop | Partition channels by shard (`channel:<id>:shard:<n>`) or cap users per gateway pod |
+| **Join/Leave race condition** | Rapid `join` + `leave` interleaving causes `UNSUBSCRIBE` after a new socket joined | Serialize `join`/`leave` per `channelId` with a micro-queue or re-check `sockets.size === 0` after `await` |
+| **Large payloads in Pub/Sub** | Publishing 5 MB blobs over Redis Pub/Sub blocks Redis's single thread | Publish lightweight metadata/IDs (or < 16 KB payloads) and let clients fetch large attachments via CDN/REST |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Authorize before `join()`:** Never allow a WebSocket client to send `{"action":"subscribe","channelId":"..."}` without verifying `channel_members` / tenant permissions on the server first.
+- **Revoke on membership removal:** When a user is kicked from a channel, publish a `member.removed` control event so gateways immediately call `leave(channelId, socket)` and stop forwarding future messages.
+- **Tenant-prefix topics:** Use explicit namespaces (`tenant:<tid>:channel:<cid>`) if channel IDs are not globally unique UUIDs.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis (Standard)** | `SUBSCRIBE channel:<id>` / `PUBLISH channel:<id> <msg>` | In Redis Cluster, standard `PUBLISH` broadcasts to *all* cluster nodes regardless of subscribers |
+| **Redis 7+ Cluster** | `SSUBSCRIBE channel:<id>` / `SPUBLISH channel:<id> <msg>` | Sharded Pub/Sub routes messages only to the shard owning the hash slot, scaling linearly |
+| **PostgreSQL** | `LISTEN "channel_42"` / `NOTIFY "channel_42", '...'` | 8 KB payload limit; holds a dedicated connection; unsuitable for >10k active channels |
+| **MySQL / SQLite** | Not supported natively | Must pair with Redis, NATS, or an external broker for cross-node fan-out |
+| **NATS / Kafka** | NATS core subjects (`channel.<id>`) | NATS excels at millions of ephemeral subjects; Kafka is overkill for ephemeral per-room routing |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Cross-gateway delivery | Alice on GW1, Bob on GW2, both in `channel:42` | `broadcastAfterCommit` delivers to both Alice and Bob |
+| Reference-counted subscribe | 3 sockets join `channel:42` on GW1 | `pubsub.subscribe` called **once**; `unsubscribe` called only after all 3 leave |
+| Slow consumer eviction | Mock socket with `bufferedAmount() > maxBufferedBytes` | Socket closed with `4008` and removed from set; other sockets unaffected |
+| Redis reconnect | Simulate Redis drop and reconnect | Gateway re-subscribes to all channels in `#channels` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Single-instance deployment:** If you run a single process (e.g., an internal tool on one VM with SQLite), an in-memory `Map` is simpler and has zero network hops.
+- **Durable work queues:** Redis Pub/Sub drops messages if no subscriber is listening. Use Redis Streams, RabbitMQ, or SQS for background jobs that *must* be processed.
+- **Ultra-low-volume updates:** If events happen once per minute per user, [Adaptive Polling](./00-polling-sse-or-websocket-decision.md) avoids stateful gateways altogether.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Polling, SSE, or WebSocket Decision](./00-polling-sse-or-websocket-decision.md)
+- [Presence and Typing Indicators](./02-presence-and-typing-indicators.md)
+- [Reconnect and Resume](./04-reconnect-and-resume.md)
+- [Enqueue via Outbox](../01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Backpressure and Concurrency Limits](../01-queues-and-workers/07-backpressure-and-concurrency-limits.md)
 
 ## 16. Interview Questions
+1. **Why shouldn't each WebSocket connection open its own Redis `SUBSCRIBE` connection?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+Opening a Redis connection per user socket scales `O(users)` connections to Redis, exhausting Redis `maxclients` and TCP file descriptors while duplicating network traffic for shared rooms. Instead, each gateway multiplexes all local sockets onto one shared Redis subscriber connection using a local `Map<channelId, Set<Socket>>` with reference-counted `SUBSCRIBE`/`UNSUBSCRIBE`.
 </details>
 
+2. **What happens in Redis Cluster with standard `PUBLISH` vs Redis 7 `SPUBLISH`?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+Standard `PUBLISH` in a Redis Cluster broadcasts every message to every node in the cluster over the cluster bus, creating an `O(N)` bottleneck as you add shards. Redis 7+ Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`) hashes the channel name to a single slot and routes messages only to that shard's node and its subscribed gateways.
+</details>
+
+3. **If Redis Pub/Sub is at-most-once, how do you guarantee chat messages aren't permanently lost during a gateway restart?**
+<details>
+<summary>Answer</summary>
+Redis Pub/Sub is only used as a low-latency notification/fan-out layer *after* the message is durably committed to PostgreSQL (or Redis Streams). When a client's socket drops and reconnects, it sends its `lastSeenSeq` so the server replays any missed messages from the durable store.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Fan-Out and Pub/Sub</summary>
+<summary>Exercise 1: Prevent the async join/leave race condition</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Fan-Out and Pub/Sub
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+// Track pending channel state or re-check sockets.size after await
+FUNCTION leave(channelId, socket)
+    sockets = channels.get(channelId)
+    IF sockets IS NULL THEN RETURN
+    sockets.delete(socket)
+    IF sockets.size == 0 THEN
+        // Re-check after async unsubscribe in case a new socket joined concurrently
+        channels.delete(channelId)
+        AWAIT pubsub.unsubscribe("channel:" + channelId)
+        IF channels.has(channelId) THEN
+            AWAIT pubsub.subscribe("channel:" + channelId, ...)
+        END IF
+    END IF
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Fan-Out and Pub/Sub:** - Multiple WebSocket gateway instances subscribe to Redis Pub/Sub (`channel:<id>`); when any API node commits a message, it publishes to Redis Pub/Sub and each gateway forwards to
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Never store sockets only in process memory** once you run 2+ gateway instances—fan out via a shared Redis Pub/Sub backplane (`channel:<id>`).
+- **Multiplex & reference-count:** Maintain one Redis subscriber per gateway, calling `SUBSCRIBE` on the first local socket and `UNSUBSCRIBE` on the last.
+- **Commit before publishing** and guard every local socket write with a `bufferedAmount` slow-consumer limit.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis Docs: Pub/Sub and Sharded Pub/Sub](https://redis.io/docs/latest/develop/interact/pubsub/)
+- [Slack Engineering: Scaling Real-Time Messaging](https://slack.engineering/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [00-polling-sse-or-websocket-decision](./00-polling-sse-or-websocket-decision.md) | [Module README](./README.md) | [02-presence-and-typing-indicators](./02-presence-and-typing-indicators.md) |
+**Navigation:** [Previous: Polling, SSE, or WebSocket Decision](./00-polling-sse-or-websocket-decision.md) | [Section Index](./README.md) | [Next: Presence and Typing Indicators](./02-presence-and-typing-indicators.md)

@@ -1,14 +1,14 @@
 # Reconnect and Resume
 
-> **Intent:** - On reconnect, client sends `lastSeenSeq` (or SSE `Last-Event-ID`); server replays missed events from a bounded Redis Stream/DB query, or instructs client to do a fresh REST snaps
+> **Intent:** Recover seamlessly from dropped WebSocket/SSE connections without silent gaps or gateway OOMs by having clients send `lastSeenSeq` (or SSE `Last-Event-ID`) with jittered backoff, while the server either replays a bounded window from Redis Streams/DB or instructs the client to perform a fresh REST snapshot sync.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [03-delivery-acknowledgement-and-ordering](./03-delivery-acknowledgement-and-ordering.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both |
+| **Prerequisites** | [Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md), [Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md) |
+| **Datastores** | Redis Streams, SQL (PostgreSQL/MySQL/SQLite), Client State |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,299 @@
 ---
 
 ## 1. Problem
-In production systems, **Reconnect and Resume** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Long-lived WebSocket and SSE connections drop constantly in the real world: users walk into elevators, switch from Wi-Fi to 5G, close laptop lids, or get disconnected during a rolling gateway deploy. Because Redis Pub/Sub is fire-and-forget, any event published during those disconnected seconds or minutes is never delivered to the offline socket.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When the client reconnects, two things go wrong if resume isn't designed carefully:
+- If the client simply re-subscribes, it silently misses every message sent while offline.
+- If the server tries to replay *all* missed events over the socket unconditionally, a user returning after a 3-day weekend in a busy channel triggers a 50,000-message replay that OOMs the gateway and freezes the browser.
+- If a gateway pod restarts and 20,000 clients reconnect at the exact same millisecond, they create a thundering herd against your auth and database tiers.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+// Naive: immediate reconnect with zero backoff and unbounded replay
+ws.onclose = () => {
+  setTimeout(() => reconnect(lastSeenSeq), 100); // Thundering herd!
+};
+
+// Server:
+socket.on("resume", async ({ channelId, lastSeenSeq }) => {
+  // Unbounded query! Could return 100,000 rows if user was offline for days
+  const missed = await db.query(
+    "SELECT * FROM messages WHERE channel_id = $1 AND seq > $2 ORDER BY seq ASC",
+    [channelId, lastSeenSeq]
+  );
+  for (const msg of missed) socket.send(JSON.stringify(msg));
+});
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+Why this fails:
+- **Unbounded replay OOM:** Fetching and serializing tens of thousands of missed messages per reconnecting socket spikes database CPU, gateway heap, and WebSocket send buffers.
+- **Thundering herd on deploy:** Fixed 100ms reconnect timers synchronize all dropped clients into a simultaneous spike that crashes restarting pods.
+- **Live-vs-replay race:** Events arriving via Pub/Sub *while* the DB replay query is running can arrive out of order or be missed unless the client deduplicates by `seq`/`serverId`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Bounded Memory & Latency:** Replay queries must have a strict upper bound (e.g., `MAX_REPLAY = 200` events).
+- **Clean Fallback for Stale Clients:** Clients that are too far behind (`latestSeq - lastSeenSeq > MAX_REPLAY`, or `lastSeenSeq` evicted from the Redis Stream) must be told to reset via a paginated REST snapshot.
+- **Thundering Herd Protection:** Reconnects must use exponential backoff with full jitter.
+- **Seamless Overlap:** Replaying `[lastSeenSeq + 1 .. latestSeq]` while subscribing to live Pub/Sub can produce brief overlaps—clients must deduplicate using [Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Implement a **two-tier resume protocol** driven by `lastSeenSeq` (or SSE `Last-Event-ID`):
+1. **Jittered Reconnect:** On disconnect, the client waits `random(0, min(maxDelay, baseDelay * 2^attempt))` before reconnecting and sends `{ channelId, lastSeenSeq }` (or `Last-Event-ID` header for SSE).
+2. **Bounded Replay Check:** Server fetches `latestSeq` and `oldestReplayableSeq`:
+   - If `lastSeenSeq >= latestSeq`: return `{ mode: "up_to_date", latestSeq }`.
+   - If `latestSeq - lastSeenSeq <= MAX_REPLAY` and `lastSeenSeq >= oldestReplayableSeq`: replay `[lastSeenSeq + 1 .. latestSeq]` from the bounded Redis Stream or indexed DB query, then attach to live Pub/Sub.
+   - Otherwise: return `{ mode: "snapshot_required", latestSeq }`. The client fetches the latest page via `GET /channels/:id/messages?limit=50`, replaces its local state, and updates `lastSeenSeq = latestSeq`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Drop["Connection Drops"] --> Backoff["Client: Exponential Backoff\n+ Full Jitter"]
+    Backoff --> Reconn["Send lastSeenSeq\n(or SSE Last-Event-ID)"]
+    Reconn --> Check{"latestSeq - lastSeenSeq\n<= MAX_REPLAY?"}
+    Check -- "Yes (0 gap)" --> Live["mode: up_to_date\nAttach to Pub/Sub"]
+    Check -- "Yes (small gap)" --> Replay["mode: replay\nSend bounded events\n+ Attach to Pub/Sub"]
+    Check -- "No (too far behind)" --> Snap["mode: snapshot_required\nClient fetches REST snapshot\n& resets lastSeenSeq"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE ReplayStorePort
+    FUNCTION getChannelBounds(channelId) -> { latestSeq, oldestReplayableSeq }
+    FUNCTION fetchEventsAfter(channelId, lastSeenSeq, limit) -> List<Event>
+END INTERFACE
+
+FUNCTION handleResume(store, channelId, lastSeenSeq, maxReplay)
+    bounds = store.getChannelBounds(channelId)
+
+    IF lastSeenSeq >= bounds.latestSeq THEN
+        RETURN { mode: "up_to_date", latestSeq: bounds.latestSeq, events: [] }
+    END IF
+
+    gap = bounds.latestSeq - lastSeenSeq
+    IF gap > maxReplay OR lastSeenSeq < bounds.oldestReplayableSeq THEN
+        RETURN { mode: "snapshot_required", latestSeq: bounds.latestSeq, events: [] }
+    END IF
+
+    events = store.fetchEventsAfter(channelId, lastSeenSeq, maxReplay)
+    RETURN { mode: "replay", latestSeq: bounds.latestSeq, events: events }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Server Resume Coordinator & Client Jittered Backoff (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class ResumeCoordinator {
+  #replayStore;
+  #maxReplay;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor(replayStorePort, { maxReplay = 200 } = {}) {
+    this.#replayStore = replayStorePort;
+    this.#maxReplay = maxReplay;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async resume(channelId, lastSeenSeq) {
+    if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
+      throw new Error("Invalid lastSeenSeq");
+    }
+
+    const { latestSeq, oldestReplayableSeq } =
+      await this.#replayStore.getChannelBounds(channelId);
+
+    if (lastSeenSeq >= latestSeq) {
+      return { mode: "up_to_date", latestSeq, events: [] };
+    }
+
+    const gap = latestSeq - lastSeenSeq;
+    if (gap > this.#maxReplay || lastSeenSeq < oldestReplayableSeq) {
+      return { mode: "snapshot_required", latestSeq, events: [] };
+    }
+
+    const events = await this.#replayStore.fetchEventsAfter(
+      channelId,
+      lastSeenSeq,
+      this.#maxReplay
+    );
+
+    return { mode: "replay", latestSeq, events };
+  }
+}
+
+// Client-side full-jitter exponential backoff calculator
+export function computeReconnectDelayMs(attempt, { baseMs = 500, maxMs = 30000 } = {}) {
+  const exponential = Math.min(maxMs, baseMs * 2 ** Math.min(attempt, 10));
+  return Math.floor(Math.random() * exponential);
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Input validation:** `ResumeCoordinator.resume()` rejects negative or non-integer `lastSeenSeq` values before touching any datastore.
+2. **Fast path (`up_to_date`):** If `lastSeenSeq >= latestSeq`, no replay query is executed at all.
+3. **Bounded window check:** If `gap > maxReplay` or the requested sequence has already been trimmed from the Redis Stream (`lastSeenSeq < oldestReplayableSeq`), the server immediately returns `snapshot_required` instead of running an expensive query.
+4. **Bounded replay:** `fetchEventsAfter()` pulls at most `maxReplay` (200) events in order, keeping memory and latency predictable.
+5. **Full-jitter backoff:** `computeReconnectDelayMs()` spreads 20,000 simultaneously dropped clients uniformly across `[0, exponential]` milliseconds, preventing reconnect storms.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant GW as Gateway
+    participant Stream as Redis Stream / DB
+    participant REST as REST API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over C,GW: Case A: Short 15s disconnect (gap = 4 <= 200)
+    C->>GW: resume(channel=42, lastSeenSeq=104)
+    GW->>Stream: Subscribe live channel:42 + query > 104 (LIMIT 200)
+    Stream-->>GW: Events [105, 106, 107, 108]
+    GW-->>C: {mode: "replay", events: [105..108]}
+    C->>C: Dedup by serverId/seq & advance lastSeenSeq=108
+
+    Note over C,REST: Case B: Offline for 4 days (gap = 12,000 > 200)
+    C->>GW: resume(channel=42, lastSeenSeq=108)
+    GW->>Stream: getChannelBounds -> latest=12108
+    GW-->>C: {mode: "snapshot_required", latestSeq: 12108}
+    C->>REST: GET /channels/42/messages?limit=50
+    REST-->>C: Latest 50 messages (12059..12108)
+    C->>C: Replace local state, set lastSeenSeq=12108
 ```
 
 ## 7. Data Model & Constraints Required
+Option A — **Bounded Redis Stream** (fast in-memory replay buffer per channel):
+```redis
+# Append event while capping stream to ~500 recent events
+XADD stream:channel:42 MAXLEN ~ 500 * seq 108 payload "{\"serverId\":\"s99\",...}"
+
+# Read events after a Stream ID (or filter by seq)
+XRANGE stream:channel:42 (1733410000000-0 + COUNT 200
+```
+Option B — **SQL Index** (durable fallback using the `(channel_id, seq)` primary/unique key):
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+SELECT server_id, seq, sender_id, client_message_id, body, created_at
+FROM messages
+WHERE channel_id = $1 AND seq > $2
+ORDER BY seq ASC
+LIMIT 200;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (Unbounded replay + 100ms fixed reconnect):**
+| Step | Scenario | Gateway Action | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Pod restarts with 15k clients | All 15k reconnect in 100ms | **CPU 100%, auth/DB saturation** |
+| 2 | User offline 5 days (`gap=50,000`) | `SELECT ... WHERE seq > 10` (no `LIMIT`) | **Gateway OOM / socket buffer blowup** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Jittered backoff + bounded replay / snapshot fallback):**
+| Step | Scenario | Gateway Action | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Pod restarts with 15k clients | Clients spread across `0..30s` with jitter | **Smooth, steady reconnect curve** |
+| 2 | User offline 15s (`gap=4`) | Replays 4 events (`LIMIT 200`) | **Zero missed messages** |
+| 3 | User offline 5 days (`gap=50,000`) | Returns `{ mode: "snapshot_required" }` | **Client fetches 50 latest via REST; zero OOM** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Short disconnect:** 1 WebSocket `resume` round trip + 1 bounded `XRANGE` or indexed SQL `LIMIT 200` read (zero locks).
+- **Long disconnect:** 1 `resume` check (`snapshot_required`) + 1 paginated REST `GET` snapshot.
+- **Subscribe-before-replay ordering:** Always subscribe the socket to live Pub/Sub *before* (or atomically with) querying the replay buffer, then let the client deduplicate any overlap by `serverId`/`seq`—guaranteeing zero gaps in the boundary window.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Gap between replay and live Pub/Sub** | Event `seq=109` is published *after* the DB replay query finishes but *before* `SUBSCRIBE` completes | Always `SUBSCRIBE` to Pub/Sub **first**, buffer incoming live frames during replay, then flush replay + live frames through client deduplication |
+| **SSE `Last-Event-ID` parsing** | Client sends `Last-Event-ID: 104` on HTTP `GET /stream` | Parse integer/stream ID server-side; if stale, emit an `event: snapshot_required` SSE frame so client triggers REST sync |
+| **Client offline queue vs server resume** | Client has unsent local drafts when connection drops | Keep unsent `pendingByClientId` drafts separate from confirmed `lastSeenSeq`; flush drafts only *after* resume completes |
+| **Infinite reconnect loop on `401`/`403`** | Expired JWT causes client to reconnect every few seconds forever | Do not auto-reconnect on terminal auth/permission close codes (`4001`, `4003`); refresh token first or prompt re-login |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Re-authorize on every resume:** Never trust `lastSeenSeq` or `channelId` without verifying the user is *still* a member of `channelId`—they may have been removed from the room while offline!
+- **Redact deleted messages on replay:** If a message at `seq=106` was deleted or tombstoned while the user was offline, replay must serve the tombstone (or omit the body), never leak deleted content.
+- **Rate-limit reconnects:** Enforce per-user/per-IP connection rate limits at the edge so buggy or malicious clients stuck in a tight loop cannot exhaust file descriptors.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis Streams** | `XADD stream:channel:<id> MAXLEN ~ 500` + `XRANGE` | `~` (approximate trimming) is `O(1)` amortized; ideal for fast recent-event replay |
+| **PostgreSQL** | `WHERE channel_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT 200` | Backed by `UNIQUE (channel_id, seq)` index; supports any retention window |
+| **MySQL / SQLite** | Same indexed `WHERE channel_id = ? AND seq > ? ORDER BY seq ASC LIMIT 200` | Ensure composite index `(channel_id, seq)` is leading in `EXPLAIN` |
+| **SSE (`EventSource`)** | Browser automatically sends `Last-Event-ID` header | Browser's built-in retry delay is fixed (usually ~3s) unless server sends `retry: <ms>`; use `fetch` + `ReadableStream` if you need custom jitter |
+| **Client State** | Persist `lastSeenSeq` per channel in memory (or IndexedDB for offline-first) | Clear/reset `lastSeenSeq` when switching accounts or receiving `snapshot_required` |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Up-to-date resume | `lastSeenSeq == latestSeq` | Returns `{ mode: "up_to_date", events: [] }` |
+| Bounded replay | `latestSeq - lastSeenSeq == 5 <= 200` | Returns `{ mode: "replay", events: [5 items] }` |
+| Snapshot fallback | `latestSeq - lastSeenSeq == 500 > 200` | Returns `{ mode: "snapshot_required" }`, zero replay rows fetched |
+| Trimmed stream fallback | `lastSeenSeq < oldestReplayableSeq` | Returns `{ mode: "snapshot_required" }` |
+| Subscribe-before-replay | Publish `seq=109` mid-replay | Client deduplicates `seq=109` and renders `[105..109]` once |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Stateless live tickers / sports scores / cursors:** If only the *current* state matters (e.g., latest stock price or mouse position), skip replay buffers—just push the latest snapshot immediately upon reconnect.
+- **One-off `202` job status:** Use [Adaptive Polling](./00-polling-sse-or-websocket-decision.md) instead of maintaining replay streams.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md)
+- [Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md)
+- [Polling, SSE, or WebSocket Decision](./00-polling-sse-or-websocket-decision.md)
+- [WebSocket Reconnect and Resume (Frontend)](../../frontend/04-realtime-and-media/00-websocket-reconnect-and-resume.md)
 
 ## 16. Interview Questions
+1. **Why do we cap replay at a `MAX_REPLAY` threshold and fall back to a REST snapshot?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+Replaying unbounded history over a WebSocket/SSE stream after a multi-day disconnect can fetch tens of thousands of rows, exhausting gateway memory, saturating socket write buffers, and freezing the client UI. Capping replay (e.g. 200 events) bounds latency and memory; anything older triggers a standard paginated REST snapshot of the latest state.
 </details>
 
+2. **How do you avoid missing an event that is published *during* the replay query?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+Subscribe the reconnected socket to the Redis Pub/Sub channel **before** running the replay query, buffering any live frames that arrive while the replay query is in flight. Once replay finishes, flush the replay batch followed by the buffered live frames, relying on client-side deduplication by `serverId`/`seq` to eliminate any overlap.
+</details>
+
+3. **Why is full jitter essential in WebSocket reconnect backoff?**
+<details>
+<summary>Answer</summary>
+Without jitter, deterministic exponential backoff (e.g., 1s, 2s, 4s) still causes clients that disconnected together during a pod restart or network blip to reconnect in synchronized waves. Full jitter (`random(0, exponentialCap)`) spreads reconnect load evenly across the entire window.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Reconnect and Resume</summary>
+<summary>Exercise 1: Implement subscribe-before-replay buffering on the gateway</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Reconnect and Resume
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION attachAndResume(socket, pubsub, replayStore, channelId, lastSeenSeq)
+    buffer = []
+    replaying = TRUE
+
+    // 1. Subscribe FIRST so nothing published during replay is lost
+    pubsub.subscribe("channel:" + channelId, (event) => {
+        IF replaying THEN
+            buffer.push(event)
+        ELSE
+            socket.send(event)
+        END IF
+    })
+
+    // 2. Execute bounded replay
+    result = handleResume(replayStore, channelId, lastSeenSeq, 200)
+    socket.send(result)
+
+    // 3. Flush buffered live events (client deduplicates overlap by serverId/seq)
+    replaying = FALSE
+    FOR EACH event IN buffer DO
+        socket.send(event)
+    END FOR
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Reconnect and Resume:** - On reconnect, client sends `lastSeenSeq` (or SSE `Last-Event-ID`); server replays missed events from a bounded Redis Stream/DB query, or instructs client to do a fresh REST snaps
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Send `lastSeenSeq` (or SSE `Last-Event-ID`) on reconnect** with exponential backoff and full jitter to prevent thundering herds.
+- **Bound server-side replay** (e.g., `MAX_REPLAY = 200` from Redis Streams or an indexed SQL query) and instruct stale clients to run a `snapshot_required` REST sync.
+- **Subscribe before replaying** and let the client deduplicate by `serverId`/`seq` so zero messages slip through the handoff.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis Docs: Redis Streams (`XADD` / `XRANGE`)](https://redis.io/docs/latest/develop/data-types/streams/)
+- [AWS Architecture Blog: Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [03-delivery-acknowledgement-and-ordering](./03-delivery-acknowledgement-and-ordering.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md) | [Section Index](./README.md) | Next: —

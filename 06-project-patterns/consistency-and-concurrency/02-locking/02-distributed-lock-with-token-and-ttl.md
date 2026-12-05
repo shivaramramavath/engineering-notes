@@ -1,14 +1,14 @@
 # Distributed Lock with Token and TTL
 
-> **Intent:** ```redis
+> **Intent:** Coordinate mutually exclusive access across independent worker processes using a Redis `SET ... NX PX` lease with a unique owner token and atomic Lua check-and-delete release.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-row-and-advisory-locks](./01-row-and-advisory-locks.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Row and Advisory Locks](./01-row-and-advisory-locks.md), [Ordering and Clock Pitfalls](../00-foundations/03-ordering-and-clock-pitfalls.md) |
+| **Datastores** | Redis, PostgreSQL, DynamoDB, MongoDB |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,61 +37,40 @@
 ---
 
 ## 1. Problem
-In production systems, **Distributed Lock with Token and TTL** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A fleet of 20 stateless Node.js workers runs scheduled billing syncs against a third-party ERP API that forbids concurrent writes for the same customer (`customer:42`). Because the work spans an external HTTP call rather than a single database transaction, a local SQL row lock cannot be held. You need a lightweight, cross-process mutex that:
+1. Prevents two workers from syncing `customer:42` simultaneously.
+2. Automatically expires if a worker crashes (`SIGKILL` / OOM) mid-sync so the customer is not locked forever.
+3. Never lets a slow worker accidentally delete a *different* worker's active lock.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: separate SETNX + EXPIRE, and unconditional DEL on release
+async function withNaiveLock(redis, key, fn) {
+  const acquired = await redis.setnx(key, '1');
+  if (!acquired) throw new Error('Locked');
+  await redis.expire(key, 5); // Crash here = permanent deadlock!
+  try {
+    return await fn();
+  } finally {
+    await redis.del(key); // BUG: deletes another worker's lock if TTL expired!
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Non-atomic `SETNX` + `EXPIRE`:** If the process crashes between `SETNX` and `EXPIRE`, the key has no TTL and locks `customer:42` forever.
+2. **Unconditional `DEL`:** If Worker A acquires the lock with a 5-second TTL, pauses for 6 seconds (GC pause or slow ERP call), Worker B acquires the lock at `t = 5s`. When Worker A wakes up and runs `DEL`, it deletes **Worker B's** lock, allowing Worker C to enter concurrently!
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Crash safety:** Every distributed lock must have a bounded TTL (`PX` milliseconds) so crashed holders never cause permanent deadlocks.
+- **Ownership verification:** Release (and TTL renewal) must atomically verify `GET(key) == myToken` before mutating or deleting the key.
+- **Efficiency vs correctness:** A single-node Redis lock is an *advisory lease* for efficiency (avoiding duplicate work), not an absolute safety guarantee if storage itself does not validate [Fencing Tokens](./03-fencing-tokens.md).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
 
-```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
-```
-
-## 5. Pseudocode & JavaScript Implementation
-
-### Language-Neutral Pseudocode
-```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
-END FUNCTION
-```
-
-### Redis Command Sequence
 ```redis
 -- Acquire with random owner token + millisecond TTL
 SET lock:resource:42 <random_owner_token> NX PX 5000
@@ -100,157 +79,257 @@ SET lock:resource:42 <random_owner_token> NX PX 5000
 -- IF GET(KEYS[1]) == ARGV[1] THEN DEL(KEYS[1]) ELSE RETURN 0
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+- **Rule:** Never `DEL` a lock unconditionally—if your TTL expired during a GC pause, you would delete *another* worker's lock!
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```mermaid
+flowchart LR
+    W["Worker"] -->|"1. SET lock:42 token NX PX 5000"| R["Redis"]
+    R -->|"OK"| Work["Run critical section"]
+    Work -->|"2. Lua: if GET == token then DEL"| R
+    R -->|"NIL (already locked)"| Skip["Fail fast or backoff"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
+
+```pseudo
+FUNCTION acquireLock(redis, lockKey, ttlMs)
+    token = randomUUID()
+    ok = redis.set(lockKey, token, NX=true, PX=ttlMs)
+    IF ok THEN RETURN token ELSE RETURN NULL
+END FUNCTION
+
+FUNCTION releaseLock(redis, lockKey, token)
+    lua = "
+        IF redis.call('GET', KEYS[1]) == ARGV[1] THEN
+            RETURN redis.call('DEL', KEYS[1])
+        ELSE
+            RETURN 0
+        END
+    "
+    RETURN redis.eval(lua, keys=[lockKey], args=[token]) == 1
+END FUNCTION
+```
+
+### Clean JavaScript Implementation
+
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+import { randomUUID } from 'node:crypto';
+
+const RELEASE_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+else
+  return 0
+end
+`;
+
+const EXTEND_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+else
+  return 0
+end
+`;
+
+export class LockNotAcquiredError extends Error {
+  constructor(key) {
+    super(`Could not acquire distributed lock for ${key}`);
+    this.name = 'LockNotAcquiredError';
+  }
+}
+
+export class DistributedLock {
+  constructor(redisClient) {
+    this.redis = redisClient;
+  }
+
+  async acquire(resourceKey, ttlMs = 5000) {
+    if (!Number.isInteger(ttlMs) || ttlMs <= 0) {
+      throw new Error('ttlMs must be a positive integer');
+    }
+    const token = randomUUID();
+    const key = `lock:${resourceKey}`;
+    const result = await this.redis.set(key, token, 'NX', 'PX', ttlMs);
+    if (result !== 'OK') {
+      return null;
+    }
+    return { key, token, ttlMs };
+  }
+
+  async release(lease) {
+    const deleted = await this.redis.eval(RELEASE_LUA, 1, lease.key, lease.token);
+    return deleted === 1;
+  }
+
+  async extend(lease, extraTtlMs = lease.ttlMs) {
+    const extended = await this.redis.eval(
+      EXTEND_LUA,
+      1,
+      lease.key,
+      lease.token,
+      String(extraTtlMs)
+    );
+    return extended === 1;
+  }
+
+  async withLock(resourceKey, ttlMs, fn) {
+    const lease = await this.acquire(resourceKey, ttlMs);
+    if (!lease) throw new LockNotAcquiredError(resourceKey);
+
+    try {
+      return await fn(lease);
+    } finally {
+      await this.release(lease);
+    }
+  }
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **`acquire`** generates a cryptographically random `token` (`randomUUID()`) and executes `SET lock:<resource> <token> NX PX <ttlMs>` in a single atomic Redis command.
+2. **`release`** runs a Lua script (`RELEASE_LUA`) on the Redis server, which executes atomically: it checks `GET KEYS[1] == ARGV[1]` and only calls `DEL` if the caller still owns the lock.
+3. **`extend`** provides an atomic heartbeat (`PEXPIRE`) for long-running jobs, also gated by token equality so an expired worker cannot extend a successor's lease.
+4. **`withLock`** guarantees `release` is called in `finally`, returning `false` harmlessly if the TTL had already expired before completion.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant W1 as Worker 1
+    participant R as Redis
+    participant W2 as Worker 2
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    W1->>R: SET lock:resource:42 tok1 NX PX 5000
+    R-->>W1: OK
+    Note over W1: W1 hits 6s GC pause (TTL expires at 5s!)
+    W2->>R: SET lock:resource:42 tok2 NX PX 5000
+    R-->>W2: OK (W2 now owns lock)
+    W1->>R: EVAL "if GET==tok1 then DEL" (tok1)
+    R-->>W1: 0 (tok1 != tok2, W2's lock preserved!)
+    W2->>R: EVAL "if GET==tok2 then DEL" (tok2)
+    R-->>W2: 1 (Released cleanly)
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
-);
+
+```redis
+# Key naming convention:
+# lock:<entity_type>:<entity_id> -> "<uuid_v4_owner_token>"
+# Example:
+SET lock:customer:42 "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" NX PX 5000
 ```
 
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+- **Value:** Cryptographically random UUID or 128-bit hex token (never a static string like `"1"` or a bare hostname, which can collide across restarts).
+- **TTL (`PX`):** Millisecond precision, sized to `2x–3x` the p99 critical section duration (or paired with a renewal heartbeat).
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (`DEL` without token check):**
+| Step | Worker 1 | Worker 2 | Redis `lock:42` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `SETNX` + `EXPIRE 5s` | — | `"1"` (TTL 5s) | W1 holds lock |
+| 2 | Pauses 6s (TTL expires) | `SETNX` + `EXPIRE 5s` | `"1"` (TTL 5s) | W2 holds lock |
+| 3 | Wakes up, calls `DEL` | — | *(deleted)* | **W2's lock is destroyed!** |
+| 4 | — | Still running | *(empty)* | Worker 3 enters concurrently |
+
+**Fixed (Token + Atomic Lua Check-and-Delete):**
+| Step | Worker 1 (`tok1`) | Worker 2 (`tok2`) | Redis `lock:42` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `SET ... tok1 NX PX 5000` | — | `"tok1"` (TTL 5s) | W1 holds lock |
+| 2 | Pauses 6s (TTL expires) | `SET ... tok2 NX PX 5000` | `"tok2"` (TTL 5s) | W2 holds lock |
+| 3 | Runs Lua `GET == tok1 -> DEL` | — | `"tok2"` | Returns `0`; W2's lock untouched |
+| 4 | — | Runs Lua `GET == tok2 -> DEL` | *(empty)* | Returns `1`; clean release |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 1 to acquire (`SET ... NX PX`), 1 to release (`EVAL` Lua script).
+- **Locking / Isolation:** Single-key atomic lease in Redis's single-threaded command loop.
+- **Observed verification:** Redis guarantees that a Lua script executes atomically without interleaving any other command between `GET` and `DEL`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Redis primary failover** | Primary acks `SET` then crashes before replicating to replica; replica promotes without the lock | Acceptable for efficiency locks; for strict correctness use [Fencing Tokens](./03-fencing-tokens.md) or consensus-backed locks (etcd/ZooKeeper) |
+| **GC pause / clock jump** | Worker wakes up after TTL expired and writes to downstream DB | Redis lock alone cannot stop stale writes; enforce [Fencing Tokens](./03-fencing-tokens.md) on the target store |
+| **Critical section > TTL** | Lock expires while worker is still healthy | Renew with `extend()` every `TTL / 3`, or size TTL conservatively |
+| **Lua script not cached** | `EVAL` sends script body every time | Use `EVALSHA` (or `defineCommand` in `ioredis`) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Predictable tokens:** Using `pid` or `"worker-1"` as the lock value allows a restarted worker or another process to accidentally match and release the wrong lock. Always use `crypto.randomUUID()`.
+- **Key injection:** Sanitize or validate `resourceKey` segments so user input cannot craft `lock:*` keys colliding with internal system locks.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis** | `SET key token NX PX 5000` + Lua `GET == token -> DEL` | Asynchronous replication can lose a lock on failover |
+| **PostgreSQL** | Lease table `INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE expires_at < NOW()` | Strong durability; no Redis dependency, slightly higher latency |
+| **DynamoDB** | `PutItem` with `attribute_not_exists(pk) OR expires_at < :now` | Strongly consistent reads/writes; clock skew between app servers requires safety margin |
+| **MongoDB** | `findOneAndUpdate` on TTL-indexed collection with `token` + `expiresAt` | Background TTL monitor runs every ~60s, so always check `expiresAt < now` in the query |
+| **etcd / ZooKeeper** | Ephemeral leases / sequential nodes with Raft/Zab consensus | Linearizable; higher operational complexity |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Mutual exclusion | Two workers call `acquire('res:1', 5000)` concurrently | Exactly one gets a lease; the other gets `null` |
+| Crash / TTL expiry | Acquire with `ttlMs = 100`, do not release, wait `150ms` | Next `acquire` succeeds |
+| Stale owner release | W1 acquires (`tok1`), TTL expires, W2 acquires (`tok2`), W1 calls `release` | `release(tok1)` returns `false`; `tok2` remains intact |
+| Extend lease | Acquire with `ttlMs = 200`, call `extend` at `100ms` | Lock remains held at `250ms` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Single-database operations:** If all state lives in one PostgreSQL database, use [Row and Advisory Locks](./01-row-and-advisory-locks.md) instead of introducing Redis.
+- **Strict correctness without fencing:** If a stale lock holder waking up after a GC pause would corrupt financial or inventory data, a Redis TTL lock without [Fencing Tokens](./03-fencing-tokens.md) is **not** sufficient.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Fencing Tokens](./03-fencing-tokens.md)
+- [Row and Advisory Locks](./01-row-and-advisory-locks.md)
+- [Ordering and Clock Pitfalls](../00-foundations/03-ordering-and-clock-pitfalls.md)
+- [Idempotency Keys End-to-End](../01-idempotency/00-idempotency-keys-end-to-end.md)
 
 ## 16. Interview Questions
+
+1. **Why is `GET` followed by `DEL` in application code still unsafe even if you check the token?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+Between your application's `GET` returning `tok1` and your `DEL` arriving at Redis, the TTL can expire and another worker can acquire the lock with `tok2`. Your `DEL` would then delete `tok2`. Putting `GET` and `DEL` inside a single Redis Lua script guarantees atomic execution with no interleaving.
 </details>
 
+2. **Does a Redis distributed lock with `token` and `TTL` guarantee mutual exclusion during a GC pause?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+No. The token prevents Worker 1 from deleting Worker 2's lock in Redis, but it does not stop Worker 1 from waking up after its pause and writing to a downstream database or API. To protect storage from stale lock holders, pair the lock with monotonically increasing fencing tokens validated by the storage layer.
+</details>
+
+3. **Why use `PX` (milliseconds) in the same `SET` command as `NX` instead of `SETNX` + `EXPIRE`?**
+<details>
+<summary>Answer</summary>
+`SETNX` followed by `EXPIRE` is two round trips. If the client crashes or loses network connectivity after `SETNX`, the key has no expiration and remains locked indefinitely. `SET key token NX PX 5000` is a single atomic command.
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Distributed Lock with Token and TTL</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Distributed Lock with Token and TTL
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Background renewal loop:** Write a `withAutoRenewingLock(lock, key, ttlMs, fn)` helper that starts a `setInterval` at `ttlMs / 3` calling `lock.extend(lease, ttlMs)` and clears the interval in `finally`.
+2. **PostgreSQL lease table:** Write the single `INSERT ... ON CONFLICT DO UPDATE` SQL query that implements this exact token+TTL lease in PostgreSQL using `NOW()`.
 
 ## 18. Summary
-- **Distributed Lock with Token and TTL:** ```redis
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Acquire atomically:** `SET lock:id <random_token> NX PX <ttl_ms>`.
+- **Release atomically:** Use a Lua script that deletes the key **only if** `GET == token`.
+- **Know the limit:** Token+TTL protects the lock key itself; add [Fencing Tokens](./03-fencing-tokens.md) when correctness requires protecting downstream storage from paused holders.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [Redis Documentation: Distributed Locks with Redis](https://redis.io/docs/latest/develop/use/patterns/distributed-locks/)
+- [Martin Kleppmann: How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-row-and-advisory-locks](./01-row-and-advisory-locks.md) | [Module README](./README.md) | [03-fencing-tokens](./03-fencing-tokens.md) |
+**Navigation:** [Previous: Row and Advisory Locks](./01-row-and-advisory-locks.md) | [Section Index](./README.md) | [Next: Fencing Tokens](./03-fencing-tokens.md)

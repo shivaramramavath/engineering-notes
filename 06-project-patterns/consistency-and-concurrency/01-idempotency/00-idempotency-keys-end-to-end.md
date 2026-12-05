@@ -4,11 +4,11 @@
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
-| **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Level** | Intermediate |
+| **Area** | Both (Client generates key, Backend enforces) |
+| **Prerequisites** | [Atomicity vs Isolation vs Idempotency](../00-foundations/01-atomicity-vs-isolation-vs-idempotency.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,57 +37,77 @@
 ---
 
 ## 1. Problem
-In production systems, **Idempotency Keys End-to-End** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+HTTP `POST` and `PATCH` requests are not naturally idempotent. When a user clicks **Pay Now** on a checkout page:
+- A double-click fires two concurrent `POST /charges` requests 30ms apart.
+- Or the first `POST /charges` succeeds on the server, the `201 Created` response is lost in a cellular dead zone, and the client's retry loop sends `POST /charges` again 3 seconds later.
+
+Without an end-to-end idempotency protocol, the customer is charged twice and receives two orders.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: checks a cache before running, writes to cache after running (no lock, no payload check)
+export async function naiveIdempotentPost(cache, req, createCharge) {
+  const key = req.headers['idempotency-key'];
+  const cached = await cache.get(key);
+  if (cached) return cached;
+
+  const result = await createCharge(req.body);
+  await cache.set(key, result);
+  return result;
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Concurrent race (Check-Then-Act):** If two identical requests arrive 10ms apart, both call `cache.get(key)`, both see `null`, and both execute `createCharge()`.
+2. **Silent payload mismatch:** If a buggy client reuses `k1` with `{ amount: 9999 }` after `{ amount: 100 }`, the naive cache silently returns the `$1.00` response instead of rejecting with `422`.
+3. **Stuck lock on crash / transient error:** If you naively set `IN_PROGRESS` in Redis and the server crashes during `createCharge()`, subsequent retries are blocked forever unless the state is rolled back or expired.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Concurrent vs. sequential duplicates:** Must handle *both* simultaneous double-clicks (`409 Conflict` while `IN_PROGRESS`) and delayed network retries (replaying `201 Created` when `COMPLETED`).
+- **Payload integrity:** Reusing an `Idempotency-Key` with a different request body must fail loudly (`422 Unprocessable Entity`), never silently return the old response.
+- **Transient vs. permanent errors:** On a transient error (`503` DB timeout), release the `IN_PROGRESS` lock so retries can succeed; on a deterministic business result (`201` or `402`), store and replay it.
+- **Multi-tenant isolation:** Keys must be scoped by `(tenant_id, idempotency_key)` so different users/tenants never collide.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Implement a 3-state machine (`ACQUIRED` / `IN_PROGRESS` / `COMPLETED`) backed by a `UNIQUE` constraint on `(tenant_id, idempotency_key)` and a SHA-256 `request_hash`:
+
+1. **Acquire:** Atomically `INSERT` the key with status `IN_PROGRESS` and `request_hash`.
+2. **Classify conflict:** If the key already exists:
+   - `request_hash !== incomingHash` → return **`422 Unprocessable Entity`**.
+   - `status === 'IN_PROGRESS'` → return **`409 Conflict`** (with `Retry-After`).
+   - `status === 'COMPLETED'` → replay stored **`(response_code, response_body)`**.
+3. **Execute & Complete (or Release):** Run the business logic, persist `(COMPLETED, response_code, response_body)` atomically, or release the key on transient failure.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+stateDiagram-v2
+    [*] --> IN_PROGRESS: "tryAcquire() inserts key + reqHash"
+    IN_PROGRESS --> IN_PROGRESS: "Concurrent retry -> 409 Conflict"
+    IN_PROGRESS --> MISMATCH_422: "Different reqHash -> 422 Unprocessable"
+    IN_PROGRESS --> COMPLETED: "complete(statusCode, body)"
+    IN_PROGRESS --> [*]: "releaseOnTransientError()"
+    COMPLETED --> COMPLETED: "Retry with same reqHash -> Replay stored response"
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
 INTERFACE IdempotencyStore
-    FUNCTION tryAcquire(key, reqHash, expiresAt) -> "ACQUIRED" | "IN_PROGRESS" | "MISMATCH" | CompletedRecord
-    FUNCTION complete(key, statusCode, body)
-    FUNCTION releaseOnTransientError(key)
+    FUNCTION tryAcquire(tenantId, key, reqHash, expiresAt) -> "ACQUIRED" | "IN_PROGRESS" | "MISMATCH" | CompletedRecord
+    FUNCTION complete(tenantId, key, statusCode, body)
+    FUNCTION releaseOnTransientError(tenantId, key)
 END INTERFACE
 
-FUNCTION handleIdempotentPost(store, hasher, clock, idempotencyKey, payload, work)
+FUNCTION handleIdempotentPost(store, hasher, clock, tenantId, idempotencyKey, payload, work)
+    IF idempotencyKey IS EMPTY THEN RETURN status(400, "Idempotency-Key header required")
+
     reqHash = CALL hasher.sha256(CANONICAL_JSON(payload))
-    state = CALL store.tryAcquire(idempotencyKey, reqHash, CALL clock.now() + HOURS(24))
+    state = CALL store.tryAcquire(tenantId, idempotencyKey, reqHash, CALL clock.now() + HOURS(24))
 
     IF state == "IN_PROGRESS" -> RETURN status(409, "Request still in flight")
     IF state == "MISMATCH"    -> RETURN status(422, "Idempotency-Key reused with different payload")
@@ -95,166 +115,301 @@ FUNCTION handleIdempotentPost(store, hasher, clock, idempotencyKey, payload, wor
 
     TRY
         result = CALL work(payload)
-        CALL store.complete(idempotencyKey, result.statusCode, result.body)
+        CALL store.complete(tenantId, idempotencyKey, result.statusCode, result.body)
         RETURN result
     CATCH transientErr
-        CALL store.releaseOnTransientError(idempotencyKey)
+        CALL store.releaseOnTransientError(tenantId, idempotencyKey)
         THROW transientErr
     END TRY
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+import { createHash } from 'node:crypto';
+
+export function canonicalSha256(payload) {
+  const sortDeep = (val) => {
+    if (Array.isArray(val)) return val.map(sortDeep);
+    if (val && typeof val === 'object') {
+      return Object.keys(val)
+        .sort()
+        .reduce((acc, k) => {
+          acc[k] = sortDeep(val[k]);
+          return acc;
+        }, {});
+    }
+    return val;
+  };
+  return createHash('sha256').update(JSON.stringify(sortDeep(payload))).digest('hex');
+}
+
+export class PostgresIdempotencyStore {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  async tryAcquire(tenantId, key, reqHash, expiresAt) {
+    const insertSql = `
+      INSERT INTO idempotency_keys (tenant_id, idempotency_key, request_hash, status, expires_at)
+      VALUES ($1, $2, $3, 'IN_PROGRESS', $4)
+      ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+      RETURNING id
+    `;
+    const inserted = await this.pool.query(insertSql, [tenantId, key, reqHash, expiresAt]);
+    if (inserted.rowCount === 1) return { kind: 'ACQUIRED' };
+
+    const selectSql = `
+      SELECT request_hash, status, response_code, response_body
+      FROM idempotency_keys
+      WHERE tenant_id = $1 AND idempotency_key = $2
+    `;
+    const { rows } = await this.pool.query(selectSql, [tenantId, key]);
+    if (rows.length === 0) {
+      // Edge case: expired/released between INSERT and SELECT; caller can retry
+      return { kind: 'IN_PROGRESS' };
+    }
+
+    const row = rows[0];
+    if (row.request_hash !== reqHash) return { kind: 'MISMATCH' };
+    if (row.status === 'IN_PROGRESS') return { kind: 'IN_PROGRESS' };
+    return { kind: 'COMPLETED', statusCode: row.response_code, body: row.response_body };
+  }
+
+  async complete(tenantId, key, statusCode, body) {
+    await this.pool.query(
+      `UPDATE idempotency_keys
+       SET status = 'COMPLETED', response_code = $3, response_body = $4
+       WHERE tenant_id = $1 AND idempotency_key = $2`,
+      [tenantId, key, statusCode, JSON.stringify(body)]
+    );
+  }
+
+  async releaseOnTransientError(tenantId, key) {
+    await this.pool.query(
+      `DELETE FROM idempotency_keys
+       WHERE tenant_id = $1 AND idempotency_key = $2 AND status = 'IN_PROGRESS'`,
+      [tenantId, key]
+    );
+  }
+}
+
+export async function handleIdempotentPost(store, { tenantId, idempotencyKey, payload, ttlMs = 86_400_000 }, work) {
+  if (!idempotencyKey) {
+    return { statusCode: 400, body: { error: 'Idempotency-Key header is required' } };
+  }
+
+  const reqHash = canonicalSha256(payload);
+  const expiresAt = new Date(Date.now() + ttlMs);
+  const state = await store.tryAcquire(tenantId, idempotencyKey, reqHash, expiresAt);
+
+  if (state.kind === 'IN_PROGRESS') {
+    return { statusCode: 409, body: { error: 'Request still in flight' } };
+  }
+  if (state.kind === 'MISMATCH') {
+    return { statusCode: 422, body: { error: 'Idempotency-Key reused with different payload' } };
+  }
+  if (state.kind === 'COMPLETED') {
+    return { statusCode: state.statusCode, body: state.body };
+  }
+
+  try {
+    const result = await work(payload);
+    await store.complete(tenantId, idempotencyKey, result.statusCode, result.body);
+    return result;
+  } catch (err) {
+    await store.releaseOnTransientError(tenantId, idempotencyKey);
+    throw err;
+  }
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **Canonical hashing (`canonicalSha256`):** Recursively sorts object keys before `JSON.stringify` so `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` produce the exact same SHA-256 digest.
+2. **Atomic lock acquisition (`tryAcquire`):** Uses `INSERT ... ON CONFLICT DO NOTHING RETURNING id`. Only one concurrent caller receives `rowCount === 1` (`ACQUIRED`).
+3. **Conflict classification:** Losers read the existing row to distinguish `IN_PROGRESS` (`409`), `MISMATCH` (`422`), or `COMPLETED` (replay stored response).
+4. **Transient error cleanup:** If `work(payload)` throws an unhandled/transient error (e.g., network timeout), `releaseOnTransientError` deletes the `IN_PROGRESS` row so the client's retry can try again. (Note: for pure local DB mutations, wrapping `work` and `complete` in one SQL transaction is even stronger—see [Storing and Replaying Responses](./03-storing-and-replaying-responses.md).)
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as API Server
+    participant S as IdempotencyStore
+    participant W as Business Work
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    C->>API: POST /charges (Key: k1)
+    API->>S: tryAcquire(k1, reqHash)
+    S-->>API: ACQUIRED (k1 = IN_PROGRESS)
+
+    par Concurrent Retry
+        C->>API: POST /charges (Key: k1)
+        API->>S: tryAcquire(k1, reqHash)
+        S-->>API: IN_PROGRESS
+        API-->>C: 409 Conflict (Request still in flight)
+    and Original Execution
+        API->>W: chargeCustomer(payload)
+        W-->>API: 201 { chargeId: "ch_99" }
+        API->>S: complete(k1, 201, body)
+        API-->>C: 201 { chargeId: "ch_99" }
     end
-    A-->>C: Authoritative HTTP Status & Payload
+
+    Note over C: Later network retry with k1
+    C->>API: POST /charges (Key: k1)
+    API->>S: tryAcquire(k1, reqHash)
+    S-->>API: COMPLETED (201, { chargeId: "ch_99" })
+    API-->>C: 201 { chargeId: "ch_99" } (Replayed)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
 CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+    id              BIGINT GENERATED ALWAYS AS IDENTITY,
+    tenant_id       TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),
+    response_code   INT NULL,
+    response_body   JSONB NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key)
 );
+
+CREATE INDEX idx_idempotency_expires_at ON idempotency_keys (expires_at);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Read-then-Write Cache):**
+| Step | Request A (`k1`) | Request B (`k1` concurrent) | Cache State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `cache.get(k1)` → `null` | — | Empty | A runs `createCharge()` |
+| 2 | — | `cache.get(k1)` → `null` | Empty | B runs `createCharge()` |
+| 3 | `cache.set(k1, ch_1)` | `cache.set(k1, ch_2)` | `ch_2` | **Double charge!** |
+
+**Fixed (`tryAcquire` + `complete`):**
+| Step | Request A (`k1`) | Request B (`k1` retry) | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `INSERT k1 ('IN_PROGRESS')` | — | `k1: IN_PROGRESS` | A proceeds |
+| 2 | — | `INSERT k1` conflicts | `k1: IN_PROGRESS` | B gets **`409 Conflict`** |
+| 3 | Commits order + `k1 = COMPLETED (201)` | — | `k1: COMPLETED` | A gets `201` |
+| 4 | — | Retries `k1` | `k1: COMPLETED` | B replays **`201`** (no duplicate order!) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 2 (`GET` + `SET`) — unsafe.
+- **Fixed round trips:** 2 (`tryAcquire` + `complete`) when `work` calls an external API; or 1 combined transaction if `work` is purely local SQL.
+- **Locking / Isolation:** Primary key `(tenant_id, idempotency_key)` serializes concurrent acquisitions under `READ COMMITTED`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Server crashes (`SIGKILL`) during `work()`** | `releaseOnTransientError` never runs; key stays `IN_PROGRESS` | Add `locked_until` / `stale_after` timestamp (e.g., 60s) so abandoned `IN_PROGRESS` keys can be reclaimed |
+| **Crash after `work()` external call, before `complete()`** | External payment succeeded, `k1` released, retry charges again | Persist an `outbox` or pass `idempotencyKey` downstream to the payment provider too |
+| **Key reused with different payload** | Client sends different body with same `k1` | Return `422 Unprocessable Entity` |
+| **Missing `Idempotency-Key` header** | Client omits header on `POST` | Reject with `400 Bad Request` on critical mutating endpoints |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Tenant scoping:** Always include `tenant_id` in the primary key so Tenant A cannot replay or probe Tenant B's responses by guessing UUIDs.
+- **Key validation:** Enforce max length (e.g., 128 chars) and allowed characters (UUIDv4 / ULID) to prevent oversized-key DoS.
+- **Sensitive fields:** Redact secrets or raw card data before saving `response_body`.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT ... ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING` | Can wrap local DB work + `complete()` in one ACID TX |
+| **MySQL (InnoDB)** | `INSERT IGNORE INTO idempotency_keys` (`affectedRows === 1`) | Use `JSON` column for `response_body` |
+| **SQLite** | `INSERT OR IGNORE ... RETURNING id` | Single writer; keep `work()` fast if inside TX |
+| **Redis** | `SET idem:{tenant}:{key} <hash>:IN_PROGRESS NX EX 86400` + Lua script for `COMPLETED` | Fast, built-in TTL, but not atomic with SQL DB |
+| **MongoDB** | `insertOne` catching duplicate key `11000` | Use TTL index on `expiresAt` for automatic cleanup |
+| **DynamoDB** | `PutItem` with `ConditionExpression: "attribute_not_exists(pk)"` | Enable DynamoDB TTL on `expiresAt` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| First request | `POST` with `k1`, payload P1 | `201`, `work` called once |
+| Concurrent duplicate | 2 parallel `POST` with `k1`, P1 | 1 gets `201`, 1 gets `409 Conflict` |
+| Sequential replay | `POST` with `k1`, P1 after completion | `201` with identical body, `work` NOT called again |
+| Payload mismatch | `POST` with `k1`, P2 after P1 | `422 Unprocessable Entity` |
+| Transient error | `work` throws `Error('timeout')` | Error propagated, `k1` released, next retry succeeds |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Natural `PUT` / `DELETE` endpoints:** Full resource replacement (`PUT /users/1`) or deletion (`DELETE /users/1`) is already idempotent by resource ID.
+- **Read-only `GET` / `HEAD` / `OPTIONS`:** Safe methods have no side effects to deduplicate.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Atomicity vs Isolation vs Idempotency](../00-foundations/01-atomicity-vs-isolation-vs-idempotency.md)
+- [Designing Idempotent Endpoints](./01-designing-idempotent-endpoints.md)
+- [Dedupe Windows and Expiry](./02-dedupe-windows-and-expiry.md)
+- [Storing and Replaying Responses](./03-storing-and-replaying-responses.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why return `409 Conflict` when a duplicate request arrives while the first is still `IN_PROGRESS`?</summary>
+Because the first request has not finished yet, there is no `response_code` or `response_body` to replay. Returning `409 Conflict` (optionally with `Retry-After: 1`) prevents the second request from executing duplicate work and tells the client to retry shortly to receive the completed response.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why hash the request payload and store `request_hash` alongside the `Idempotency-Key`?</summary>
+If a client bug reuses the same `Idempotency-Key` for two *different* requests (e.g., `$10` then `$100`), silently returning the `$10` response would mislead the client into thinking the `$100` request succeeded. Comparing `request_hash` catches the bug immediately with `422 Unprocessable Entity`.
+</details>
+
+<details>
+<summary>3. What is the difference between handling a transient error (`500`/`503`) vs. a deterministic business error (`402`/`422`)?</summary>
+On a transient error (DB connection dropped), we release the `IN_PROGRESS` key so the client can safely retry. On a deterministic business error (e.g., `402 Insufficient Funds`), the mutation did not happen and the outcome is final for that attempt, so we store `COMPLETED (402)` and replay it on retries.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Idempotency Keys End-to-End</summary>
+<summary>Exercise 1: Add a stale-lock timeout to `tryAcquire`</summary>
+If a Node.js process crashes (`SIGKILL`) while `status = 'IN_PROGRESS'`, `releaseOnTransientError` never runs. Modify `tryAcquire` to allow reclaiming a key if `status = 'IN_PROGRESS'` and `locked_until < NOW()`.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Idempotency Keys End-to-End
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION tryAcquireWithLease(db, tenantId, key, reqHash, now, leaseSeconds)
+    // 1. Try fresh insert OR reclaim expired IN_PROGRESS lock
+    row = CALL db.query("
+        INSERT INTO idempotency_keys (tenant_id, idempotency_key, request_hash, status, locked_until, expires_at)
+        VALUES (:t, :k, :h, 'IN_PROGRESS', :now + :lease, :now + HOURS(24))
+        ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
+            SET locked_until = EXCLUDED.locked_until,
+                request_hash = EXCLUDED.request_hash
+            WHERE idempotency_keys.status = 'IN_PROGRESS'
+              AND idempotency_keys.locked_until < :now
+              AND idempotency_keys.request_hash = EXCLUDED.request_hash
+        RETURNING id
+    ", { t: tenantId, k: key, h: reqHash, now, lease: leaseSeconds })
+
+    IF row IS NOT EMPTY THEN RETURN "ACQUIRED"
+    // Otherwise SELECT existing row and return MISMATCH / IN_PROGRESS / COMPLETED
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Idempotency Keys End-to-End:** Make non-idempotent `POST`/`PATCH` endpoints safe to retry across network drops and double-clicks using the `Idempotency-Key` header (`draft-ietf-httpapi-idempotency-key-header`).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Use the `Idempotency-Key` header on non-idempotent `POST`/`PATCH` endpoints to survive network drops and double-clicks.
+- Track three states (`IN_PROGRESS`, `COMPLETED`, plus `request_hash` mismatch) using an atomic `INSERT ... ON CONFLICT DO NOTHING`.
+- Return `409` while in flight, `422` on payload mismatch, replay the stored response on `COMPLETED`, and release `IN_PROGRESS` on transient errors.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [IETF Draft: The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+- [Stripe API Reference: Idempotent Requests](https://docs.stripe.com/api/idempotent_requests)
+- [AWS Builders' Library: Making Retries Safe with Idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-designing-idempotent-endpoints](./01-designing-idempotent-endpoints.md) |
+**Navigation:** — | [Section Index](./README.md) | [Next: Designing Idempotent Endpoints](./01-designing-idempotent-endpoints.md)

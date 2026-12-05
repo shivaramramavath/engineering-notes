@@ -1,19 +1,18 @@
 # Priority and Fairness
 
-> **Intent:** - Separate queues (or weighted fair round-robin) for **interactive/urgent** jobs (password resets, OTPs) vs **bulk** jobs (100k nightly CSV exports) so one tenant's bulk export nev
+> **Intent:** Prevent bulk workloads and noisy-neighbor tenants from starving interactive jobs by isolating queues by urgency and scheduling across tenants with weighted fair round-robin.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-job-idempotency](./04-job-idempotency.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Worker Loop, Backpressure and Concurrency Limits |
+| **Datastores** | PostgreSQL, Redis, SQS / RabbitMQ |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,325 @@
 ---
 
 ## 1. Problem
-In production systems, **Priority and Fairness** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When a single FIFO queue handles every background task in your application, two kinds of starvation happen:
+1. **Priority inversion:** A nightly batch or tenant triggers 100,000 CSV export jobs at 2:00 AM. A user who clicks "Forgot Password" at 2:01 AM has their OTP email stuck behind 100,000 exports and waits 45 minutes.
+2. **Noisy-neighbor starvation:** Tenant A enqueues 50,000 webhook jobs on the same queue as Tenant B's 5 jobs. Strict FIFO makes Tenant B wait until all 50,000 of Tenant A's jobs finish.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: single FIFO queue for everything, or strict priority with zero fairness
+async function naiveClaim(db) {
+  // Either pure FIFO (OTPs wait behind 100k exports)
+  // OR strict ORDER BY priority DESC (low-priority jobs starve forever under load!)
+  const { rows } = await db.query(
+    `SELECT * FROM jobs
+     WHERE status = 'pending'
+     ORDER BY created_at ASC
+     LIMIT 1
+     FOR UPDATE SKIP LOCKED`
+  );
+  return rows[0] || null;
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Single FIFO queue:** Interactive jobs (OTPs, 2FA, password resets) suffer huge tail latency whenever a bulk job bursts.
+2. **Naive strict priority (`ORDER BY priority DESC`):** Fixes interactive latency, but if high-priority traffic is continuous, medium/low-priority jobs **starve indefinitely**.
+3. **No tenant fairness:** Even within the `bulk` tier, one tenant flooding 50,000 jobs monopolizes 100% of worker capacity.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Strict isolation vs shared pools** | Dedicated worker pools for `urgent` guarantee zero starvation; weighted round-robin shares idle capacity efficiently. |
+| **Fairness vs throughput** | Per-tenant round-robin adds slight scheduling overhead compared to `ORDER BY id ASC`. |
+| **Starvation prevention** | Low-priority queues must still get a guaranteed slice (e.g., 10% of cycles) or age-boosted priority. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Combine **Queue Tier Separation** with **Weighted Fair Scheduling**:
+1. **Separate queues (or worker pools) by urgency:** `urgent` (OTPs, password resets), `default` (webhooks, receipts), `bulk` (CSV exports, analytics).
+2. **Weighted Fair Round-Robin:** Workers pull from queues using weights (e.g., `urgent: 6, default: 3, bulk: 1`) so `urgent` drains immediately while `bulk` still makes steady progress—or run a dedicated worker pool for `urgent`.
+3. **Per-tenant fairness:** Within a queue, cap active in-flight jobs per `tenant_id` or pick the tenant with the fewest active/recently-served jobs.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    U["urgent Queue<br/>(OTPs, Resets)"] -->|"Weight 6"| Sched["Weighted Fair Scheduler"]
+    D["default Queue<br/>(Webhooks, Emails)"] -->|"Weight 3"| Sched
+    B["bulk Queue<br/>(100k CSV Exports)"] -->|"Weight 1"| Sched
+    Sched -->|"Per-Tenant Fair Cap"| W["Worker Pool"]
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+// Weighted queue selection with fallback
+WEIGHTS = ["urgent", "urgent", "urgent", "default", "default", "bulk"]
+cursor = 0
+
+FUNCTION claimWeightedFair(queue, tenantLimiter):
+    FOR i FROM 0 TO WEIGHTS.length - 1:
+        tier = WEIGHTS[(cursor + i) % WEIGHTS.length]
+        job = queue.claimNextFromTier(tier, excludingOverloadedTenants = tenantLimiter.saturatedTenants())
+        IF job IS NOT NULL:
+            cursor = (cursor + i + 1) % WEIGHTS.length
+            RETURN job
+    RETURN NULL
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Weighted Fair Scheduler across priority tiers (urgent, default, bulk)
+ * with per-tenant active-job fairness so one tenant cannot starve others.
+ */
+class WeightedFairScheduler {
+  constructor({ db, maxActivePerTenant = 3 }) {
+    this.db = db;
+    this.maxActivePerTenant = maxActivePerTenant;
+    // 6:3:1 ratio guarantees urgent responsiveness without starving bulk
+    this.scheduleRing = [
+      'urgent', 'urgent', 'urgent', 'urgent', 'urgent', 'urgent',
+      'default', 'default', 'default',
+      'bulk',
+    ];
+    this.cursor = 0;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async claimNext({ leaseSeconds = 30 } = {}) {
+    const startIdx = this.cursor;
+
+    for (let offset = 0; offset < this.scheduleRing.length; offset++) {
+      const idx = (startIdx + offset) % this.scheduleRing.length;
+      const tier = this.scheduleRing[idx];
+
+      const job = await this.#claimFromTier(tier, leaseSeconds);
+      if (job) {
+        this.cursor = (idx + 1) % this.scheduleRing.length;
+        return job;
+      }
+    }
+
+    return null;
+  }
+
+  async #claimFromTier(tier, leaseSeconds) {
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Enforce per-tenant fairness: skip tenants already at maxActivePerTenant
+      const { rows } = await client.query(
+        `WITH saturated_tenants AS (
+           SELECT tenant_id
+           FROM jobs
+           WHERE status = 'leased' AND leased_until >= now()
+           GROUP BY tenant_id
+           HAVING count(*) >= $2
+         )
+         SELECT j.id
+         FROM jobs j
+         WHERE j.queue_name = $1
+           AND (j.status = 'pending' OR (j.status = 'leased' AND j.leased_until < now()))
+           AND j.run_at <= now()
+           AND NOT EXISTS (
+             SELECT 1 FROM saturated_tenants s WHERE s.tenant_id = j.tenant_id
+           )
+         ORDER BY j.run_at ASC
+         LIMIT 1
+         FOR UPDATE OF j SKIP LOCKED`,
+        [tier, this.maxActivePerTenant]
+      );
+
+      if (rows.length === 0) {
+        await client.query('COMMIT');
+        return null;
+      }
+
+      const updated = await client.query(
+        `UPDATE jobs
+         SET status = 'leased',
+             attempts = attempts + 1,
+             leased_until = now() + ($2 * interval '1 second'),
+             lease_token = gen_random_uuid()
+         WHERE id = $1
+         RETURNING id, queue_name, tenant_id, payload, attempts, lease_token`,
+        [rows[0].id, leaseSeconds]
+      );
+
+      await client.query('COMMIT');
+      return updated.rows[0];
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Priority and Fairness</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Priority and Fairness
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Priority and Fairness:** - Separate queues (or weighted fair round-robin) for **interactive/urgent** jobs (password resets, OTPs) vs **bulk** jobs (100k nightly CSV exports) so one tenant's bulk export nev
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Weighted ring (`6:3:1`):** Every 10 claims, up to 6 go to `urgent`, 3 to `default`, and 1 to `bulk`. If `urgent` is empty, the loop immediately falls through to `default` and `bulk` with zero wasted time.
+2. **Anti-starvation:** Because `bulk` always has a slot in the ring, continuous `urgent` traffic still leaves 10% capacity for `bulk`.
+3. **Per-tenant fairness (`saturated_tenants` CTE):** If Tenant A already has `maxActivePerTenant` (3) jobs leased concurrently, workers skip Tenant A's remaining backlog and serve Tenant B's jobs immediately.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TA as Tenant A (100k bulk jobs)
+    participant TB as Tenant B (1 urgent OTP)
+    participant Sched as WeightedFairScheduler
+    participant DB as Jobs Table
+
+    TA->>DB: Enqueue 100,000 bulk jobs
+    TB->>DB: Enqueue 1 urgent OTP job
+    Sched->>DB: Claim from 'urgent' (ring slot 0)
+    DB-->>Sched: Tenant B's OTP job (served in <200ms!)
+    Note over Sched,DB: Next claims cap Tenant A at 3 concurrent leased jobs
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE jobs (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    queue_name   TEXT NOT NULL, -- 'urgent' | 'default' | 'bulk'
+    tenant_id    BIGINT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    attempts     INT NOT NULL DEFAULT 0,
+    run_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    leased_until TIMESTAMPTZ,
+    lease_token  UUID
+);
+
+CREATE INDEX idx_jobs_tier_claimable
+    ON jobs (queue_name, run_at)
+    WHERE status IN ('pending', 'leased');
+
+CREATE INDEX idx_jobs_tenant_leased
+    ON jobs (tenant_id)
+    WHERE status = 'leased';
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: At `t=0`, Tenant A enqueues 10,000 `bulk` CSV jobs. At `t=1s`, Tenant B enqueues 1 `urgent` password-reset email and 5 `bulk` jobs. Worker pool has 10 slots (`maxActivePerTenant = 3`).
+
+| Metric | Single FIFO Queue (Naive) | Weighted Fair + Tenant Cap (Fixed) |
 | :--- | :--- | :--- |
-| [04-job-idempotency](./04-job-idempotency.md) | [Module README](./README.md) | [06-scheduled-and-delayed-jobs](./06-scheduled-and-delayed-jobs.md) |
+| Tenant B's `urgent` OTP latency | Waits for all 10,000 Tenant A jobs (~20 mins) | Claimed on next `urgent` slot (**<200ms**) |
+| Worker slots used by Tenant A | 10 of 10 (100% monopolized) | Capped at 3 of 10 (`maxActivePerTenant`) |
+| Tenant B's 5 `bulk` jobs | Starved behind Tenant A's 10,000 jobs | Run immediately in remaining 7 slots |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Round Trips:** 1 SQL transaction per successful claim (up to 3 tier checks if higher tiers are empty; optimize by checking `urgent` + `default` + `bulk` only when needed or using dedicated pools).
+- **Locks:** `FOR UPDATE OF j SKIP LOCKED` avoids blocking between concurrent workers.
+- **Consistency Level:** Best-effort fairness; under extreme concurrency, two workers may slightly exceed `maxActivePerTenant` by 1 if they evaluate the `saturated_tenants` CTE simultaneously.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **All 10 slots held by `bulk` jobs that take 5 minutes:** Even with weighted scheduling, if `bulk` jobs are very slow, they tie up shared worker threads. Fix: reserve a dedicated worker process/deployment strictly for `urgent` queues.
+2. **All queued jobs belong to one saturated tenant:** If only Tenant A has jobs and is at `maxActivePerTenant`, workers return `null` and sleep briefly, naturally rate-limiting Tenant A.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **DoS via queue flooding:** Per-tenant `maxActivePerTenant` plus per-tenant enqueue rate limits prevents a single malicious or buggy tenant from degrading service for all other customers.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Priority & Fairness Mechanism |
+| :--- | :--- |
+| **PostgreSQL / MySQL** | Separate `queue_name` values + partial indexes + weighted ring + `saturated_tenants` CTE. |
+| **Redis (BullMQ)** | Dedicated queues (`urgent`, `default`, `bulk`) with separate `Worker` concurrency settings, or BullMQ Pro per-group rate limiting. |
+| **SQS / RabbitMQ** | Separate queues (`urgent.fifo` / `urgent`, `bulk`) consumed by dedicated worker deployments or weighted pollers. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] An `urgent` job enqueued behind 1,000 `bulk` jobs is claimed before the `bulk` queue drains.
+- [ ] Continuous `urgent` jobs do not permanently starve `bulk` jobs (the `bulk` slot in the ring still fires).
+- [ ] When Tenant A has `maxActivePerTenant` leased jobs, Tenant B's pending job is claimed instead of Tenant A's next job.
+
+---
+
+## 14. When NOT to Use It
+
+- **Single-tenant, homogeneous workload:** If all jobs have the same urgency and runtime (e.g., internal image thumbnailing), a single FIFO queue is simpler and faster.
+
+---
+
+## 15. Related Patterns
+
+- [Worker Loop](./01-worker-loop.md)
+- [Backpressure and Concurrency Limits](./07-backpressure-and-concurrency-limits.md)
+- [Scheduled and Delayed Jobs](./06-scheduled-and-delayed-jobs.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why is strict priority (`ORDER BY priority DESC`) often problematic in job queues?**
+   <details><summary>Answer</summary>If high-priority jobs arrive continuously, strict priority starves low-priority jobs indefinitely. Weighted fair scheduling (or separate worker pools) ensures urgent work is fast while guaranteeing low-priority work still progresses.</details>
+
+2. **How do you stop one tenant's 100,000-job CSV export from starving other tenants?**
+   <details><summary>Answer</summary>1) Route CSV exports to a separate `bulk` queue/tier, and 2) enforce a per-tenant concurrency cap (`maxActivePerTenant`) or fair round-robin across `tenant_id` so one tenant cannot occupy all worker slots.</details>
+
+3. **When should you use dedicated worker processes for `urgent` instead of a weighted loop?**
+   <details><summary>Answer</summary>When `bulk` jobs are long-running (minutes) or memory-heavy, because even a 10% weight can tie up shared worker slots for minutes. Dedicated `urgent` workers guarantee instant capacity.</details>
+
+---
+
+## 17. Exercises
+
+1. Add a `tenant_id` fairness check to a PostgreSQL `jobs` table and benchmark Tenant B's p99 latency while Tenant A floods 10,000 `bulk` jobs.
+2. Extend `WeightedFairScheduler` to support an age-boost rule: any `bulk` job waiting > 15 minutes is promoted to `default`.
+
+---
+
+## 18. Summary
+
+Isolate **interactive/urgent** jobs (OTPs, password resets) from **bulk** jobs (CSV exports) using separate queues with weighted fair scheduling or dedicated worker pools, and enforce per-tenant concurrency fairness so no single tenant can monopolize workers.
+
+---
+
+## 19. Further Reading
+
+- *Designing Data-Intensive Applications* — Fairness & Scheduling
+- Stripe Engineering — *Rate Limiting & Fair Queuing in Distributed Workers*
+
+---
+
+**Navigation:** [Previous: Job Idempotency](./04-job-idempotency.md) | [Section Index](./README.md) | [Next: Scheduled and Delayed Jobs](./06-scheduled-and-delayed-jobs.md)

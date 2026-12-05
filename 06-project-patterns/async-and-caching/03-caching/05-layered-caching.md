@@ -1,14 +1,14 @@
 # Layered Caching (Browser, CDN, App, DB)
 
-> **Intent:** - **Browser / CDN (`Cache-Control`, `ETag`, `Vary`):** Public/static or personalized-via-Vary responses; never cache `Set-Cookie` or private user data on a shared CDN!
+> **Intent:** Stack Browser/CDN HTTP caching (`Cache-Control`, `ETag`, `Vary`), a tiny-TTL in-process L1 cache (~5s), and a shared Redis L2 cache to protect both the primary database and Redis from hot-key network saturation—while never caching private or `Set-Cookie` responses on shared CDNs.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-cache-key-design](./04-cache-key-design.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Frontend + Backend) |
+| **Prerequisites** | [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md), [Cache Key Design](./04-cache-key-design.md) |
+| **Datastores** | Browser / CDN, In-Process L1 Memory, Redis L2, Primary SQL DB |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,298 @@
 ---
 
 ## 1. Problem
-In production systems, **Layered Caching (Browser, CDN, App, DB)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Even with Redis L2 caching, a single ultra-hot key (like `v2:global:feature_flags` or a viral homepage JSON) requested 50,000 times per second across 20 app servers still sends 50,000 network round trips/sec to **one** Redis shard—saturating Redis's single-threaded CPU and NIC bandwidth. Meanwhile, returning full 100 KB JSON payloads from your origin servers when nothing changed wastes egress bandwidth and user latency.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Conversely, blindly slapping `Cache-Control: public, max-age=300` on every API response causes a catastrophic security breach: a shared CDN caches User A's private profile or `Set-Cookie` session header and serves it to User B!
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Caching everything in CDN with public max-age, or hitting Redis on every request
+export function sendResponseNaive(res, userSession, data) {
+  // DANGER: If this endpoint sets a cookie or returns private user data,
+  // a shared CDN will serve User A's response to User B!
+  res.setHeader("Cache-Control", "public, max-age=300");
+  res.json({ user: userSession.email, data });
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **Shared-CDN privacy leak:** `public` tells Cloudflare/CloudFront/Fastly to store the response and serve it to *any* subsequent user.
+- **Redis hot-key saturation:** Without an in-process L1 cache (`5s` TTL), every app server still hits Redis over TCP for unchanging config/flags on every single HTTP request.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Strict public vs private boundary:**
+  - **Public / shared data** -> `Cache-Control: public, max-age=60, stale-while-revalidate=300` + `ETag` at Browser/CDN.
+  - **Private / authenticated data** -> `Cache-Control: private, no-store` (or `private, max-age=30` with `ETag` so only the user's own browser caches it, **never** a shared CDN!). Never emit `Set-Cookie` on CDN-cacheable responses.
+- **Tiny-TTL L1 (`2–5s`) + Bounded Size:** In-process L1 caches are **not** invalidated across servers on writes—so their TTL must stay tiny (`<= 5s`) and their entry count capped (LRU) to avoid Node.js heap bloat.
+- **Shared Redis L2 (`60–600s`):** Cross-instance shared cache invalidated via `DEL` on write.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Layer caches from closest-to-user to closest-to-DB:
+1. **Browser / CDN Edge:** Serves public/static or `private`-browser-cached responses (`Cache-Control`, `ETag`, `304 Not Modified`). Zero origin traffic.
+2. **In-Process L1 (App Memory, 5s TTL, max 1,000 keys):** Absorbs hot-key bursts in nanoseconds (0 network hops), shielding Redis L2.
+3. **Redis L2 (Shared Cluster, 300s TTL + jitter):** Shared across all app instances; invalidated on DB commit.
+4. **Primary SQL DB:** Authoritative source of truth.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Client["Browser"] -->|"Cache-Control / ETag"| CDN["CDN Edge (Public Only)"]
+    CDN -->|"Origin Miss"| App["App Server L1 (5s TTL, LRU)"]
+    App -->|"L1 Miss"| Redis["Redis L2 (300s TTL)"]
+    Redis -->|"L2 Miss"| DB["Primary SQL DB"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION getLayered(l1Cache, l2Redis, dbLoader, key)
+    // 1. Check In-Process L1 (tiny 5s TTL, 0 network hops)
+    l1Hit = CALL l1Cache.get(key)
+    IF l1Hit IS NOT NULL THEN
+        RETURN l1Hit
+    END IF
+
+    // 2. Check Shared Redis L2 (300s TTL)
+    l2Raw = CALL l2Redis.get(key)
+    IF l2Raw IS NOT NULL THEN
+        val = PARSE_JSON(l2Raw)
+        CALL l1Cache.set(key, val, ttlMs=5000)
+        RETURN val
+    END IF
+
+    // 3. Fallback to Primary DB
+    val = CALL dbLoader()
+    IF val IS NOT NULL THEN
+        CALL l2Redis.setEx(key, 300 + RANDOM_INT(0, 60), TO_JSON(val))
+        CALL l1Cache.set(key, val, ttlMs=5000)
+    END IF
+    RETURN val
+END FUNCTION
+
+FUNCTION setHttpCacheHeaders(res, isPublic, etag, maxAgeSec)
+    IF isPublic THEN
+        CALL res.setHeader("Cache-Control", "public, max-age=" + maxAgeSec + ", stale-while-revalidate=60")
+        CALL res.setHeader("ETag", etag)
+    ELSE
+        // Private data: NEVER allow shared CDN caching
+        CALL res.setHeader("Cache-Control", "private, no-store")
+    END IF
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Two-tier L1 (bounded in-process 5s TTL) + L2 (Redis) cache (ES2024+)
+export class LayeredCache {
+  #l1 = new Map();
+  #maxL1Entries;
+  #l1TtlMs;
+  #redis;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({ redis, maxL1Entries = 1000, l1TtlMs = 5000 }) {
+    this.#redis = redis;
+    this.#maxL1Entries = maxL1Entries;
+    this.#l1TtlMs = l1TtlMs;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  #getL1(key) {
+    const entry = this.#l1.get(key);
+    if (!entry) return undefined;
+
+    if (Date.now() > entry.expiresAt) {
+      this.#l1.delete(key);
+      return undefined;
+    }
+    // Refresh LRU order
+    this.#l1.delete(key);
+    this.#l1.set(key, entry);
+    return entry.value;
+  }
+
+  #setL1(key, value) {
+    if (this.#l1.size >= this.#maxL1Entries && !this.#l1.has(key)) {
+      const oldestKey = this.#l1.keys().next().value;
+      this.#l1.delete(oldestKey);
+    }
+    this.#l1.set(key, { value, expiresAt: Date.now() + this.#l1TtlMs });
+  }
+
+  async getOrLoad(key, loader, { l2TtlSeconds = 300 } = {}) {
+    const l1Val = this.#getL1(key);
+    if (l1Val !== undefined) {
+      return l1Val;
+    }
+
+    const l2Raw = await this.#redis.get(key);
+    if (l2Raw !== null) {
+      const parsed = JSON.parse(l2Raw);
+      this.#setL1(key, parsed);
+      return parsed;
+    }
+
+    const fresh = await loader();
+    if (fresh !== null && fresh !== undefined) {
+      const ttl = l2TtlSeconds + Math.floor(Math.random() * 60);
+      await this.#redis.set(key, JSON.stringify(fresh), { exSeconds: ttl });
+      this.#setL1(key, fresh);
+    }
+    return fresh;
+  }
+
+  async invalidate(key) {
+    this.#l1.delete(key);
+    await this.#redis.del(key);
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`#getL1(key)`** checks in-process `Map` with an explicit `expiresAt` timestamp. It re-inserts on hit to maintain LRU eviction order in `O(1)`.
+2. **`#setL1(key, value)`** enforces `maxL1Entries` (e.g., 1,000) so L1 never leaks Node.js heap memory.
+3. **`getOrLoad`** checks L1 -> L2 Redis -> Primary DB. A hot key requested 10,000 times in 5 seconds on one server hits L1 9,999 times and Redis only once!
+4. **`invalidate(key)`** clears local L1 and Redis L2. Other app servers' L1 entries expire naturally within `<= 5s`.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant B as Browser
+    participant CDN as CDN Edge
+    participant S1 as App Server 1 (L1)
+    participant R as Redis (L2)
+    participant DB as Primary SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    B->>CDN: GET /public/config (If-None-Match: "v5")
+    CDN-->>B: 304 Not Modified (0 origin hits!)
+
+    Note over CDN,DB: On CDN Miss
+    CDN->>S1: GET /public/config
+    S1->>S1: Check L1 Map (5s TTL)
+    alt L1 Hit
+        S1-->>CDN: 200 OK (0 Redis hits!)
+    else L1 Miss
+        S1->>R: GET v2:global:config
+        alt L2 Hit
+            R-->>S1: JSON
+            S1->>S1: Set L1 (5s)
+        else L2 Miss
+            S1->>DB: SELECT ...
+            DB-->>S1: Rows
+            S1->>R: SET EX 325
+            S1->>S1: Set L1 (5s)
+        end
+        S1-->>CDN: 200 OK + Cache-Control: public, max-age=60
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+```text
+HTTP Headers (Public Cacheable Endpoint):
+  Cache-Control: public, max-age=60, stale-while-revalidate=300
+  ETag: "w/8f3a1c92"
+  Vary: Accept-Encoding
+
+HTTP Headers (Private User Endpoint):
+  Cache-Control: private, no-store
+```
+```redis
+# L2 Redis key (300s + jitter)
+SET v2:global:feature_flags '{"darkMode":true}' EX 334
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (No L1 Cache + `Cache-Control: public` on Private Route):**
+| Step | Layer | Traffic (50k req/s to `flags`) | Private `/me` Route | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | CDN | Bypassed or leaks `/me`! | Cached publicly | **Security breach** on `/me` |
+| 2 | Redis L2 | 50,000 req/s to 1 shard | — | Redis CPU 100%, latency spikes |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (CDN `private, no-store` on `/me` + L1 5s TTL + Redis L2):**
+| Step | Layer | Traffic (50k req/s to `flags`) | Private `/me` Route | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | CDN | Absorbs public requests (`max-age=60`) | `private, no-store` (never cached at CDN) | Zero privacy leaks |
+| 2 | App L1 (20 servers, 5s TTL) | Only `20 / 5 = 4 req/sec` reach Redis! | — | 99.99% reduction in Redis load |
+| 3 | Redis L2 | 4 req/sec | Serves `/me` safely | Sub-ms latency across all tiers |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **L1 hit:** 0 network round trips (`< 0.01 ms`).
+- **L2 hit:** 1 Redis round trip (`< 1 ms`).
+- **Consistency:** Adding a 5s L1 cache introduces up to `5s` of cross-instance staleness after an invalidation (unless you broadcast invalidations via Redis Pub/Sub). Keep L1 TTL `<= 5s` or use it only for data that tolerates 5s lag.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **`Set-Cookie` on a CDN-cached response** | CDN strips `Set-Cookie` or caches User A's session cookie for User B! | Never emit `Set-Cookie` on any route with `Cache-Control: public`. |
+| **L1 stale for 5s on another server after `invalidate()`** | Server 1 deletes L1 + L2; Server 2 still serves L1 for up to 5s. | Acceptable for 5s, or publish invalidations to a Redis Pub/Sub channel (`cache:inval`) so all servers delete L1 immediately. |
+| **Mutating L1 objects in place** | Caller does `flags.darkMode = false` and mutates the shared in-memory object for all requests on that server! | Freeze L1 objects (`Object.freeze`) or clone before returning if callers mutate results. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never cache `Set-Cookie`, `Authorization`-dependent data, or PII on a shared CDN:** Always set `Cache-Control: private, no-store` (or `private, max-age=...` for browser-only caching) on authenticated responses.
+- **CDN `Vary` safety:** Only `Vary` on safe, low-cardinality headers like `Accept-Encoding`. Never `Vary: Cookie`.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Layer | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Browser** | `Cache-Control: private, max-age=60` + `ETag` (`If-None-Match` -> `304`) | Browser-only; safe for a single user's own device (still use `no-store` for banking/sensitive screens on shared PCs). |
+| **CDN (Cloudflare / CloudFront)** | `Cache-Control: public, s-maxage=300, stale-while-revalidate=60` | `s-maxage` overrides `max-age` for shared CDNs while letting browsers use a shorter `max-age`. |
+| **In-Process L1 (Node.js)** | Bounded `Map` LRU with `5s` TTL | Cap max entries (`1,000`) and freeze/clone values to avoid heap OOM or accidental mutation. |
+| **Redis L2** | `GET` / `SET ... EX` | Use Redis Client-Side Caching (`CLIENT TRACKING ON`) if you need automatic L1 invalidation on Redis 6+. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **L1 absorbs repeat reads** | Call `getOrLoad("k", loader)` twice within 1s. | `redis.get` called **1** time; `loader` called **1** time. |
+| **L1 expires after 5s** | Advance clock by `5001 ms`; call `getOrLoad("k", loader)`. | `redis.get` is called again; refreshes L1. |
+| **L1 LRU eviction** | Set `maxL1Entries = 2`; insert keys `a`, `b`, `c`. | Key `a` is evicted from L1; `b` and `c` remain. |
+| **Private header check** | Request authenticated `/me` endpoint. | Response has `Cache-Control: private, no-store` and no `public`. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Strict immediate read-after-write across servers:** Do not put a 5s L1 cache in front of data where User A writes on Server 1 and immediately reads on Server 2 expecting zero lag (unless wired with Redis Pub/Sub invalidation).
+- **Large per-user payloads:** Caching 500 KB user blobs in Node.js L1 RAM will trigger GC pauses and OOM; keep L1 for small, shared hot keys.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) — Core L2 Redis caching.
+- [ETags and Conditional Requests](../../api-patterns/01-resources/08-etags-and-conditional-requests.md) — HTTP `304 Not Modified` semantics.
+- [Consistency Risks](./06-consistency-risks.md) — Managing staleness across layers.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why add a 5-second in-process L1 cache in front of Redis if Redis is already sub-millisecond?</summary>
+Even at 0.5 ms per call, 50,000 requests/sec for a single hot key (like feature flags) still sends 50,000 TCP round trips/sec to one Redis shard, saturating its single thread or network interface. A 5-second L1 cache reduces that to `1 request per 5 seconds per app server`—a 99.99% reduction in Redis load.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What is the difference between `Cache-Control: private, max-age=60` and `Cache-Control: public, max-age=60`?</summary>
+`public` allows shared intermediaries (CDNs, corporate proxies) to cache the response and serve it to other users. `private` forbids shared CDNs from caching it, allowing only the individual user's browser to cache it locally.
+</details>
+
+<details>
+<summary>3. Why should you NEVER emit `Set-Cookie` on a response with `Cache-Control: public`?</summary>
+If a CDN caches a response containing `Set-Cookie: session_id=...`, it could either hand User A's session cookie to User B (account takeover) or cause unpredictable auth behavior. Always separate static/public cacheable routes from session-setting routes.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Layered Caching (Browser, CDN, App, DB)</summary>
+<summary>Exercise 1: Add Redis Pub/Sub L1 invalidation to LayeredCache</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Layered Caching (Browser, CDN, App, DB)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+// On write:
+CALL redis.del(key)
+CALL redis.publish("l1:invalidate", key)
+
+// On every app server startup:
+SUBSCRIBE "l1:invalidate" -> ON_MESSAGE(key):
+    CALL l1Cache.delete(key)
 ```
 </details>
 
 ## 18. Summary
-- **Layered Caching (Browser, CDN, App, DB):** - **Browser / CDN (`Cache-Control`, `ETag`, `Vary`):** Public/static or personalized-via-Vary responses; never cache `Set-Cookie` or private user data on a shared CDN!
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Layer caching across **Browser/CDN** -> **In-Process L1 (tiny ~5s TTL)** -> **Redis L2** -> **Primary DB**.
+- **Never** cache `Set-Cookie` or private user data on a shared CDN (`Cache-Control: private, no-store`).
+- Bound L1 size (LRU) and keep L1 TTL short (`<= 5s`) to protect Redis from hot keys without causing long cross-instance staleness.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [MDN: HTTP Caching (`Cache-Control`, `ETag`)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching)
+- [Redis Client-Side Caching](https://redis.io/docs/latest/develop/reference/client-side-caching/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-cache-key-design](./04-cache-key-design.md) | [Module README](./README.md) | [06-consistency-risks](./06-consistency-risks.md) |
+**Navigation:** [Previous: Cache Key Design](./04-cache-key-design.md) | [Section Index](./README.md) | [Next: Consistency Risks](./06-consistency-risks.md)

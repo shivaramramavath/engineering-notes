@@ -1,14 +1,14 @@
 # Timeouts and Reconciliation Jobs
 
-> **Intent:** - **Why:** Webhooks get dropped, payment callbacks time out, and users close tabs mid-checkout—leaving orders stuck in `PENDING` or `AUTHORIZED`.
+> **Intent:** Recover orders, payments, and reservations stuck in intermediate states (`PENDING`, `AUTHORIZED`) by periodically sweeping stale records and querying the external provider's status API by `idempotency_key`.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [03-state-machines-for-orders-and-payments](./03-state-machines-for-orders-and-payments.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [State Machines for Orders and Payments](./03-state-machines-for-orders-and-payments.md), [Row and Advisory Locks](../02-locking/01-row-and-advisory-locks.md) |
+| **Datastores** | PostgreSQL, MySQL, SQLite, MongoDB, DynamoDB |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,328 @@
 ---
 
 ## 1. Problem
-In production systems, **Timeouts and Reconciliation Jobs** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Even with idempotency keys and webhooks, distributed workflows inevitably get stuck in intermediate states:
+- **Dropped or delayed webhooks:** Stripe charges a customer's card, but a firewall blip or server restart drops the webhook—leaving the order in `PENDING` forever while the customer's card was charged.
+- **Abandoned checkouts:** A user opens checkout, holds 2 concert tickets (`PENDING`), and closes their browser tab—never completing payment.
+- **Timeout ambiguity:** Your API calls `paymentProvider.charge()` and hits a 10-second socket timeout. You don't know whether the provider processed the charge or never received it.
+
+Without an automated reconciliation sweep, stuck orders accumulate, held inventory/seats never return to the pool, and customers are charged without receiving their orders.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: blindly cancelling all stale PENDING orders without checking the payment provider!
+async function expireStaleOrdersNaive(db, inventory) {
+  const stale = await db.queryAll(
+    `SELECT id, sku, qty FROM orders WHERE status = 'PENDING' AND updated_at < NOW() - INTERVAL '10 minutes'`
+  );
+  for (const order of stale) {
+    await db.execute(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1`, [order.id]);
+    await inventory.release(order.sku, order.qty);
+    // BUG: If Stripe actually captured payment (webhook was dropped), we just cancelled a PAID order!
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Blind cancellation:** Cancelling a `PENDING` order without querying the payment provider first can cancel an order that the customer **actually paid for** (e.g., when the webhook was lost).
+2. **No worker locking / concurrency safety:** Two cron pods running at the same minute will select and process the same stale rows simultaneously.
+3. **Unguarded state update:** If the real webhook arrives at the exact moment the reaper runs, an unguarded `UPDATE` overwrites `PAID` with `CANCELLED`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Provider is source of truth for payment state:** Before expiring a `PENDING` or `AUTHORIZED` order, query the payment provider by `idempotency_key` / `payment_intent_id`.
+- **Safe multi-worker sweeping:** Use `FOR UPDATE SKIP LOCKED` (or lease timestamps) so parallel reconciliation workers never process the same stale order.
+- **Guarded transitions:** Every reconciliation outcome (`PAID` or `CANCELLED`) must use the guarded state-machine `UPDATE ... WHERE id = $1 AND status = $2`.
+- **Grace period:** Wait long enough (e.g., `10 minutes`) so normal in-flight checkouts and webhook deliveries aren't interrupted.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+- **Why:** Webhooks get dropped, payment callbacks time out, and users close tabs mid-checkout—leaving orders stuck in `PENDING` or `AUTHORIZED`.
+- **Pattern:** Schedule a periodic **reconciliation sweep** (`WHERE status = 'PENDING' AND updated_at < NOW() - 10 MINUTES`) that queries the payment provider's status API (by `idempotency_key`) and either completes (`PAID`) or cancels/releases holds (`CANCELLED`).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Cron["Periodic Reconciliation Job"] --> Sweep["Claim stale orders (status IN ('PENDING','AUTHORIZED') AND updated_at < NOW() - 10m)"]
+    Sweep --> Query["Query Payment Provider by idempotency_key / intent_id"]
+    Query --> Paid{"Provider says SUCCEEDED?"}
+    Paid -- Yes --> Complete["Guarded UPDATE -> PAID + trigger fulfillment"]
+    Paid -- No --> Void["Cancel intent at provider (if needed) + Guarded UPDATE -> CANCELLED + release holds"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+FUNCTION reconcileStaleOrders(db, paymentProvider, inventory, batchSize=50)
+    staleOrders = db.queryAll("
+        SELECT id, status, payment_intent_id, idempotency_key, sku, qty
+        FROM orders
+        WHERE status IN ('PENDING', 'AUTHORIZED')
+          AND updated_at < NOW() - INTERVAL '10 minutes'
+        ORDER BY updated_at ASC
+        LIMIT $1
+    ", batchSize)
+
+    FOR EACH order IN staleOrders
+        // 1. Check authoritative status at payment provider (outside DB TX!)
+        remote = paymentProvider.getStatusByIdempotencyKey(order.idempotency_key)
+
+        IF remote.status == 'SUCCEEDED' THEN
+            transitionOrderGuarded(db, order.id, order.status, 'PAID')
+        ELSE IF remote.status IN ('NOT_FOUND', 'FAILED', 'EXPIRED', 'REQUIRES_PAYMENT_METHOD') THEN
+            IF remote.status == 'REQUIRES_CAPTURE' THEN
+                paymentProvider.cancelIntent(remote.intentId, key=order.idempotency_key + ":cancel")
+            END IF
+            txRunner.withTransaction(tx =>
+                moved = tx.guardedUpdate(order.id, order.status, 'CANCELLED')
+                IF moved THEN inventory.releaseInTx(tx, order.sku, order.qty, key=order.id + ":timeout_release")
+            )
+        END IF
+    END FOR
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+
+/**
+ * Reconciles stuck PENDING / AUTHORIZED orders against the payment provider.
+ * Designed to be safe when triggered by cron, multiple pods, or alongside live webhooks.
+ */
+export async function reconcileStaleOrders(
+  { txRunner, paymentProvider, inventory },
+  { staleAfterMinutes = 10, batchSize = 50 } = {}
+) {
+  // Step 1: Fetch candidate stale orders (short read, no locks held across HTTP!)
+  const candidates = await txRunner.queryAll(
+    `SELECT id, status, idempotency_key, payment_intent_id, sku, qty
+     FROM orders
+     WHERE status IN ('PENDING', 'AUTHORIZED')
+       AND updated_at < NOW() - ($1 || ' minutes')::interval
+     ORDER BY updated_at ASC
+     LIMIT $2`,
+    [String(staleAfterMinutes), batchSize]
+  );
+
+  const summary = { checked: 0, completed: 0, cancelled: 0, skipped: 0 };
+
+  for (const order of candidates) {
+    summary.checked += 1;
+
+    // Step 2: Query payment provider outside any DB transaction
+    const remote = await paymentProvider.fetchStatus({
+      idempotencyKey: order.idempotency_key,
+      paymentIntentId: order.payment_intent_id,
+    });
+
+    if (remote.status === 'SUCCEEDED') {
+      // Missed webhook! Complete the order using guarded transition
+      const moved = await txRunner.queryOne(
+        `UPDATE orders
+         SET status = 'PAID', updated_at = NOW()
+         WHERE id = $1 AND status = $2
+         RETURNING id`,
+        [order.id, order.status]
+      );
+      if (moved) summary.completed += 1;
+      else summary.skipped += 1;
+      continue;
+    }
+
+    if (remote.status === 'AUTHORIZED') {
+      // Cancel uncaptured auth at provider before releasing local order
+      await paymentProvider.cancelAuthorization({
+        paymentIntentId: remote.paymentIntentId,
+        idempotencyKey: `${order.idempotency_key}:reconcile_cancel`,
+      });
+    }
+
+    if (['NOT_FOUND', 'FAILED', 'CANCELED', 'AUTHORIZED'].includes(remote.status)) {
+      // Step 3: Atomically cancel order & release inventory in 1 local TX
+      const cancelled = await txRunner.withTransaction(async (tx) => {
+        const moved = await tx.queryOne(
+          `UPDATE orders
+           SET status = 'CANCELLED', updated_at = NOW()
+           WHERE id = $1 AND status = $2
+           RETURNING id`,
+          [order.id, order.status]
+        );
+        if (!moved) return false;
+
+        await inventory.releaseIdempotent(tx, {
+          sku: order.sku,
+          qty: order.qty,
+          idempotencyKey: `reconcile:${order.id}:release`,
+        });
+        return true;
+      });
+
+      if (cancelled) summary.cancelled += 1;
+      else summary.skipped += 1;
+    } else {
+      // e.g. provider says PROCESSING -> leave for next sweep
+      summary.skipped += 1;
+    }
+  }
+
+  return summary;
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **Short read for candidates:** The initial `SELECT` fetches up to `batchSize` orders stuck in `PENDING` or `AUTHORIZED` past `staleAfterMinutes`, without holding any DB locks while calling the payment provider.
+2. **Authoritative provider check:** `paymentProvider.fetchStatus` queries the gateway by `idempotencyKey` / `paymentIntentId`. If the charge actually `SUCCEEDED` (a dropped webhook), reconciliation heals the order to `PAID` instead of wrongly cancelling it.
+3. **Cancel before release:** If the payment was `AUTHORIZED` (held, not captured), it voids the authorization at the provider first so the customer cannot be captured later.
+4. **Atomic cancel + inventory release:** The DB transaction uses a guarded `UPDATE ... WHERE id = $1 AND status = $2 RETURNING id`. If a live webhook beat the reconciliation job by 1 millisecond, `moved` is `null` and inventory is not released.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Job as Reconciliation Job
+    participant DB as Orders & Inventory DB
+    participant Pay as Payment Provider
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Job->>DB: SELECT stale orders (updated_at < NOW() - 10m)
+    DB-->>Job: [Order #501 (PENDING), Order #502 (PENDING)]
+
+    Job->>Pay: GET status (idempotency_key=ord_501)
+    Pay-->>Job: SUCCEEDED (webhook was dropped!)
+    Job->>DB: UPDATE orders SET status='PAID' WHERE id=501 AND status='PENDING'
+    DB-->>Job: 1 row updated (Healed!)
+
+    Job->>Pay: GET status (idempotency_key=ord_502)
+    Pay-->>Job: NOT_FOUND (user abandoned tab)
+    Job->>DB: BEGIN; UPDATE orders SET status='CANCELLED' WHERE id=502 AND status='PENDING'; release stock; COMMIT
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE orders (
+    id                 BIGINT PRIMARY KEY,
+    idempotency_key    TEXT NOT NULL UNIQUE,
+    payment_intent_id  TEXT,
+    sku                TEXT NOT NULL,
+    qty                INTEGER NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN (
+                           'PENDING', 'AUTHORIZED', 'PAID', 'CANCELLED', 'REFUNDED'
+                       )),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Partial index makes the periodic reconciliation sweep O(stuck rows), not O(all orders)
+CREATE INDEX idx_orders_reconcile_pending
+    ON orders (updated_at ASC)
+    WHERE status IN ('PENDING', 'AUTHORIZED');
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (Blind Timeout Cancellation):**
+| Step | Order `#501` Reality | Reconciliation Job | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Stripe charged card; webhook dropped | Sees `PENDING` > 10m | Assumes unpaid |
+| 2 | Customer's bank shows `-$50` | Sets `status = 'CANCELLED'` | **Angry customer:** charged, order cancelled! |
+
+**Fixed (Provider-Verified Reconciliation + Guarded Update):**
+| Step | Order `#501` Reality | Reconciliation Job | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Stripe charged card; webhook dropped | Queries Stripe by `idempotency_key` | Learns `SUCCEEDED` |
+| 2 | — | `UPDATE ... WHERE status='PENDING'` → `PAID` | **Self-healed:** order completed |
+| 3 | *(Meanwhile)* Order `#502` abandoned | Queries Stripe → `NOT_FOUND` | Cancelled + stock released |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 1 batched `SELECT` for candidates + 1 external HTTP check per candidate + 1 guarded `UPDATE` (or 1 short TX) per candidate.
+- **Locking / Isolation:** Zero DB locks held during external HTTP calls; guarded `WHERE status = $2` prevents races with live webhooks at `READ COMMITTED`.
+- **Observed verification:** A partial index `WHERE status IN ('PENDING', 'AUTHORIZED')` keeps the sweep fast (sub-millisecond) even on tables with tens of millions of completed orders.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Provider API is down during sweep** | `fetchStatus` throws `503` | Log and continue to next order (or abort batch); `updated_at` stays old so next sweep retries |
+| **Order `PROCESSING` at provider (e.g., ACH / 3DS)** | Payment is legitimately still pending after 10 min | Use a longer timeout for async payment methods (e.g., 24h for ACH/SEPA) or skip when `remote.status === 'PROCESSING'` |
+| **Two reconciliation cron pods run simultaneously** | Both pick the same 50 `candidates` | Acquire a cluster-wide [Distributed Lock](../02-locking/02-distributed-lock-with-token-and-ttl.md) or [Advisory Lock](../02-locking/01-row-and-advisory-locks.md) for the job, or claim rows with `reconcile_lease_until` |
+| **Stuck order fails reconciliation repeatedly** | Same 50 broken orders fill `LIMIT 50` forever, starving newer orders! | Add `reconcile_attempts` / `next_reconcile_at` exponential backoff and alert after N attempts |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **API key scoping:** Reconciliation workers only need read + cancel/void permissions on the payment provider, not unrestricted admin/payout keys.
+- **Log hygiene:** Log `order.id`, `status`, and `remote.status`—never full payment tokens or customer PII.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Partial index `WHERE status IN ('PENDING', 'AUTHORIZED')` + guarded `UPDATE` | Partial index avoids scanning historical `PAID`/`CANCELLED` rows |
+| **MySQL** | Composite index `(status, updated_at)` + `affectedRows === 1` | No partial indexes in MySQL; composite index handles range scan cleanly |
+| **SQLite** | Partial index `WHERE status IN ('PENDING', 'AUTHORIZED')` | Keep batch transactions small |
+| **MongoDB** | Partial index `{ status: 1, updatedAt: 1 }` + `findOneAndUpdate` | Filter `partialFilterExpression: { status: { $in: ['PENDING', 'AUTHORIZED'] } }` |
+| **DynamoDB** | Sparse GSI on `pending_pk` (removed when order transitions to `PAID`/`CANCELLED`) | Sparse GSI is the DynamoDB equivalent of a partial index |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Dropped webhook healed | Order `PENDING` > 10m; mock provider returns `SUCCEEDED` | Order transitions to `PAID`; inventory stays reserved |
+| Abandoned checkout | Order `PENDING` > 10m; mock provider returns `NOT_FOUND` | Order transitions to `CANCELLED`; inventory released once |
+| Race with live webhook | Webhook updates to `PAID` while `fetchStatus` is in flight | Guarded `UPDATE` returns 0 rows; `skipped` increments, no double-release |
+| Fresh order untouched | Order `PENDING` for 2 minutes | Not returned by sweep |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely local operations:** If no external webhook, user tab-close, or third-party API is involved, a local ACID transaction never gets "stuck" in an intermediate state.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [State Machines for Orders and Payments](./03-state-machines-for-orders-and-payments.md)
+- [Seat Booking with Holds and Expiry](../03-limits-and-quotas/04-seat-booking-with-holds-and-expiry.md)
+- [Compensation and Undo](./02-compensation-and-undo.md)
+- [Saga in Project Terms](./00-saga-in-project-terms.md)
 
 ## 16. Interview Questions
+
+1. **Why shouldn't a timeout job just cancel every `PENDING` order older than 10 minutes without calling the payment provider?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+Because the user may have actually completed payment, and the confirmation webhook was dropped or delayed. Cancelling blindly creates a silent charge-without-order bug. Always query the payment provider's status API by `idempotency_key` first.
 </details>
 
+2. **How do you prevent a reconciliation job from starving new stuck orders if 50 permanently broken orders keep failing?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+Add a `next_reconcile_at` timestamp (with exponential backoff) and `reconcile_attempts` counter. When a record fails reconciliation, bump `next_reconcile_at` into the future so it drops out of the immediate `LIMIT 50` window, and route it to an ops alert after max attempts.
+</details>
+
+3. **Why is a partial index (`WHERE status IN ('PENDING', 'AUTHORIZED')`) critical for the reconciliation query?**
+<details>
+<summary>Answer</summary>
+An `orders` table grows indefinitely with `PAID` and `CANCELLED` rows (99.9%+ of the table). A partial index only indexes active intermediate rows, keeping the sweep tiny and fast regardless of total historical order volume.
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Timeouts and Reconciliation Jobs</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Timeouts and Reconciliation Jobs
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Backoff & DLQ:** Add `reconcile_attempts` and `next_reconcile_at` to `orders` so any order that throws during `fetchStatus` backs off exponentially and escalates after 5 failed sweeps.
+2. **Cluster singleton:** Wrap `reconcileStaleOrders` with [Distributed Lock with Token and TTL](../02-locking/02-distributed-lock-with-token-and-ttl.md) so only one cron pod runs the sweep at a time.
 
 ## 18. Summary
-- **Timeouts and Reconciliation Jobs:** - **Why:** Webhooks get dropped, payment callbacks time out, and users close tabs mid-checkout—leaving orders stuck in `PENDING` or `AUTHORIZED`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Webhooks are unreliable:** Always back event-driven payment flows with a periodic reconciliation sweep.
+- **Verify before cancelling:** Query the payment provider by `idempotency_key` before expiring `PENDING`/`AUTHORIZED` orders.
+- **Guard every mutation:** Use `WHERE id = $1 AND status = $2` so reconciliation never clobbers a concurrent live webhook.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [Stripe: Designing Robust Payment Integrations & Reconciliation](https://docs.stripe.com/webhooks#handle-duplicate-events)
+- [PostgreSQL Partial Indexes](https://www.postgresql.org/docs/current/indexes-partial.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [03-state-machines-for-orders-and-payments](./03-state-machines-for-orders-and-payments.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: State Machines for Orders and Payments](./03-state-machines-for-orders-and-payments.md) | [Section Index](./README.md) | [Next: —](—)

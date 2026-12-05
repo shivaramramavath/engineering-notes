@@ -1,14 +1,14 @@
 # Versioned Keys and TTL
 
-> **Intent:** - Embed schema/deployment version in cache keys (`v3:user:u1:profile`) instead of running `FLUSHALL` or `KEYS *` on deploy—old keys expire naturally via TTL while new code reads `v
+> **Intent:** Embed the schema or deployment version directly into cache keys (`v3:user:u1:profile`) instead of running `FLUSHALL` or `KEYS *` on deploy, letting old keys expire naturally via TTL while new code reads `v3:` cleanly.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [02-negative-caching](./02-negative-caching.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) |
+| **Datastores** | Redis, In-Process L1 Cache |
+| **Estimated Time** | 15–20 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,243 @@
 ---
 
 ## 1. Problem
-In production systems, **Versioned Keys and TTL** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+You deploy a new version of your API that adds a required `role` field to the cached `UserProfile` object (or changes the serialization format from JSON array to object). During a rolling deploy, old containers (`v2`) and new containers (`v3`) run side by side for several minutes.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+If both versions share the same cache key (`user:u1:profile`), `v3` crashes with `TypeError: Cannot read properties of undefined` when it reads a `v2` payload—or `v2` overwrites `v3`'s new payload! Worse, running `FLUSHALL` or `KEYS user:*` + `DEL` on deploy blocks Redis's single-threaded event loop and wipes out unrelated caches (sessions, rate limits), triggering a massive cold-cache stampede.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Unversioned key + blocking KEYS * purge on deploy
+export async function clearUserCacheOnDeployNaive(redis) {
+  const keys = await redis.keys("user:*"); // O(N) blocks Redis for seconds!
+  if (keys.length > 0) {
+    await redis.del(...keys);
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **`KEYS *` blocks Redis:** Scanning 10 million keys with `KEYS *` freezes the single-threaded Redis server for seconds, causing health-check timeouts across every service.
+- **`FLUSHALL` destroys everything:** Flushing Redis wipes out active user sessions, rate-limit buckets, and distributed locks—and causes an instant 100% cache miss stampede on the primary DB.
+- **Rolling deploy incompatibility:** Deleting keys doesn't stop an old `v2` container that is still draining requests from writing `v2` payloads back into `user:u1:profile`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Zero-downtime rolling deploys:** `v2` and `v3` code must coexist peacefully against the same Redis cluster without deserialization crashes.
+- **Zero blocking commands:** Never run `KEYS *` or `FLUSHALL` in production.
+- **Automatic cleanup:** Old `v2` keys must disappear on their own via finite **TTL** (`EX`) + Redis `allkeys-lru` / `volatile-lru` eviction.
+- **Two levels of versioning:**
+  1. **Schema/deploy version (`v3:`):** Embedded in key prefix for breaking payload/code changes.
+  2. **Entity-version pointer (optional):** For instant group invalidation (e.g., invalidating all 50 cached pages of a user's feed at once by incrementing `feed_ver:u1` from `7` to `8`).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Prefix every cache key with an explicit schema version (`v3:user:u1:profile`).
+- When the cached DTO shape changes, bump the constant from `v2` to `v3` in the new release.
+- During a rolling deploy, `v2` containers read/write `v2:*` keys and `v3` containers read/write `v3:*` keys—**zero collision**.
+- All `v2:*` keys naturally expire via their finite TTL without a single `DEL` or `FLUSHALL`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    OldPod["Old Pod (v2)"] -->|"Reads/Writes v2:user:u1"| Redis["Redis Cluster"]
+    NewPod["New Pod (v3)"] -->|"Reads/Writes v3:user:u1"| Redis
+    Redis -->|"v2:* expires via TTL"| Evict["Natural Expiration"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT SCHEMA_VERSION = "v3"
+
+FUNCTION buildProfileKey(userId)
+    RETURN SCHEMA_VERSION + ":user:" + userId + ":profile"
+END FUNCTION
+
+// Optional: Dynamic group-version pointer for instant O(1) namespace invalidation
+FUNCTION getTenantCatalogPage(redis, repo, tenantId, page)
+    nsVer = CALL redis.get("ns:catalog:" + tenantId) OR "1"
+    key = SCHEMA_VERSION + ":" + tenantId + ":catalog:v" + nsVer + ":p" + page
+
+    cached = CALL redis.get(key)
+    IF cached IS NOT NULL THEN RETURN PARSE_JSON(cached)
+
+    items = CALL repo.fetchCatalogPage(tenantId, page)
+    CALL redis.setEx(key, 600 + RANDOM_INT(0, 60), TO_JSON(items))
+    RETURN items
+END FUNCTION
+
+FUNCTION invalidateTenantCatalog(redis, tenantId)
+    // O(1) instant invalidation of ALL pages for this tenant without KEYS *!
+    CALL redis.incr("ns:catalog:" + tenantId)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Versioned cache keys (schema version + O(1) namespace version pointer) (ES2024+)
+export class VersionedCacheClient {
+  #redis;
+  #schemaVersion;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({ redis, schemaVersion = "v3" }) {
+    this.#redis = redis;
+    this.#schemaVersion = schemaVersion;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  profileKey(userId) {
+    return `${this.#schemaVersion}:user:${userId}:profile`;
+  }
+
+  async getOrSetProfile(userId, loader, ttlSeconds = 300) {
+    const key = this.profileKey(userId);
+    const cached = await this.#redis.get(key);
+    if (cached !== null) {
+      return JSON.parse(cached);
+    }
+
+    const profile = await loader();
+    if (profile !== null) {
+      const ttl = ttlSeconds + Math.floor(Math.random() * 60);
+      await this.#redis.set(key, JSON.stringify(profile), { exSeconds: ttl });
+    }
+    return profile;
+  }
+
+  // O(1) group invalidation: bumps namespace version instead of scanning KEYS *
+  async bumpNamespaceVersion(namespace) {
+    const nsKey = `ns_ver:${this.#schemaVersion}:${namespace}`;
+    return this.#redis.incr(nsKey);
+  }
+
+  async scopedKey(namespace, itemKey) {
+    const nsKey = `ns_ver:${this.#schemaVersion}:${namespace}`;
+    const ver = (await this.#redis.get(nsKey)) ?? "1";
+    return `${this.#schemaVersion}:${namespace}:nv${ver}:${itemKey}`;
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`schemaVersion = "v3"`** isolates the entire keyspace of release `v3` from release `v2`. Rolling back from `v3` to `v2` is equally safe because `v2` keys are untouched until their TTL expires.
+2. **Finite TTL on every `SET`** (`ttlSeconds + jitter`) is mandatory; without a TTL, orphaned `v2:*` keys would linger in Redis forever.
+3. **`bumpNamespaceVersion(namespace)`** solves the "how do I invalidate 1,000 paginated keys for one tenant without `KEYS *`?" problem in **O(1)** time by incrementing a single integer counter (`INCR ns_ver:v3:tenant_12_catalog`).
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant V2 as Old App Pod (v2)
+    participant V3 as New App Pod (v3)
+    participant R as Redis
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over V2,V3: Rolling Deploy Window
+    V2->>R: GET v2:user:u1:profile
+    R-->>V2: { name: "Alice" } (v2 shape)
+    V3->>R: GET v3:user:u1:profile
+    R-->>V3: nil (clean miss!)
+    V3->>R: SET v3:user:u1:profile "{ name: 'Alice', role: 'admin' }" EX 340
+    Note over R: v2:user:u1:profile expires naturally via TTL
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+```redis
+# Static schema-versioned key (expires naturally after TTL)
+SET v3:user:u1:profile '{"id":"u1","role":"admin"}' EX 340
+
+# Dynamic O(1) namespace version pointer (no TTL or very long TTL)
+INCR ns_ver:v3:t12:catalog
+# Resulting item key:
+SET v3:t12:catalog:nv4:page_1 '[...]' EX 620
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Unversioned Key + Rolling Deploy):**
+| Step | Pod Version | Action | Redis `user:u1:profile` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `v3` | Expects `.role` field; reads `v2` payload | `{ name: "Alice" }` | **`TypeError` crash** |
+| 2 | DevOps | Runs `FLUSHALL` | `(empty)` | All sessions wiped + DB stampede |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Versioned Keys `v2:` -> `v3:`):**
+| Step | Pod Version | Action | Redis State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `v2` | Reads `v2:user:u1:profile` | `v2` key present | Succeeds cleanly |
+| 2 | `v3` | Reads `v3:user:u1:profile` -> miss -> loads & caches `v3` shape | Both `v2` and `v3` keys coexist | Zero crashes, zero `FLUSHALL` |
+| 3 | +6 min | `v2` deploy finished | `v2` key expired via TTL | Memory reclaimed automatically |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Static schema version:** 0 extra round trips (just string prefixing in app code).
+- **Dynamic namespace version (`scopedKey`):** 1 extra `GET` (or pipelined `GET` / L1 cached for 2s) to fetch `nsVer`.
+- **Locking:** None.
+- **Rollback safety:** Rolling back a bad `v3` deploy to `v2` works instantaneously without cache corruption.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Forgetting to bump `v3` -> `v4` on breaking DTO change** | `v4` reads `v3` JSON and fails deserialization. | Add a CI check or hash the DTO schema / `BUILD_TAG` into the version prefix, or parse defensively. |
+| **Redis memory spikes during deploy** | Both `v2:*` and `v3:*` exist concurrently for the TTL duration. | Ensure Redis has headroom (e.g., 2x working set or `maxmemory-policy allkeys-lru`) and keep TTLs reasonable (5–15 min). |
+| **Namespace version key (`ns_ver`) evicted by LRU** | If `ns_ver` is evicted, it resets to `"1"`, potentially resurrecting an old `nv1` key if its TTL hasn't expired! | Keep Redis dedicated cache policy `volatile-lru` (only evict keys *with* a TTL) and give `ns_ver` **no TTL** (persistent), or make `ns_ver` a timestamp (`Date.now()`). |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never share unversioned keys across environments:** Include environment or rely on isolated Redis instances (`prod` vs `staging`), and include `tenantId` in keys to prevent cross-tenant leaks.
+- **Avoid leaking internal schema info in public headers:** Keep `v3:` key prefixes internal to Redis; don't expose raw Redis keys in API responses.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis** | `v3:<entity>:<id>` + finite `EX` TTL; `INCR ns_ver:...` for O(1) group invalidation | Never use `KEYS *`; if you ever must inspect keys, use `SCAN` with `COUNT`. |
+| **Memcached** | Same key prefixing (`v3:user:u1`) + `incr` namespace pattern | Memcached natively recommends the namespace-version `incr` pattern because it has no wildcard delete. |
+| **CDN / HTTP** | Versioned asset URLs (`/assets/app.8f3a1c.js` or `?v=3`) with `Cache-Control: immutable, max-age=31536000` | Content-hashed filenames are the HTTP equivalent of versioned cache keys. |
+| **Client State (localStorage / IndexedDB)** | Store `{ schemaVersion: 3, data: ... }` and discard if `entry.schemaVersion !== 3` | Prevents stale `localStorage` from crashing updated SPA bundles. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **Version isolation** | `v2` client writes `v2:user:u1:profile`; `v3` client calls `getOrSetProfile("u1")`. | `v3` misses `v3:user:u1:profile`, calls `loader`, and leaves `v2` key intact. |
+| **O(1) namespace bump** | Write `scopedKey("t12", "p1")` at `nv1`; call `bumpNamespaceVersion("t12")`. | Next `scopedKey("t12", "p1")` resolves to `v3:t12:nv2:p1`. |
+| **TTL always set** | Inspect `SET` options in mock Redis. | `exSeconds` is always a positive finite integer. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Auto-bumping version on every CI build for huge warm caches:** If you put `gitCommitSha` in every key on every deploy even when the DTO didn't change, every deploy causes a 100% cold-cache miss storm. Only bump the key version when the cached shape or semantics actually change.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Cache Key Design](./04-cache-key-design.md) — Full anatomy of deterministic, tenant-scoped keys.
+- [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) — Core read/write lifecycle.
+- [Layered Caching](./05-layered-caching.md) — Versioning across Browser, CDN, L1, and Redis L2.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is `FLUSHALL` or `KEYS *` dangerous on a production Redis instance during a deployment?</summary>
+`KEYS *` is O(N) and blocks Redis's single-threaded event loop, stalling all other clients. `FLUSHALL` wipes out unrelated data (sessions, rate limiters, locks) and forces every concurrent request to miss simultaneously, causing a massive database stampede. Versioned keys (`v3:...`) avoid both.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How can you invalidate 500 cached pages for a single tenant in O(1) without using `KEYS *` or `SCAN`?</summary>
+Maintain a namespace version key (`ns_ver:t12 = 4`) and embed it in every page key (`v3:t12:nv4:page_1`). To invalidate all 500 pages instantly, execute a single `INCR ns_ver:t12` (or set it to `Date.now()`). Old `nv4` keys expire naturally via TTL.
+</details>
+
+<details>
+<summary>3. Why shouldn't you automatically use the Git commit SHA as the cache version on every deploy?</summary>
+Even if the cached data structure didn't change, changing the key prefix on every deploy invalidates 100% of your warm cache, causing unnecessary DB load on every release. Bump the version explicitly only when the cached schema or query semantics change.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Versioned Keys and TTL</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Versioned Keys and TTL
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Explain what happens if `ns_ver` is evicted by `allkeys-lru` and how to prevent it</summary>
+```text
+Problem: If `ns_ver:t12` was 5 and gets evicted, `GET` returns nil -> defaults back to "1".
+If `v3:t12:nv1:page_1` hasn't expired yet, stale data from version 1 is resurrected!
+Fix:
+1. Use `volatile-lru` so keys WITHOUT a TTL (`ns_ver:*`) are never evicted, OR
+2. Instead of `INCR` starting at 1, set `ns_ver` to `Date.now()` when bumping (and on miss, initialize to `Date.now()`), so a re-initialized version never collides with past versions.
 ```
 </details>
 
 ## 18. Summary
-- **Versioned Keys and TTL:** - Embed schema/deployment version in cache keys (`v3:user:u1:profile`) instead of running `FLUSHALL` or `KEYS *` on deploy—old keys expire naturally via TTL while new code reads `v
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Embed an explicit schema version (`v3:user:u1:profile`) in cache keys instead of running `FLUSHALL` or `KEYS *` on deploy.
+- Let old keys expire naturally via finite **TTL** while new code reads the new version cleanly during rolling deploys and rollbacks.
+- Use **namespace version pointers** (`INCR` or timestamp) for O(1) group invalidation.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis `SCAN` vs `KEYS`](https://redis.io/docs/latest/commands/keys/)
+- [Redis Memory Eviction Policies (`volatile-lru` vs `allkeys-lru`)](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-negative-caching](./02-negative-caching.md) | [Module README](./README.md) | [04-cache-key-design](./04-cache-key-design.md) |
+**Navigation:** [Previous: Negative Caching](./02-negative-caching.md) | [Section Index](./README.md) | [Next: Cache Key Design](./04-cache-key-design.md)

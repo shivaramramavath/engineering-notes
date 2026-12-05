@@ -1,13 +1,13 @@
 # At-Least-Once Delivery and Duplicates
 
-> **Intent:** Design every webhook, queue consumer, and retryable endpoint assuming duplicates **will** arrive.
+> **Intent:** Design every webhook, queue consumer, and retryable endpoint assuming duplicates **will** arrive, achieving effectively-once processing via At-Least-Once Delivery + Idempotent Consumer.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [01-atomicity-vs-isolation-vs-idempotency](./01-atomicity-vs-isolation-vs-idempotency.md) |
-| **Datastores** | SQL + Redis |
+| **Prerequisites** | [Atomicity vs Isolation vs Idempotency](./01-atomicity-vs-isolation-vs-idempotency.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Message Brokers (SQS, Kafka, RabbitMQ) |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,211 +37,319 @@
 ---
 
 ## 1. Problem
-In production systems, **At-Least-Once Delivery and Duplicates** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+In distributed systems, **true exactly-once network delivery is impossible** (Two Generals' Problem). Consider three everyday failure modes:
+
+1. **Dropped `200 OK`:** Stripe sends a `payment_intent.succeeded` webhook. Your server credits the user's account and returns `200 OK`, but a load balancer timeout drops the response. Stripe retries 5 minutes later.
+2. **Consumer crash before `ACK`:** A worker pulls `msg_77` from SQS/RabbitMQ, sends a confirmation email and adds loyalty points, then crashes before calling `ack()`. The broker's visibility timeout expires and redelivers `msg_77` to another worker.
+3. **Broker rebalance / visibility timeout:** A slow database query exceeds the queue's 30-second visibility timeout; the broker assumes the worker died and hands the same message to a second worker while the first is still finishing.
+
+If your handler is not duplicate-safe, every retry causes double-credits, double-emails, or corrupted state.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive consumer: relies on "at-most-once" or hopes the broker never redelivers
+export async function naivePaymentWebhook(db, event) {
+  if (event.type === 'payment.succeeded') {
+    await db.query(
+      'UPDATE accounts SET credits = credits + $2 WHERE id = $1',
+      [event.data.accountId, event.data.credits]
+    );
+    await db.query(
+      'INSERT INTO audit_log (account_id, action) VALUES ($1, $2)',
+      [event.data.accountId, 'CREDITED']
+    );
+  }
+  return { status: 200 };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+- **No deduplication record:** When the webhook provider or queue redelivers `event.id = 'evt_123'`, `credits` is incremented a second time.
+- **Acking *before* processing (the "At-Most-Once" trap):** Some engineers try to avoid duplicates by calling `queue.ack(msg)` *before* running the DB update. If the worker crashes after `ack()` and before `UPDATE`, the message is **permanently lost**.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **No lost messages:** You must use **At-Least-Once** delivery (ack *only after* durable persistence) so crashes never drop events.
+- **No duplicate side effects:** Because at-least-once guarantees duplicates during retries, the receiver must be **idempotent**.
+- **Atomic dedupe + business write:** Checking/inserting `message_id` in Redis while writing business state in PostgreSQL creates a dual-write gap; both must live in the same ACID transaction.
+- **External side effects:** Sending an email or calling a third-party API cannot participate in a SQL transaction; those must be triggered via an outbox or idempotent downstream API.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Achieve **effectively-once end-to-end processing** by pairing **At-Least-Once Delivery** with an **Idempotent Consumer** (`inbox_messages` table):
+
+1. Open an ACID transaction (`BEGIN`).
+2. `INSERT INTO inbox_messages (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING RETURNING message_id`.
+3. If `0` rows returned → **duplicate!** `COMMIT` and immediately return `200 OK` / `ACK` the queue message.
+4. If `1` row returned → apply the business state change inside the **same** transaction, `COMMIT`, and then return `200 OK` / `ACK`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    P["Producer / Broker<br/>(At-Least-Once)"] -->|"msg_id = M1"| C["Consumer"]
+    C --> TX["BEGIN TX"]
+    TX --> Inbox{"INSERT INTO inbox_messages<br/>ON CONFLICT DO NOTHING"}
+    Inbox -->|"0 rows (Duplicate)"| AckDup["COMMIT & ACK<br/>(Skip Side Effects)"]
+    Inbox -->|"1 row (New)"| Work["Apply Business Mutation<br/>in Same TX"]
+    Work --> Commit["COMMIT & ACK"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+INTERFACE InboxConsumerStore
+    FUNCTION processOnce(messageId, source, handler) -> "PROCESSED" | "DUPLICATE"
+END INTERFACE
+
+FUNCTION handleDelivery(store, message)
+    outcome = CALL store.processOnce(message.id, message.source, FUNCTION(tx)
+        CALL tx.creditAccount(message.accountId, message.amount)
+    END FUNCTION)
+
+    // Both PROCESSED and DUPLICATE acknowledge the message so the broker stops retrying
+    RETURN status(200, { outcome })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+export class PostgresInboxStore {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  async processOnce(messageId, source, applyMutation) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const dedupe = await client.query(
+        `INSERT INTO inbox_messages (message_id, source, received_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (message_id) DO NOTHING
+         RETURNING message_id`,
+        [messageId, source]
+      );
+
+      if (dedupe.rowCount === 0) {
+        await client.query('COMMIT');
+        return 'DUPLICATE';
+      }
+
+      await applyMutation(client);
+      await client.query('COMMIT');
+      return 'PROCESSED';
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export async function consumePaymentMessage(inboxStore, message) {
+  const outcome = await inboxStore.processOnce(
+    message.id,
+    'payment-webhook',
+    async (tx) => {
+      await tx.query(
+        `UPDATE accounts
+         SET credits = credits + $2
+         WHERE id = $1`,
+        [message.accountId, message.credits]
+      );
+    }
+  );
+
+  // Return 200 / ACK for both PROCESSED and DUPLICATE
+  return { ack: true, outcome };
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **Single transaction boundary:** `BEGIN` wraps both the `inbox_messages` insert and the `accounts` update.
+2. **Atomic claim (`ON CONFLICT DO NOTHING`):** If two workers pull `msg_77` simultaneously (due to visibility timeout expiry), PostgreSQL's primary key lock ensures only the first inserts `msg_77`; the second waits for `COMMIT` and then sees `rowCount === 0`.
+3. **Failure recovery:** If `UPDATE accounts` throws a transient error, `ROLLBACK` removes the `inbox_messages` row too, so the broker's retry will re-attempt processing rather than falsely treating it as a duplicate.
+4. **Always ACK duplicates:** Returning `ack: true` (or HTTP `200`) on `'DUPLICATE'` tells the broker/sender to stop retrying.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant B as Broker / Webhook Sender
+    participant W1 as Worker 1
+    participant W2 as Worker 2
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    B->>W1: Deliver msg_77
+    W1->>DB: BEGIN + INSERT inbox(msg_77) -> 1 row
+    W1->>DB: UPDATE accounts SET credits = credits + 100
+    Note over B,W2: Visibility timeout expires before W1 ACKs!
+    B->>W2: Redeliver msg_77
+    W2->>DB: BEGIN + INSERT inbox(msg_77) (waits on PK lock)
+    W1->>DB: COMMIT
+    DB-->>W1: Committed
+    W1->>B: ACK msg_77
+    DB-->>W2: 0 rows returned (ON CONFLICT DO NOTHING)
+    W2->>DB: COMMIT (no-op)
+    W2->>B: ACK msg_77 (Duplicate safely ignored)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE inbox_messages (
+    message_id  TEXT PRIMARY KEY,
+    source      TEXT NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index for batched retention cleanup (e.g., delete rows older than 30 days)
+CREATE INDEX idx_inbox_messages_received_at ON inbox_messages (received_at);
+
+CREATE TABLE accounts (
+    id      BIGINT PRIMARY KEY,
+    credits BIGINT NOT NULL DEFAULT 0 CHECK (credits >= 0)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (No Inbox Table):**
+| Step | Delivery 1 (`msg_77`) | Delivery 2 (`msg_77` retry) | `accounts.credits` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `UPDATE credits = credits + 100` | — | `0 → 100` | Worker 1 crashes before `ACK` |
+| 2 | — | Broker redelivers `msg_77` | `100` | Worker 2 runs |
+| 3 | — | `UPDATE credits = credits + 100` | `100 → 200` | **Double-credited!** |
+
+**Fixed (Inbox Table in Same Transaction):**
+| Step | Delivery 1 (`msg_77`) | Delivery 2 (`msg_77` retry) | `inbox_messages` | `accounts.credits` |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `INSERT inbox('msg_77')` + `UPDATE +100` + `COMMIT` | — | `{msg_77}` | `0 → 100` |
+| 2 | `200 OK` dropped on network | — | `{msg_77}` | `100` |
+| 3 | — | `INSERT inbox('msg_77')` → 0 rows | `{msg_77}` | `100` (**No-op, 200 OK!**) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 1–2 per delivery (unsafe).
+- **Fixed round trips:** 4 inside one transaction (`BEGIN`, `INSERT inbox`, `UPDATE`, `COMMIT`), or 3 on duplicate.
+- **Locking / Isolation:** Works under `READ COMMITTED`. If two workers race on the same `message_id`, PostgreSQL holds a unique-index lock until the first worker commits or rolls back.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Worker crashes mid-transaction** | DB rolls back `inbox_messages` + `accounts` | Broker redelivers; next worker processes cleanly |
+| **Unbounded `inbox_messages` growth** | Table bloats over months | Purge rows older than retention window (e.g., 7–30 days) in small batches |
+| **Non-transactional side effect (email)** | DB commits, email fails, or email sent twice | Write to an `outbox_events` table in the same TX; send email from an outbox relay |
+| **Poison pill message** | Corrupt payload throws `500` on every retry | Route to a Dead-Letter Queue (DLQ) after $N$ retries; alert on DLQ depth |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Verify sender authenticity before `inbox_messages`:** For webhooks, always verify the HMAC signature *before* inserting `message_id` so an attacker cannot pre-poison `inbox_messages` with forged IDs and cause legitimate events to be ignored as duplicates.
+- **Avoid storing full PII payloads in `inbox_messages`:** Store only `(message_id, source, received_at)` unless replay/debugging requires a redacted payload.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT INTO inbox_messages ... ON CONFLICT DO NOTHING RETURNING` | Native ACID with business tables |
+| **MySQL (InnoDB)** | `INSERT IGNORE INTO inbox_messages` (`affectedRows === 1`) | Must use InnoDB (MyISAM lacks transactions) |
+| **SQLite** | `BEGIN IMMEDIATE` + `INSERT OR IGNORE ... RETURNING` | Good for edge/embedded workers |
+| **Redis** | `SET inbox:<id> 1 NX EX 604800` | Not atomic with SQL DB; only use if business state is also in Redis |
+| **MongoDB** | Insert into `inbox` collection inside `session.withTransaction()` | Duplicate key error code `11000` means duplicate |
+| **DynamoDB** | `TransactWriteItems` (`Put` inbox with `attribute_not_exists(messageId)` + `Update`) | `TransactionCanceledException` with `ConditionalCheckFailed` = duplicate |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| First delivery | New `msg_1`, credits `0` | Returns `PROCESSED`, credits `100`, `msg_1` in inbox |
+| Sequential redelivery | Deliver `msg_1` again | Returns `DUPLICATE`, credits remain `100` |
+| Concurrent redelivery | 5 parallel workers receive `msg_1` | 1 returns `PROCESSED`, 4 return `DUPLICATE`, credits `100` |
+| Failure before commit | Throw error inside `applyMutation` | `msg_1` NOT in inbox; next retry returns `PROCESSED` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely idempotent state overwrites with version checks:** If messages carry the full latest state and a monotonic `version` (e.g., `SET status = $1, version = $2 WHERE version < $2`), a conditional `UPDATE` is simpler and requires no `inbox_messages` table.
+- **Fire-and-forget metrics/logs where duplicates are tolerable:** Approximate analytics (e.g., page views) rarely justify the write amplification of an inbox table.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Atomicity vs Isolation vs Idempotency](./01-atomicity-vs-isolation-vs-idempotency.md)
+- [Ordering and Clock Pitfalls](./03-ordering-and-clock-pitfalls.md)
+- [Idempotent Webhooks](../01-idempotency/04-idempotent-webhooks.md)
+- [Idempotent Consumers](../01-idempotency/05-idempotent-consumers.md)
+- [Outbox and Inbox](../04-workflows/01-outbox-and-inbox.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is "exactly-once delivery" over a network a myth, and how do systems achieve "exactly-once processing" instead?</summary>
+Because a network can always drop the acknowledgment (`200 OK` or `ACK`) after the receiver has processed the message, the sender cannot distinguish "never arrived" from "processed, ACK lost." Systems therefore use **At-Least-Once Delivery** (retry until ACKed) combined with an **Idempotent Consumer** (deduplicating via an `inbox` table or natural unique constraint) to achieve effectively-once *state effects*.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What happens if you ACK a queue message before writing to the database to avoid duplicates?</summary>
+You switch from At-Least-Once to **At-Most-Once** delivery. If the worker crashes or the DB is momentarily unreachable after `ACK`, the broker deletes the message and the business event is silently lost forever.
+</details>
+
+<details>
+<summary>3. Why should the `inbox_messages` insert and the business `UPDATE` share the same database transaction?</summary>
+If they are in separate transactions (or separate datastores like Redis + Postgres), a crash between them causes either a **skipped message** (inbox saved, business write lost) or a **duplicate execution** (business write saved, inbox record lost).
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for At-Least-Once Delivery and Duplicates</summary>
+<summary>Exercise 1: Design an idempotent consumer for a loyalty points queue</summary>
+A Kafka consumer receives `{ eventId, userId, points }`. Write the SQL and pseudocode to ensure duplicate Kafka deliveries after a consumer group rebalance never award points twice.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for At-Least-Once Delivery and Duplicates
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION handleLoyaltyEvent(db, event)
+    BEGIN TRANSACTION
+        inserted = CALL db.query("
+            INSERT INTO inbox_messages (message_id, source)
+            VALUES (:id, 'loyalty-kafka')
+            ON CONFLICT (message_id) DO NOTHING
+            RETURNING message_id
+        ", { id: event.eventId })
+
+        IF inserted IS EMPTY THEN
+            COMMIT
+            RETURN "DUPLICATE_ACK"
+        END IF
+
+        CALL db.query("
+            UPDATE loyalty_accounts
+            SET points = points + :pts
+            WHERE user_id = :uid
+        ", { uid: event.userId, pts: event.points })
+    COMMIT
+    RETURN "PROCESSED_ACK"
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **At-Least-Once Delivery and Duplicates:** Design every webhook, queue consumer, and retryable endpoint assuming duplicates **will** arrive.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Duplicate deliveries are normal in distributed systems (dropped `200 OK`, visibility timeouts, consumer restarts).
+- **Exactly-once end-to-end** = **At-Least-Once Delivery** + **Idempotent Consumer**.
+- Insert `message_id` into `inbox_messages` (`ON CONFLICT DO NOTHING`) inside the **same ACID transaction** as the business mutation, and return `200 OK` / `ACK` for both new and duplicate deliveries.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [AWS Builders' Library: Making Retries Safe with Idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)
+- [Enterprise Integration Patterns: Idempotent Receiver](https://www.enterpriseintegrationpatterns.com/patterns/messaging/IdempotentReceiver.html)
+- [Confluent: Exactly-Once Semantics in Kafka](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-atomicity-vs-isolation-vs-idempotency](./01-atomicity-vs-isolation-vs-idempotency.md) | [Module README](./README.md) | [03-ordering-and-clock-pitfalls](./03-ordering-and-clock-pitfalls.md) |
+**Navigation:** [Previous: Atomicity vs Isolation vs Idempotency](./01-atomicity-vs-isolation-vs-idempotency.md) | [Section Index](./README.md) | [Next: Ordering and Clock Pitfalls](./03-ordering-and-clock-pitfalls.md)

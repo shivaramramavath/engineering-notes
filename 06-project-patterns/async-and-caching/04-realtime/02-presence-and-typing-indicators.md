@@ -1,14 +1,14 @@
 # Presence and Typing Indicators
 
-> **Intent:** - Ephemeral state belongs **only in Redis** with short TTLs (`SET presence:<userId> online EX 45`), refreshed by client heartbeats every 15–20s—never write online/typing status to
+> **Intent:** Store ephemeral online presence and typing indicators exclusively in Redis with short TTL leases (`SET presence:<userId> online EX 45` refreshed every 15–20s) so crashes self-heal automatically and PostgreSQL is never hammered by heartbeat writes.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [01-fan-out-and-pubsub](./01-fan-out-and-pubsub.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both |
+| **Prerequisites** | [Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md), [Queue vs Cache vs Database Decision](../00-foundations/02-queue-vs-cache-vs-database-decision.md) |
+| **Datastores** | Redis (primary), Client State |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,295 @@
 ---
 
 ## 1. Problem
-In production systems, **Presence and Typing Indicators** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Users expect instant visual cues in collaborative apps: a green dot next to teammates who are currently online, and a transient `"Alice is typing..."` banner when someone is composing a reply.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+At 50,000 concurrent users, a 15-second heartbeat produces **3,333 status updates per second**, and active typing across channels produces thousands more. Unlike chat messages or billing records, presence and typing state has **zero long-term value**—if a server restarts, nobody cares who was typing 10 seconds ago. Yet if you persist it in your primary relational database or rely on explicit `disconnect` events to mark users offline, both your database and your UI accuracy collapse.
 
 ## 2. The Naive Approach (and Why It Fails)
-```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+```sql
+-- Naive: writing ephemeral presence to PostgreSQL on every heartbeat
+UPDATE users
+SET is_online = true, last_seen_at = NOW()
+WHERE id = $1;
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+Why this fails:
+- **Database write amplification:** 3,333 `UPDATE users` statements per second generate massive WAL volume, B-tree index churn, and MVCC dead tuples requiring aggressive autovacuum—competing directly with critical transactional writes.
+- **Ghost "online" users on crash:** Mobile apps lose signal, laptops sleep, and browser tabs are killed without firing `ws.onclose`. Without TTL expiry, `is_online = true` stays stuck forever.
+- **Broadcast storms:** Broadcasting `"User X is online"` to a 10,000-member workspace whenever one person opens their laptop creates `O(N^2)` fan-out traffic at 9:00 AM.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **High Write Throughput, Zero Durability Requirement:** Presence writes are orders of magnitude hotter than message writes and do not need ACID durability.
+- **Self-Healing Expiry:** State must automatically expire if a client silently vanishes (battery dies, tunnel drop, tab crash).
+- **Multi-Device / Multi-Tab:** Closing one browser tab should not mark a user offline if they still have the mobile app or another tab open.
+- **Throttled Typing Events:** Sending a WebSocket frame on every `keydown` wastes bandwidth; typing indicators should be throttled client-side and auto-expire server-side in 4–5 seconds.
+- **Fan-Out Restraint:** Query presence lazily (`MGET` for visible roster) or scope broadcasts to small rooms instead of global workspace blasts.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Keep ephemeral presence and typing **exclusively in Redis** using short TTL leases:
+1. **Presence Lease:** Client sends a lightweight heartbeat every **15–20 seconds**; the gateway runs `SET presence:<userId> online EX 45` (45s TTL tolerates 1–2 missed heartbeats over flaky mobile networks).
+2. **Typing Lease:** Client throttles keystrokes to emit `typing.start` at most once every **2–3 seconds**. Server sets `SET typing:<channelId>:<userId> 1 EX 5` and publishes a `typing` event to `channel:<id>`. When the user sends the message (or stops typing for 5s), the key is deleted or expires.
+3. **Never touch PostgreSQL:** Only persist a coarse `last_active_at` timestamp to SQL lazily (e.g., once every 15 minutes or on login) if your product truly needs a historical "Last seen 2 hours ago" label.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Client["Client\n(Heartbeat 15-20s\nTyping throttle 2-3s)"] -->|WS / HTTP| GW["Gateway"]
+    GW -->|SET presence:u1 online EX 45| Redis["Redis\n(Ephemeral TTL Store)"]
+    GW -->|SET typing:c42:u1 1 EX 5| Redis
+    GW -->|PUBLISH channel:42| PubSub["Redis Pub/Sub"]
+    SQL["PostgreSQL\n(Messages & Users)"] -. "NEVER write live\npresence/typing here" .- GW
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE PresenceStorePort
+    FUNCTION setWithTtl(key, value, ttlSeconds)
+    FUNCTION getMany(keys)
+    FUNCTION deleteKey(key)
+END INTERFACE
+
+FUNCTION recordHeartbeat(store, userId)
+    store.setWithTtl("presence:" + userId, "online", 45)
+END FUNCTION
+
+FUNCTION getUsersPresence(store, userIds)
+    keys = MAP(userIds, id => "presence:" + id)
+    values = store.getMany(keys)
+    RETURN MAP_PAIR(userIds, values, v => v != NULL ? v : "offline")
+END FUNCTION
+
+FUNCTION recordTyping(store, pubsub, channelId, userId)
+    store.setWithTtl("typing:" + channelId + ":" + userId, "1", 5)
+    pubsub.publish("channel:" + channelId, { type: "typing", userId: userId, active: true })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters Presence & Typing Service (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class PresenceService {
+  #store;
+  #pubsub;
+  #presenceTtlSec;
+  #typingTtlSec;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor(storePort, pubsubPort, { presenceTtlSec = 45, typingTtlSec = 5 } = {}) {
+    this.#store = storePort;
+    this.#pubsub = pubsubPort;
+    this.#presenceTtlSec = presenceTtlSec;
+    this.#typingTtlSec = typingTtlSec;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async heartbeat(userId, status = "online") {
+    const key = `presence:${userId}`;
+    await this.#store.set(key, status, { ex: this.#presenceTtlSec });
+  }
+
+  async getBulkPresence(userIds) {
+    if (userIds.length === 0) return {};
+    const keys = userIds.map((id) => `presence:${id}`);
+    const values = await this.#store.mget(keys);
+
+    const result = {};
+    for (let i = 0; i < userIds.length; i++) {
+      result[userIds[i]] = values[i] ?? "offline";
+    }
+    return result;
+  }
+
+  async startTyping(channelId, userId) {
+    const key = `typing:${channelId}:${userId}`;
+    await this.#store.set(key, "1", { ex: this.#typingTtlSec });
+    await this.#pubsub.publish(
+      `channel:${channelId}`,
+      JSON.stringify({ type: "typing.start", channelId, userId, ttlSec: this.#typingTtlSec })
+    );
+  }
+
+  async stopTyping(channelId, userId) {
+    const key = `typing:${channelId}:${userId}`;
+    await this.#store.del(key);
+    await this.#pubsub.publish(
+      `channel:${channelId}`,
+      JSON.stringify({ type: "typing.stop", channelId, userId })
+    );
+  }
+}
+
+// Client-side helper: throttle typing frames to at most once every 2.5s
+export function createTypingEmitter(sendTypingStart, { throttleMs = 2500 } = {}) {
+  let lastSentAt = 0;
+  return function onKeystroke() {
+    const now = Date.now();
+    if (now - lastSentAt >= throttleMs) {
+      lastSentAt = now;
+      sendTypingStart();
+    }
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`heartbeat(userId, status)`:** Executes `SET presence:<userId> online EX 45`. Calling this every 15–20s resets the 45-second countdown in `O(1)` time with zero disk I/O.
+2. **`getBulkPresence(userIds)`:** Uses a single `MGET` round trip for the visible member list instead of issuing N individual `GET` calls, returning `"offline"` whenever a key has expired (`null`).
+3. **`startTyping(channelId, userId)`:** Stores a 5-second ephemeral lease in Redis and publishes a `typing.start` frame to `channel:<id>`. Clients display `"typing..."` and auto-hide it after `ttlSec` (5s) even if `typing.stop` never arrives.
+4. **`stopTyping(channelId, userId)`:** Called immediately when the user submits the message so the typing banner disappears without waiting 5 seconds.
+5. **`createTypingEmitter`:** Prevents keystroke floods on the client by throttling outgoing `typing.start` frames to once every 2.5 seconds.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Alice as Alice (Client)
+    participant GW as Gateway
+    participant Redis as Redis
+    participant Bob as Bob (Client)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    loop Every 15–20s
+        Alice->>GW: heartbeat
+        GW->>Redis: SET presence:alice online EX 45
     end
-    A-->>C: Authoritative HTTP Status & Payload
+
+    Alice->>GW: typing.start (throttled 2.5s)
+    GW->>Redis: SET typing:42:alice 1 EX 5
+    GW->>Redis: PUBLISH channel:42 (typing.start)
+    Redis-->>Bob: typing.start (alice, ttl=5s)
+
+    Note over Alice,Redis: Alice's laptop loses Wi-Fi
+    Note over Redis: 5s later: typing:42:alice expires
+    Note over Redis: 45s later: presence:alice expires -> offline
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+No SQL tables are used for live presence or typing. All keys live in Redis with mandatory `EX` TTLs:
+```redis
+# Global user presence (45s TTL, refreshed every 15-20s)
+SET presence:user-123 "online" EX 45
+
+# Batch lookup for visible channel roster
+MGET presence:user-123 presence:user-456 presence:user-789
+
+# Ephemeral typing indicator (5s TTL)
+SET typing:chan-42:user-123 "1" EX 5
+
+# Optional: Room-scoped online roster using a Sorted Set (score = expiresAtEpochMs)
+ZADD presence:room:chan-42 1733410045000 "user-123"
+ZREMRANGEBYSCORE presence:room:chan-42 -inf 1733410000000
+ZRANGE presence:room:chan-42 0 100
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (PostgreSQL `UPDATE` + explicit disconnect):**
+| Time | Event | DB / Store Action | Result |
+| :--- | :--- | :--- | :--- |
+| 0s | Alice connects | `UPDATE users SET is_online=true` | Row lock + WAL write |
+| 15s | Alice heartbeat | `UPDATE users SET last_seen=NOW()` | Row lock + WAL write + dead tuple |
+| 22s | Alice's battery dies | No disconnect frame sent | **Stuck `is_online=true` forever** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Redis TTL lease + 15–20s heartbeat):**
+| Time | Event | Redis Action | Result |
+| :--- | :--- | :--- | :--- |
+| 0s | Alice connects | `SET presence:alice online EX 45` | TTL = 45s |
+| 18s | Alice heartbeat | `SET presence:alice online EX 45` | TTL reset to 45s |
+| 22s | Alice's battery dies | No further heartbeats | Still online for 45s grace window |
+| 63s | TTL reaches 0 | Redis auto-evicts `presence:alice` | `MGET` returns `null` → **offline** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Heartbeat:** 1 Redis `SET ... EX` round trip (`O(1)`), zero locks, zero SQL writes.
+- **Roster lookup:** 1 Redis `MGET` round trip for up to hundreds of visible users (`O(N)` where `N` = requested IDs).
+- **Consistency:** Eventually consistent within the TTL window (up to 45s lag on sudden disconnect, 5s lag on silent typing stop). Acceptable and expected for ephemeral UI indicators.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Multi-device conflict** | User closes Tab A (which sends `offline`) while Tab B is still open | **Never** delete `presence:<userId>` on single-tab disconnect if multi-device is common; or store per-session keys `presence:<userId>:<sessionId>` with `EX 45` |
+| **Redis eviction / restart** | Presence keys vanish on failover | Clients naturally re-establish their keys on the next 15–20s heartbeat |
+| **Heartbeat stampede** | All 50k clients reconnect at once and sync heartbeats to the exact same second | Add ±20% random jitter to the 15–20s client heartbeat interval |
+| **Typing indicator stuck on UI** | `typing.stop` packet dropped on network blip | Client UI auto-clears `"is typing..."` after `ttlSec` (5s) using a local timer |
+| **Large workspace roster** | Calling `MGET` for 10,000 users on every page load | Only query presence for the currently visible viewport/sidebar (e.g., 50–100 users) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **User-controlled invisibility / privacy:** Check user privacy settings (`allow_presence_sharing`) before returning `"online"` in `getBulkPresence`—respect `"invisible"` mode server-side.
+- **Channel authorization for typing:** Verify `userId` is an active member of `channelId` before accepting `typing.start` so an attacker cannot spoof typing indicators in private rooms.
+- **No PII in Redis keys/values:** Store opaque `userId` UUIDs and status strings (`"online"`, `"away"`), never emails or names.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis / Valkey** | `SET presence:<userId> online EX 45` + `MGET` | Ideal fit: native per-key TTL, sub-millisecond `O(1)` writes, zero disk churn |
+| **Redis Sorted Set** | `ZADD presence:room:<id> <expiryMs> <userId>` | Useful for listing *who* is online in a room; requires periodic `ZREMRANGEBYSCORE` cleanup |
+| **PostgreSQL / MySQL / SQLite** | **Anti-pattern for live presence** | High heartbeat `UPDATE` rate causes WAL bloat, lock contention, and vacuum pressure |
+| **DynamoDB** | TTL attribute (`expires_at`) | DynamoDB TTL background deletion can lag up to 48 hours—too slow for 45s presence without filtering on `expires_at > now` |
+| **Client State** | `Map<userId, timeoutId>` for typing UI; jittered `setInterval` for heartbeat | Always clear typing timers on `message.created` from that `userId` |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Heartbeat refresh | Call `heartbeat("u1")` at `t=0` and `t=18s` | `presence:u1` remains `"online"` past `t=45s` |
+| Silent disconnect expiry | Call `heartbeat("u1")` once, advance clock 46s | `getBulkPresence(["u1"])` returns `{ u1: "offline" }` |
+| Typing auto-expiry | Call `startTyping("c1", "u1")`, advance clock 6s | `typing:c1:u1` expires automatically |
+| Typing cleared on send | Call `startTyping`, then `stopTyping` | Key deleted and `typing.stop` published immediately |
+| Client keystroke throttle | Trigger 20 keystrokes in 1 second | `sendTypingStart` invoked only once |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Audit / Compliance activity logs:** If you need a durable, queryable history of login/logout timestamps for security audits, write discrete login events to an append-only SQL audit table—not Redis TTL keys.
+- **Very small apps (< 100 users) with no Redis:** If you have no Redis instance and tiny traffic, an in-memory `Map` on a single Node.js server is sufficient until you scale to 2+ nodes.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md)
+- [Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md)
+- [Cache as Source of Truth (Anti-Pattern)](../../anti-patterns-and-decisions/09-cache-as-source-of-truth.md)
+- [Queue vs Cache vs Database Decision](../00-foundations/02-queue-vs-cache-vs-database-decision.md)
 
 ## 16. Interview Questions
+1. **Why should live online/typing status never be written to PostgreSQL?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+Heartbeat updates every 15–20 seconds across tens of thousands of users create thousands of `UPDATE` queries per second. In PostgreSQL, every `UPDATE` writes a new row version (MVCC), generating heavy WAL traffic, index updates, and autovacuum overhead for ephemeral data that has zero durability value. Redis `SET ... EX 45` handles this in memory in microseconds and expires stale entries automatically.
 </details>
 
+2. **Why set the presence TTL to 45 seconds when the client heartbeat is 15–20 seconds?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+Setting the TTL to ~2.5× the heartbeat interval (45s vs 15–20s) prevents false "offline" flickers when a single heartbeat packet is delayed by transient mobile network jitter or browser background-tab throttling, while still marking truly disconnected users offline within under a minute.
+</details>
+
+3. **How do you handle a user who has both a desktop browser tab and a mobile app open?**
+<details>
+<summary>Answer</summary>
+Avoid deleting `presence:<userId>` on a single WebSocket `close` event, because the other device is still active. Either let the 45s TTL expire naturally when all devices stop heartbeating, or track per-session keys (`presence:<userId>:<sessionId>` with `EX 45`) and consider the user online while at least one session key exists.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Presence and Typing Indicators</summary>
+<summary>Exercise 1: Multi-device safe presence using a Redis Hash or Set</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Presence and Typing Indicators
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+// Track active sessions per user without losing online status when 1 tab closes
+FUNCTION heartbeatSession(redis, userId, sessionId, nowMs)
+    key = "presence:sessions:" + userId
+    redis.zadd(key, nowMs + 45000, sessionId)
+    redis.zremrangebyscore(key, 0, nowMs)
+    redis.expire(key, 60)
+END FUNCTION
+
+FUNCTION isUserOnline(redis, userId, nowMs)
+    key = "presence:sessions:" + userId
+    redis.zremrangebyscore(key, 0, nowMs)
+    RETURN redis.zcard(key) > 0
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Presence and Typing Indicators:** - Ephemeral state belongs **only in Redis** with short TTLs (`SET presence:<userId> online EX 45`), refreshed by client heartbeats every 15–20s—never write online/typing status to
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Ephemeral state belongs only in Redis** with short TTLs (`SET presence:<userId> online EX 45`)—never write live online or typing status to PostgreSQL.
+- **Heartbeat every 15–20s with jitter** so healthy clients stay online across minor packet loss while crashed clients self-heal in 45s.
+- **Throttle typing client-side (2–3s)**, back it with a 5s Redis TTL, and clear it immediately when the message is sent.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis Docs: `SET` with `EX` expiration](https://redis.io/docs/latest/commands/set/)
+- [Redis Docs: `MGET` batch reads](https://redis.io/docs/latest/commands/mget/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-fan-out-and-pubsub](./01-fan-out-and-pubsub.md) | [Module README](./README.md) | [03-delivery-acknowledgement-and-ordering](./03-delivery-acknowledgement-and-ordering.md) |
+**Navigation:** [Previous: Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md) | [Section Index](./README.md) | [Next: Delivery Acknowledgement and Ordering](./03-delivery-acknowledgement-and-ordering.md)

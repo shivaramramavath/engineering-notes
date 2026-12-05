@@ -1,14 +1,14 @@
 # Negative Caching
 
-> **Intent:** - Cache missing lookups (`user:id:99999 -> "__NULL__"`) with a **short TTL** (30–60s) or front with a Bloom Filter so bots querying random non-existent IDs don't hammer the primary
+> **Intent:** Cache missing lookups (`user:id:99999 -> "__NULL__"`) with a short TTL (30–60s) or front them with a Bloom Filter so bots querying random non-existent IDs cannot bypass the cache and hammer the primary database.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-stampede-protection-with-single-flight-and-jitter](./01-stampede-protection-with-single-flight-and-jitter.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) |
+| **Datastores** | Redis, Primary SQL DB, Bloom Filter (optional) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,288 @@
 ---
 
 ## 1. Problem
-In production systems, **Negative Caching** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Standard Cache-Aside only caches **found** records (`if (user) redis.set(...)`). When a record does **not** exist (`null`), nothing is written to Redis.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+If a broken mobile client retries `GET /users/99999` in a tight loop, or a scraper probes thousands of non-existent usernames/IDs (**cache penetration**), every single request misses Redis and hits the primary SQL database. Even worse, if the endpoint uses random non-existent IDs (`id = 99999991`, `99999992`, ...), Redis stays empty while SQL absorbs 100% of the attack traffic.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Only caches non-null results; missing IDs hit SQL every single time
+export async function getUserNaive(redis, db, userId) {
+  const cached = await redis.get(`user:${userId}`);
+  if (cached) return JSON.parse(cached);
+
+  const user = await db.queryOne("SELECT * FROM users WHERE id = $1", [userId]);
+  if (user) {
+    await redis.set(`user:${userId}`, JSON.stringify(user), { EX: 300 });
+  }
+  return user; // null is NEVER cached!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **Repeated misses for the same missing ID:** 5,000 requests for `userId = 99999` execute 5,000 SQL queries.
+- **Unbounded key space if random IDs are probed:** Even with negative caching, an attacker probing 10 million distinct random IDs can evict valid cached entries from Redis unless fronted by input validation or a Bloom Filter.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Distinguish "not cached" from "cached as missing":** Redis returns `null`/`nil` when a key is absent, so we must store an explicit sentinel value (e.g., `"__NULL__"`) to represent a cached 404.
+- **Short TTL (30–60s):** Negative cache entries must expire quickly so newly created IDs don't stay invisible for hours.
+- **Invalidate on creation:** When a record is legitimately created (e.g., a username/slug is registered), immediately `DEL` the negative sentinel key.
+- **Input validation + Bloom Filter:** Reject malformed IDs (e.g., non-UUIDs) before touching Redis or SQL, and use a Bloom Filter if attackers probe millions of distinct valid-looking random IDs.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+1. **Sentinel Caching:** On a DB miss (`null`), store `"__NULL__"` in Redis with a **short TTL** (30–60s + small jitter). When `redis.get(key)` returns `"__NULL__"`, immediately return `null` (404) without querying SQL.
+2. **Creation Invalidation:** When `createUser` / `registerSlug` commits to SQL, `DEL` the negative cache key so the new entity is immediately visible.
+3. **Optional Bloom Filter:** For public lookup endpoints (e.g., `/u/:username`), check a compact Bloom Filter first—if it says "definitely not present," return 404 without touching Redis or SQL.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["GET /users/:id"] --> Validate{"Valid ID format?"}
+    Validate -->|"No"| R400["400 Bad Request"]
+    Validate -->|"Yes"| Redis["GET user:id"]
+    Redis -->|"'__NULL__'"| R404["Return null / 404 (0 DB hits)"]
+    Redis -->|"JSON"| R200["Return User (0 DB hits)"]
+    Redis -->|"nil (miss)"| DB["Query Primary DB"]
+    DB -->|"Found"| CacheHit["SET EX 300 + jitter"]
+    DB -->|"Not Found"| CacheNull["SET '__NULL__' EX 45"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT NULL_SENTINEL = "__NULL__"
+
+FUNCTION getUserBySlug(redis, repo, slug)
+    IF NOT isValidSlug(slug) THEN RETURN NULL
+
+    key = "v1:user:slug:" + slug
+    cached = CALL redis.get(key)
+    IF cached == NULL_SENTINEL THEN
+        RETURN NULL
+    END IF
+    IF cached IS NOT NULL THEN
+        RETURN PARSE_JSON(cached)
+    END IF
+
+    user = CALL repo.findBySlug(slug)
+    IF user IS NULL THEN
+        // Short TTL (30-60s) for negative sentinel
+        CALL redis.setEx(key, 45 + RANDOM_INT(0, 15), NULL_SENTINEL)
+        RETURN NULL
+    END IF
+
+    CALL redis.setEx(key, 300 + RANDOM_INT(0, 60), TO_JSON(user))
+    RETURN user
+END FUNCTION
+
+FUNCTION createUser(repo, redis, slug, data)
+    user = CALL repo.insertAndCommit(slug, data)
+    // Clear any negative sentinel immediately after commit
+    CALL redis.del("v1:user:slug:" + slug)
+    RETURN user
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Negative caching with sentinel value, short TTL, and creation invalidation (ES2024+)
+const NULL_SENTINEL = "__NULL__";
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class NegativeCachedLookupService {
+  #redis;
+  #repo;
+  #negativeTtlSeconds;
+  #positiveTtlSeconds;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({
+    redis,
+    repo,
+    negativeTtlSeconds = 45,
+    positiveTtlSeconds = 300,
+  }) {
+    this.#redis = redis;
+    this.#repo = repo;
+    this.#negativeTtlSeconds = negativeTtlSeconds;
+    this.#positiveTtlSeconds = positiveTtlSeconds;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  #key(id) {
+    return `v1:entity:${id}`;
+  }
+
+  async findById(id) {
+    // Reject invalid formats before touching Redis or DB
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+      return null;
+    }
+
+    const key = this.#key(id);
+    const cached = await this.#redis.get(key);
+
+    if (cached === NULL_SENTINEL) {
+      return null; // Negative cache hit
+    }
+    if (cached !== null) {
+      return JSON.parse(cached);
+    }
+
+    const entity = await this.#repo.findById(id);
+    if (!entity) {
+      const negTtl = this.#negativeTtlSeconds + Math.floor(Math.random() * 15);
+      await this.#redis.set(key, NULL_SENTINEL, { exSeconds: negTtl });
+      return null;
+    }
+
+    const posTtl = this.#positiveTtlSeconds + Math.floor(Math.random() * 60);
+    await this.#redis.set(key, JSON.stringify(entity), { exSeconds: posTtl });
+    return entity;
+  }
+
+  async create(id, payload) {
+    const created = await this.#repo.createAndCommit(id, payload);
+    // Delete negative sentinel so newly created entity is immediately readable
+    await this.#redis.del(this.#key(id));
+    return created;
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Strict format check** (`^[a-zA-Z0-9_-]{1,64}$`) blocks malformed or oversized IDs before they ever touch Redis or SQL.
+2. **Sentinel check (`cached === "__NULL__"`)** cleanly separates "key not in cache" (`null`) from "key is cached as non-existent" (`"__NULL__"`).
+3. **Short TTL (`45s + random(0, 15s)`)** protects the DB from repeated probes for `99999` while bounding staleness if an out-of-band process creates `99999`.
+4. **Creation invalidation (`redis.del`)** deletes the `"__NULL__"` sentinel immediately after `createAndCommit` so the creator can read their new entity right away.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Bot as Bot / Client
+    participant API as API Server
+    participant R as Redis
+    participant DB as Primary SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Bot->>API: GET /entities/missing-999
+    API->>R: GET v1:entity:missing-999
+    R-->>API: nil
+    API->>DB: SELECT * FROM entities WHERE id = 'missing-999'
+    DB-->>API: null (0 rows)
+    API->>R: SET v1:entity:missing-999 "__NULL__" EX 48
+    API-->>Bot: 404 Not Found
+
+    Bot->>API: GET /entities/missing-999 (repeated 1,000x)
+    API->>R: GET v1:entity:missing-999
+    R-->>API: "__NULL__"
+    API-->>Bot: 404 Not Found (0 SQL queries!)
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE entities (
+    id         VARCHAR(64) PRIMARY KEY,
+    payload    JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+```
+```redis
+# Negative sentinel (short TTL: 30-60s)
+SET v1:entity:missing-999 "__NULL__" EX 48
+
+# Cleared immediately when entity is created
+DEL v1:entity:missing-999
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (No Negative Caching):**
+| Step | Request | Redis State | SQL Queries | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1..1000 | 1,000 requests for `id = 99999` | `(empty)` | **1,000 `SELECT`s** | DB hammered by 404 traffic |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Negative Caching with `"__NULL__"`):**
+| Step | Request | Redis State | SQL Queries | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | 1st request for `id = 99999` | Miss -> `SET "__NULL__" EX 48` | **1 `SELECT`** | Returns 404 |
+| 2..1000 | Next 999 requests for `id = 99999` | Hit (`"__NULL__"`) | **0 `SELECT`s** | All 999 served from Redis in `< 1 ms` |
+| 1001 | `create("99999", ...)` commits | `DEL v1:entity:99999` | 1 `INSERT` | Sentinel cleared; next read loads real entity |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Repeated 404 round trips:** 1 sub-ms Redis `GET`, 0 SQL queries.
+- **Locking / Isolation:** Zero SQL locks.
+- **Consistency:** Bounded staleness of 30–60s if a record is inserted out-of-band (e.g., manual SQL script or migration) without calling `redis.del`.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Random-ID penetration attack (`id = 1, 2, 3, ... 10M`)** | Negative caching still writes 10M `"__NULL__"` keys, evicting hot data from Redis! | Front the lookup with an in-memory or Redis **Bloom Filter** (`BF.EXISTS`), plus per-IP rate limiting on 404s. |
+| **Valid JSON string `"__NULL__"`** | Collision if an entity's raw value were literally the string `"__NULL__"`. | Store JSON-encoded objects (`{"v": ...}` or `{"null": true}`) so `"__NULL__"` can never collide with a valid serialized object. |
+| **Bulk import / migration creates 10k IDs** | Previously cached `"__NULL__"` keys hide newly imported rows for up to 60s. | Acceptable for 60s, or pipeline `DEL` for imported IDs after the migration commits. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Enumeration & 404 rate-limiting:** Negative caching protects your DB from crashing, but you should still rate-limit IPs generating high 404 rates to deter account/ID enumeration.
+- **Memory budget:** Use Redis `maxmemory-policy allkeys-lru` (or `volatile-ttl`) on cache-only Redis instances so negative keys never cause OOM.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis (Sentinel)** | `SET key "__NULL__" EX 45` | Always use a short TTL (30–60s) and `DEL` on creation. |
+| **Redis Stack (Bloom Filter)** | `BF.ADD users:bloom <id>` on create; `BF.EXISTS users:bloom <id>` on read | Zero false negatives; tiny false-positive rate (e.g., 1%) falls through to Redis/DB safely. |
+| **PostgreSQL / MySQL / SQLite** | Protected from 404 storms; no special SQL syntax needed | Ensure PK/unique index exists on the lookup column so the initial miss is an O(log N) index lookup. |
+| **CDN (HTTP 404 Caching)** | `Cache-Control: public, max-age=30` on `404` responses | Effective for public static/asset 404s; never cache `404` on auth-gated endpoints if permissions could change. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **First miss caches sentinel** | Empty Redis & DB; call `findById("missing1")` twice. | DB `findById` called **1** time; second call returns `null` from Redis. |
+| **Sentinel cleared on create** | `"missing1"` is cached as `"__NULL__"`; call `create("missing1", data)`. | `redis.del` removes sentinel; subsequent `findById("missing1")` returns `data`. |
+| **Invalid ID rejected early** | Call `findById("../../etc/passwd")`. | Returns `null` with **0** Redis and **0** DB calls. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Dynamic search queries with infinite combinations:** Do not negative-cache arbitrary search strings (`?q=...`); use rate limiting instead.
+- **Immediately consistent workflows:** If an external system inserts rows directly into SQL without invalidating Redis, even a 30s negative cache can break read-after-write flows.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) — Base caching flow.
+- [Stampede Protection with Single-Flight and Jitter](./01-stampede-protection-with-single-flight-and-jitter.md) — Combining negative caching with single-flight on misses.
+- [Cache Key Design](./04-cache-key-design.md) — Bounding key cardinality against penetration attacks.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. What is cache penetration and how does negative caching solve it?</summary>
+Cache penetration occurs when requests repeatedly query for keys that do not exist in the database. Because normal Cache-Aside doesn't cache `null`, every request misses Redis and hits the DB. Negative caching stores a sentinel (`"__NULL__"`) with a short TTL (30–60s) so repeated lookups for that missing ID are absorbed by Redis.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why isn't negative caching alone enough if an attacker queries 5 million *different* random non-existent IDs?</summary>
+Each random ID is still a miss on first request and writes a new `"__NULL__"` key into Redis, potentially exhausting memory and evicting legitimate hot keys. To stop random-ID penetration, combine negative caching with strict ID format validation, per-IP 404 rate limiting, and/or a **Bloom Filter** that rejects non-existent IDs in constant memory before touching Redis or SQL.
+</details>
+
+<details>
+<summary>3. Why should negative cache TTLs be much shorter than positive cache TTLs?</summary>
+If a missing ID is later created by another service or background job that forgot to `DEL` the sentinel, a 5-hour negative cache would make the newly created entity return 404 for 5 hours. Keeping negative TTLs short (30–60s) bounds that staleness window.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Negative Caching</summary>
+<summary>Exercise 1: Add a Bloom Filter pre-check in front of NegativeCachedLookupService</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Negative Caching
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION findByIdWithBloom(bloom, redis, repo, id)
+    // Bloom filter: if FALSE, item definitely does not exist in DB!
+    IF NOT CALL bloom.mightExist(id) THEN
+        RETURN NULL
+    END IF
+    // Only 1% false positives + real IDs reach Redis/DB
+    RETURN CALL negativeCachedLookup(redis, repo, id)
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Negative Caching:** - Cache missing lookups (`user:id:99999 -> "__NULL__"`) with a **short TTL** (30–60s) or front with a Bloom Filter so bots querying random non-existent IDs don't hammer the primary
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Negative caching** stores a `"__NULL__"` sentinel in Redis with a **short TTL (30–60s)** to stop repeated misses from hammering SQL.
+- Always **`DEL` the negative sentinel** when that ID is legitimately created.
+- Pair with **strict ID validation**, **rate limiting**, and optionally a **Bloom Filter** to defend against random-ID penetration attacks.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis Bloom Filter (`BF.EXISTS`)](https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-stampede-protection-with-single-flight-and-jitter](./01-stampede-protection-with-single-flight-and-jitter.md) | [Module README](./README.md) | [03-versioned-keys-and-ttl](./03-versioned-keys-and-ttl.md) |
+**Navigation:** [Previous: Stampede Protection with Single-Flight and Jitter](./01-stampede-protection-with-single-flight-and-jitter.md) | [Section Index](./README.md) | [Next: Versioned Keys and TTL](./03-versioned-keys-and-ttl.md)

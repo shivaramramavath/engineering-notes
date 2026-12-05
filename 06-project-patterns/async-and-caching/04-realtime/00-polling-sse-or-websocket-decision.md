@@ -1,14 +1,14 @@
 # Polling, SSE, or WebSocket Decision
 
-> **Intent:** Production-ready pattern for Polling, SSE, or WebSocket Decision with atomic state guarantees and clean port interfaces.
+> **Intent:** Match each realtime requirement—infrequent job status, unidirectional live streams, or bidirectional collaboration—to the simplest HTTP/socket transport (Polling with ETag/backoff, SSE with `Last-Event-ID`, or WebSocket) without over-engineering infrastructure or causing polling storms.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Both |
+| **Prerequisites** | [Long-Running Operations with 202 and Polling](../../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md), [ETags and Conditional Requests](../../api-patterns/01-resources/08-etags-and-conditional-requests.md) |
+| **Datastores** | SQL (PostgreSQL/MySQL/SQLite), Redis, Client State |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,341 @@
 ---
 
 ## 1. Problem
-In production systems, **Polling, SSE, or WebSocket Decision** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Product teams building modern web applications inevitably hit three distinct "live update" needs:
+1. **Infrequent job status:** A user triggers a `POST /exports` (`202 Accepted`) that takes 15–90 seconds to generate a CSV.
+2. **Unidirectional live streams:** A user watches an AI assistant stream tokens, a live CI build log, or a notification bell.
+3. **Bidirectional low-latency interaction:** Two users type in a support chat, move collaborative cursors, or play a multiplayer game.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Teams often pick a single hammer for all three—either polling every endpoint on a 1-second `setInterval`, or standing up a stateful WebSocket cluster for a simple notification badge. Both extremes hurt: naive polling saturates databases and API pods during traffic spikes, while unnecessary WebSockets break through corporate proxies, complicate load balancing, and lose built-in HTTP caching and `Last-Event-ID` resumption.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: fixed-interval polling without ETag, backoff, or visibility checks
+function watchExportNaive(jobId, onUpdate) {
+  return setInterval(async () => {
+    const res = await fetch(`/api/exports/${jobId}`);
+    const data = await res.json();
+    onUpdate(data);
+  }, 1000);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+Why this fails at scale:
+- **Polling storms:** 10,000 open browser tabs polling every 1 second generate 10,000 QPS of identical `SELECT * FROM export_jobs` queries even when nothing changed.
+- **No backoff or terminal stop:** If the job takes 5 minutes or the server returns `503`, the client keeps hammering at 1s intervals forever (even in background tabs).
+- **Full payload serialization:** Without `If-None-Match` / `ETag` (`304 Not Modified`), the server serializes and ships the entire JSON body on every tick.
+- **Wrong-tool-for-chat:** Conversely, if you use polling for chat or AI token streaming, latency averages `interval / 2` (500ms+) and wastes 95% of HTTP requests on empty responses.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Directionality:** Is data flowing Client → Server → Client on demand, Server → Client continuously, or full-duplex Bidirectional?
+- **Proxy & Firewall Traversal:** Standard HTTP/1.1 & HTTP/2 (`Polling` and `SSE`) pass cleanly through CDNs, corporate firewalls, and stateless L7 load balancers; `WebSocket` requires `101 Switching Protocols` upgrade support and stateful connection management.
+- **Connection Limits:** Under HTTP/1.1, browsers allow only ~6 concurrent connections per origin (which SSE shares across tabs unless served over HTTP/2 multiplexing).
+- **Reconnection & Resume:** SSE natively reconnects and sends `Last-Event-ID`; Polling is naturally stateless; WebSockets require custom heartbeat + sequence-based resume logic.
+- **Battery & Bandwidth:** Mobile clients and background tabs suffer severely from unthrottled timers or chatty keepalives.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Choose the transport strictly by **directionality, update frequency, and latency budget**:
+
+| Transport | Direction | Best For | Built-in Resume | Infrastructure Complexity |
+| :--- | :--- | :--- | :--- | :--- |
+| **Polling (with backoff/ETag)** | Client → Server | Infrequent job status (`202` exports) | Stateless (`ETag` / `If-None-Match`) | Lowest (standard stateless HTTP) |
+| **SSE (Server-Sent Events)** | Server → Client | Live feeds, notifications, AI token streams | Built-in `Last-Event-ID` | Low–Medium (HTTP/2 streaming, long timeouts) |
+| **WebSocket** | Bidirectional | Chat, collaborative cursors, multiplayer state | Custom (`lastSeenSeq` on reconnect) | High (stateful gateways + Pub/Sub fan-out) |
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Start["Need live updates?"] --> Q1{"Client also pushes\nhigh-frequency frames?"}
+    Q1 -- Yes --> WS["WebSocket\n(Chat, cursors, multiplayer)"]
+    Q1 -- No --> Q2{"Latency < 1s or\ncontinuous stream?"}
+    Q2 -- Yes --> SSE["SSE (EventSource)\n(Feeds, notifications, AI tokens)"]
+    Q2 -- No --> Poll["Adaptive Polling + ETag\n(202 export jobs, batch status)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION selectTransport(requirements)
+    IF requirements.bidirectional AND requirements.latencyBudgetMs < 500 THEN
+        RETURN "websocket"
+    END IF
+    IF requirements.serverPushStream OR requirements.latencyBudgetMs < 2000 THEN
+        RETURN "sse"
+    END IF
+    RETURN "polling"
+END FUNCTION
+
+FUNCTION pollWithEtagAndBackoff(fetchPort, url, initialDelayMs, maxDelayMs, onData)
+    etag = NULL
+    delay = initialDelayMs
+    WHILE NOT cancelled DO
+        response = fetchPort.get(url, headers={ "If-None-Match": etag })
+        IF response.status == 304 THEN
+            delay = MIN(maxDelayMs, delay * 2)
+        ELSE IF response.status == 200 THEN
+            etag = response.headers["ETag"]
+            delay = initialDelayMs
+            onData(response.body)
+            IF response.body.status IN ["completed", "failed"] THEN
+                BREAK
+            END IF
+        ELSE IF response.status >= 500 OR response.status == 429 THEN
+            delay = MIN(maxDelayMs, delay * 2) + randomJitter(0, 500)
+        END IF
+        sleep(delay)
+    END WHILE
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free transport selector and adaptive ETag poller (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export function selectRealtimeTransport({
+  bidirectional = false,
+  continuousStream = false,
+  latencyBudgetMs = 5000,
+}) {
+  if (bidirectional && latencyBudgetMs < 500) {
+    return "websocket";
+  }
+  if (continuousStream || latencyBudgetMs < 2000) {
+    return "sse";
+  }
+  return "polling";
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export function createAdaptivePoller(httpPort, {
+  url,
+  initialDelayMs = 1500,
+  maxDelayMs = 30000,
+  isTerminal = (body) => body?.status === "completed" || body?.status === "failed",
+  onUpdate,
+  onError = () => {},
+}) {
+  const controller = new AbortController();
+  let etag = null;
+  let delayMs = initialDelayMs;
+
+  async function run() {
+    while (!controller.signal.aborted) {
+      try {
+        const headers = etag ? { "If-None-Match": etag } : {};
+        const res = await httpPort.get(url, { headers, signal: controller.signal });
+
+        if (res.status === 304) {
+          delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.5));
+        } else if (res.status === 200) {
+          etag = res.headers.get("ETag") ?? etag;
+          delayMs = initialDelayMs;
+          const body = await res.json();
+          onUpdate(body);
+          if (isTerminal(body)) break;
+        } else if (res.status === 429 || res.status >= 500) {
+          const retryAfter = Number(res.headers.get("Retry-After")) * 1000;
+          const jitter = Math.floor(Math.random() * 500);
+          delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter + jitter
+            : Math.min(maxDelayMs, delayMs * 2) + jitter;
+        } else {
+          throw new Error(`Unexpected polling status: ${res.status}`);
+        }
+      } catch (err) {
+        if (controller.signal.aborted) break;
+        onError(err);
+        delayMs = Math.min(maxDelayMs, delayMs * 2);
+      }
+
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        controller.signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+    }
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  run();
+  return { stop: () => controller.abort() };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`selectRealtimeTransport`:** Encodes the architectural decision rule as a pure function—bidirectional low-latency workloads get `"websocket"`, unidirectional continuous streams get `"sse"`, and periodic status checks get `"polling"`.
+2. **Conditional `If-None-Match`:** `createAdaptivePoller` caches the latest `ETag` and sends it on subsequent requests so unchanged resources return `304 Not Modified` with an empty body.
+3. **Exponential backoff + jitter:** On `304`, `429`, or `5xx`, the delay grows up to `maxDelayMs` (respecting `Retry-After` if present) with random jitter to prevent synchronized client waves.
+4. **Terminal state termination:** Once `isTerminal(body)` returns `true` (e.g., `completed` or `failed`), the loop exits cleanly instead of leaking timers.
+5. **Cancellation via `AbortController`:** Calling `stop()` aborts any in-flight `fetch` and clears the pending sleep timer immediately.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as HTTP / Gateway
+    participant Store as DB / Redis
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over C,Store: Option A: Adaptive Polling (202 Job)
+    C->>API: GET /exports/42 (If-None-Match: "v1")
+    API->>Store: Check version/etag
+    Store-->>API: Still "v1"
+    API-->>C: 304 Not Modified (0 bytes body)
+
+    Note over C,Store: Option B: SSE (Live Feed / AI Stream)
+    C->>API: GET /stream (Accept: text/event-stream, Last-Event-ID: 105)
+    API->>Store: Replay events > 105 & subscribe
+    API-->>C: 200 text/event-stream (id: 106, data: ...)
+
+    Note over C,Store: Option C: WebSocket (Bidirectional Chat)
+    C->>API: GET /ws (Upgrade: websocket)
+    API-->>C: 101 Switching Protocols
+    C->>API: Frame: send message
+    API->>Store: Persist & publish
+    API-->>C: Frame: broadcast / ack
 ```
 
 ## 7. Data Model & Constraints Required
+For Polling (`202` async jobs), store a monotonic `version` column so the API can compute a cheap weak/strong `ETag` (`"job-<id>-v<version>"`) without hashing large payloads:
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE export_jobs (
+    id          UUID PRIMARY KEY,
+    tenant_id   UUID NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+    version     BIGINT NOT NULL DEFAULT 1,
+    result_url  TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_export_jobs_tenant_id ON export_jobs (tenant_id, id);
+```
+For SSE, events must carry a monotonic `id:` line so `EventSource` automatically sends `Last-Event-ID` on reconnect:
+```text
+id: 106
+event: token
+data: {"delta":"Hello"}
+
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (1s `setInterval` polling for a 10s export job):**
+| Step | Time | Client Action | Server Work | Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | 1s | `GET /exports/42` | Full row read + JSON serialize | `200 OK` (1.2 KB) |
+| 2 | 2s–9s | 8× `GET /exports/42` | 8× full row reads + JSON serialize | 8× `200 OK` (9.6 KB) |
+| 3 | 10s | `GET /exports/42` (`completed`) | Full row read | `200 OK` (1.2 KB) |
+| 4 | 11s+ | Keeps polling (`setInterval` not cleared) | Wasted DB queries indefinitely | `200 OK` forever |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Adaptive ETag polling with backoff):**
+| Step | Time | Client Action | Server Work | Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | 1.5s | `GET /exports/42` | Read status + `ETag: "v1"` | `200 OK` (1.2 KB) |
+| 2 | 3.75s | `GET /exports/42` (`If-None-Match: "v1"`) | Compare version `"v1"` | `304 Not Modified` (0 B) |
+| 3 | 7.1s | `GET /exports/42` (`If-None-Match: "v1"`) | Compare version `"v1"` | `304 Not Modified` (0 B) |
+| 4 | 10.5s | `GET /exports/42` (`If-None-Match: "v1"`) | Version is `"v2"` (`completed`) | `200 OK` (1.2 KB) → Stops |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Polling:** 1 stateless HTTP round trip per poll; `READ COMMITTED` read on `export_jobs` with zero locks held between polls.
+- **SSE:** 1 HTTP connection setup; server holds an open response stream (and optionally a Redis Pub/Sub subscription). No database locks held.
+- **WebSocket:** 1 HTTP upgrade (`101`) + persistent TCP/TLS socket; stateful connection memory on the gateway node.
+- **Latency trade-off:** Polling trades `O(interval)` latency for zero persistent connection state; SSE and WebSocket deliver sub-100ms push at the cost of open file descriptors and proxy timeout tuning.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **HTTP/1.1 6-connection limit** | Multiple tabs using SSE exhaust the browser's 6-connection-per-origin pool | Serve SSE over HTTP/2 (multiplexed streams) or share one connection via `BroadcastChannel` / `SharedWorker` |
+| **Corporate proxy / CDN buffering** | Proxy buffers SSE chunks or strips `Upgrade: websocket` | Send `X-Accel-Buffering: no` and `Cache-Control: no-cache` for SSE; send periodic `: keepalive` comments every 15–30s |
+| **Idle proxy timeout (60s)** | Load balancer closes silent SSE or WebSocket connections | Emit SSE `: ping` comment or WebSocket `PING` frame every 20–25s |
+| **Background tab throttling** | Browsers throttle `setInterval`/`setTimeout` in hidden tabs | Pause polling on `document.hidden` and trigger an immediate refresh on `visibilitychange` |
+| **SSE auth headers** | Native browser `EventSource` cannot set custom `Authorization: Bearer` headers | Use `HttpOnly` SameSite cookies or `fetch()` + `ReadableStream` SSE parser |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never put JWTs in WebSocket/SSE query strings (`?token=...`):** Query parameters leak into proxy access logs, browser history, and `Referer` headers. Prefer `HttpOnly` cookies on the same origin or a short-lived single-use ticket exchanged via `POST /ws-ticket`.
+- **Origin validation on WebSockets:** Browsers do not enforce CORS on `new WebSocket(...)`; the server **must** validate the `Origin` header during the `101` handshake to prevent Cross-Site WebSocket Hijacking (CSWSH).
+- **Per-tenant authorization on reconnect:** Re-verify channel/job ownership when handling `Last-Event-ID` or `If-None-Match`, not just on initial creation.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `version` column for `ETag`; `LISTEN/NOTIFY` for low-volume SSE | `NOTIFY` payload limit is 8 KB and requires a dedicated connection; use Redis for high fan-out |
+| **MySQL** | `version` or `updated_at` indexed for `ETag` polling | No native `LISTEN/NOTIFY`; pair with Redis Pub/Sub or Streams for SSE/WS |
+| **SQLite** | `version` column for `ETag` polling in single-node apps | Great for local/edge polling; concurrent SSE writers should not hold write transactions open |
+| **Redis** | `HGETALL job:<id>` for polling; `PUBLISH` / `XADD` for SSE & WS | Pub/Sub has no history (`Last-Event-ID` requires Redis Streams `XREAD` or DB fallback) |
+| **MongoDB** | `version` field for `ETag`; Change Streams for SSE/WS push | Change Streams require a replica set |
+| **Client State** | `AbortController` + `ETag` for polling; `EventSource` for SSE | Native `EventSource` only supports `GET` and cannot send custom headers |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Adaptive polling `304` | Server returns `304` for unchanged `ETag` | Client backs off delay and does not re-render |
+| Terminal job stop | Server returns `status: "completed"` | Poller invokes `onUpdate` once and stops timer |
+| SSE `Last-Event-ID` | Drop SSE connection after `id: 10` | Browser reconnects with `Last-Event-ID: 10` |
+| WebSocket upgrade rejected | Invalid `Origin` header on `/ws` | Server responds `403 Forbidden` before `101` |
+| Tab hidden / visible | Switch tab away during polling | Polling pauses or backs off; resumes on focus |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Don't use WebSockets** when updates are strictly server-to-client (dashboards, AI token streams, notifications)—SSE is simpler, HTTP/2-friendly, and resumes automatically.
+- **Don't use SSE or WebSockets** for 30-second batch exports or rare status checks—adaptive polling with `ETag` costs almost nothing and keeps your backend 100% stateless.
+- **Don't use Polling** for sub-second collaborative editing or chat—it wastes bandwidth and feels sluggish.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Polling Storms (Anti-Pattern)](../../anti-patterns-and-decisions/10-polling-storms.md)
+- [Long-Running Operations with 202 and Polling](../../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md)
+- [ETags and Conditional Requests](../../api-patterns/01-resources/08-etags-and-conditional-requests.md)
+- [Polling vs Push (Integrations)](../../api-patterns/02-integrations/03-polling-vs-push.md)
+- [Consuming SSE (Frontend)](../../frontend/04-realtime-and-media/01-consuming-sse.md)
 
 ## 16. Interview Questions
+1. **Why choose SSE over WebSockets for AI token streaming or live notifications?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+AI token streams and notifications are strictly unidirectional (server to client). SSE runs over standard HTTP/1.1 or HTTP/2, traverses corporate proxies without `101 Upgrade` issues, multiplexes over a single TCP connection in HTTP/2, and provides built-in automatic reconnection with `Last-Event-ID`—avoiding the stateful connection and custom resume protocol overhead of WebSockets.
 </details>
 
+2. **How do you prevent a polling storm when 50,000 clients poll a `202` export endpoint?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+Combine four controls: (1) `ETag` + `If-None-Match` returning `304 Not Modified` to eliminate serialization/bandwidth, (2) exponential backoff with random jitter so clients spread out, (3) `Retry-After` headers when under load (`429`/`503`), and (4) stopping immediately on terminal states or pausing in background tabs via `visibilitychange`.
+</details>
+
+3. **What are the security risks of WebSockets compared to standard REST/SSE endpoints?**
+<details>
+<summary>Answer</summary>
+Browsers do not enforce CORS preflight checks on `new WebSocket(url)`, and they automatically attach cookies—making WebSockets vulnerable to Cross-Site WebSocket Hijacking (CSWSH) unless the server strictly validates the `Origin` header during the handshake. Additionally, passing bearer tokens in the WebSocket URL query string leaks credentials into server and proxy logs.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Polling, SSE, or WebSocket Decision</summary>
+<summary>Exercise 1: Add visibility-aware pause/resume to the adaptive poller</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Polling, SSE, or WebSocket Decision
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+// Extend pollWithEtagAndBackoff to pause when tab is hidden
+ON visibilityChange(isHidden)
+    IF isHidden THEN
+        pauseTimer()
+    ELSE
+        delay = initialDelayMs
+        triggerImmediatePoll()
+    END IF
+END ON
 ```
 </details>
 
+<details>
+<summary>Exercise 2: Pick the right transport for 4 product features</summary>
+1. Stripe webhook delivery status page refreshed manually or every 15s → **Polling with ETag**.
+2. LLM chat response streaming word-by-word → **SSE** (with `POST` for user prompt + SSE for response stream).
+3. Live multiplayer Figma-style cursor positions → **WebSocket**.
+4. Order shipment tracking updated a few times per day → **Polling with ETag** (or push notification).
+</details>
+
 ## 18. Summary
-- **Polling, SSE, or WebSocket Decision:** Production-ready pattern for Polling, SSE, or WebSocket Decision with atomic state guarantees and clean port interfaces.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Polling (with ETag + backoff)** is the right default for infrequent `202` job status checks—stateless, cacheable, and proxy-proof.
+- **SSE** is the sweet spot for unidirectional server pushes (live feeds, notifications, AI token streams) thanks to HTTP/2 multiplexing and built-in `Last-Event-ID`.
+- **WebSockets** should be reserved for true low-latency bidirectional workloads (chat, collaborative cursors, multiplayer state) where the extra gateway complexity pays for itself.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [MDN: Server-Sent Events (`EventSource`)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)
+- [MDN: The WebSocket API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API)
+- [RFC 9110: HTTP Semantics — Conditional Requests (`ETag` / `If-None-Match`)](https://www.rfc-editor.org/rfc/rfc9110#section-13)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-fan-out-and-pubsub](./01-fan-out-and-pubsub.md) |
+**Navigation:** Previous: — | [Section Index](./README.md) | [Next: Fan-Out and Pub/Sub](./01-fan-out-and-pubsub.md)

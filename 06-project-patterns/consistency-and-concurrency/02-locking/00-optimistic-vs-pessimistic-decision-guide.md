@@ -1,14 +1,14 @@
 # Optimistic vs Pessimistic Locking Decision Guide
 
-> **Intent:** Production-ready pattern for Optimistic vs Pessimistic Locking Decision Guide with atomic state guarantees and clean port interfaces.
+> **Intent:** Choose between optimistic version/ETag checks and pessimistic database row locks based on contention, transaction boundaries, and user interaction span.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Race Condition Catalogue](../00-foundations/00-race-condition-catalogue.md), [Atomicity vs Isolation vs Idempotency](../00-foundations/01-atomicity-vs-isolation-vs-idempotency.md) |
+| **Datastores** | PostgreSQL, MySQL, SQLite, Redis, MongoDB, DynamoDB, Client State |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,329 @@
 ---
 
 ## 1. Problem
-In production systems, **Optimistic vs Pessimistic Locking Decision Guide** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Two common workflows both suffer from lost updates when concurrent actors modify the same record:
+
+1. **Multi-request human editing (`GET -> think -> PUT`):** Two support agents open customer ticket `#481` at 10:00 AM. Agent A edits the priority and saves at 10:02; Agent B edits the assignee and saves at 10:03 using the stale state from 10:00. Agent A's priority change is silently overwritten.
+2. **High-contention flash-sale checkout:** 500 shoppers attempt to claim the last 3 units of SKU `GPU-5090` within the same second. Optimistic retries cause 497 failed transactions and wasted database CPU, whereas holding a database lock across an HTTP think-time would exhaust the connection pool in seconds.
+
+Picking the wrong locking strategy creates either silent data corruption, connection-pool exhaustion, or a retry storm.
 
 ## 2. The Naive Approach (and Why It Fails)
+
+Teams frequently reach for one of two broken extremes:
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive 1: Unconditional overwrite across HTTP requests (lost update)
+async function saveTicketNaive(db, ticketId, patch) {
+  await db.query(
+    'UPDATE tickets SET priority = $1, assignee = $2 WHERE id = $3',
+    [patch.priority, patch.assignee, ticketId]
+  );
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+```sql
+-- Naive 2: Holding a pessimistic DB lock while waiting on external HTTP/human input
+BEGIN;
+SELECT * FROM tickets WHERE id = 481 FOR UPDATE;
+-- Application now waits 30 seconds for user input or calls a slow third-party API!
+-- Connection stays pinned, blocking all other writers and draining the pool.
+```
+
+**Why both fail:**
+- Unconditional `UPDATE` overwrites concurrent changes with no conflict detection.
+- Holding `SELECT ... FOR UPDATE` across network I/O or user think-time pins a database connection and transaction slot, causing lock queues, `deadlock` cascades, and `503 Service Unavailable` pool exhaustion.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Contention profile:** Low-to-moderate contention favors optimistic concurrency control (OCC); hot rows (flash sales, ledger balances) favor pessimistic locking or atomic single-statement updates.
+- **Transaction boundary:** A database lock can only live inside a short-lived local transaction (< 50 ms), never across HTTP `GET -> edit -> PUT` think-time.
+- **Failure semantics:** Optimistic locking surfaces `409 Conflict` / `412 Precondition Failed` to callers; pessimistic locking serializes callers up to `lock_timeout` and risks deadlocks (`40P01`).
+- **Throughput vs fairness:** Under extreme contention, OCC wastes work on rolled-back attempts; pessimistic queuing serializes access cleanly if transactions are brief.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Use a structured decision matrix to select **Optimistic (`version` / `ETag`)** when spanning user think-time or experiencing low contention, and **Pessimistic (`SELECT ... FOR UPDATE`)** only inside short, bounded local transactions on hot records.
+
+| Dimension | Optimistic (`version` / `ETag`) | Pessimistic (`SELECT ... FOR UPDATE`) |
+| :--- | :--- | :--- |
+| **Contention** | Low–Moderate | High (hot inventory, seat holds) |
+| **Across HTTP `GET -> edit -> PUT`** | **Yes** (`If-Match` / `version`) | **Never** hold DB locks across HTTP requests! |
+| **Failure Mode** | `409`/`412` conflict → retry or merge | Lock wait timeouts / deadlocks |
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Start["Concurrent write to shared entity"] --> Span{"Spans HTTP think-time or external I/O?"}
+    Span -- Yes --> Opt["Use Optimistic Locking (version / ETag + If-Match)"]
+    Span -- No --> Hot{"High contention on same row?"}
+    Hot -- No --> OptOrAtomic["Use Optimistic CAS or 1-statement atomic SQL"]
+    Hot -- Yes --> Pess["Use Pessimistic Row Lock (SELECT ... FOR UPDATE) inside short TX"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+INTERFACE TicketRepository
+    FUNCTION updateWithVersion(id, expectedVersion, patch) RETURNS UpdatedRow OR Conflict
+    FUNCTION lockAndDebitAccount(id, amount) RETURNS NewBalance OR InsufficientFunds
+END INTERFACE
+
+FUNCTION updateTicketOptimistic(repo, ticketId, ifMatchVersion, patch)
+    result = repo.updateWithVersion(ticketId, ifMatchVersion, patch)
+    IF result IS Conflict THEN
+        RETURN HTTP_412_PRECONDITION_FAILED
+    END IF
+    RETURN HTTP_200_OK(result)
+END FUNCTION
+
+FUNCTION debitAccountPessimistic(txManager, accountId, amount)
+    RETURN txManager.runInShortTransaction(tx =>
+        row = tx.selectForUpdate(accountId)
+        IF row.balance < amount THEN
+            THROW InsufficientFunds
+        END IF
+        RETURN tx.updateBalance(accountId, row.balance - amount)
+    )
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+
+export class ConflictError extends Error {
+  constructor(message = 'Version mismatch: resource was modified concurrently') {
+    super(message);
+    this.name = 'ConflictError';
+    this.statusCode = 412;
+  }
+}
+
+export class InsufficientFundsError extends Error {
+  constructor(message = 'Insufficient balance') {
+    super(message);
+    this.name = 'InsufficientFundsError';
+    this.statusCode = 422;
+  }
+}
+
+/**
+ * Optimistic path: safe across HTTP GET -> edit -> PUT think-time.
+ */
+export async function updateTicketOptimistic(ticketStore, { ticketId, expectedVersion, patch }) {
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+    throw new Error('Valid positive integer expectedVersion (If-Match) is required');
+  }
+
+  const updated = await ticketStore.compareAndSwap({
+    ticketId,
+    expectedVersion,
+    patch,
+  });
+
+  if (!updated) {
+    throw new ConflictError(`Ticket ${ticketId} is no longer at version ${expectedVersion}`);
+  }
+
+  return updated;
+}
+
+/**
+ * Pessimistic path: strictly bounded inside a short DB transaction.
+ */
+export async function debitWalletPessimistic(txRunner, { accountId, amount }) {
+  if (amount <= 0) throw new Error('Debit amount must be positive');
+
+  return txRunner.withTransaction({ lockTimeoutMs: 1500 }, async (tx) => {
+    const account = await tx.selectAccountForUpdate(accountId);
+    if (!account) throw new Error(`Account ${accountId} not found`);
+    if (account.balance < amount) throw new InsufficientFundsError();
+
+    return tx.setBalance(accountId, account.balance - amount);
   });
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **`updateTicketOptimistic`** validates that the caller supplied an integer `expectedVersion` (typically parsed from an HTTP `If-Match: "3"` header).
+2. **`ticketStore.compareAndSwap`** executes a single atomic `UPDATE ... WHERE id = $1 AND version = $2 RETURNING *`. No row lock is held while the user edits in the browser.
+3. If zero rows are returned, **`ConflictError` (HTTP `412`)** is thrown so the client can fetch the latest state and merge or re-submit.
+4. **`debitWalletPessimistic`** wraps the read-check-write inside `txRunner.withTransaction` with an explicit `lockTimeoutMs: 1500` so a congested hot row fails fast instead of stalling worker threads.
+5. **`selectAccountForUpdate`** acquires the row lock only for the sub-millisecond duration of the balance check and update, releasing it immediately on `COMMIT`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Agent A (Browser)
+    participant B as Agent B (Browser)
+    participant API as API Server
+    participant DB as Database
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    A->>API: GET /tickets/481
+    API->>DB: SELECT * FROM tickets WHERE id = 481
+    DB-->>API: { priority: "low", version: 5 }
+    API-->>A: 200 OK (ETag: "5")
+
+    B->>API: GET /tickets/481
+    API->>DB: SELECT * FROM tickets WHERE id = 481
+    DB-->>API: { priority: "low", version: 5 }
+    API-->>B: 200 OK (ETag: "5")
+
+    A->>API: PUT /tickets/481 (If-Match: "5", priority: "high")
+    API->>DB: UPDATE tickets SET priority='high', version=6 WHERE id=481 AND version=5
+    DB-->>API: 1 row updated (version=6)
+    API-->>A: 200 OK (ETag: "6")
+
+    B->>API: PUT /tickets/481 (If-Match: "5", assignee: "bob")
+    API->>DB: UPDATE tickets SET assignee='bob', version=6 WHERE id=481 AND version=5
+    DB-->>API: 0 rows updated
+    API-->>B: 412 Precondition Failed
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+-- Optimistic locking table: integer version column bumped on every write
+CREATE TABLE tickets (
+    id          BIGINT PRIMARY KEY,
+    priority    TEXT NOT NULL,
+    assignee    TEXT,
+    version     INTEGER NOT NULL DEFAULT 1,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Optimistic CAS statement
+UPDATE tickets
+SET priority = $1,
+    version = version + 1,
+    updated_at = NOW()
+WHERE id = $2
+  AND version = $3
+RETURNING *;
+
+-- Pessimistic locking table: bounded short-TX usage
+CREATE TABLE wallets (
+    account_id  BIGINT PRIMARY KEY,
+    balance     BIGINT NOT NULL CHECK (balance >= 0)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Unconditional `UPDATE` across HTTP edits):**
+| Step | Agent A | Agent B | DB State (`tickets#481`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `GET` ticket | — | `priority='low', assignee=NULL` | Reads initial state |
+| 2 | — | `GET` ticket | `priority='low', assignee=NULL` | Reads initial state |
+| 3 | `PUT priority='high'` | — | `priority='high', assignee=NULL` | Saved |
+| 4 | — | `PUT assignee='bob', priority='low'` | `priority='low', assignee='bob'` | **Lost update:** A's priority wiped |
+
+**Fixed (Optimistic `version` CAS):**
+| Step | Agent A | Agent B | DB State (`tickets#481`) | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `GET` (`version=5`) | `GET` (`version=5`) | `priority='low', version=5` | Both hold `ETag: "5"` |
+| 2 | `PUT` (`If-Match: 5`) | — | `priority='high', version=6` | `200 OK`, version bumped |
+| 3 | — | `PUT` (`If-Match: 5`) | `priority='high', version=6` | `0 rows` matched → `412` |
+| 4 | — | `GET` (`version=6`) & retry | `priority='high', assignee='bob', version=7` | Both edits preserved |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Optimistic round trips:** 1 `UPDATE ... WHERE version = $v` on write (plus the initial `SELECT` when loading the form).
+- **Pessimistic round trips:** 3–4 within one transaction (`BEGIN`, `SELECT ... FOR UPDATE`, `UPDATE`, `COMMIT`).
+- **Locking / Isolation:** Optimistic works safely even at `READ COMMITTED` because the `UPDATE` statement acquires a brief row lock and re-evaluates `WHERE version = $v` against the latest committed row. Pessimistic `SELECT ... FOR UPDATE` acquires an exclusive row lock until `COMMIT`/`ROLLBACK`.
+- **Observed verification:** PostgreSQL `READ COMMITTED` re-evaluates `WHERE` predicates after waiting for a concurrent writer to commit, guaranteeing that two concurrent `WHERE version = 5` updates never both succeed.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client omits `If-Match`** | Server cannot detect stale state; silent overwrite | Reject `PUT`/`PATCH` with `428 Precondition Required` |
+| **Deleted row vs stale version** | Both return `0` rows from `UPDATE ... WHERE id=$1 AND version=$2` | Distinguish `404` vs `412` with a secondary `EXISTS` check on `0` rows |
+| **Pessimistic lock timeout** | High contention exceeds `lock_timeout` | Return `409` or `503` with `Retry-After` jitter; never wait unboundedly |
+| **External API inside TX** | Payment gateway stall pins DB connection | Move HTTP call outside TX; use [Saga](./../04-workflows/00-saga-in-project-terms.md) or [Outbox](./../04-workflows/01-outbox-and-inbox.md) |
+| **ABA on non-monotonic token** | Using `updated_at` timestamp at 1-second resolution misses two writes in the same second | Always use a strictly monotonic integer `version` column |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **ETag / version leakage:** Sequential `version` integers reveal edit frequency on a resource; if that is sensitive, HMAC-sign or hash `(id, version)` into an opaque `ETag` while keeping the integer `version` internal.
+- **Authorization before version check:** Always verify tenant/user ownership in the `WHERE` clause (`WHERE id = $1 AND tenant_id = $2 AND version = $3`) so an unauthorized caller cannot probe whether a resource exists or what version it is on via `404` vs `412`.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Optimistic: `WHERE version = $v`; Pessimistic: `SELECT ... FOR UPDATE` | Set `SET LOCAL lock_timeout = '1500ms'` on pessimistic TXs |
+| **MySQL (InnoDB)** | Same SQL; `innodb_lock_wait_timeout` controls wait | `SELECT ... FOR UPDATE` can lock gap ranges under `REPEATABLE READ` |
+| **SQLite** | Optimistic `WHERE version = ?`; Pessimistic `BEGIN IMMEDIATE` | Single-writer database lock; keep write transactions tiny |
+| **Redis** | Optimistic: `WATCH key` + `MULTI/EXEC` | `EXEC` returns `nil` on concurrent modification; retry loop required |
+| **MongoDB** | `findOneAndUpdate({ _id, version }, { $set: ..., $inc: { version: 1 } })` | No native multi-row pessimistic lock outside multi-doc transactions |
+| **DynamoDB** | `ConditionExpression: "version = :v"` with `UpdateItem` | Returns `ConditionalCheckFailedException`; no pessimistic row locks |
+| **Client State** | Store `etag` / `version` in form state; send `If-Match` header | On `412`, show a diff/merge modal rather than wiping user input |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path optimistic | Update with matching `version = 1` | `200 OK`, returned row has `version = 2` |
+| Concurrent stale edit | Two requests both send `version = 1` | First gets `200 OK`; second gets `412 Precondition Failed` |
+| Missing `If-Match` | Send `PUT` without `If-Match` | `428 Precondition Required` |
+| Pessimistic lock timeout | TX1 holds `FOR UPDATE` > `lock_timeout`; TX2 attempts `FOR UPDATE` | TX2 fails cleanly with lock-timeout error (`55P03`), pool stays healthy |
+| Non-existent record | `PUT` for deleted `id` with `version = 1` | `404 Not Found` (not `412`) |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Append-only / commutative operations:** For counters, stock decrements, or idempotent inserts, a 1-statement atomic SQL update (`SET stock = stock - 1 WHERE stock >= 1`) avoids both version-retry loops and explicit `FOR UPDATE` locks. See [Lock-Free Alternatives](./04-lock-free-alternatives.md).
+- **Cross-service workflows:** Neither optimistic `version` nor a single DB row lock can coordinate an external payment gateway and an inventory database; use [Saga in Project Terms](../04-workflows/00-saga-in-project-terms.md).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Row and Advisory Locks](./01-row-and-advisory-locks.md)
+- [Lock-Free Alternatives](./04-lock-free-alternatives.md)
+- [Lock Ordering and Deadlock Avoidance](./05-lock-ordering-and-deadlock-avoidance.md)
+- [Race Condition Catalogue](../00-foundations/00-race-condition-catalogue.md)
 
 ## 16. Interview Questions
+
+1. **Why must you never hold `SELECT ... FOR UPDATE` across an HTTP `GET -> edit -> PUT` flow?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+HTTP requests are stateless and user think-time is unbounded (seconds to hours). Holding a database transaction and row lock open across requests pins a limited DB connection pool slot, blocks concurrent readers/writers depending on lock mode, and causes cascading timeouts if the user closes their browser tab. Use optimistic `version` / `ETag` (`If-Match`) instead.
 </details>
 
+2. **Under `READ COMMITTED` isolation, why is `UPDATE items SET version = version + 1 WHERE id = $1 AND version = $2` still safe against lost updates?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+In PostgreSQL and MySQL `READ COMMITTED`, if Transaction B tries to `UPDATE` a row currently locked by uncommitted Transaction A, B waits for A to commit or roll back. Once A commits `version = 6`, B re-evaluates its `WHERE version = 5` predicate against the newly committed row, finds it false, and updates 0 rows.
+</details>
+
+3. **When does optimistic locking perform worse than pessimistic locking?**
+<details>
+<summary>Answer</summary>
+Under high contention on a single hot row (e.g., 200 concurrent threads updating the same inventory SKU or ledger balance), optimistic locking causes most threads to read, compute, fail the `WHERE version = $v` check, and retry—wasting CPU and creating a retry storm. Pessimistic `SELECT ... FOR UPDATE` (or an atomic `UPDATE ... WHERE stock >= qty`) serializes access without wasted rollbacks.
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Optimistic vs Pessimistic Locking Decision Guide</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Optimistic vs Pessimistic Locking Decision Guide
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Distinguish `404` vs `412`:** Modify `updateTicketOptimistic` so that when `compareAndSwap` returns `null`, it checks whether the ticket exists and throws `NotFoundError (404)` vs `ConflictError (412)`.
+2. **Bounded retry helper:** Write a `withOptimisticRetry(fn, maxAttempts = 3)` wrapper with exponential backoff + jitter for internal background jobs (where no human is editing).
 
 ## 18. Summary
-- **Optimistic vs Pessimistic Locking Decision Guide:** Production-ready pattern for Optimistic vs Pessimistic Locking Decision Guide with atomic state guarantees and clean port interfaces.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Optimistic (`version` / `ETag`):** Default choice for low contention and mandatory for human `GET -> edit -> PUT` flows.
+- **Pessimistic (`SELECT ... FOR UPDATE`):** Reserved for high-contention hot rows inside strictly short, bounded local transactions.
+- **Always enforce `lock_timeout`** on pessimistic transactions and **`If-Match` / `412`** on optimistic HTTP endpoints.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [PostgreSQL Explicit Locking Documentation](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [MDN: HTTP `If-Match` Header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/If-Match)
+- [Martin Fowler: Optimistic Offline Lock](https://martinfowler.com/eaaCatalog/optimisticOfflineLock.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-row-and-advisory-locks](./01-row-and-advisory-locks.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Row and Advisory Locks](./01-row-and-advisory-locks.md)

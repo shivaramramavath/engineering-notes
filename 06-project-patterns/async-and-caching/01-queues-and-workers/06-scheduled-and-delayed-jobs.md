@@ -1,19 +1,18 @@
 # Scheduled and Delayed Jobs
 
-> **Intent:** - Store `run_at TIMESTAMP` on the `jobs` table (`WHERE status = 'PENDING' AND run_at <= CURRENT_TIMESTAMP`) or use a Redis Sorted Set (`ZADD delayed <unix_ts> <job_id>` + `ZRANGEBY
+> **Intent:** Execute jobs at a specific future timestamp using an indexed `run_at` column in SQL or a Redis Sorted Set (`ZADD`/`ZRANGEBYSCORE` atomic pop) without scanning whole tables or relying on fragile in-memory `setTimeout`s.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [05-priority-and-fairness](./05-priority-and-fairness.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Worker Loop, Retries, Backoff, Jitter and Dead Letters |
+| **Datastores** | PostgreSQL, Redis Sorted Sets |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,285 @@
 ---
 
 ## 1. Problem
-In production systems, **Scheduled and Delayed Jobs** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Many workflows require executing a job in the future:
+- Send a trial-expiring reminder 7 days after signup.
+- Cancel an unpaid order 15 minutes after checkout.
+- Retry a failed webhook 32 seconds later (exponential backoff).
+
+Relying on in-memory `setTimeout` loses every scheduled job on server restart or deploy, and cron scripts that scan entire tables every minute don't scale or coordinate across multiple worker replicas.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: in-memory setTimeout OR re-enqueueing unready jobs in a loop
+function scheduleReminderNaive(userId) {
+  // Lost on process restart, deploy, or OOM!
+  setTimeout(() => sendTrialReminder(userId), 7 * 24 * 60 * 60 * 1000);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Lost on restart:** Any container restart or deploy wipes all pending `setTimeout` timers.
+2. **32-bit overflow in Node.js:** Delays over `2,147,483,647ms` (~24.8 days) overflow in `setTimeout` and fire **immediately** (`1ms`).
+3. **Polling without an index:** Running `WHERE run_at <= NOW()` without a `(status, run_at)` index causes sequential scans as the table grows.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Durability vs precision** | SQL `run_at` is ACID-durable and survives restarts, with ~200ms–1s polling jitter. Redis Sorted Sets give sub-second pops with lower DB load. |
+| **Atomic promotion** | In Redis, `ZRANGEBYSCORE` followed by `ZREM` is a race condition if two workers run concurrently—must use a Lua script (`ZRANGEBYSCORE` + `ZREM` + `LPUSH`/`XADD` atomically). |
+| **Clock skew** | Always use the datastore's clock (`now()` in SQL, or a consistent UTC epoch) rather than mixing app server clocks. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Store future execution timestamps durably using either:
+1. **SQL `run_at` column:** `WHERE status = 'pending' AND run_at <= CURRENT_TIMESTAMP ORDER BY run_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED` backed by a partial index on `(run_at)`.
+2. **Redis Sorted Set (`ZSET`):** `ZADD delayed <unix_ms> <job_id>` and an atomic Lua script that pops due items (`ZRANGEBYSCORE delayed -inf <now_ms> LIMIT 0 50`) and moves them into the ready queue.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Prod["Producer"] -->|"run_at = now + 15m"| Store["SQL (run_at) or<br/>Redis ZSET (score = unix_ms)"]
+    Store -->|"run_at <= now() /<br/>ZRANGEBYSCORE -inf now"| Poll["Due-Job Poller / Lua Script"]
+    Poll -->|"Atomic Claim / Promote"| Worker["Worker Execution"]
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+// SQL Variant
+FUNCTION schedule_sql(db, queue_name, payload, delay_seconds):
+    INSERT INTO jobs (queue_name, payload, status, run_at)
+    VALUES (queue_name, payload, 'pending', CURRENT_TIMESTAMP + delay_seconds)
+
+FUNCTION claim_due_sql(db, queue_name):
+    SELECT * FROM jobs
+    WHERE queue_name = queue_name
+      AND status = 'pending'
+      AND run_at <= CURRENT_TIMESTAMP
+    ORDER BY run_at ASC
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+
+// Redis ZSET Variant
+FUNCTION schedule_redis(redis, job_id, run_at_ms):
+    redis.zadd("delayed:jobs", run_at_ms, job_id)
+
+FUNCTION promote_due_redis(redis, now_ms):
+    // Executed atomically via Lua script
+    due_ids = redis.zrangebyscore("delayed:jobs", "-inf", now_ms, LIMIT 0 50)
+    IF due_ids NOT EMPTY:
+        redis.zrem("delayed:jobs", due_ids)
+        redis.lpush("ready:jobs", due_ids)
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+/**
+ * SQL-backed delayed job scheduler & claimer.
+ */
+async function scheduleDelayedJobSql(db, { queueName, payload, delayMs }) {
+  const { rows } = await db.query(
+    `INSERT INTO jobs (queue_name, payload, status, run_at)
+     VALUES ($1, $2::jsonb, 'pending', now() + ($3 * interval '1 millisecond'))
+     RETURNING id, run_at`,
+    [queueName, JSON.stringify(payload), Math.max(0, delayMs)]
+  );
+  return rows[0];
+}
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+/**
+ * Redis Sorted Set atomic promoter using Lua so two pollers never double-promote.
+ */
+const PROMOTE_DUE_LUA = `
+  local delayedKey = KEYS[1]
+  local readyKey   = KEYS[2]
+  local nowMs      = ARGV[1]
+  local batchSize  = tonumber(ARGV[2])
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
-  }
+  local due = redis.call('ZRANGEBYSCORE', delayedKey, '-inf', nowMs, 'LIMIT', 0, batchSize)
+  if #due == 0 then
+    return 0
+  end
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  redis.call('ZREM', delayedKey, unpack(due))
+  redis.call('LPUSH', readyKey, unpack(due))
+  return #due
+`;
+
+async function scheduleDelayedJobRedis(redis, jobId, runAtMs) {
+  await redis.zadd('delayed:jobs', runAtMs, String(jobId));
+}
+
+async function promoteDueJobsRedis(redis, nowMs = Date.now(), batchSize = 50) {
+  return redis.eval(PROMOTE_DUE_LUA, 2, 'delayed:jobs', 'ready:jobs', String(nowMs), String(batchSize));
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Scheduled and Delayed Jobs</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Scheduled and Delayed Jobs
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Scheduled and Delayed Jobs:** - Store `run_at TIMESTAMP` on the `jobs` table (`WHERE status = 'PENDING' AND run_at <= CURRENT_TIMESTAMP`) or use a Redis Sorted Set (`ZADD delayed <unix_ts> <job_id>` + `ZRANGEBY
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **SQL `now() + ($3 * interval '1 millisecond')`:** Uses the PostgreSQL server clock for both scheduling and claiming (`run_at <= now()`), eliminating app-server clock drift.
+2. **Atomic Lua promotion in Redis:** `ZRANGEBYSCORE`, `ZREM`, and `LPUSH` execute as a single atomic Redis command, preventing duplicate promotion when multiple scheduler instances run.
+3. **Bounded batch (`LIMIT 0, batchSize`):** Caps how many due jobs are promoted in one Lua call so Redis doesn't block other clients if 100,000 jobs come due at midnight.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant API as Checkout API
+    participant R as Redis ZSET (delayed:jobs)
+    participant P as Promoter (Lua Script)
+    participant Ready as Ready Queue (ready:jobs)
+    participant W as Worker
+
+    API->>R: ZADD delayed:jobs <now + 15m> "order:42:expire"
+    Note over R: 15 minutes pass...
+    P->>R: EVAL PROMOTE_DUE_LUA (nowMs)
+    R->>R: ZRANGEBYSCORE -inf nowMs -> ["order:42:expire"]
+    R->>R: ZREM delayed:jobs "order:42:expire"
+    R->>Ready: LPUSH ready:jobs "order:42:expire"
+    Ready-->>W: Pop "order:42:expire" & cancel if still unpaid
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE jobs (
+    id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    queue_name TEXT NOT NULL,
+    payload    JSONB NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    run_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Index on (queue_name, run_at) makes due-job lookup O(log N)
+CREATE INDEX idx_jobs_pending_run_at
+    ON jobs (queue_name, run_at)
+    WHERE status = 'pending';
+```
+
+```redis
+# Score = Unix timestamp in milliseconds
+ZADD delayed:jobs 1796486400000 "order:42:expire"
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: User starts checkout at `t=0` (15-min expiration job scheduled for `t=900s`). Server restarts at `t=300s`.
+
+| Time | Naive `setTimeout` | Durable `run_at` / Redis `ZSET` |
 | :--- | :--- | :--- |
-| [05-priority-and-fairness](./05-priority-and-fairness.md) | [Module README](./README.md) | [07-backpressure-and-concurrency-limits](./07-backpressure-and-concurrency-limits.md) |
+| `t=0s` | `setTimeout(expire, 900_000)` in RAM | `INSERT jobs (run_at = t+900s)` or `ZADD delayed:jobs` |
+| `t=300s` | Server deploys & restarts -> **timer wiped!** | Job remains safely persisted in DB / Redis |
+| `t=900s` | Nothing happens; unpaid order holds inventory forever | Poller sees `run_at <= now()` and executes `order:42:expire` |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **SQL:** 1 `INSERT` to schedule; 1 `SELECT ... FOR UPDATE SKIP LOCKED` to claim.
+- **Redis:** 1 `ZADD` to schedule; 1 `EVAL` Lua call per poll batch (zero lock contention).
+- **Consistency Level:** Durable across restarts (SQL immediately, Redis with AOF); execution timing precision is bounded by polling interval (typically 200ms–1s).
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **Midnight thundering herd:** Scheduling 50,000 daily reminders for exact `00:00:00Z` causes a spike. Fix: add random jitter (`+ RANDOM(0, 300s)`) to `run_at`.
+2. **Cancellation before execution:** If the user pays at `t=120s`, either delete/cancel the scheduled job (`DELETE FROM jobs WHERE dedup_key = ...` / `ZREM delayed:jobs ...`) OR make the job handler check `WHERE status = 'unpaid'` before acting (always do the handler check regardless!).
+3. **Long-horizon schedules (months/years):** Keeping 10M future jobs in Redis RAM is expensive; store long-horizon schedules in SQL and only load upcoming 24h into Redis if needed.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Authorization re-check at execution time:** A job scheduled 7 days ago may belong to a user whose account was suspended or deleted yesterday—always re-verify entity state when the delayed job finally runs.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Delayed Job Support |
+| :--- | :--- |
+| **PostgreSQL / MySQL / SQLite** | `run_at` column + partial/composite index `(queue_name, run_at)`. |
+| **Redis** | `ZSET` + atomic Lua `ZRANGEBYSCORE` + `ZREM` + `LPUSH` (built into BullMQ `delay` option). |
+| **AWS SQS** | `DelaySeconds` (max 15 minutes); for longer delays use Step Functions, EventBridge Scheduler, or a SQL `run_at` table. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] A job with `run_at` in the future is NOT returned by `claimNext` before `run_at`.
+- [ ] A job becomes claimable immediately once `now() >= run_at`.
+- [ ] Running two `promoteDueJobsRedis` calls concurrently never promotes the same `jobId` twice.
+- [ ] Cancelling an order before `run_at` makes the expiration job a safe no-op.
+
+---
+
+## 14. When NOT to Use It
+
+- **Recurring cron schedules:** Use a dedicated cron scheduler / leader-elected ticker that enqueues one job per interval rather than self-rescheduling infinitely without deduplication.
+- **Sub-10ms real-time timers:** Queues have polling jitter; use in-process timers for short-lived (<5s) non-durable UI/protocol timeouts.
+
+---
+
+## 15. Related Patterns
+
+- [Worker Loop](./01-worker-loop.md)
+- [Retries, Backoff, Jitter, and Dead Letters](./02-retries-backoff-jitter-and-dead-letters.md)
+- [Job Idempotency](./04-job-idempotency.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why is `ZRANGEBYSCORE` followed by `ZREM` in application code unsafe for Redis delayed queues?**
+   <details><summary>Answer</summary>Two pollers running concurrently can both read the same `jobId` from `ZRANGEBYSCORE` before either calls `ZREM`, pushing duplicate jobs into the ready queue. Wrapping `ZRANGEBYSCORE` + `ZREM` + `LPUSH` in a single Lua script makes it atomic.</details>
+
+2. **SQS `DelaySeconds` has a 15-minute maximum. How do you schedule a job 7 days in the future?**
+   <details><summary>Answer</summary>Store it in a SQL `jobs` table with `run_at = now() + interval '7 days'` (or EventBridge Scheduler / Step Functions) and have a poller enqueue it to SQS when `run_at <= now()`.</details>
+
+3. **Why should a delayed "cancel unpaid order" job still check `status = 'unpaid'` when it runs?**
+   <details><summary>Answer</summary>Even if you attempt to `ZREM` or `DELETE` the scheduled job when the user pays, a race condition right at `t=15m` could still deliver the job—so the handler itself must be idempotent and state-checked.</details>
+
+---
+
+## 17. Exercises
+
+1. Implement `scheduleDelayedJobSql` and verify via `EXPLAIN ANALYZE` that `claimNext` uses `idx_jobs_pending_run_at`.
+2. Test `PROMOTE_DUE_LUA` against Redis with 100 jobs scheduled at staggered timestamps and verify exact promotion counts.
+
+---
+
+## 18. Summary
+
+Persist delayed jobs using a SQL `run_at` index (`WHERE status = 'pending' AND run_at <= CURRENT_TIMESTAMP`) or a Redis Sorted Set (`ZADD` + atomic Lua `ZRANGEBYSCORE`/`ZREM`), and always re-check entity state when the job fires.
+
+---
+
+## 19. Further Reading
+
+- Redis Documentation — Sorted Sets & Lua Scripting (`EVAL`)
+- BullMQ Documentation — Delayed Jobs
+
+---
+
+**Navigation:** [Previous: Priority and Fairness](./05-priority-and-fairness.md) | [Section Index](./README.md) | [Next: Backpressure and Concurrency Limits](./07-backpressure-and-concurrency-limits.md)

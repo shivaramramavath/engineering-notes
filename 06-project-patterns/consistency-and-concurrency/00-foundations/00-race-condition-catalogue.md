@@ -1,14 +1,14 @@
 # Race Condition Catalogue
 
-> **Intent:** Production-ready pattern for Race Condition Catalogue with atomic state guarantees and clean port interfaces.
+> **Intent:** Classify the five recurring concurrency bugs in backend systems and pair each with its single-round-trip atomic fix.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Module README](./README.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,379 @@
 ---
 
 ## 1. Problem
-In production systems, **Race Condition Catalogue** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Under single-user testing, "read first, decide in application code, then write" works 100% of the time. In production—behind load balancers, mobile retries, and concurrent workers—two requests interleave between the read and the write. The result is silent data corruption:
+
+- **Duplicate signups** when two requests register the same email simultaneously.
+- **Lost updates** on wallet balances, view counters, or inventory stock.
+- **Double-redeemed** one-time password-reset tokens or promo coupons.
+- **Duplicate orders and double charges** when a mobile client retries a timed-out `POST /orders`.
+- **Broken cross-row invariants** (e.g., all on-call doctors signing off at once) even under `REPEATABLE READ` isolation.
+
+Every one of these bugs belongs to one of five mechanical race categories. Naming the exact race lets you pick the exact one-hit database fix instead of guessing with application-level mutexes.
 
 ## 2. The Naive Approach (and Why It Fails)
+
+The universal anti-pattern is splitting a state transition into two separate round trips: a read (`SELECT`) followed by a blind write (`INSERT` or `UPDATE`).
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive Check-Then-Insert + Read-Modify-Write + TOCTOU
+export async function naiveSignupAndRedeem(db, email, token) {
+  // 1. Check-Then-Insert race: two requests both see 0 rows
+  const existing = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+  if (existing.rows.length > 0) throw new Error('Email taken');
+  const user = await db.query('INSERT INTO users (email) VALUES ($1) RETURNING id', [email]);
+
+  // 2. TOCTOU race: two requests both see used_at IS NULL
+  const reset = await db.query(
+    'SELECT id FROM promo_tokens WHERE token = $1 AND used_at IS NULL',
+    [token]
+  );
+  if (reset.rows.length === 0) throw new Error('Invalid token');
+  await db.query('UPDATE promo_tokens SET used_at = NOW() WHERE id = $1', [reset.rows[0].id]);
+
+  // 3. Read-Modify-Write race: both read balance = 0, both write 100
+  const wallet = await db.query('SELECT balance FROM wallets WHERE user_id = $1', [user.rows[0].id]);
+  const nextBalance = wallet.rows[0].balance + 100;
+  await db.query('UPDATE wallets SET balance = $1 WHERE user_id = $2', [nextBalance, user.rows[0].id]);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **No atomicity across round trips:** Between `SELECT` and `INSERT`/`UPDATE`, another connection executes the exact same `SELECT` on the same pre-write snapshot.
+2. **Application-side math:** Computing `balance + 100` in Node.js discards concurrent increments because the `UPDATE` overwrites the column with a stale absolute value instead of applying a relative delta.
+3. **Default isolation (`READ COMMITTED`):** Does not prevent two concurrent transactions from reading the same uncommitted-free snapshot and then racing on writes.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Multi-instance deployments:** In-memory locks (`Map`, `AsyncLock`) only protect one process; horizontal scaling renders them useless.
+- **Latency budget:** Acquiring coarse table locks or `SERIALIZABLE` retries everywhere degrades throughput; each race should be solved with the lightest atomic primitive that guarantees correctness.
+- **Network unreliability:** Clients retry when `200 OK` responses drop; database isolation alone cannot stop a sequential retry from creating a second row.
+- **Invariant scope:** Single-row invariants (`balance >= 0`) are cheap to enforce atomically; multi-row invariants (write skew) require stronger coordination (`SERIALIZABLE` or parent-row locking).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Classify every concurrent mutation into one of the five canonical race archetypes and replace the multi-step read-then-write with a **single atomic statement** (or **explicit parent lock / `SERIALIZABLE`** for multi-row write skew).
+
+| Race | Mechanism | Classic Victim | One-Hit Fix |
+| :--- | :--- | :--- | :--- |
+| **Check-Then-Insert** | `SELECT` → `INSERT` | Duplicate signup | `INSERT ... ON CONFLICT DO NOTHING RETURNING` |
+| **Read-Modify-Write** | `SELECT` → compute → `UPDATE` | Lost counter / wallet balance | `UPDATE ... SET x = x + d WHERE ...` |
+| **TOCTOU (Time-of-Check to Time-of-Use)** | Check permission/token → act later | Double-redeemed reset token | `DELETE ... RETURNING` / `UPDATE ... WHERE used_at IS NULL` |
+| **Double-Submit / Retry Race** | Network retry creates 2 orders | Duplicate payment | `Idempotency-Key` + `UNIQUE` constraint |
+| **Write Skew** | Two TXs read disjoint rows, write overlapping invariant | Last two on-call doctors both sign off | `SERIALIZABLE` or lock shared parent row (`FOR UPDATE`) |
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Start["Concurrent Mutation"] --> Q1{"Single row or<br/>unique key?"}
+    Q1 -->|Yes| Q2{"Creating new row<br/>or mutating existing?"}
+    Q2 -->|New row| CTI["Check-Then-Insert<br/>Fix: INSERT ON CONFLICT"]
+    Q2 -->|Retryable POST| DSR["Double-Submit Race<br/>Fix: Idempotency-Key + UNIQUE"]
+    Q2 -->|One-time consume| TOCTOU["TOCTOU<br/>Fix: UPDATE/DELETE ... RETURNING"]
+    Q2 -->|Delta / Counter| RMW["Read-Modify-Write<br/>Fix: UPDATE SET x = x + d WHERE ..."]
+    Q1 -->|No: Multi-row invariant| WS["Write Skew<br/>Fix: SERIALIZABLE or Parent FOR UPDATE"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+INTERFACE RaceSafeStore
+    FUNCTION createUniqueUser(email) -> User | "ALREADY_EXISTS"
+    FUNCTION applyBalanceDelta(userId, delta) -> Balance | "INSUFFICIENT_FUNDS"
+    FUNCTION redeemOneTimeToken(token) -> TokenRecord | "ALREADY_USED_OR_INVALID"
+    FUNCTION signOffDoctor(shiftId, doctorId) -> "SIGNED_OFF" | "MIN_ON_CALL_REQUIRED"
+END INTERFACE
+
+FUNCTION onboardUserWithPromo(store, email, promoToken, bonusCents)
+    user = CALL store.createUniqueUser(email)
+    IF user == "ALREADY_EXISTS" THEN RETURN status(409, "Email already registered")
+
+    tokenResult = CALL store.redeemOneTimeToken(promoToken)
+    IF tokenResult == "ALREADY_USED_OR_INVALID" THEN RETURN status(410, "Token invalid or already redeemed")
+
+    balance = CALL store.applyBalanceDelta(user.id, bonusCents)
+    RETURN status(201, { userId: user.id, balance })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters implementation (ES2024+)
+export class PostgresRaceSafeAdapter {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  // 1. Fixes Check-Then-Insert via UNIQUE constraint + ON CONFLICT
+  async createUniqueUser(email) {
+    const sql = `
+      INSERT INTO users (email)
+      VALUES ($1)
+      ON CONFLICT (email) DO NOTHING
+      RETURNING id, email
+    `;
+    const { rows } = await this.pool.query(sql, [email]);
+    return rows[0] ?? null;
+  }
+
+  // 2. Fixes Read-Modify-Write via atomic relative delta + guard
+  async applyBalanceDelta(userId, deltaCents) {
+    const sql = `
+      UPDATE wallets
+      SET balance_cents = balance_cents + $2
+      WHERE user_id = $1
+        AND balance_cents + $2 >= 0
+      RETURNING balance_cents
+    `;
+    const { rows } = await this.pool.query(sql, [userId, deltaCents]);
+    return rows[0]?.balance_cents ?? null;
+  }
+
+  // 3. Fixes TOCTOU via conditional UPDATE ... RETURNING
+  async redeemOneTimeToken(tokenHash) {
+    const sql = `
+      UPDATE promo_tokens
+      SET used_at = NOW()
+      WHERE token_hash = $1
+        AND used_at IS NULL
+        AND expires_at > NOW()
+      RETURNING id, bonus_cents
+    `;
+    const { rows } = await this.pool.query(sql, [tokenHash]);
+    return rows[0] ?? null;
+  }
+
+  // 4. Fixes Write Skew by locking the shared parent shift row
+  async signOffDoctor(shiftId, doctorId) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Lock the shared parent row so concurrent sign-offs serialize here
+      await client.query('SELECT id FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+
+      const { rows: countRows } = await client.query(
+        'SELECT COUNT(*)::int AS active FROM shift_assignments WHERE shift_id = $1 AND on_call = true',
+        [shiftId]
+      );
+      if (countRows[0].active <= 1) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'MIN_ON_CALL_REQUIRED' };
+      }
+
+      await client.query(
+        'UPDATE shift_assignments SET on_call = false WHERE shift_id = $1 AND doctor_id = $2',
+        [shiftId, doctorId]
+      );
+      await client.query('COMMIT');
+      return { ok: true };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export async function redeemPromoHandler(store, { userId, tokenHash }) {
+  const redeemed = await store.redeemOneTimeToken(tokenHash);
+  if (!redeemed) {
+    return { status: 410, body: { error: 'Token invalid, expired, or already used' } };
+  }
+  const newBalance = await store.applyBalanceDelta(userId, redeemed.bonus_cents);
+  return { status: 200, body: { balanceCents: newBalance } };
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **`createUniqueUser` eliminates Check-Then-Insert:** Instead of querying `SELECT` first, it attempts `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING`. PostgreSQL's unique index serializes concurrent inserts on the same email; only the winner gets a row back, while the loser receives `null`.
+2. **`applyBalanceDelta` eliminates Read-Modify-Write:** The arithmetic `balance_cents + $2` executes inside the database's row lock during `UPDATE`. Combined with `AND balance_cents + $2 >= 0`, it prevents both lost updates and negative balances in one round trip.
+3. **`redeemOneTimeToken` eliminates TOCTOU:** Checking `used_at IS NULL AND expires_at > NOW()` and setting `used_at = NOW()` happen atomically in the same `UPDATE`. Two concurrent callers cannot both claim the same token.
+4. **`signOffDoctor` eliminates Write Skew:** Because two doctors update *disjoint* rows in `shift_assignments`, row locks on those individual rows wouldn't conflict. Locking the shared parent `shifts` row with `FOR UPDATE` forces concurrent transactions on the same shift to run sequentially.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Request A (Redeem)
+    participant B as Request B (Redeem)
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over A,B: Both arrive simultaneously with token T1
+    A->>DB: UPDATE promo_tokens SET used_at=NOW() WHERE token_hash=T1 AND used_at IS NULL RETURNING id
+    B->>DB: UPDATE promo_tokens SET used_at=NOW() WHERE token_hash=T1 AND used_at IS NULL RETURNING id
+    Note over DB: Row lock acquired by A; B waits on row lock
+    DB-->>A: 1 row returned (id=42, bonus=500)
+    Note over DB: A commits; B re-evaluates WHERE used_at IS NULL -> false
+    DB-->>B: 0 rows returned
+    A-->>A: 200 OK (bonus credited)
+    B-->>B: 410 Gone (already used)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE users (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE wallets (
+    user_id       BIGINT PRIMARY KEY REFERENCES users(id),
+    balance_cents BIGINT NOT NULL CHECK (balance_cents >= 0)
+);
+
+CREATE TABLE promo_tokens (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    token_hash  TEXT NOT NULL UNIQUE,
+    bonus_cents INT NOT NULL CHECK (bonus_cents > 0),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_at     TIMESTAMPTZ NULL
+);
+
+CREATE TABLE shifts (
+    id         BIGINT PRIMARY KEY,
+    shift_date DATE NOT NULL
+);
+
+CREATE TABLE shift_assignments (
+    shift_id  BIGINT NOT NULL REFERENCES shifts(id),
+    doctor_id BIGINT NOT NULL,
+    on_call   BOOLEAN NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (shift_id, doctor_id)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (TOCTOU on `promo_tokens`):**
+| Step | Request A (`T1`) | Request B (`T1`) | `promo_tokens` Row | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `SELECT ... WHERE used_at IS NULL` → found | — | `used_at = NULL` | A proceeds |
+| 2 | — | `SELECT ... WHERE used_at IS NULL` → found | `used_at = NULL` | B proceeds |
+| 3 | `UPDATE SET used_at = NOW()` | — | `used_at = t1` | A credits +500 |
+| 4 | — | `UPDATE SET used_at = NOW()` | `used_at = t2` | B credits +500 (**Double redeem!**) |
+
+**Fixed (Atomic `UPDATE ... WHERE used_at IS NULL RETURNING`):**
+| Step | Request A (`T1`) | Request B (`T1`) | `promo_tokens` Row | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `UPDATE ... WHERE used_at IS NULL RETURNING` | — | Locked by A, `used_at = t1` | A gets row (bonus=500) |
+| 2 | — | `UPDATE ... WHERE used_at IS NULL RETURNING` | Waits for A, then sees `used_at != NULL` | B gets **0 rows** (`410 Gone`) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 2 per race (1 `SELECT` + 1 `INSERT`/`UPDATE`).
+- **Fixed round trips:** 1 for single-row races (Check-Then-Insert, Read-Modify-Write, TOCTOU, Double-Submit); 3 inside a transaction for parent-row Write Skew.
+- **Locking / Isolation:**
+  - Single-row fixes work safely under default `READ COMMITTED` because the database acquires a row-level (or unique-index) lock and re-evaluates the `WHERE` predicate after the lock holder commits.
+  - Write Skew requires either `SERIALIZABLE` (with retry on `40001`) or an explicit `SELECT ... FOR UPDATE` on a shared parent row under `READ COMMITTED`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client retry after timeout** | Even atomic `INSERT` or `UPDATE` runs twice if retried sequentially | Pair with `Idempotency-Key` on non-idempotent endpoints |
+| **Partial failure between token redeem and wallet credit** | Token marked `used_at` but wallet credit fails | Wrap both statements in one `BEGIN ... COMMIT` transaction |
+| **`SERIALIZABLE` serialization failure (`40001`)** | Concurrent write-skew transactions abort one caller | Implement bounded exponential-backoff retry on SQLSTATE `40001` |
+| **Missing `CHECK` constraint** | Buggy negative delta drives wallet below zero | Add `CHECK (balance_cents >= 0)` at the schema level as a safety net |
+| **Replica lag on read-after-write** | User signs up on primary, immediate `GET` hits stale replica | Route read-your-own-writes to primary or return created entity from `RETURNING` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Token storage:** Store `SHA-256(token)` in `promo_tokens.token_hash`, never the raw token, so a database dump does not leak unredeemed codes.
+- **Timing & enumeration:** When `createUniqueUser` returns `null`, avoid leaking whether an email exists on public password-reset endpoints; on signup, return a generic `409` or follow your product's account-enumeration policy.
+- **Negative-quantity abuse:** Always validate `deltaCents > 0` for credits and enforce `balance_cents + $2 >= 0` in SQL so tampered payloads cannot underflow balances.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT ... ON CONFLICT DO NOTHING RETURNING`, `UPDATE ... RETURNING`, `SERIALIZABLE` | `READ COMMITTED` re-evaluates `WHERE` after lock wait; `REPEATABLE READ` throws `40001` on concurrent update |
+| **MySQL (InnoDB)** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`, `UPDATE ... WHERE`, `SERIALIZABLE` | No `UPDATE ... RETURNING` in MySQL 8.0; check `affectedRows === 1` |
+| **SQLite** | `INSERT OR IGNORE ... RETURNING`, `UPDATE ... RETURNING` | Single-writer lock (`SQLITE_BUSY`); use `BEGIN IMMEDIATE` for multi-statement transactions |
+| **Redis** | `SET key val NX EX 60`, `INCRBY`, Lua scripts | Single-threaded execution eliminates intra-key races, but lacks multi-key ACID across shards |
+| **MongoDB** | `findOneAndUpdate({ token, usedAt: null }, { $set: { usedAt: new Date() } })` | Atomic per single document; multi-document invariants need multi-doc transactions |
+| **DynamoDB** | `ConditionExpression: "attribute_not_exists(pk)"` or `"usedAt = :null"` | Throws `ConditionalCheckFailedException` on race loss; map to `409`/`410` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Concurrent duplicate signup | Fire 20 parallel `createUniqueUser('a@b.com')` calls | Exactly 1 returns user row; 19 return `null` |
+| Concurrent wallet increments | Start balance `0`, fire 50 parallel `+100` updates | Final balance is `5000` (zero lost updates) |
+| Concurrent token redemption | Fire 10 parallel `redeemOneTimeToken(hash)` calls | Exactly 1 returns token; 9 receive `null` |
+| Write skew on last doctor | 2 doctors on call, both call `signOffDoctor` concurrently | Exactly 1 succeeds; 1 fails with `MIN_ON_CALL_REQUIRED` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Append-only immutable logs:** If every event is a new row with a server-generated UUID and no uniqueness or balance invariant, plain `INSERT` has no race to fix.
+- **Purely idempotent overwrites with a monotonic version:** If a client sends the full state with a `version` number, optimistic concurrency (`WHERE version = $expected`) is simpler than `FOR UPDATE`.
+- **Single-user local scratch data:** In-memory state in a single-threaded UI does not need database locking.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Atomicity vs Isolation vs Idempotency](./01-atomicity-vs-isolation-vs-idempotency.md)
+- [At-Least-Once Delivery and Duplicates](./02-at-least-once-and-duplicates.md)
+- [Idempotency Keys End-to-End](../01-idempotency/00-idempotency-keys-end-to-end.md)
+- [Optimistic vs Pessimistic Decision Guide](../02-locking/00-optimistic-vs-pessimistic-decision-guide.md)
+- [Double-Spend Prevention for Wallets](../03-limits-and-quotas/05-double-spend-prevention-for-wallets.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why doesn't PostgreSQL's default READ COMMITTED isolation prevent Check-Then-Insert or Read-Modify-Write?</summary>
+Under `READ COMMITTED`, each statement gets a fresh snapshot as of the start of that statement. When two transactions run `SELECT balance` concurrently, both see the same committed value. When they subsequently run `UPDATE wallets SET balance = 200` (computed in app code), the second transaction waits for the first to commit and then overwrites `200` with `200`, losing the first increment.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What is the difference between a Read-Modify-Write race and Write Skew?</summary>
+Read-Modify-Write happens on the **same row** (two transactions read `balance=100` and both write `150`), which `REPEATABLE READ` or atomic `UPDATE SET x = x + d` prevents. Write Skew happens across **disjoint rows** that share a multi-row invariant (e.g., two doctors reading `COUNT(*) = 2` and each updating their own row to `on_call = false`), which `REPEATABLE READ` does **not** prevent—it requires `SERIALIZABLE` or locking a shared parent row.
+</details>
+
+<details>
+<summary>3. Why is `DELETE ... RETURNING` or `UPDATE ... WHERE used_at IS NULL RETURNING` better than `SELECT FOR UPDATE` for one-time tokens?</summary>
+It completes in **one database round trip** instead of three (`BEGIN`, `SELECT FOR UPDATE`, `UPDATE`, `COMMIT`), holds the row lock for microseconds instead of across network round trips, and cannot forget to commit or release the lock on app-side exceptions.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Race Condition Catalogue</summary>
+<summary>Exercise 1: Fix a naive coupon-claim endpoint with a max-redemption limit</summary>
+A coupon has `max_uses = 100` and `uses = 99`. Two users redeem it at the same instant. Write the single-statement SQL and pseudocode that prevents `uses` from reaching `101`.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Race Condition Catalogue
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION claimCoupon(db, couponCode)
+    row = CALL db.query("
+        UPDATE coupons
+        SET uses = uses + 1
+        WHERE code = :code
+          AND uses < max_uses
+        RETURNING id, discount_cents
+    ", { code: couponCode })
+
+    IF row IS NULL THEN RETURN status(409, "Coupon exhausted")
+    RETURN status(200, row)
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Race Condition Catalogue:** Production-ready pattern for Race Condition Catalogue with atomic state guarantees and clean port interfaces.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Every concurrency bug in typical CRUD apps maps to one of five archetypes: **Check-Then-Insert**, **Read-Modify-Write**, **TOCTOU**, **Double-Submit**, or **Write Skew**.
+- Never split a check and a mutation across two network round trips when the database can evaluate the condition inside the `INSERT`, `UPDATE`, or `DELETE` itself.
+- Use `ON CONFLICT` for uniqueness, relative deltas (`x = x + d`) for counters/balances, conditional `UPDATE/DELETE ... RETURNING` for one-time tokens, `Idempotency-Key` for retries, and `SERIALIZABLE` or parent `FOR UPDATE` for multi-row write skew.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [PostgreSQL Documentation: Concurrency Control](https://www.postgresql.org/docs/current/mvcc.html)
+- [Martin Kleppmann — Designing Data-Intensive Applications, Ch. 7 (Transactions)](https://dataintensive.net/)
+- [PostgreSQL Wiki: SSI (Serializable Snapshot Isolation)](https://wiki.postgresql.org/wiki/SSI)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-atomicity-vs-isolation-vs-idempotency](./01-atomicity-vs-isolation-vs-idempotency.md) |
+**Navigation:** — | [Section Index](./README.md) | [Next: Atomicity vs Isolation vs Idempotency](./01-atomicity-vs-isolation-vs-idempotency.md)

@@ -1,19 +1,18 @@
 # Poison Messages
 
-> **Intent:** - A **poison message** crashes the worker (OOM, malformed JSON, unhandled `400` validation) before it can be NACKed—causing an infinite crash-restart loop!
+> **Intent:** Prevent crash-restart loops caused by malformed or OOM-inducing messages by validating schemas upfront, classifying permanent errors straight to the DLQ, and incrementing `attempts` inside `claimNext` *before* executing the handler.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [02-retries-backoff-jitter-and-dead-letters](./02-retries-backoff-jitter-and-dead-letters.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Worker Loop, Retries, Backoff, Jitter and Dead Letters |
+| **Datastores** | PostgreSQL, Redis Streams, SQS |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,345 @@
 ---
 
 ## 1. Problem
-In production systems, **Poison Messages** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A **poison message** is a job that crashes the worker process (OOM kill, native segfault, uncaught exception) *before* the worker can call `NACK`, or a message with a permanent error (malformed JSON, `400 Bad Request` validation failure, missing foreign key) that will **never** succeed no matter how many times it is retried.
+
+If `attempts` is only incremented inside `nackWithBackoff()`, a message that kills the worker process never increments `attempts`. When the lease expires, the next worker picks up the same poison message, crashes again, and triggers an infinite **crash-restart loop** that takes down your entire worker fleet.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: increments attempts ONLY inside catch/NACK, and retries 400 validation errors
+async function naiveClaimAndRun(db, handler) {
+  // attempts is NOT incremented here!
+  const job = await db.query("UPDATE jobs SET status = 'leased' ... RETURNING *");
+
+  try {
+    await handler.process(job); // If this OOMs or segfaults, catch block NEVER runs!
+    await db.query('DELETE FROM jobs WHERE id = $1', [job.id]);
+  } catch (err) {
+    // Retries even permanent 400 / SyntaxError 5 times, and never runs on OOM!
+    await db.query(
+      "UPDATE jobs SET status = 'pending', attempts = attempts + 1 WHERE id = $1",
+      [job.id]
+    );
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Infinite crash loop:** On OOM (e.g., processing a 500MB malformed image), the OS kills the container before `catch` runs. `attempts` stays `0`, so the next container picks up the same job and dies too.
+2. **Wasted retries on permanent errors:** Retrying a `SyntaxError` or `400 Bad Request` 5 times with backoff wastes worker capacity for minutes on a job guaranteed to fail.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Crash accounting** | `attempts` must be incremented *durably* before running user code, even if that means a transient worker crash counts against `max_attempts`. |
+| **Error classification** | Distinguishing transient errors (`503`, `ETIMEDOUT`, `429`) from permanent errors (`400`, `422`, schema mismatch) prevents pointless retries. |
+| **Schema evolution** | Deploying a new producer payload before workers are updated can make valid messages look like poison messages if validation is overly strict. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Defend against poison messages with three layers:
+1. **Increment `attempts` inside `claimNext`:** Atomically bump `attempts = attempts + 1` *before* returning the job to the worker. If `attempts > max_attempts` (e.g., after repeated OOM crashes), route straight to DLQ without executing the handler.
+2. **Upfront schema validation:** Parse and validate the payload shape before allocating large buffers or calling external services.
+3. **Permanent vs transient error classification:** Throw/tag `PermanentJobError` (e.g., `400`, `404`, `ValidationError`) so `nack` routes it **immediately** to the DLQ without waiting for 5 retries.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Claim["claimNext():<br/>Atomically set status='leased',<br/>attempts = attempts + 1"] --> Exhausted{"attempts > max_attempts?"}
+    Exhausted -->|Yes - Crashed Earlier| DLQ["Move Straight to DLQ + Alert"]
+    Exhausted -->|No| Validate["Validate Payload Schema"]
+    Validate -->|Invalid| DLQ
+    Validate -->|Valid| Run["Execute Handler"]
+    Run -->|Permanent Error| DLQ
+    Run -->|Transient Error| Backoff["Retry with Backoff + Jitter"]
+    Run -->|Success| Ack["ACK Job"]
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
+FUNCTION claimNextSafe(db, lease_seconds):
+    BEGIN TRANSACTION
+        job = SELECT * FROM jobs
+              WHERE (status = 'pending' OR (status = 'leased' AND leased_until < NOW()))
+                AND run_at <= NOW()
+              ORDER BY run_at ASC LIMIT 1
+              FOR UPDATE SKIP LOCKED
+        IF job IS NULL: COMMIT; RETURN NULL
+
+        IF job.attempts >= job.max_attempts:
+            // Earlier attempts crashed the worker before NACK!
+            UPDATE jobs SET status = 'dead', last_error = 'Exceeded max_attempts (worker crash/timeout)'
+            WHERE id = job.id
+            COMMIT
+            EMIT_ALERT("job.poison_detected", job.id)
+            RETURN NULL
+
+        UPDATE jobs
+        SET status = 'leased',
+            attempts = attempts + 1,
+            leased_until = NOW() + lease_seconds,
+            lease_token = NEW_UUID()
+        WHERE id = job.id
     COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+    RETURN job
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+class PermanentJobError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = 'PermanentJobError';
+    this.isPermanent = true;
+    this.cause = cause;
   }
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+/**
+ * Claims the next job and increments attempts BEFORE handler execution.
+ * Any job that already hit max_attempts (via repeated worker crashes) is quarantined to DLQ.
+ */
+async function claimNextWithPoisonGuard(db, alerts, { queueName, leaseSeconds = 30 }) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(
+      `SELECT id, payload, attempts, max_attempts
+       FROM jobs
+       WHERE queue_name = $1
+         AND (status = 'pending' OR (status = 'leased' AND leased_until < now()))
+         AND run_at <= now()
+       ORDER BY run_at ASC
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED`,
+      [queueName]
+    );
+
+    if (rows.length === 0) {
+      await client.query('COMMIT');
+      return null;
+    }
+
+    const job = rows[0];
+
+    // If a previous worker crashed (OOM/SIGKILL) on the last attempt, quarantine now
+    if (job.attempts >= job.max_attempts) {
+      await client.query(
+        `UPDATE jobs
+         SET status = 'dead',
+             dead_at = now(),
+             lease_token = NULL,
+             last_error = 'Poison message: worker crashed/timed out before NACK'
+         WHERE id = $1`,
+        [job.id]
+      );
+      await client.query('COMMIT');
+      await alerts.emit('job.poison_quarantined', { jobId: job.id, queueName });
+      return null;
+    }
+
+    const updated = await client.query(
+      `UPDATE jobs
+       SET status = 'leased',
+           attempts = attempts + 1,
+           leased_until = now() + ($2 * interval '1 second'),
+           lease_token = gen_random_uuid()
+       WHERE id = $1
+       RETURNING id, queue_name, payload, attempts, max_attempts, lease_token`,
+      [job.id, leaseSeconds]
+    );
+
+    await client.query('COMMIT');
+    return updated.rows[0];
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Validates payload upfront and classifies permanent vs transient errors.
+ */
+async function executeWithPoisonGuard(job, validatePayload, handler, nackFn, dlqFn) {
+  try {
+    const parsed = validatePayload(job.payload);
+    if (!parsed.ok) {
+      throw new PermanentJobError(`Schema validation failed: ${parsed.reason}`);
+    }
+    await handler.process(parsed.value, job);
+  } catch (err) {
+    if (err.isPermanent || err.statusCode === 400 || err.statusCode === 422) {
+      await dlqFn(job, err);
+      return;
+    }
+    await nackFn(job, err);
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Poison Messages</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Poison Messages
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Poison Messages:** - A **poison message** crashes the worker (OOM, malformed JSON, unhandled `400` validation) before it can be NACKed—causing an infinite crash-restart loop!
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Pre-execution `attempts + 1`:** Even if `handler.process` triggers an OOM kill, `attempts` is already durably incremented in PostgreSQL.
+2. **Quarantine on next claim:** Once `job.attempts >= job.max_attempts`, `claimNextWithPoisonGuard` moves the row to `status = 'dead'` and emits `job.poison_quarantined` without ever passing the toxic payload to `handler.process` again.
+3. **`PermanentJobError` fast-path:** Schema validation failures and `400`/`422` errors bypass retry backoff and go straight to `dlqFn`.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DB as Jobs Table
+    participant W1 as Worker 1
+    participant W2 as Worker 2
+    participant Ops as Alerts
+
+    W1->>DB: claimNextWithPoisonGuard() -> job #99 (attempts=4->5)
+    W1->>W1: Handler OOMs on 500MB payload (Process Killed!)
+    Note over DB: Lease expires after 30s; attempts is already 5
+
+    W2->>DB: claimNextWithPoisonGuard() sees attempts (5) >= max_attempts (5)
+    W2->>DB: UPDATE jobs SET status = 'dead' (never runs handler!)
+    W2->>Ops: emit('job.poison_quarantined', { jobId: 99 })
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE jobs (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    queue_name   TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    attempts     INT NOT NULL DEFAULT 0,
+    max_attempts INT NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    run_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    leased_until TIMESTAMPTZ,
+    lease_token  UUID,
+    last_error   TEXT,
+    dead_at      TIMESTAMPTZ
+);
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: `job #99` contains a corrupted payload that causes an OOM kill inside `handler.process()` (`max_attempts = 3`).
+
+| Attempt | Naive (`attempts + 1` in `catch`) | Fixed (`attempts + 1` in `claimNext`) |
 | :--- | :--- | :--- |
-| [02-retries-backoff-jitter-and-dead-letters](./02-retries-backoff-jitter-and-dead-letters.md) | [Module README](./README.md) | [04-job-idempotency](./04-job-idempotency.md) |
+| Claim 1 | `attempts` stays `0` -> Worker OOMs | `attempts` becomes `1` -> Worker OOMs |
+| Claim 2 | `attempts` stays `0` -> Worker OOMs | `attempts` becomes `2` -> Worker OOMs |
+| Claim 3 | `attempts` stays `0` -> Worker OOMs | `attempts` becomes `3` -> Worker OOMs |
+| Claim 4 | `attempts` stays `0` -> **Infinite crash loop!** | `attempts (3) >= max_attempts (3)` -> **Quarantined to DLQ without running handler** |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Round Trips:** Same as standard `claimNext` (1 transaction); quarantine happens inline during claim.
+- **Locks:** Single-row `FOR UPDATE SKIP LOCKED`.
+- **Consistency Level:** Durable crash-counting; guaranteed termination of poison crash loops within `max_attempts` lease cycles.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **Non-JSON / oversized raw bytes in broker:** If `JSON.parse(rawMessage)` itself throws `SyntaxError`, wrap parsing *inside* the `try/catch` and treat `SyntaxError` as `PermanentJobError`.
+2. **Transient fleet crash vs poison message:** If a bad deploy crashes *every* job on `claimNext`, `attempts` increments for healthy jobs too. Fix: keep `max_attempts` reasonable (e.g., `5`) and support bulk DLQ replay after rolling back the bad deploy.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Untrusted payload sizes:** Enforce a maximum payload size at enqueue time and stream/cap allocations in workers to prevent Zip-bomb or OOM DoS attacks via queued jobs.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | How Poison Crash Counting Works |
+| :--- | :--- |
+| **PostgreSQL / MySQL / SQLite** | Increment `attempts = attempts + 1` inside `claimNext` before returning the job. |
+| **AWS SQS** | SQS natively increments `ApproximateReceiveCount` on every `ReceiveMessage`—even if the worker crashes before `DeleteMessage`—and moves to DLQ when `maxReceiveCount` is reached. |
+| **Redis Streams** | `XPENDING` tracks the `deliveryCount` per message automatically; `XAUTOCLAIM` + checking `deliveryCount >= maxAttempts` moves poison items to a DLQ stream. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] Simulating a hard crash (`process.exit(1)`) inside `handler.process` still leaves `attempts` incremented in DB.
+- [ ] A job with `attempts >= max_attempts` is moved to `status = 'dead'` on claim without invoking `handler.process`.
+- [ ] Schema validation failure sends the job straight to DLQ on attempt 1 (no retries).
+
+---
+
+## 14. When NOT to Use It
+
+- Never skip poison-message protection in production queues; even internal producers eventually emit a malformed or unexpectedly huge payload.
+
+---
+
+## 15. Related Patterns
+
+- [Worker Loop](./01-worker-loop.md)
+- [Retries, Backoff, Jitter, and Dead Letters](./02-retries-backoff-jitter-and-dead-letters.md)
+- [Graceful Shutdown and Visibility Timeouts](./08-graceful-shutdown-and-visibility-timeouts.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why must `attempts` be incremented during `claimNext` rather than in `nack()`?**
+   <details><summary>Answer</summary>If a poison message causes an OOM kill or segfault, `nack()` never executes. Incrementing `attempts` durably before running the handler ensures the system detects the crash loop and quarantines the message after `max_attempts`.</details>
+
+2. **How do you classify errors in a worker so you don't retry permanent failures?**
+   <details><summary>Answer</summary>Validate payload schemas upfront and catch `400`/`422`/`SyntaxError`/missing-entity errors as `PermanentJobError`s, routing them straight to the DLQ while retrying `5xx`/`429`/network timeouts with backoff.</details>
+
+3. **How does AWS SQS handle poison messages without custom SQL?**
+   <details><summary>Answer</summary>SQS increments `ApproximateReceiveCount` on each `ReceiveMessage` call. Once it exceeds the queue's Redrive Policy `maxReceiveCount`, SQS automatically moves the message to the configured DLQ.</details>
+
+---
+
+## 17. Exercises
+
+1. Update `claimNext` in your worker library to increment `attempts` atomically before returning the job, and add a quarantine branch when `attempts >= max_attempts`.
+2. Add a `PermanentJobError` class and write a test proving a `400` validation error goes to DLQ on attempt 1.
+
+---
+
+## 18. Summary
+
+Protect worker fleets from poison-message crash loops by incrementing `attempts` durably inside `claimNext` before running handler code, validating schemas upfront, and routing permanent errors straight to the DLQ.
+
+---
+
+## 19. Further Reading
+
+- AWS SQS Developer Guide — Using Amazon SQS Dead-Letter Queues
+- *Enterprise Integration Patterns* — Invalid Message Channel
+
+---
+
+**Navigation:** [Previous: Retries, Backoff, Jitter and Dead Letters](./02-retries-backoff-jitter-and-dead-letters.md) | [Section Index](./README.md) | [Next: Job Idempotency](./04-job-idempotency.md)

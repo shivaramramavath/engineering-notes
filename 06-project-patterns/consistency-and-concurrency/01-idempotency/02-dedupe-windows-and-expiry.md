@@ -1,14 +1,14 @@
 # Dedupe Windows and Expiry
 
-> **Intent:** - Keep `idempotency_keys` for **24–72 hours** (long enough for mobile offline retries & webhook retry schedules) with `expires_at` indexed for batched cleanup (`DELETE ... WHERE id
+> **Intent:** Choose a 24–72 hour retention window for `idempotency_keys`, scope keys per tenant, and purge expired rows in bounded batches without locking production traffic.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-designing-idempotent-endpoints](./01-designing-idempotent-endpoints.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Designing Idempotent Endpoints](./01-designing-idempotent-endpoints.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis, MongoDB, DynamoDB |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,301 @@
 ---
 
 ## 1. Problem
-In production systems, **Dedupe Windows and Expiry** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Idempotency keys cannot be kept forever, nor can they expire in 60 seconds:
+- **Too short (e.g., 5 minutes):** A mobile app goes offline in an elevator and retries 2 hours later, or a webhook provider retries with exponential backoff over 48 hours—the key has already been purged, causing a duplicate charge.
+- **Forever (no expiry):** An `idempotency_keys` table storing JSON response bodies grows to hundreds of gigabytes, slowing down B-tree index inserts and bloating backups.
+- **Unbounded cleanup (`DELETE FROM idempotency_keys WHERE expires_at < NOW()`):** Deleting millions of expired rows in one transaction holds row locks, spikes WAL/redo I/O, and causes autovacuum/replication lag that stalls live checkout requests.
 
 ## 2. The Naive Approach (and Why It Fails)
-```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
-}
+
+```sql
+-- Naive 1: Global key without tenant_id (cross-tenant collision!)
+CREATE TABLE idempotency_keys (
+    idempotency_key TEXT PRIMARY KEY,
+    response_body   JSONB
+);
+
+-- Naive 2: Unbounded nightly DELETE that locks and stalls production
+DELETE FROM idempotency_keys WHERE expires_at < NOW();
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Cross-tenant collision & data leak:** If Tenant A sends `Idempotency-Key: "order-1"` (or a deterministic key), Tenant B sending `"order-1"` hits Tenant A's cached response!
+2. **Unbounded `DELETE` stalls:** Deleting 5,000,000 rows in a single statement generates massive WAL volume, saturates disk IOPS, and can lock out concurrent inserts/vacuums.
+3. **Expired-but-not-yet-deleted row:** If the cleanup job hasn't run yet and a row's `expires_at` has passed, a naive `INSERT` still hits a primary-key conflict instead of treating the expired key as reclaimable.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Retry horizon:** Mobile offline queues typically flush within 24 hours; webhook providers (Stripe, GitHub, Shopify) retry for up to **72 hours**.
+- **Storage budget:** Storing full `response_body` JSON for 72 hours at 1,000 RPS ≈ 259M rows unless expired rows are continuously pruned or partitioned.
+- **Cleanup latency:** Background purges must yield between small batches (`LIMIT 1000`) so live `POST` transactions never wait on cleanup locks.
+- **Tenant isolation:** Key uniqueness must be scoped to `(tenant_id, idempotency_key)`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Tenant-scoped primary key:** Use `PRIMARY KEY (tenant_id, idempotency_key)` and set `expires_at = NOW() + INTERVAL '24 hours'` (or `'72 hours'` for webhooks).
+2. **Expiry-aware acquisition:** Ignore or overwrite rows where `expires_at <= NOW()` even before the background cleaner deletes them.
+3. **Batched cleanup (or daily partitions):** Index `expires_at` and delete in bounded batches (`DELETE ... WHERE ctid IN (SELECT ctid ... LIMIT 1000)`) with a short sleep between batches, or drop daily time partitions (`DROP TABLE idempotency_keys_2026_12_01`).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Write["Live POST Request"] --> Key["PRIMARY KEY (tenant_id, idempotency_key)<br/>expires_at = NOW() + 24h..72h"]
+    Cron["Background Cleaner<br/>(Every 5 min)"] --> Batch["SELECT id WHERE expires_at < NOW()<br/>LIMIT 1000"]
+    Batch -->|"Rows > 0"| Del["DELETE WHERE id = ANY($ids)"]
+    Del --> Sleep["Sleep 100ms (Yield I/O)"]
+    Sleep --> Batch
+    Batch -->|"0 rows"| Done["Idle until next tick"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+FUNCTION purgeExpiredIdempotencyKeys(db, batchSize = 1000, maxBatches = 50)
+    totalDeleted = 0
+    FOR batch = 1 TO maxBatches
+        deleted = CALL db.query("
+            DELETE FROM idempotency_keys
+            WHERE id IN (
+                SELECT id FROM idempotency_keys
+                WHERE expires_at < NOW()
+                ORDER BY expires_at ASC
+                LIMIT :batchSize
+            )
+        ", { batchSize })
+
+        totalDeleted = totalDeleted + deleted
+        IF deleted < batchSize THEN BREAK
+        SLEEP(100ms)
+    END FOR
+    RETURN totalDeleted
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
-  });
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+export class PostgresIdempotencyMaintenanceAdapter {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  // Batched cleanup that never holds long locks or spikes WAL
+  async purgeExpiredBatch(batchSize = 1000) {
+    const sql = `
+      WITH doomed AS (
+        SELECT id
+        FROM idempotency_keys
+        WHERE expires_at < NOW()
+        ORDER BY expires_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM idempotency_keys
+      WHERE id IN (SELECT id FROM doomed)
+    `;
+    const { rowCount } = await this.pool.query(sql, [batchSize]);
+    return rowCount;
+  }
+
+  // Expiry-aware acquire: if an old key expired before cleanup ran, reclaim it
+  async acquireOrReclaim(tenantId, key, reqHash, ttlHours = 24) {
+    const sql = `
+      INSERT INTO idempotency_keys (tenant_id, idempotency_key, request_hash, status, expires_at)
+      VALUES ($1, $2, $3, 'IN_PROGRESS', NOW() + ($4 || ' hours')::INTERVAL)
+      ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
+        SET request_hash = EXCLUDED.request_hash,
+            status = 'IN_PROGRESS',
+            response_code = NULL,
+            response_body = NULL,
+            expires_at = EXCLUDED.expires_at
+        WHERE idempotency_keys.expires_at <= NOW()
+      RETURNING id
+    `;
+    const { rowCount } = await this.pool.query(sql, [tenantId, key, reqHash, String(ttlHours)]);
+    return rowCount === 1;
+  }
+}
+
+export async function runBoundedCleanupJob(store, { batchSize = 1000, maxBatches = 100, pauseMs = 100 } = {}) {
+  let totalDeleted = 0;
+
+  for (let i = 0; i < maxBatches; i++) {
+    const deleted = await store.purgeExpiredBatch(batchSize);
+    totalDeleted += deleted;
+    if (deleted < batchSize) break;
+    await new Promise((r) => setTimeout(r, pauseMs));
+  }
+
+  return { totalDeleted };
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **`FOR UPDATE SKIP LOCKED` in `purgeExpiredBatch`:** If multiple cleaner workers run concurrently, they skip rows locked by another worker instead of blocking each other or live traffic.
+2. **Bounded `LIMIT $1` + `pauseMs`:** Deleting 1,000 rows per transaction keeps lock duration under a few milliseconds and lets autovacuum and replication keep pace.
+3. **`acquireOrReclaim` handles the "expired but not yet purged" window:** If a key's `expires_at <= NOW()` and the cleaner hasn't deleted it yet, `ON CONFLICT ... DO UPDATE WHERE idempotency_keys.expires_at <= NOW()` atomically reclaims the slot.
+4. **No `ORDER BY` bottleneck:** Because `idx_idempotency_expires_at` indexes `expires_at`, `WHERE expires_at < NOW() ORDER BY expires_at ASC LIMIT 1000` performs a fast index scan.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C as Cleanup Cron
+    participant DB as PostgreSQL
+    participant API as Live Checkout API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    loop Every 100ms up to maxBatches
+        C->>DB: WITH doomed AS (SELECT id WHERE expires_at < NOW() LIMIT 1000 FOR UPDATE SKIP LOCKED) DELETE ...
+        API->>DB: INSERT (tenant_1, uuid_99) ON CONFLICT ...
+        Note over DB: Non-overlapping rows -> zero lock contention!
+        DB-->>API: 201 Created
+        DB-->>C: 1000 rows deleted
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
 CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+    id              BIGINT GENERATED ALWAYS AS IDENTITY,
+    tenant_id       TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),
+    response_code   INT NULL,
+    response_body   JSONB NULL,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key)
 );
+
+-- Required for fast batched expiry scans
+CREATE INDEX idx_idempotency_expires_at ON idempotency_keys (expires_at);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (Global Key + Unbounded `DELETE`):**
+| Step | Action | State | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Tenant A sends `key = "pay-1"` | `("pay-1": $10 receipt)` | Saved |
+| 2 | Tenant B sends `key = "pay-1"` | Matches Tenant A's row! | **Tenant B sees Tenant A's receipt (Data Leak!)** |
+| 3 | Nightly `DELETE WHERE expires_at < NOW()` | Locks 4M rows | **Checkout API times out for 45 seconds** |
+
+**Fixed (Tenant-Scoped PK + Batched Cleanup):**
+| Step | Action | State | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Tenant A sends `key = "pay-1"` | `(A, "pay-1"): $10` | Saved with `expires_at = +24h` |
+| 2 | Tenant B sends `key = "pay-1"` | `(B, "pay-1"): $50` | **Independent key; no collision!** |
+| 3 | Cleaner deletes `LIMIT 1000` per batch | 1,000 rows deleted in ~4ms | **Live traffic unaffected** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Live request round trips:** Same as standard idempotency (1 `INSERT ... ON CONFLICT`).
+- **Cleanup round trips:** 1 per batch of 1,000 expired rows.
+- **Locking / Isolation:** `FOR UPDATE SKIP LOCKED` ensures cleanup never blocks on active rows and never conflicts with a second cleaner instance.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Cleanup falls behind high write volume** | Table bloats and index degrades | Increase `maxBatches`, run cleaner more frequently, or switch to **daily range partitioning** (`DROP TABLE` is $O(1)$) |
+| **Retry arrives *after* 24h window** | Key expired/purged; retry executes as a new request | Choose 72h for webhooks/offline mobile; combine with natural unique keys (e.g., `order_id`) for permanent business invariants |
+| **DB server clock vs. app server clock** | App computes `expires_at` with skewed clock | Always use database `NOW() + INTERVAL '24 hours'` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Cross-tenant isolation:** `PRIMARY KEY (tenant_id, idempotency_key)` is mandatory in multi-tenant systems to prevent IDOR / cross-tenant response replay.
+- **GDPR / PII retention:** Keeping `response_body` for 24–72 hours is usually operationally justifiable, but do not keep `idempotency_keys` indefinitely if `response_body` contains user PII.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `WITH doomed AS (... LIMIT 1000 FOR UPDATE SKIP LOCKED) DELETE` or native daily partitioning | Partitioning avoids `VACUUM` bloat at >10M rows/day |
+| **MySQL (InnoDB)** | `DELETE FROM idempotency_keys WHERE expires_at < NOW() LIMIT 1000` | MySQL supports `DELETE ... LIMIT` directly |
+| **SQLite** | `DELETE FROM idempotency_keys WHERE id IN (SELECT id FROM idempotency_keys WHERE expires_at < datetime('now') LIMIT 1000)` | Run during low-traffic windows to minimize write-lock contention |
+| **Redis** | `SET idem:{tenant}:{key} val NX EX 86400` | Native lazy + active TTL expiration; zero cleanup job needed |
+| **MongoDB** | `db.idempotency_keys.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })` | Built-in background TTL monitor runs every 60s |
+| **DynamoDB** | Enable DynamoDB TTL on `expiresAt` (Unix epoch seconds) | Free background deletion (can lag up to 48h, so still check `expiresAt > now` in reads) |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Tenant isolation | Tenant A and Tenant B both send `Idempotency-Key: k1` | Both execute independently; neither sees the other's response |
+| Expired key reclaim | Insert `k1` with `expires_at = NOW() - 1m`, call `acquireOrReclaim` | Returns `true` and resets key to `IN_PROGRESS` |
+| Batched cleanup | Insert 2,500 expired rows + 500 active rows; run `purgeExpiredBatch(1000)` | 3 batches delete 1000, 1000, 500; 500 active rows remain untouched |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Permanent uniqueness invariants:** An `idempotency_keys` window (24–72h) is for *transport retries*, not permanent business uniqueness. A user's email uniqueness or "one review per `(user_id, product_id)`" belongs in a permanent `UNIQUE` constraint on the domain table.
+- **Redis-backed keys:** Redis handles `EX` TTL expiration natively, so you don't need a manual batched `DELETE` job.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Idempotency Keys End-to-End](./00-idempotency-keys-end-to-end.md)
+- [Storing and Replaying Responses](./03-storing-and-replaying-responses.md)
+- [Idempotent Webhooks](./04-idempotent-webhooks.md)
+- [Timeouts and Reconciliation Jobs](../04-workflows/04-timeouts-and-reconciliation-jobs.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is 24–72 hours the standard dedupe window for `idempotency_keys`?</summary>
+24 hours covers mobile offline queues and same-day user retries, while 72 hours covers standard webhook exponential-backoff schedules (e.g., Stripe retries for up to 3 days). Keeping keys much longer bloats the table and indexes without meaningful retry benefit.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why is `DELETE FROM idempotency_keys WHERE expires_at < NOW()` dangerous in production, and how do you fix it?</summary>
+An unbounded `DELETE` can lock millions of rows, saturate disk I/O and WAL/replication, and leave huge dead-tuple bloat for `VACUUM`. Fix it by deleting in bounded batches (`LIMIT 1000` with `FOR UPDATE SKIP LOCKED` and short sleeps) or by using daily time-based table partitions (`DROP TABLE` is instantaneous).
+</details>
+
+<details>
+<summary>3. Why must `tenant_id` be part of the primary key of `idempotency_keys`?</summary>
+If two tenants happen to use the same key (for example `"test-key-1"` or a deterministic client key), a global `idempotency_key` primary key would cause Tenant B to receive Tenant A's cached HTTP response—a severe cross-tenant data leak.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Dedupe Windows and Expiry</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Dedupe Windows and Expiry
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Design a daily-partitioned `idempotency_keys` table for high throughput (50M requests/day)</summary>
+At 50M rows/day, even batched `DELETE`s generate heavy `VACUUM` overhead. Write the PostgreSQL declarative partitioning DDL for `idempotency_keys` so expired days can be dropped instantaneously.
+
+```sql
+CREATE TABLE idempotency_keys (
+    tenant_id       TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    response_code   INT NULL,
+    response_body   JSONB NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key, created_at)
+) PARTITION BY RANGE (created_at);
+
+-- Drop expired partitions in O(1) without VACUUM overhead:
+-- DROP TABLE idempotency_keys_2026_12_01;
 ```
 </details>
 
 ## 18. Summary
-- **Dedupe Windows and Expiry:** - Keep `idempotency_keys` for **24–72 hours** (long enough for mobile offline retries & webhook retry schedules) with `expires_at` indexed for batched cleanup (`DELETE ... WHERE id
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Retain `idempotency_keys` for **24–72 hours** to cover mobile offline retries and webhook backoff schedules.
+- Always scope uniqueness to **`(tenant_id, idempotency_key)`** to prevent cross-tenant collisions and data leaks.
+- Index `expires_at` and purge in **bounded batches (`LIMIT 1000`)**—or use daily partitions—so cleanup never stalls live traffic.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html)
+- [Stripe Engineering: Idempotency Key Retention](https://docs.stripe.com/api/idempotent_requests)
+- [MongoDB Documentation: Expire Data from Collections with TTL](https://www.mongodb.com/docs/manual/core/index-ttl/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-designing-idempotent-endpoints](./01-designing-idempotent-endpoints.md) | [Module README](./README.md) | [03-storing-and-replaying-responses](./03-storing-and-replaying-responses.md) |
+**Navigation:** [Previous: Designing Idempotent Endpoints](./01-designing-idempotent-endpoints.md) | [Section Index](./README.md) | [Next: Storing and Replaying Responses](./03-storing-and-replaying-responses.md)

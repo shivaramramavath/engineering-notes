@@ -1,19 +1,18 @@
 # Retries, Backoff, Jitter and Dead Letters
 
-> **Intent:** - Retry transient failures with `delay = RANDOM(0, MIN(cap, base * 2^attempt))`.
+> **Intent:** Recover from transient failures using capped exponential backoff with full jitter, and isolate permanently failing jobs into a Dead-Letter Queue (DLQ) with alerting so healthy jobs are never blocked.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [01-worker-loop](./01-worker-loop.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Worker Loop, delivery guarantees |
+| **Datastores** | PostgreSQL, Redis, SQS / RabbitMQ |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,297 @@
 ---
 
 ## 1. Problem
-In production systems, **Retries, Backoff, Jitter and Dead Letters** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Background jobs frequently call external APIs (SMTP, Stripe, webhooks) that experience brief outages or rate limits (`429`/`503`), as well as occasional unrecoverable bugs (deleted user, invalid payload). Without a structured retry and dead-letter strategy:
+- **Immediate retries** hammer a struggling downstream service and keep workers pinned.
+- **Synchronized retries** (deterministic exponential backoff without jitter) cause **thundering herds**—thousands of failed jobs waking up at the exact same second.
+- **Infinite retries** trap failing jobs at the head of the queue forever, starving healthy jobs and hiding real bugs.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive NACK: immediate re-enqueue with no backoff, no jitter, and no max_attempts cap
+async function naiveNack(queue, job, err) {
+  await queue.requeueImmediately(job.id); // Hammers failing API + infinite loop!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Retry storm:** If an external webhook is down for 60 seconds, 1,000 jobs retry thousands of times per minute, saturating worker concurrency and ensuring the webhook can't recover.
+2. **Thundering herd (without jitter):** Even with `2^attempt` backoff, 1,000 jobs failing at `t=0` all wake up at `t=2s`, `t=4s`, `t=8s` in lockstep.
+3. **Queue starvation:** A single permanently broken job loops forever, consuming worker slots and masking operational failures.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Recovery speed vs downstream relief** | Short delays recover fast from blips; longer capped delays give overloaded APIs breathing room. |
+| **Full jitter** | `RANDOM(0, MIN(cap, base * 2^attempt))` spreads retry spikes evenly across the window. |
+| **Max attempts (`max_attempts = 5`)** | Too low = drops recoverable 2-minute outages; too high = delays alerting on broken jobs. |
+| **DLQ observability** | Moving a job to a DLQ without emitting an alert/metric turns visible failures into silent data loss. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Compute the next retry delay using **capped exponential backoff with full jitter**:
+$$\text{delay} = \text{RANDOM}(0, \min(\text{cap}, \text{base} \times 2^{\text{attempt}}))$$
+
+When `attempts >= max_attempts`, transition the job out of the main queue into a **Dead-Letter Queue (DLQ)** (or `status = 'dead'`) and emit an alert so operators can inspect and replay it without blocking healthy jobs.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Fail["Job Execution Fails"] --> Check{"attempts < max_attempts?"}
+    Check -->|Yes| Calc["delay = RANDOM(0, MIN(cap, base * 2^attempt))"]
+    Calc --> Requeue["Set status = 'pending',<br/>run_at = NOW() + delay"]
+    Check -->|No| DLQ["Move to Dead-Letter Queue (DLQ)<br/>(status = 'dead')"]
+    DLQ --> Alert["Emit Metric + Pager/Slack Alert"]
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+FUNCTION nackWithBackoff(db, alerts, job, err):
+    // Note: attempts was already incremented when claimed
+    IF job.attempts >= job.max_attempts:
+        MOVE job TO dead_letter_queue (status = 'dead', last_error = err.message)
+        CALL alerts.emit("job.dead_lettered", { jobId: job.id, queue: job.queue_name })
+        RETURN
+
+    raw_max = MIN(CAP_MS, BASE_MS * (2 ^ job.attempts))
+    delay_ms = RANDOM(0, raw_max)
+    next_run_at = NOW() + delay_ms
+
+    UPDATE jobs
+    SET status = 'pending',
+        run_at = next_run_at,
+        lease_token = NULL,
+        last_error = err.message
+    WHERE id = job.id AND lease_token = job.lease_token
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+/**
+ * Computes Full Jitter exponential backoff:
+ * delay = RANDOM(0, MIN(capMs, baseMs * 2^attempt))
+ */
+function computeFullJitterBackoffMs(attempt, { baseMs = 1000, capMs = 60_000, rng = Math.random } = {}) {
+  const exp = Math.min(capMs, baseMs * Math.pow(2, attempt));
+  return Math.floor(rng() * exp);
+}
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+/**
+ * Transitions a failed job either to a jittered future retry or to the DLQ.
+ */
+async function nackWithBackoff({ db, alerts, job, leaseToken, err, baseMs = 1000, capMs = 60_000 }) {
+  const errorMsg = String(err?.message || err).slice(0, 1000);
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  if (job.attempts >= job.maxAttempts) {
+    const res = await db.query(
+      `UPDATE jobs
+       SET status = 'dead',
+           lease_token = NULL,
+           dead_at = now(),
+           last_error = $3
+       WHERE id = $1 AND lease_token = $2
+       RETURNING id, queue_name`,
+      [job.id, leaseToken, errorMsg]
+    );
+
+    if (res.rowCount > 0) {
+      await alerts.emit('job.dead_lettered', {
+        jobId: job.id,
+        queue: res.rows[0].queue_name,
+        attempts: job.attempts,
+        error: errorMsg,
+      });
+    }
+    return { action: 'dead_lettered' };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const delayMs = computeFullJitterBackoffMs(job.attempts, { baseMs, capMs });
+
+  const res = await db.query(
+    `UPDATE jobs
+     SET status = 'pending',
+         lease_token = NULL,
+         run_at = now() + ($3 * interval '1 millisecond'),
+         last_error = $4
+     WHERE id = $1 AND lease_token = $2`,
+    [job.id, leaseToken, delayMs, errorMsg]
+  );
+
+  return { action: res.rowCount > 0 ? 'scheduled_retry' : 'lease_lost', delayMs };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Retries, Backoff, Jitter and Dead Letters</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Retries, Backoff, Jitter and Dead Letters
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Retries, Backoff, Jitter and Dead Letters:** - Retry transient failures with `delay = RANDOM(0, MIN(cap, base * 2^attempt))`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **`computeFullJitterBackoffMs`:** Caps `baseMs * 2^attempt` at `capMs` (preventing integer overflow or multi-day waits) and multiplies by `Math.random()` so retries spread uniformly across `[0, exp)`.
+2. **Exhaustion check (`job.attempts >= job.maxAttempts`):** Once `maxAttempts` (e.g., `5`) is reached, the job moves to `status = 'dead'` (or a dedicated `dead_letter_jobs` table) instead of `pending`.
+3. **Alerting on DLQ:** `alerts.emit('job.dead_lettered', ...)` fires only if `rowCount > 0` (meaning this worker held the valid lease), ensuring ops teams notice DLQ growth.
+4. **Lease-token fence:** Both `UPDATE` statements check `AND lease_token = $2` so a stale worker cannot accidentally reschedule or dead-letter an active job.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant DB as Jobs Table
+    participant Ext as External API
+    participant Ops as Alerting / DLQ Monitor
+
+    W->>DB: claimNext() -> job #12 (attempts=1, max=5)
+    W->>Ext: POST /webhook
+    Ext-->>W: 503 Service Unavailable
+    W->>DB: nackWithBackoff -> run_at = now + RANDOM(0, 2000ms)
+
+    Note over W,DB: ...after 5 failed attempts...
+    W->>DB: claimNext() -> job #12 (attempts=5, max=5)
+    W->>Ext: POST /webhook
+    Ext-->>W: 503 Service Unavailable
+    W->>DB: UPDATE jobs SET status = 'dead'
+    W->>Ops: emit('job.dead_lettered', { jobId: 12 })
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE jobs (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    queue_name   TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending', -- pending | leased | completed | dead
+    attempts     INT NOT NULL DEFAULT 0,
+    max_attempts INT NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    run_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    leased_until TIMESTAMPTZ,
+    lease_token  UUID,
+    last_error   TEXT,
+    dead_at      TIMESTAMPTZ
+);
+
+CREATE INDEX idx_jobs_dead ON jobs (queue_name, dead_at DESC) WHERE status = 'dead';
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: 500 webhook jobs fail simultaneously at `t=0` because the partner API is down for 10 seconds (`baseMs=1000`, `capMs=60000`, `maxAttempts=5`).
+
+| Attempt | Naive Fixed Retry (No Jitter, No Cap) | Full Jitter Backoff + DLQ |
 | :--- | :--- | :--- |
-| [01-worker-loop](./01-worker-loop.md) | [Module README](./README.md) | [03-poison-messages](./03-poison-messages.md) |
+| Attempt 1 | All 500 retry at `t=0ms` -> partner crushed | 500 retries spread across `[0ms, 2000ms]` |
+| Attempt 2 | All 500 retry at `t=0ms` -> partner crushed | 500 retries spread across `[0ms, 4000ms]` |
+| Attempt 3 | All 500 retry at `t=0ms` -> partner crushed | Partner recovers at `t=10s`; retries succeed smoothly |
+| Permanently broken job | Loops infinitely, blocking worker slots | Moves to `status = 'dead'` after Attempt 5 + triggers alert |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Round Trips:** 1 `UPDATE` to `jobs` (+ 1 async alert emit when dead-lettered).
+- **Locks:** Single row update fenced by `lease_token`.
+- **Consistency Level:** Durable state transition in SQL; DLQ jobs remain inspectable and replayable (`UPDATE jobs SET status = 'pending', attempts = 0, run_at = now()`).
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **`RANDOM(0, exp)` returning `0ms`:** Full jitter can occasionally pick `0ms` (immediate retry). If you want a minimum floor, use `minDelay + RANDOM(0, exp - minDelay)`.
+2. **Large `attempt` exponent overflow:** Computing `2 ** 1000` in JS yields `Infinity`. Always cap `attempt` or apply `Math.min(capMs, baseMs * Math.pow(2, attempt))` (in JS `Math.min(60000, Infinity)` safely returns `60000`).
+3. **DLQ replay storm:** Replaying 10,000 dead-lettered jobs at once with `run_at = now()` can overload downstream APIs. Fix: stagger `run_at` with jitter when replaying.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Truncate and sanitize `last_error`:** Never dump full stack traces with env vars, API keys, or PII into `last_error` or alert payloads sent to Slack/PagerDuty.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Retry & DLQ Mechanism |
+| :--- | :--- |
+| **PostgreSQL / MySQL / SQLite** | `run_at` timestamp column + `status = 'dead'` (or `dead_letter_jobs` archive table). |
+| **Redis (BullMQ / Streams)** | BullMQ has built-in `backoff: { type: 'exponential', delay: 1000 }` + `removeOnFail: false`; Redis Streams uses `XPENDING` delivery count to move to a DLQ stream. |
+| **SQS** | `ChangeMessageVisibility` for per-retry backoff + Redrive Policy (`maxReceiveCount = 5`) to an SQS DLQ. |
+| **RabbitMQ** | Per-message TTL + Dead-Letter Exchange (`x-dead-letter-exchange`) routing to a delay queue or DLQ. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] `computeFullJitterBackoffMs` never exceeds `capMs` even for `attempt = 50`.
+- [ ] A job with `attempts < maxAttempts` transitions to `pending` with `run_at > now()`.
+- [ ] A job with `attempts >= maxAttempts` transitions to `dead` and emits `job.dead_lettered`.
+- [ ] Dead-lettered jobs are never returned by `claimNext()`.
+
+---
+
+## 14. When NOT to Use It
+
+- **Permanent client errors (`400 Bad Request`, schema validation error):** Do not retry 5 times with backoff—send straight to the DLQ (see [Poison Messages](./03-poison-messages.md)).
+- **Time-expired jobs:** E.g., an OTP code email that expires in 5 minutes shouldn't be retried 2 hours later.
+
+---
+
+## 15. Related Patterns
+
+- [Worker Loop](./01-worker-loop.md)
+- [Poison Messages](./03-poison-messages.md)
+- [Scheduled and Delayed Jobs](./06-scheduled-and-delayed-jobs.md)
+- [Delivery Guarantees](../00-foundations/01-delivery-guarantees.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why is "Full Jitter" preferred over plain deterministic exponential backoff?**
+   <details><summary>Answer</summary>Deterministic exponential backoff (`base * 2^attempt`) keeps all jobs that failed together synchronized in waves, causing repeated thundering herds. Full jitter (`RANDOM(0, MIN(cap, base * 2^attempt))`) spreads retries uniformly across the interval, minimizing peak load on the recovering service.</details>
+
+2. **What should happen when a job hits `max_attempts`?**
+   <details><summary>Answer</summary>Move it to a Dead-Letter Queue (DLQ) with its error context, stop automatic retries so it doesn't starve healthy jobs, and emit an alert/metric so engineers can inspect and replay it after fixing the root cause.</details>
+
+3. **How do you safely replay 5,000 jobs from a DLQ after fixing a downstream outage?**
+   <details><summary>Answer</summary>Rate-limit the replay or assign jittered `run_at` timestamps across a few minutes instead of dumping all 5,000 into `run_at = now()` simultaneously.</details>
+
+---
+
+## 17. Exercises
+
+1. Write a unit test using a seeded/stubbed RNG verifying that `computeFullJitterBackoffMs` stays within `[0, capMs]` for attempts 0 through 10.
+2. Add a `replayDeadJobs(queueName, limit)` admin helper that resets `status = 'pending'`, `attempts = 0`, and spreads `run_at` with random jitter.
+
+---
+
+## 18. Summary
+
+Retry transient failures with capped exponential backoff and full jitter (`RANDOM(0, MIN(cap, base * 2^attempt))`), and move exhausted jobs (`max_attempts`) to a Dead-Letter Queue with alerting so healthy work keeps flowing.
+
+---
+
+## 19. Further Reading
+
+- AWS Architecture Blog — *Exponential Backoff And Jitter* (Marc Brooker)
+- *Release It!* (Michael Nygard) — Stability Patterns
+
+---
+
+**Navigation:** [Previous: Worker Loop](./01-worker-loop.md) | [Section Index](./README.md) | [Next: Poison Messages](./03-poison-messages.md)

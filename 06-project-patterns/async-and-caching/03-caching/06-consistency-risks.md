@@ -1,14 +1,14 @@
 # Consistency Risks in Caching
 
-> **Intent:** - Never use cache as the **source of truth** for permissions, balances, or stock.
+> **Intent:** Never use a cache as the source of truth for permissions, balances, or stock; accept bounded staleness (`TTL`) for read caches or combine explicit post-commit invalidation with a finite TTL safety net and monotonic version guards.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [05-layered-caching](./05-layered-caching.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md), [When NOT to Defer](../02-write-behind/04-when-not-to-defer.md) |
+| **Datastores** | Redis, Primary SQL DB, Read Replicas |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,288 @@
 ---
 
 ## 1. Problem
-In production systems, **Consistency Risks in Caching** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Once a team introduces Redis caching, subtle consistency bugs appear that are notoriously hard to reproduce in local testing:
+1. **Read-then-write cache poisoning:** Reader A misses Redis, reads `v1` from SQL (or a lagging read replica), pauses briefly, and runs `SET v1` *after* Writer B committed `v2` and ran `DEL`. Redis now holds `v1` for the entire TTL!
+2. **Stale authorization / permission checks:** An admin revokes User 99's `ADMIN` role in SQL, but cached permissions (`TTL = 1 hour`) allow User 99 to keep performing admin actions for 59 minutes.
+3. **Cache as source of truth:** Storing the only copy of a user's quota, balance, or stock in Redis results in silent data corruption on eviction (`allkeys-lru`) or failover.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Blindly overwriting Redis on miss without version check, + reading from lagging replica
+export async function getPermissionsNaive(redis, readReplicaDb, userId) {
+  const cached = await redis.get(`perms:${userId}`);
+  if (cached) return JSON.parse(cached);
+
+  // Bug 1: Read replica may lag behind primary by 200ms after a role revocation!
+  // Bug 2: Blind SET can overwrite a newer invalidation with an older snapshot!
+  const perms = await readReplicaDb.query("SELECT role, version FROM user_perms WHERE user_id = $1", [userId]);
+  await redis.set(`perms:${userId}`, JSON.stringify(perms), { EX: 3600 }); // 1-hour TTL!
+  return perms;
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **Replica-lag poisoning:** Caching a lagging replica's stale `ADMIN` row for `3600s` turns a 200 ms replica lag into a 1-hour security vulnerability!
+- **Blind `SET` race:** Without comparing `version`, a slow reader can re-populate Redis with `version = 1` after a writer already committed `version = 2` and deleted the cache.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Never use cache as source of truth:** Authoritative state (balances, stock, permissions) must live in the primary ACID database.
+- **Accept bounded staleness or invalidate + verify:**
+  - For non-critical reads (profiles, catalogs): accept bounded staleness via short TTL + post-commit `DEL`.
+  - For security-sensitive reads (permissions, token revocation): either query primary DB directly, or cache with a **versioned monotonic Lua `SET`** + immediate post-commit `DEL` + short TTL safety net (e.g., 60s).
+- **Rebuild from Primary, not Replica:** On a cache miss, read from the **primary** DB (or check `version`) so replica lag never gets pinned in Redis for the full TTL.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Apply three safeguards to bound and eliminate cache consistency risks:
+1. **Explicit Domain Classification:** Never cache balances or inventory; only cache read models that tolerate bounded staleness.
+2. **Monotonic Versioned Cache Writes (Lua CAS):** Store `{ version, data }` in Redis and use a Lua script on `SET` so a slower reader with `version = 1` **cannot** overwrite a newer `version = 2` already in Redis (or a tombstone).
+3. **Post-Commit `DEL` + Short TTL Safety Net:** Always `DEL` after `COMMIT` and keep a finite TTL (`60–300s`) so missed invalidations self-heal.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Read["Cache Miss -> Query Primary DB"] --> Got["Row { version: 1, data }"]
+    Got --> Lua{"Lua CAS: cached.version < 1 or nil?"}
+    Lua -->|"Yes"| Set["SET { version: 1, data } EX 60"]
+    Lua -->|"No (Newer v2 already cached!)"| Keep["Keep Newer v2"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION getPermissionsSafe(redis, primaryDb, userId)
+    key = "v1:perms:" + userId
+    cached = CALL redis.get(key)
+    IF cached IS NOT NULL THEN
+        RETURN PARSE_JSON(cached)
+    END IF
+
+    // Read from PRIMARY DB on cache miss to avoid pinning replica lag
+    row = CALL primaryDb.queryOne("SELECT role, version FROM user_perms WHERE user_id = ?", userId)
+    IF row IS NULL THEN RETURN NULL
+
+    // Monotonic Lua write: only SET if key is absent or existing.version < row.version
+    CALL redis.setIfNewerVersion(key, row.version, TO_JSON(row), ttlSeconds=60)
+    RETURN row
+END FUNCTION
+
+FUNCTION revokePermission(txRunner, redis, userId, newRole)
+    updated = CALL txRunner.inTransaction(FUNCTION(tx)
+        RETURN CALL tx.queryOne(
+            "UPDATE user_perms SET role = ?, version = version + 1 WHERE user_id = ? RETURNING version",
+            newRole, userId
+        )
+    END FUNCTION)
+
+    // Immediate post-commit invalidation; 60s TTL acts as safety net
+    CALL redis.del("v1:perms:" + userId)
+    RETURN updated
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Monotonic version-guarded cache reader + post-commit invalidation (ES2024+)
+export class ConsistentPermissionCache {
+  #redis;
+  #primaryRepo;
+  #ttlSeconds;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({ redis, primaryRepo, ttlSeconds = 60 }) {
+    this.#redis = redis;
+    this.#primaryRepo = primaryRepo;
+    this.#ttlSeconds = ttlSeconds;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  #key(userId) {
+    return `v1:perms:${userId}`;
+  }
+
+  async getPermissions(userId) {
+    const key = this.#key(userId);
+    const cached = await this.#redis.get(key);
+    if (cached !== null) {
+      return JSON.parse(cached);
+    }
+
+    // Query primary DB (never a lagging replica) on cache miss
+    const row = await this.#primaryRepo.findByUserId(userId);
+    if (!row) {
+      return null;
+    }
+
+    // Monotonic CAS write in Redis: rejects stale version <= cached.version
+    await this.#redis.setIfNewerVersion(
+      key,
+      row.version,
+      JSON.stringify(row),
+      this.#ttlSeconds
+    );
+    return row;
+  }
+
+  async updateRole(userId, newRole) {
+    const updated = await this.#primaryRepo.updateRoleBumpVersion(userId, newRole);
+    // Invalidate immediately after SQL COMMIT
+    await this.#redis.del(this.#key(userId));
+    return updated;
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Primary DB on miss (`primaryRepo.findByUserId`)** prevents replica lag from being cached for the entire TTL.
+2. **`version` column in SQL** increments atomically on every permission change (`SET version = version + 1`).
+3. **`setIfNewerVersion` (Lua script)** stores the payload alongside `version` (e.g., via a Redis Hash `{ version, payload }` or JSON) and only overwrites if the existing cached `version < row.version`.
+4. **Short TTL (`60s`) + post-commit `DEL`** ensures that even if `redis.del` fails after a DB commit, staleness is strictly bounded to 60 seconds.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant R1 as Slow Reader (v1)
+    participant W as Writer (Revokes Admin -> v2)
+    participant DB as Primary SQL DB
+    participant R as Redis
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    R1->>R: GET v1:perms:99 -> nil
+    R1->>DB: SELECT role='ADMIN', version=1
+    Note over R1: GC pause before Redis SET!
+
+    W->>DB: UPDATE user_perms SET role='USER', version=2; COMMIT;
+    W->>R: DEL v1:perms:99
+    Note over R: Next fast reader populates { role:'USER', version:2 }
+
+    R1->>R: Lua setIfNewerVersion(version=1, role='ADMIN')
+    R-->>R1: Rejected (cached version 2 >= 1)!
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE user_perms (
+    user_id    BIGINT PRIMARY KEY,
+    role       TEXT NOT NULL,
+    version    BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Atomic role update with version bump
+UPDATE user_perms
+SET    role = $1, version = version + 1, updated_at = NOW()
+WHERE  user_id = $2
+RETURNING user_id, role, version;
+```
+```redis
+-- Redis Lua script: monotonic versioned cache write
+-- KEYS[1] = key, ARGV[1] = newVersion, ARGV[2] = jsonPayload, ARGV[3] = ttlSec
+local cur = redis.call("GET", KEYS[1])
+if cur then
+  local ok, decoded = pcall(cjson.decode, cur)
+  if ok and decoded.version and tonumber(decoded.version) >= tonumber(ARGV[1]) then
+    return 0 -- Reject older or equal version
+  end
+end
+redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+return 1
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Blind `SET` + Lagging Replica):**
+| Step | Slow Reader | Writer | SQL Primary | Redis `perms:99` |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Reads `ADMIN (v1)` from replica | — | `ADMIN (v1)` | `(empty)` |
+| 2 | Pauses | Commits `USER (v2)` & `DEL` | `USER (v2)` | `(deleted)` |
+| 3 | Fast reader populates `USER (v2)` | — | `USER (v2)` | `USER (v2)` |
+| 4 | Resumes & blind `SET ADMIN (v1)` | — | `USER (v2)` | **`ADMIN (v1)` (Poisoned!)** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Primary on Miss + Monotonic Lua `SET`):**
+| Step | Slow Reader | Writer | SQL Primary | Redis `perms:99` |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Reads `ADMIN (v1)` from primary | — | `ADMIN (v1)` | `(empty)` |
+| 2 | Pauses | Commits `USER (v2)` & `DEL` | `USER (v2)` | `(deleted)` |
+| 3 | Fast reader sets `USER (v2)` | — | `USER (v2)` | `USER (v2)` |
+| 4 | Resumes & runs Lua `setIfNewerVersion(v1)` | — | `USER (v2)` | **`USER (v2)` (Protected!)** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Cache hit:** 1 Redis `GET`, 0 SQL queries.
+- **Cache miss:** 1 primary SQL `SELECT` + 1 atomic Lua `EVALSHA`.
+- **Consistency:** Monotonic reads once populated; bounded staleness (`<= ttlSeconds`) if a `DEL` fails over the network. For zero-staleness authorization (e.g., immediate session revocation), bypass cache or check a synchronous revocation list / `token_version` in DB.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Delayed-double-delete alternative** | If you don't have a `version` column, a slow reader can poison Redis right after `DEL`. | Either add a `version` column + Lua CAS (best), or schedule a second `DEL` 500 ms later (Outbox/delay queue). |
+| **Redis eviction wipes keys (`allkeys-lru`)** | If Redis was mistakenly used as source of truth, data is permanently lost. | Never store authoritative state only in Redis; every cached key must be rebuildable from SQL. |
+| **Outbox invalidation failure** | Network blip drops `redis.del` right after SQL commit. | Emit a `cache.invalidate` row in the `outbox` table inside the same SQL TX if strict invalidation SLA is required. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Authorization & billing invariants:** Never trust a stale cache for:
+  - Account suspension / ban flags
+  - Password / API-key revocation
+  - Financial balances or spend limits
+- **Fail-closed on security checks:** If Redis is unreachable during an auth/revocation check, query the primary SQL DB (or fail closed with `503`), never fail open to "allow."
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis** | Lua `cjson.decode` version check + `SET EX` | Keep `cjson.decode` payload small (`< 10 KB`) so Lua execution stays sub-millisecond. |
+| **PostgreSQL / MySQL / SQLite** | `version BIGINT NOT NULL DEFAULT 1` incremented on every `UPDATE` | Read from primary (not async replica) during cache-miss rebuilds. |
+| **MongoDB** | `readConcern: "majority"` on primary + `__v` version field | Avoid reading from secondaries (`secondaryPreferred`) when populating a long-TTL cache. |
+| **DynamoDB** | Strongly consistent read (`ConsistentRead: true`) on cache miss | Costs 2x RCU compared to eventually consistent read, but avoids pinning stale replica state. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **Stale version rejected** | Redis holds `{ version: 2, role: "USER" }`; call `setIfNewerVersion` with `version: 1`. | Lua script returns `0`; Redis retains `version: 2`. |
+| **Newer version accepted** | Redis holds `{ version: 1 }`; call `setIfNewerVersion` with `version: 2`. | Lua script returns `1`; Redis updates to `version: 2`. |
+| **Post-commit invalidation** | Update role in DB -> call `redis.del`. | Next `getPermissions` misses Redis and loads `version: 2` from primary DB. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Zero-staleness invariants (money, stock, immediate bans):** Do not cache at all—read directly from the primary ACID database inside a transaction.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Cache-Aside, Write-Through, and Invalidation](./00-cache-aside-write-through-and-invalidation.md) — Core Cache-Aside pattern.
+- [Cache as Source of Truth](../../anti-patterns-and-decisions/09-cache-as-source-of-truth.md) — Why volatile caches must never be authoritative.
+- [When NOT to Defer](../02-write-behind/04-when-not-to-defer.md) — Synchronous ACID boundaries.
+- [Dual Writes](../../anti-patterns-and-decisions/02-dual-writes.md) — Handling DB + cache/queue failures safely.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is reading from a SQL read replica on a cache miss dangerous?</summary>
+If a write just committed to the primary DB and invalidated Redis, a read 50 ms later can miss Redis and hit a read replica that hasn't replicated the write yet. The app then caches the **stale** replica row in Redis for the entire TTL (turning 50 ms of replica lag into minutes of stale cache). Rebuild misses from the primary DB or use versioned CAS writes.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How does a monotonic version guard (`setIfNewerVersion`) prevent cache poisoning?</summary>
+Every DB row carries an incrementing `version` integer. When a slow reader finally tries to populate Redis with `version = 1` after a writer already committed `version = 2` (and another reader populated `version = 2`), the Lua script compares `cached.version >= newVersion` and rejects the stale write.
+</details>
+
+<details>
+<summary>3. What is the "cache as source of truth" anti-pattern?</summary>
+Treating Redis as the only persistent store for authoritative state (like balances, quotas, or permissions). Because caches can evict keys (`allkeys-lru`), restart, or lose writes on async failover, any data that cannot be reconstructed from a durable primary store does not belong exclusively in a cache.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Consistency Risks in Caching</summary>
+<summary>Exercise 1: Trace a "delayed double-delete" when you cannot add a `version` column to a legacy table</summary>
 ```pseudo
-// 1. Define the narrowest interface port needed for Consistency Risks in Caching
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION updateLegacyEntity(db, redis, delayQueue, id, patch)
+    // 1. Delete cache before/after? Always commit DB first!
+    CALL db.updateAndCommit(id, patch)
+    CALL redis.del("legacy:" + id)
+    // 2. Schedule a second DEL 500ms later to wipe any in-flight stale read that raced
+    CALL delayQueue.enqueueAfter(500, { action: "DEL", key: "legacy:" + id })
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Consistency Risks in Caching:** - Never use cache as the **source of truth** for permissions, balances, or stock.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Never** use a cache as the source of truth for permissions, balances, or stock.
+- Accept bounded staleness (`TTL`) for read caches, or pair **post-commit `DEL`** with a **short TTL safety net**.
+- Rebuild cache misses from the **primary DB** (not lagging replicas) and use **monotonic `version` CAS** writes to prevent slow readers from poisoning Redis.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Facebook: Scaling Memcache at Facebook (Leases & Stale Set Prevention)](https://research.facebook.com/publications/scaling-memcache-at-facebook/)
+- [Redis Lua Scripting](https://redis.io/docs/latest/develop/interact/programmability/eval-intro/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [05-layered-caching](./05-layered-caching.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: Layered Caching](./05-layered-caching.md) | [Section Index](./README.md) | [Next: —](—)

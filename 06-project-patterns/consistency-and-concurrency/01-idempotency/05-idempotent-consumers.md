@@ -1,14 +1,14 @@
 # Idempotent Consumers
 
-> **Intent:** - Queue workers process messages at-least-once. Make effects idempotent via:
+> **Intent:** Make at-least-once queue workers safe against redeliveries and concurrent visibility timeouts using either an `inbox` table or natural conditional writes (`WHERE status = 'PAID'`).
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [04-idempotent-webhooks](./04-idempotent-webhooks.md) |
-| **Datastores** | SQL + Redis |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [At-Least-Once Delivery and Duplicates](../00-foundations/02-at-least-once-and-duplicates.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis, MongoDB, DynamoDB |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,211 +37,360 @@
 ---
 
 ## 1. Problem
-In production systems, **Idempotent Consumers** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Message brokers (SQS, RabbitMQ, Kafka, BullMQ) guarantee **at-least-once** delivery. A queue worker will inevitably receive the same message more than once when:
+- A worker processes a message, commits to PostgreSQL, and crashes before calling `ack()` / `deleteMessage()`.
+- A long-running job exceeds the queue's visibility timeout, causing the broker to hand the message to a second worker while the first is still running.
+- A Kafka consumer group rebalances before committing offsets.
+
+If your worker runs `UPDATE inventory SET stock = stock - 1` or `UPDATE orders SET status = 'SHIPPED'` blindly, every redelivery corrupts inventory or triggers duplicate shipments.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive queue worker: blind state update + relative decrement without inbox or conditional guard
+export async function naiveOrderShippedWorker(db, shipper, msg) {
+  const { orderId, sku } = msg.body;
+
+  // Bug 1: No check that status was 'PAID'; blind update runs on every retry
+  await db.query('UPDATE orders SET status = $2 WHERE id = $1', [orderId, 'SHIPPED']);
+
+  // Bug 2: Decrements stock a second time on redelivery!
+  await db.query('UPDATE inventory SET stock = stock - 1 WHERE sku = $1', [sku]);
+
+  await shipper.createLabel(orderId); // Bug 3: Creates duplicate shipping labels!
+  await msg.ack();
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Repeated relative mutations:** `stock = stock - 1` executes on *every* redelivery.
+2. **Unchecked state transitions:** Even if `orders.status` is already `'SHIPPED'` (or `'CANCELLED'`), the worker overwrites it and calls `shipper.createLabel(orderId)` again.
+3. **Partial failure:** If `shipper.createLabel` fails after `UPDATE inventory`, the broker retries and decrements `stock` again.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Two distinct mutation shapes:**
+  1. **State transitions** (`PAID → SHIPPED`) can often be deduplicated with **zero extra tables** using a **Natural Conditional Write** (`WHERE id = :id AND status = 'PAID'`).
+  2. **Relative/additive mutations** (`balance = balance + 100`, `stock = stock - 1`) are *not* naturally idempotent and require an **`inbox` table** (`INSERT INTO inbox (message_id) ON CONFLICT DO NOTHING`) in the same transaction.
+- **External API side effects:** Calling `shipper.createLabel(orderId)` must either be guarded by an `idempotencyKey: msg.id` passed to the shipper API or triggered only when the local conditional/inbox write won.
+- **Poison pills:** A malformed message that fails validation must not retry infinitely; send it to a Dead-Letter Queue (DLQ) after `maxReceiveCount`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Choose between the two complementary idempotent consumer strategies (or combine them):
+
+1. **Strategy A — Natural Conditional Write (Zero extra tables):**
+   Use when the message represents a one-way state transition:
+   `UPDATE orders SET status = 'SHIPPED', shipped_at = NOW() WHERE id = $1 AND status = 'PAID' RETURNING id`.
+   Only the first execution matches `status = 'PAID'`; any retry matches `0` rows.
+
+2. **Strategy B — Inbox Table (Universal for additive/non-idempotent effects):**
+   Inside `BEGIN ... COMMIT`, run `INSERT INTO inbox (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING RETURNING message_id`. If `0` rows return, commit and `ack()`; if `1` row returns, apply the DB updates and commit before `ack()`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Msg["Queue Message<br/>(msg_id, orderId)"] --> Choice{"One-way state transition<br/>or additive mutation?"}
+    Choice -->|"One-way transition<br/>(e.g. PAID -> SHIPPED)"| Cond["UPDATE orders SET status='SHIPPED'<br/>WHERE id=$1 AND status='PAID' RETURNING id"]
+    Choice -->|"Additive / multi-table<br/>(e.g. stock - 1, credits + 10)"| Inbox["BEGIN TX<br/>INSERT INTO inbox(msg_id) ON CONFLICT DO NOTHING"]
+    Cond -->|"1 row"| Side["Proceed & ACK"]
+    Cond -->|"0 rows"| Skip["Already processed -> ACK"]
+    Inbox -->|"1 row"| Mutate["Apply DB updates + COMMIT + ACK"]
+    Inbox -->|"0 rows"| Skip
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+// Strategy 1: Natural Conditional Write
+FUNCTION shipOrderConditional(db, msg)
+    updated = CALL db.query("
+        UPDATE orders
+        SET status = 'SHIPPED', shipped_at = NOW()
+        WHERE id = :id AND status = 'PAID'
+        RETURNING id
+    ", { id: msg.orderId })
+
+    IF updated IS EMPTY THEN
+        // Already SHIPPED (or not in PAID state) -> safe to ACK
+        RETURN "SKIPPED_OR_DUPLICATE"
+    END IF
+    RETURN "SHIPPED"
+END FUNCTION
+
+// Strategy 2: Inbox Table inside same TX
+FUNCTION reserveAndShipWithInbox(db, msg)
+    BEGIN TRANSACTION
+        claimed = CALL db.query("
+            INSERT INTO inbox (message_id, consumer_name)
+            VALUES (:mid, 'order-shipper')
+            ON CONFLICT (message_id) DO NOTHING
+            RETURNING message_id
+        ", { mid: msg.messageId })
+
+        IF claimed IS EMPTY THEN
+            COMMIT
+            RETURN "DUPLICATE"
+        END IF
+
+        CALL db.query("UPDATE inventory SET stock = stock - 1 WHERE sku = :sku AND stock >= 1", { sku: msg.sku })
+        CALL db.query("UPDATE orders SET status = 'SHIPPED' WHERE id = :id AND status = 'PAID'", { id: msg.orderId })
+    COMMIT
+    RETURN "PROCESSED"
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+export class PostgresOrderConsumer {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  // Strategy 1: Natural Conditional Write (no inbox table required)
+  async markOrderShipped(orderId) {
+    const sql = `
+      UPDATE orders
+      SET status = 'SHIPPED', shipped_at = NOW()
+      WHERE id = $1 AND status = 'PAID'
+      RETURNING id, status
+    `;
+    const { rows } = await this.pool.query(sql, [orderId]);
+    if (rows.length === 0) {
+      return { outcome: 'ALREADY_PROCESSED_OR_INVALID_STATE' };
+    }
+    return { outcome: 'SHIPPED', order: rows[0] };
+  }
+
+  // Strategy 2: Inbox Table + Conditional Write in one ACID transaction
+  async processShipmentMessage({ messageId, orderId, sku }) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const inbox = await client.query(
+        `INSERT INTO inbox (message_id, consumer_name)
+         VALUES ($1, 'shipment-worker')
+         ON CONFLICT (message_id) DO NOTHING
+         RETURNING message_id`,
+        [messageId]
+      );
+
+      if (inbox.rowCount === 0) {
+        await client.query('COMMIT');
+        return { ack: true, outcome: 'DUPLICATE' };
+      }
+
+      const inv = await client.query(
+        `UPDATE inventory
+         SET stock = stock - 1
+         WHERE sku = $1 AND stock >= 1
+         RETURNING stock`,
+        [sku]
+      );
+      if (inv.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { ack: false, outcome: 'OUT_OF_STOCK' };
+      }
+
+      await client.query(
+        `UPDATE orders
+         SET status = 'SHIPPED', shipped_at = NOW()
+         WHERE id = $1 AND status = 'PAID'`,
+        [orderId]
+      );
+
+      await client.query('COMMIT');
+      return { ack: true, outcome: 'PROCESSED' };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export async function runWorkerMessage(consumer, queueMsg) {
+  const result = await consumer.processShipmentMessage({
+    messageId: queueMsg.messageId,
+    orderId: queueMsg.body.orderId,
+    sku: queueMsg.body.sku,
   });
+
+  if (result.ack) {
+    await queueMsg.ack();
+  } else {
+    // Let broker retry or route to DLQ
+    await queueMsg.nack();
+  }
+  return result;
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+
+1. **`markOrderShipped` (Natural Conditional Write):** Uses `WHERE id = $1 AND status = 'PAID'`. On a redelivery, `status` is already `'SHIPPED'`, so `0` rows match—no `inbox` table needed.
+2. **`processShipmentMessage` (Inbox + Conditional Write):** Because `stock = stock - 1` is an additive/relative mutation, it cannot rely on `orders.status` alone if `stock` were updated separately. Inserting `message_id` into `inbox` inside the same transaction guarantees `stock - 1` runs at most once per `messageId`.
+3. **Clean rollback on failure:** If `inventory` is out of stock (`inv.rowCount === 0`) or the DB throws, `ROLLBACK` removes the `inbox` row too, so a retry after restocking will still process the message.
+4. **ACK only after `COMMIT`:** `queueMsg.ack()` is called *after* `COMMIT`, preserving at-least-once safety.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Q as Queue (SQS/Kafka)
+    participant W as Worker
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Q->>W: Deliver msg_55 (orderId=10, sku=SKU1)
+    W->>DB: BEGIN
+    W->>DB: INSERT INTO inbox (msg_55) ON CONFLICT DO NOTHING -> 1 row
+    W->>DB: UPDATE inventory SET stock = stock - 1
+    W->>DB: UPDATE orders SET status='SHIPPED' WHERE id=10 AND status='PAID'
+    W->>DB: COMMIT
+    Note over W: Crash before queueMsg.ack()!
+
+    Q->>W: Redeliver msg_55
+    W->>DB: BEGIN + INSERT INTO inbox (msg_55) -> 0 rows
+    W->>DB: COMMIT
+    W->>Q: queueMsg.ack() (Safe!)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE inbox (
+    message_id    TEXT NOT NULL,
+    consumer_name TEXT NOT NULL,
+    processed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (message_id, consumer_name)
+);
+
+CREATE TABLE orders (
+    id         BIGINT PRIMARY KEY,
+    status     TEXT NOT NULL,
+    shipped_at TIMESTAMPTZ NULL
+);
+
+CREATE TABLE inventory (
+    sku   TEXT PRIMARY KEY,
+    stock INT NOT NULL CHECK (stock >= 0)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (No Inbox, No `WHERE status = 'PAID'`):**
+| Step | Delivery | `inventory.stock` | `orders.status` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `msg_55` (1st) | `10 → 9` | `PAID → SHIPPED` | Worker crashes before `ack()` |
+| 2 | `msg_55` (retry) | `9 → 8` | `SHIPPED` | **Inventory double-decremented!** |
+
+**Fixed (Inbox + Conditional Write in Same TX):**
+| Step | Delivery | `inbox` | `inventory.stock` | `orders.status` |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `msg_55` (1st) | `{msg_55}` | `10 → 9` | `PAID → SHIPPED` |
+| 2 | Worker crashes before `ack()` | `{msg_55}` | `9` | `SHIPPED` |
+| 3 | `msg_55` (retry) | Conflict → 0 rows | `9` | `SHIPPED` (**ACKed cleanly!**) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Natural conditional write:** 1 SQL round trip (`UPDATE ... WHERE status = 'PAID' RETURNING`).
+- **Inbox + mutation:** 4 statements in 1 transaction (`BEGIN`, `INSERT inbox`, `UPDATE`, `COMMIT`).
+- **Locking / Isolation:** `READ COMMITTED` is sufficient; primary key on `(message_id, consumer_name)` serializes concurrent workers processing the same message.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Two different consumers read the same topic/event** | Consumer B skips message if `inbox` is keyed only on `message_id` | Use `PRIMARY KEY (message_id, consumer_name)` so each independent consumer processes once |
+| **External API call inside consumer** | DB commits, external `shipper.createLabel()` fails | Either pass `idempotencyKey: messageId` to the shipper API or use an `outbox` |
+| **Poison pill message** | Corrupt message crashes worker repeatedly | Configure broker `maxReceiveCount` (e.g., 5) → Dead-Letter Queue (DLQ) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Validate message schema before mutating:** Even internal queues can contain malformed or legacy payloads; validate required fields (`orderId`, `sku`) before opening a DB transaction.
+- **Consumer-scoped inbox:** Scoping `PRIMARY KEY (message_id, consumer_name)` prevents one microservice/worker from accidentally suppressing another worker's delivery.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT INTO inbox ... ON CONFLICT DO NOTHING` or `UPDATE ... WHERE status = 'PAID'` | Both strategies work natively under `READ COMMITTED` |
+| **MySQL (InnoDB)** | `INSERT IGNORE INTO inbox` / `UPDATE orders SET status = 'SHIPPED' WHERE id = ? AND status = 'PAID'` | Check `affectedRows === 1` |
+| **SQLite** | `BEGIN IMMEDIATE` + `INSERT OR IGNORE ... RETURNING` | Avoids `SQLITE_BUSY` mid-transaction |
+| **Redis** | `SET consumer:{name}:{msgId} 1 NX EX 604800` | Only atomic with Redis state, not with SQL DB writes |
+| **MongoDB** | `findOneAndUpdate({ _id: orderId, status: 'PAID' }, { $set: { status: 'SHIPPED' } })` | Single-document conditional write needs no separate `inbox` |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "#s = :paid"` | Zero extra table needed for conditional state transitions |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Conditional write happy path | Order `10` in `'PAID'` | `markOrderShipped(10)` returns `SHIPPED` |
+| Conditional write duplicate | Order `10` already `'SHIPPED'` | `markOrderShipped(10)` returns `ALREADY_PROCESSED_OR_INVALID_STATE` |
+| Inbox redelivery | Process `msg_55` twice with `stock = 10` | First returns `PROCESSED` (`stock = 9`); second returns `DUPLICATE` (`stock = 9`) |
+| Multi-consumer isolation | Same `messageId` processed by `billing-worker` and `email-worker` | Both process once due to `(message_id, consumer_name)` PK |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely idempotent overwrites:** If a consumer simply runs `UPSERT` with the latest full snapshot and a monotonic `version` (`WHERE version < $newVersion`), neither an `inbox` table nor a status guard is needed.
+- **Lossy/approximate telemetry:** High-throughput metrics aggregation where occasional duplicate counts are acceptable.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [At-Least-Once Delivery and Duplicates](../00-foundations/02-at-least-once-and-duplicates.md)
+- [Idempotent Webhooks](./04-idempotent-webhooks.md)
+- [Outbox and Inbox](../04-workflows/01-outbox-and-inbox.md)
+- [State Machines for Orders and Payments](../04-workflows/03-state-machines-for-orders-and-payments.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. When can you skip an `inbox` table in a queue consumer and use a natural conditional write instead?</summary>
+When the consumer performs a one-way state transition on an existing row (e.g., `UPDATE orders SET status = 'SHIPPED' WHERE id = :id AND status = 'PAID'`). Because `'SHIPPED'` can never match `status = 'PAID'` again, retries naturally become no-ops. However, if the consumer performs additive math (`stock = stock - 1`) or multi-table inserts, an `inbox` table is safer.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why should the `inbox` primary key include `consumer_name` in addition to `message_id`?</summary>
+In pub/sub architectures (SNS→SQS fan-out, Kafka consumer groups), multiple independent consumers (e.g., `billing-worker` and `analytics-worker`) receive the same `message_id`. Keying on `(message_id, consumer_name)` ensures each consumer deduplicates its own deliveries without blocking other consumers.
+</details>
+
+<details>
+<summary>3. What happens if a worker calls `ack()` *before* `COMMIT`?</summary>
+If the database `COMMIT` fails or the worker crashes between `ack()` and `COMMIT`, the broker has already deleted the message and the state update is lost permanently. Always `COMMIT` first, then `ack()`.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Idempotent Consumers</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Idempotent Consumers
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+<summary>Exercise 1: Choose between Conditional Write and Inbox Table for three queue consumers</summary>
+1. `invoice-paid-worker`: transitions `invoices.status` from `'OPEN'` to `'PAID'`.
+2. `referral-bonus-worker`: adds `+$10` to `wallets.balance_cents` when a friend signs up.
+3. `user-deleted-worker`: sets `users.deleted_at = NOW()` if `deleted_at IS NULL`.
+
+**Worked Answers:**
+1. **Conditional Write:** `UPDATE invoices SET status = 'PAID' WHERE id = :id AND status = 'OPEN'`.
+2. **Inbox Table:** Adding `+$10` is additive, so it requires `INSERT INTO inbox (message_id, consumer_name) ON CONFLICT DO NOTHING` in the same TX as `balance_cents = balance_cents + 1000`.
+3. **Conditional Write:** `UPDATE users SET deleted_at = NOW() WHERE id = :id AND deleted_at IS NULL`.
 </details>
 
 ## 18. Summary
-- **Idempotent Consumers:** - Queue workers process messages at-least-once. Make effects idempotent via:
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Queue workers always operate under **at-least-once** delivery; always `COMMIT` before calling `ack()`.
+- Use **Natural Conditional Writes** (`WHERE id = :id AND status = 'PAID'`) for one-way state transitions with zero extra tables.
+- Use an **Inbox Table** (`PRIMARY KEY (message_id, consumer_name)`) inside the same ACID transaction for additive/relative mutations or multi-table updates.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [AWS SQS Developer Guide: Visibility Timeout & At-Least-Once Delivery](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html)
+- [Microservices.io: Idempotent Consumer Pattern](https://microservices.io/patterns/communication-style/idempotent-consumer.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-idempotent-webhooks](./04-idempotent-webhooks.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: Idempotent Webhooks](./04-idempotent-webhooks.md) | [Section Index](./README.md) | —

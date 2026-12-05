@@ -1,19 +1,18 @@
 # Backpressure and Concurrency Limits
 
-> **Intent:** - Bound worker concurrency (`maxInFlight = 10` per worker) and bound per-tenant/per-vendor semaphores so a slow external API doesn't exhaust DB connections or memory.
+> **Intent:** Bound in-flight worker concurrency (`maxInFlight`) and per-vendor/per-tenant semaphores so bursts of jobs or slow external APIs never exhaust memory, DB connection pools, or downstream rate limits.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [06-scheduled-and-delayed-jobs](./06-scheduled-and-delayed-jobs.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Worker Loop, Priority and Fairness |
+| **Datastores** | PostgreSQL, Redis, In-Memory Semaphores |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,331 @@
 ---
 
 ## 1. Problem
-In production systems, **Backpressure and Concurrency Limits** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+In asynchronous Node.js/Go/Java workers, it is tempting to claim jobs as fast as possible and spawn concurrent promises/goroutines (`Promise.all` or fire-and-forget `process(job)` without awaiting). When a downstream API slows down from 50ms to 10s, or 5,000 jobs arrive in a burst:
+- **Unbounded in-flight jobs** exhaust worker RAM (OOM crash) and DB connection pools (`max_connections` reached).
+- **Downstream overload:** Hammering a third-party vendor with 500 concurrent requests triggers `429 Too Many Requests` and cascading retry storms.
+- **Expired leases:** Claiming 1,000 jobs into local memory means many sit waiting behind slow jobs and expire their 30s visibility timeout before even starting!
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: pulls batches of 100 and fires them without concurrency bounds
+async function naiveBatchWorker(queue, handler) {
+  while (true) {
+    const jobs = await queue.claimBatch(100); // Claims 100 jobs at once!
+    // No semaphore, no per-vendor limit; fires all 100 concurrently
+    jobs.forEach((job) => handler.process(job).then(() => queue.ack(job.id)));
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Unbounded memory & DB pool exhaustion:** `while (true)` immediately claims another 100 jobs before the previous 100 finish, creating thousands of concurrent promises and exhausting DB connections.
+2. **Lease expiration while queued in RAM:** Jobs claimed into local memory sit idle and expire their leases, causing other workers to duplicate them.
+3. **Vendor rate-limit collapse:** Sending 500 parallel requests to an external SMTP/webhook API triggers `429`s across every job.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Throughput vs stability** | Higher `maxInFlight` improves I/O utilization, but exceeding DB pool size or vendor limits degrades total throughput. |
+| **Pull-based backpressure** | Workers should **only** `claimNext` when a concurrency slot is free—never buffer claimed jobs in local RAM. |
+| **Global vs local limits** | An in-process semaphore bounds one worker container; a Redis distributed semaphore bounds concurrency across *all* worker replicas hitting the same external vendor. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Apply **Pull-Based Backpressure** at two levels:
+1. **Worker-level concurrency cap (`maxInFlight = 10`):** A worker only calls `queue.claimNext()` when `activeCount < maxInFlight`. If all 10 slots are busy, it waits for a slot to free—leaving excess jobs safely in the queue instead of RAM.
+2. **Per-vendor / per-tenant semaphore:** Acquire a bounded semaphore (local or Redis-backed) before calling slow external APIs; if the vendor is saturated, release or defer without starving other vendors' jobs.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Loop["Worker Loop"] --> Check{"inFlight < maxInFlight?"}
+    Check -->|No - Backpressure| Wait["Wait for an In-Flight Job to Finish"] --> Loop
+    Check -->|Yes| Claim["queue.claimNext()"]
+    Claim --> Vendor{"Acquire Vendor Semaphore<br/>(e.g., max 5 concurrent Stripe calls)"}
+    Vendor -->|Acquired| Run["Execute Job + Release Semaphore"] --> Loop
+    Vendor -->|Saturated| Defer["NACK / Re-queue with Short Jitter"] --> Loop
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+FUNCTION boundedWorkerPool(queue, handler, maxInFlight = 10, shutdownSignal):
+    semaphore = NEW Semaphore(maxInFlight)
+    inFlightTasks = NEW Set()
+
+    WHILE NOT shutdownSignal.isTriggered():
+        CALL semaphore.acquire()
+        IF shutdownSignal.isTriggered():
+            semaphore.release()
+            BREAK
+
+        job = CALL queue.claimNext()
+        IF job IS NULL:
+            semaphore.release()
+            SLEEP(200ms)
+            CONTINUE
+
+        task = SPAWN ASYNC:
+            TRY
+                CALL handler.process(job)
+                CALL queue.ack(job.id, job.leaseToken)
+            CATCH err
+                CALL queue.nackWithBackoff(job.id, job.leaseToken, err)
+            FINALLY
+                semaphore.release()
+                inFlightTasks.remove(task)
+
+        inFlightTasks.add(task)
+
+    AWAIT ALL inFlightTasks
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Simple async counting semaphore for bounding in-flight worker concurrency.
+ */
+class Semaphore {
+  constructor(max) {
+    this.max = max;
+    this.active = 0;
+    this.waiters = [];
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async acquire() {
+    if (this.active < this.max) {
+      this.active += 1;
+      return;
+    }
+    await new Promise((resolve) => this.waiters.push(resolve));
+    this.active += 1;
+  }
+
+  release() {
+    this.active -= 1;
+    const next = this.waiters.shift();
+    if (next) next();
+  }
+}
+
+/**
+ * Pull-based backpressure worker: never claims more than `maxInFlight` jobs,
+ * and uses a per-vendor semaphore so one slow API doesn't exhaust connections.
+ */
+async function runBoundedWorker({
+  queue,
+  handler,
+  shutdownSignal,
+  maxInFlight = 10,
+  vendorMaxConcurrent = 5,
+  idleSleepMs = 200,
+}) {
+  const workerSem = new Semaphore(maxInFlight);
+  const vendorSemaphores = new Map();
+  const inFlight = new Set();
+
+  const getVendorSem = (vendor) => {
+    if (!vendorSemaphores.has(vendor)) {
+      vendorSemaphores.set(vendor, new Semaphore(vendorMaxConcurrent));
+    }
+    return vendorSemaphores.get(vendor);
+  };
+
+  while (!shutdownSignal.aborted) {
+    await workerSem.acquire();
+    if (shutdownSignal.aborted) {
+      workerSem.release();
+      break;
+    }
+
+    const job = await queue.claimNext({ leaseSeconds: 30 }).catch(() => null);
+    if (!job) {
+      workerSem.release();
+      await new Promise((r) => setTimeout(r, idleSleepMs));
+      continue;
+    }
+
+    const vendorSem = getVendorSem(job.payload.vendor || 'default');
+
+    const task = (async () => {
+      await vendorSem.acquire();
+      try {
+        await handler.process(job);
+        await queue.ack(job.id, job.leaseToken);
+      } catch (err) {
+        await queue.nackWithBackoff(job.id, job.leaseToken, err);
+      } finally {
+        vendorSem.release();
+        workerSem.release();
+      }
+    })();
+
+    inFlight.add(task);
+    task.finally(() => inFlight.delete(task));
+  }
+
+  await Promise.allSettled(inFlight);
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Backpressure and Concurrency Limits</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Backpressure and Concurrency Limits
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Backpressure and Concurrency Limits:** - Bound worker concurrency (`maxInFlight = 10` per worker) and bound per-tenant/per-vendor semaphores so a slow external API doesn't exhaust DB connections or memory.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Acquire *before* `claimNext`:** `await workerSem.acquire()` ensures the worker never pulls a job from the queue unless it has an execution slot ready—true pull-based backpressure.
+2. **Release on empty queue:** If `claimNext` returns `null`, `workerSem.release()` immediately returns the slot before sleeping.
+3. **Per-vendor semaphore:** `getVendorSem(vendor)` caps concurrent calls to any single external API (e.g., max 5 concurrent calls to Vendor X per worker), protecting both the vendor and your DB pool.
+4. **Clean drain on shutdown:** `await Promise.allSettled(inFlight)` waits for all currently running jobs to release their semaphores and `ACK`/`NACK` before returning.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Bounded Worker (max=2)
+    participant S as Semaphore (2 slots)
+    participant Q as Queue
+    participant V as Slow Vendor API
+
+    W->>S: acquire() (active: 1/2)
+    W->>Q: claimNext() -> Job 1
+    W->>V: process(Job 1) [takes 5s]
+    W->>S: acquire() (active: 2/2)
+    W->>Q: claimNext() -> Job 2
+    W->>V: process(Job 2) [takes 5s]
+
+    W->>S: acquire() -> BLOCKED (2/2 busy)
+    Note over Q: Job 3..1000 stay safely in Queue (no OOM, no lease expiry!)
+    V-->>W: Job 1 finishes -> ACK -> release() (active: 1/2)
+    W->>Q: claimNext() -> Job 3
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+No special SQL schema is required beyond the `jobs` table; for **distributed** per-vendor concurrency across `N` worker containers, track active leases in Redis:
+
+```redis
+# Distributed semaphore / rate-limit key per vendor
+INCR sem:vendor:stripe
+EXPIRE sem:vendor:stripe 60
+# Decrement in finally block: DECR sem:vendor:stripe
+```
+
+And size your SQL connection pool (`pool.max`) strictly larger than `maxInFlight` (e.g., `maxInFlight = 10`, `pool.max = 15`) so workers never deadlock waiting on DB connections.
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: 1,000 webhook jobs arrive at `t=0`; the target webhook takes 8 seconds per request; worker has 512MB RAM and a 15-connection DB pool.
+
+| Metric | Naive Unbounded Batch | Bounded `maxInFlight = 10` |
 | :--- | :--- | :--- |
-| [06-scheduled-and-delayed-jobs](./06-scheduled-and-delayed-jobs.md) | [Module README](./README.md) | [08-graceful-shutdown-and-visibility-timeouts](./08-graceful-shutdown-and-visibility-timeouts.md) |
+| Concurrent promises at `t=1s` | 1,000+ | 10 |
+| DB connections used | 15/15 exhausted (pool timeout errors!) | <= 10 (healthy headroom) |
+| Lease expirations in RAM | ~950 jobs expire 30s lease before running | 0 (jobs stay in queue until a slot is free) |
+| Worker memory | Spikes -> OOM crash | Flat & predictable |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Round Trips:** Same 2 round trips per job (`claimNext` + `ack`/`nack`), just paced by `maxInFlight`.
+- **Locks:** In-memory `Semaphore` has zero network overhead; Redis distributed semaphore adds 2 fast Redis commands (`INCR`/`DECR`) when cross-replica vendor caps are needed.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **DB pool smaller than `maxInFlight`:** If `maxInFlight = 20` and `db.pool.max = 5`, 15 tasks block waiting for DB connections while holding leases. Always ensure `db.pool.max >= maxInFlight + 2`.
+2. **Distributed Redis semaphore leak on crash:** If a worker OOMs before calling `DECR`, the counter leaks until TTL expires. Fix: store individual lease tokens in a Redis `ZSET` (`ZADD sem:vendor <expiresAt> <token>`) and prune expired scores (`ZREMRANGEBYSCORE`).
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Tenant isolation:** Combining `maxInFlight` with per-tenant semaphores prevents one tenant's slow webhook endpoint (e.g., a 30s tarpit) from consuming all worker slots and starving other tenants.
+
+---
+
+## 12. Datastore Variants
+
+| Mechanism | Scope |
+| :--- | :--- |
+| **In-memory `Semaphore`** | Per worker process (`maxInFlight = 10`); zero latency, ideal for bounding CPU/RAM/DB pool. |
+| **Redis `ZSET` Semaphore** | Global across all worker pods; ideal for bounding third-party API concurrency (e.g., max 20 global Stripe/OpenAI calls). |
+| **BullMQ `concurrency` & `limiter`** | Built-in per-worker `concurrency: 10` and Redis-backed global rate `limiter: { max: 50, duration: 1000 }`. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] With `maxInFlight = 3` and 10 slow jobs (100ms each), peak concurrent `handler.process` calls never exceeds 3.
+- [ ] Throwing inside `handler.process` still calls `semaphore.release()` in `finally` (no permanent slot leak).
+- [ ] Triggering `shutdownSignal` while slots are full exits cleanly after in-flight jobs finish.
+
+---
+
+## 14. When NOT to Use It
+
+- **Single-concurrency sequential workers:** If `maxInFlight = 1` (like a simple `while` loop), you don't need a semaphore—the sequential `await` already bounds concurrency to 1.
+
+---
+
+## 15. Related Patterns
+
+- [Worker Loop](./01-worker-loop.md)
+- [Priority and Fairness](./05-priority-and-fairness.md)
+- [Graceful Shutdown and Visibility Timeouts](./08-graceful-shutdown-and-visibility-timeouts.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why should you acquire the concurrency semaphore *before* calling `queue.claimNext()` rather than after?**
+   <details><summary>Answer</summary>If you claim jobs first and buffer them behind a semaphore in local memory, their visibility timeouts/leases tick down while they sit idle, causing duplicate redeliveries and memory bloat. Acquiring first keeps unstarted jobs safely in the queue.</details>
+
+2. **How do you prevent a single slow vendor webhook (taking 15s per request) from starving all other jobs?**
+   <details><summary>Answer</summary>Add a per-vendor semaphore (e.g., max 5 concurrent calls per vendor) or isolate slow vendors into dedicated queues so other vendors' jobs continue using the remaining worker slots.</details>
+
+3. **How do you size `maxInFlight` relative to your PostgreSQL connection pool?**
+   <details><summary>Answer</summary>Each in-flight job may hold 1 DB connection (plus 1 for the claim/ack loop), so `db.pool.max` must be strictly greater than `maxInFlight`—otherwise workers will deadlock or time out waiting for pool connections.</details>
+
+---
+
+## 17. Exercises
+
+1. Write a unit test for `Semaphore` that launches 20 concurrent tasks with `max = 4` and asserts `peakActive <= 4` and `sem.active === 0` at completion.
+2. Add a Redis `ZSET`-based distributed semaphore for a simulated external API with a 5-concurrent-request limit across 3 worker instances.
+
+---
+
+## 18. Summary
+
+Bound worker concurrency (`maxInFlight`) by acquiring a semaphore **before** claiming jobs, and add per-vendor/per-tenant semaphores so slow external APIs never exhaust memory, DB connections, or downstream rate limits.
+
+---
+
+## 19. Further Reading
+
+- *Release It!* (Michael Nygard) — Bulkheads & Backpressure
+- BullMQ Documentation — Concurrency & Rate Limiting
+
+---
+
+**Navigation:** [Previous: Scheduled and Delayed Jobs](./06-scheduled-and-delayed-jobs.md) | [Section Index](./README.md) | [Next: Graceful Shutdown and Visibility Timeouts](./08-graceful-shutdown-and-visibility-timeouts.md)

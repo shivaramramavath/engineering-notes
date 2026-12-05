@@ -1,19 +1,18 @@
 # Job Idempotency
 
-> **Intent:** - Every job carries a deterministic `jobId` / `messageId`.
+> **Intent:** Attach a deterministic `jobId` / `messageId` to every job and guard side effects with `inbox_messages` or conditional `UPDATE`s so retries and visibility-timeout redeliveries never duplicate emails, charges, or state mutations.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [03-poison-messages](./03-poison-messages.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Queues & Workers |
+| **Prerequisites** | Delivery Guarantees, Enqueue via Outbox |
+| **Datastores** | PostgreSQL, External APIs (Stripe/SMTP) |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,312 @@
 ---
 
 ## 1. Problem
-In production systems, **Job Idempotency** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+In an at-least-once queue, a job *will* occasionally be executed more than once:
+- A worker finishes sending an email or charging a card, then crashes before calling `ACK`.
+- A slow job exceeds its visibility timeout (`leaseDuration`), so a second worker starts the same job concurrently.
+- An outbox relay republishes a message after a network timeout.
+
+If the job handler is not idempotent, every redelivery sends duplicate emails, double-bills customers, or corrupts counters.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive job handler: non-idempotent side effects + random UUID on retry
+async function handleChargeJobNaive(db, stripe, job) {
+  // No inbox check, no conditional UPDATE, no Stripe idempotencyKey!
+  await stripe.charges.create({
+    amount: job.payload.amountCents,
+    currency: 'usd',
+    customer: job.payload.customerId,
+  });
+
+  await db.query(
+    'UPDATE invoices SET paid_cents = paid_cents + $1 WHERE id = $2',
+    [job.payload.amountCents, job.payload.invoiceId]
+  );
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Double-billing:** If `stripe.charges.create` succeeds and `db.query` times out, the retry creates a *second* Stripe charge.
+2. **Corrupted DB state:** `paid_cents = paid_cents + $1` is non-idempotent; running it twice doubles the paid amount.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Deterministic `jobId`** | Using `crypto.randomUUID()` on re-enqueue defeats deduplication; the ID must derive from the business event (e.g., `invoice:${id}:charge`). |
+| **Local DB vs External API** | Local SQL writes can be guarded atomically via `inbox_messages` or `WHERE status = 'pending'`; external APIs require forwarding `idempotencyKey`. |
+| **Concurrency** | Two workers running the same job simultaneously must serialize on the DB lock/unique constraint rather than both passing a `SELECT` check. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Make every job idempotent using three complementary techniques:
+1. **Deterministic `jobId` / `messageId`:** Derived from the domain action (`invoice:42:receipt`).
+2. **DB-level deduplication:** Either insert into `inbox_messages (message_id)` inside the same SQL transaction, or use a **conditional `UPDATE`** (`WHERE status = 'unpaid'`).
+3. **External API idempotency key:** Pass `jobId` as the `Idempotency-Key` header to payment/email providers, and record completion in SQL.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Job["Worker Receives Job<br/>(jobId = 'invoice:42:charge')"] --> Ext["Call External API with<br/>Idempotency-Key: jobId"]
+    Ext --> Tx["BEGIN SQL Transaction"]
+    Tx --> Guard["INSERT INTO inbox_messages (jobId)<br/>ON CONFLICT DO NOTHING<br/>(or Conditional UPDATE WHERE status='unpaid')"]
+    Guard --> Applied{"First Time?"}
+    Applied -->|Yes| Mutate["Apply State Transition + COMMIT"]
+    Applied -->|No| Skip["Skip Mutation + COMMIT"]
+    Mutate --> Ack["ACK Job"]
+    Skip --> Ack
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+FUNCTION process_invoice_charge(db, stripe, job):
+    // 1. Fast-path check if already completed
+    IF EXISTS(SELECT 1 FROM inbox_messages WHERE message_id = job.id):
+        RETURN "already_processed"
+
+    // 2. External call with deterministic idempotency key
+    charge = stripe.createCharge(
+        amount = job.payload.amountCents,
+        customer = job.payload.customerId,
+        idempotencyKey = job.id
+    )
+
+    // 3. Atomic DB update + inbox record
+    BEGIN TRANSACTION
+        inserted = INSERT INTO inbox_messages (message_id) VALUES (job.id) ON CONFLICT DO NOTHING
+        IF inserted == 1:
+            UPDATE invoices
+            SET status = 'paid', charge_id = charge.id
+            WHERE id = job.payload.invoiceId AND status = 'unpaid'
+    COMMIT TRANSACTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+/**
+ * Idempotently charges an invoice and marks it paid.
+ * Safe against visibility-timeout redeliveries and concurrent workers.
+ */
+async function processInvoiceCharge({ db, stripe, job }) {
+  const { id: jobId, payload } = job;
+  const { invoiceId, customerId, amountCents } = payload;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  // 1. Optional fast-path check to avoid unnecessary external API calls
+  const existing = await db.query(
+    'SELECT 1 FROM inbox_messages WHERE message_id = $1',
+    [jobId]
+  );
+  if (existing.rowCount > 0) {
+    return { status: 'already_processed' };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // 2. External side effect guarded by provider Idempotency-Key
+  const charge = await stripe.charges.create(
+    { amount: amountCents, currency: 'usd', customer: customerId },
+    { idempotencyKey: jobId }
+  );
+
+  // 3. Atomic DB transition guarded by inbox_messages + conditional UPDATE
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+
+    const inboxRes = await client.query(
+      `INSERT INTO inbox_messages (message_id, event_type)
+       VALUES ($1, 'invoice.charge')
+       ON CONFLICT (message_id) DO NOTHING
+       RETURNING message_id`,
+      [jobId]
+    );
+
+    if (inboxRes.rowCount === 0) {
+      await client.query('COMMIT');
+      return { status: 'duplicate_skipped' };
+    }
+
+    await client.query(
+      `UPDATE invoices
+       SET status = 'paid',
+           paid_cents = $1,
+           external_charge_id = $2,
+           paid_at = now()
+       WHERE id = $3 AND status = 'unpaid'`,
+      [amountCents, charge.id, invoiceId]
+    );
+
+    await client.query('COMMIT');
+    return { status: 'processed', chargeId: charge.id };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Job Idempotency</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Job Idempotency
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Job Idempotency:** - Every job carries a deterministic `jobId` / `messageId`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Deterministic `jobId`:** When enqueuing, set `jobId = 'invoice:' + invoiceId + ':charge'`. Every retry uses the exact same `jobId`.
+2. **Stripe `idempotencyKey`:** Even if two workers race past step 1 simultaneously, Stripe returns the cached `charge` object for the second call instead of charging the card twice.
+3. **`inbox_messages` + conditional `UPDATE`:** Setting `paid_cents = $1` (absolute value) with `WHERE status = 'unpaid'` guarantees the invoice cannot be double-credited even if `inbox_messages` were bypassed.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W1 as Worker 1
+    participant W2 as Worker 2 (Visibility Timeout)
+    participant Stripe as Payment API
+    participant DB as SQL DB (inbox + invoices)
+
+    W1->>Stripe: charges.create(idempotencyKey="invoice:42:charge")
+    Stripe-->>W1: ch_abc (Charged $50)
+    Note over W1: W1 stalls before DB commit; lease expires
+
+    W2->>Stripe: charges.create(idempotencyKey="invoice:42:charge")
+    Stripe-->>W2: ch_abc (Cached result, NO 2nd charge!)
+    W2->>DB: BEGIN + INSERT inbox("invoice:42:charge") + UPDATE invoices='paid' + COMMIT
+    W2-->>W2: ACK job
+
+    W1->>DB: BEGIN + INSERT inbox("invoice:42:charge") -> 0 rows (conflict)
+    W1->>DB: COMMIT (no-op)
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE inbox_messages (
+    message_id   TEXT PRIMARY KEY,
+    event_type   TEXT NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE invoices (
+    id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    status             TEXT NOT NULL DEFAULT 'unpaid',
+    paid_cents         INT NOT NULL DEFAULT 0,
+    external_charge_id TEXT UNIQUE
+);
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: Worker 1 charges $50 and stalls before DB update; visibility timeout expires and Worker 2 runs the same job.
+
+| Step | Naive Handler | Idempotent Handler |
 | :--- | :--- | :--- |
-| [03-poison-messages](./03-poison-messages.md) | [Module README](./README.md) | [05-priority-and-fairness](./05-priority-and-fairness.md) |
+| Worker 1 Stripe call | Charges $50 (`ch_1`) | Charges $50 (`ch_1`, key=`invoice:42:charge`) |
+| Worker 2 Stripe call | Charges **$50 again** (`ch_2` — **double billed!**) | Returns cached `ch_1` (no second charge) |
+| Worker 2 DB update | `paid_cents` += 50 (`$50`) | `INSERT inbox` (1 row) + `SET paid_cents = 50` |
+| Worker 1 DB update | `paid_cents` += 50 (`$100` — **corrupted!**) | `INSERT inbox` (0 rows) -> skipped (`$50` — **correct!**) |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Round Trips:** 1 optional `SELECT` check + 1 external call + 1 SQL transaction.
+- **Locks:** Row lock on `inbox_messages(message_id)` serializes concurrent workers.
+- **Consistency Level:** **Effectively-once** state mutation across both Stripe (via `idempotencyKey`) and PostgreSQL (via `inbox_messages`).
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **External API without idempotency support (e.g., raw SMTP):** Claim `inbox_messages` or transition `email_status = 'sending'` *before* calling SMTP so a second worker sees it is already sent/in-progress (trading a tiny crash window for zero duplicate emails).
+2. **Intentional re-runs:** If an admin wants to send a *new* notification for the same order, append a sequence/timestamp to the `jobId` (e.g., `order:42:receipt:v2`) so it isn't blocked by the old `inbox_messages` row.
+
+---
+
+## 11. Security & Privacy Notes
+
+- Never derive `jobId` from untrusted user input without scoping it to the tenant/entity; otherwise an attacker could collide with another tenant's `inbox_messages` key and suppress their job.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Idempotency Mechanism |
+| :--- | :--- |
+| **PostgreSQL / MySQL / SQLite** | `inbox_messages` primary key + `ON CONFLICT DO NOTHING` / `INSERT IGNORE` + conditional `UPDATE ... WHERE status = 'pending'`. |
+| **Redis** | `SET job_done:<jobId> 1 NX EX 86400` for fast, best-effort deduplication of non-financial jobs. |
+| **MongoDB / DynamoDB** | `ConditionExpression: attribute_not_exists(messageId)` in `TransactWriteItems`. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] Running `processInvoiceCharge` twice with the same `jobId` calls `stripe.charges.create` with the same `idempotencyKey` and leaves `paid_cents = amountCents` (not `2 * amountCents`).
+- [ ] Running two workers concurrently with the same `jobId` results in only one applying the DB update.
+- [ ] Changing `UPDATE` from relative (`+ $1`) to absolute (`= $1`) with `WHERE status = 'unpaid'` passes even if `inbox_messages` is purged.
+
+---
+
+## 14. When NOT to Use It
+
+- **Purely idempotent overwrites:** `SET user_profile_cache = $1` or `DELETE FROM temp_tokens WHERE id = $1` are naturally idempotent and don't need an `inbox_messages` table.
+
+---
+
+## 15. Related Patterns
+
+- [Delivery Guarantees](../00-foundations/01-delivery-guarantees.md)
+- [Enqueue via Outbox](./00-enqueue-via-outbox.md)
+- [Graceful Shutdown and Visibility Timeouts](./08-graceful-shutdown-and-visibility-timeouts.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why is `UPDATE accounts SET balance = balance + 50` dangerous in a job handler, and how do you fix it?**
+   <details><summary>Answer</summary>Relative increments are not idempotent—if the job runs twice, $100 is added instead of $50. Fix it by deduplicating inside the same transaction via an `inbox_messages` table keyed on deterministic `jobId` (or recording a unique `ledger_entry` row).</details>
+
+2. **How do you make a job idempotent when it calls a third-party API like Stripe AND updates PostgreSQL?**
+   <details><summary>Answer</summary>Pass the deterministic `jobId` as Stripe's `Idempotency-Key` so Stripe won't double-charge on retries, and wrap the PostgreSQL update with an `inbox_messages` insert (or conditional `UPDATE`) in one transaction.</details>
+
+3. **What goes wrong if you generate `jobId = uuid()` inside the retry loop?**
+   <details><summary>Answer</summary>Each retry gets a brand-new `jobId`, completely bypassing both `inbox_messages` and the external provider's `Idempotency-Key` cache.</details>
+
+---
+
+## 17. Exercises
+
+1. Refactor an email-sending job handler to use a deterministic `jobId` (`user:${userId}:welcome`) and an `inbox_messages` check.
+2. Add a `UNIQUE (external_charge_id)` constraint to `invoices` and write a concurrency test firing two `processInvoiceCharge` calls in `Promise.all`.
+
+---
+
+## 18. Summary
+
+Every job must carry a deterministic `jobId`. Guard local database mutations with `inbox_messages` or conditional `UPDATE`s, and forward `jobId` as `Idempotency-Key` to external APIs so retries never cause duplicate side effects.
+
+---
+
+## 19. Further Reading
+
+- Stripe Engineering — *Designing Robust and Predictable APIs with Idempotency*
+- *Designing Data-Intensive Applications* — Chapter 11: Idempotence
+
+---
+
+**Navigation:** [Previous: Poison Messages](./03-poison-messages.md) | [Section Index](./README.md) | [Next: Priority and Fairness](./05-priority-and-fairness.md)

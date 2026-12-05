@@ -1,13 +1,13 @@
 # Compensation and Undo
 
-> **Intent:** - A **compensation** is a new forward business action (e.g., `issueRefund`, `releaseInventory`), not a database rollback.
+> **Intent:** Undo committed steps in distributed workflows using new, idempotent, retriable forward business actions (`issueRefund`, `releaseInventory`) rather than impossible database rollbacks.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate → Advanced |
+| **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-outbox-and-inbox](./01-outbox-and-inbox.md) |
-| **Datastores** | SQL + Redis |
+| **Prerequisites** | [Saga in Project Terms](./00-saga-in-project-terms.md), [Designing Idempotent Endpoints](../01-idempotency/01-designing-idempotent-endpoints.md) |
+| **Datastores** | PostgreSQL, MySQL, SQLite, Redis, MongoDB, DynamoDB |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,211 +37,307 @@
 ---
 
 ## 1. Problem
-In production systems, **Compensation and Undo** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Once a workflow step commits to an external API or a separate microservice (e.g., Stripe captures $120, or Warehouse deducts 2 units of SKU `A`), that change is **permanent and visible**. If a downstream step fails—such as fraud review rejecting the order or a carrier refusing the shipment—you cannot "roll back" history:
+- If you issue a naive refund without an idempotency key and the network times out, retrying `issueRefund` can refund the customer **$240** on a $120 charge!
+- If you release inventory by blindly running `stock = stock + 2` on every retry, a retried compensation inflates your inventory count.
+- If a compensating action fails and you swallow the error, money or inventory is permanently leaked.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Executing non-idempotent mutation without Idempotency-Key or fencing guard
-export async function processMutationNaive(db, req) {
-  // Retry after network drop executes this a second time -> double charge / oversell!
-  return db.insertOrder(req.userId, req.amount);
+// Naive: non-idempotent compensation + swallowed failure
+async function compensateOrderNaive(paymentApi, inventoryDb, order) {
+  try {
+    await paymentApi.refund(order.chargeId, order.amount); // No idempotencyKey!
+  } catch (err) {
+    console.error('Refund failed, continuing anyway', err); // Silent money leak!
+  }
+  await inventoryDb.query('UPDATE inventory SET stock = stock + $1 WHERE sku = $2', [
+    order.qty,
+    order.sku,
+  ]); // Not idempotent: retrying adds stock twice!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Double-refund / double-restock:** Neither `paymentApi.refund` nor `stock = stock + qty` is guarded by a compensation ledger or idempotency key.
+2. **Swallowed failure:** Catching and logging a failed refund leaves the customer out of pocket with no retry or alert.
+3. **Deleted history:** Overwriting or deleting rows to "undo" destroys the financial/audit trail.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Forward append-only ledger:** Compensation is a **new forward business event** (`REFUNDED`, `RELEASED`) recorded alongside the original action—never `DELETE FROM charges`.
+- **Mandatory idempotency:** Every compensating action **must** be safe to retry if the orchestrator crashes mid-compensation.
+- **Mandatory retriability:** Compensations cannot simply "give up" and roll back; transient failures must retry with backoff, and exhausted retries must land in a durable Dead-Letter Queue (DLQ) / `FAILED_COMPENSATION` alert state.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+- A **compensation** is a new forward business action (e.g., `issueRefund`, `releaseInventory`), not a database rollback.
+- Every compensating action **must be idempotent** (safe to retry if the orchestrator crashes mid-compensation) and **retriable** (never fail permanently without alerting/DLQ).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Fail["Downstream Step Failed"] --> Log["Record Compensation Intent (PENDING)"]
+    Log --> Run["Execute Idempotent Compensation (key = sagaId:comp:step)"]
+    Run --> OK{"Succeeded?"}
+    OK -- Yes --> Mark["Mark Compensation COMPLETED"]
+    OK -- "Transient Error" --> Retry{"Attempts < Max?"}
+    Retry -- Yes --> Backoff["Backoff + Jitter & Retry"] --> Run
+    Retry -- No --> DLQ["Mark FAILED_COMPENSATION + Page Ops / DLQ"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handleIdempotentMutation(idemStore, hashFn, key, payload, work)
-    reqHash = CALL hashFn(payload)
-    state = CALL idemStore.tryAcquire(key, reqHash)
-    IF state == "IN_PROGRESS" -> RETURN { status: 409 }
-    IF state == "MISMATCH" -> RETURN { status: 422 }
-    IF state.completed -> RETURN state.savedResponse
-    res = CALL work()
-    CALL idemStore.complete(key, res)
-    RETURN res
+FUNCTION executeIdempotentCompensation(compStore, actionName, sagaId, fn)
+    compKey = sagaId + ":" + actionName
+    record = compStore.insertOrGet(compKey, status='PENDING')
+    IF record.status == 'COMPLETED' THEN
+        RETURN record.result // Already compensated safely
+    END IF
+
+    FOR attempt = 1 TO 3
+        TRY
+            result = fn(idempotencyKey=compKey)
+            compStore.markCompleted(compKey, result)
+            RETURN result
+        CATCH err
+            IF NOT isTransient(err) OR attempt == 3 THEN
+                compStore.markFailed(compKey, err.message)
+                alertOpsDLQ(compKey, err)
+                THROW CompensationFailedError(compKey, err)
+            END IF
+            sleepWithJitter(attempt)
+        END TRY
+    END FOR
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Idempotency-Key gate + atomic DB mutation in one transaction
-export async function executeIdempotentCommand(txRunner, hasher, idempotencyKey, payload, commandFn) {
-  const reqHash = hasher.sha256(JSON.stringify(payload));
-  return txRunner.inTransaction(async (tx) => {
-    const gate = await tx.acquireIdempotencyKey(idempotencyKey, reqHash);
-    if (gate.status === 'IN_PROGRESS') return { status: 409, error: 'Request in flight' };
-    if (gate.status === 'MISMATCH') return { status: 422, error: 'Key reused with different payload' };
-    if (gate.status === 'COMPLETED') return gate.savedResponse;
+### Clean JavaScript Implementation
 
-    const response = await commandFn(tx, payload);
-    await tx.completeIdempotencyKey(idempotencyKey, response);
-    return response;
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+
+export class CompensationFailedError extends Error {
+  constructor(compKey, cause) {
+    super(`Compensation ${compKey} failed after retries: ${cause.message}`);
+    this.name = 'CompensationFailedError';
+    this.cause = cause;
+  }
+}
+
+/**
+ * Executes a single compensating action idempotently with bounded retries and DLQ alerting.
+ */
+export async function runCompensatingAction(
+  { compStore, alertQueue },
+  { sagaId, stepName, isTransient = () => true, maxAttempts = 3, baseDelayMs = 100 },
+  actionFn
+) {
+  const compKey = `${sagaId}:comp:${stepName}`;
+
+  const existing = await compStore.upsertPending(compKey);
+  if (existing.status === 'COMPLETED') {
+    return { alreadyCompensated: true, result: existing.result };
+  }
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const result = await actionFn({ idempotencyKey: compKey });
+      await compStore.markCompleted(compKey, result);
+      return { alreadyCompensated: false, result };
+    } catch (err) {
+      const retryable = isTransient(err) && attempt < maxAttempts;
+      if (!retryable) {
+        await compStore.markFailed(compKey, err.message);
+        await alertQueue.enqueueDeadLetter({ compKey, sagaId, stepName, error: err.message });
+        throw new CompensationFailedError(compKey, err);
+      }
+
+      const delay = Math.floor(Math.random() * baseDelayMs * 2 ** (attempt - 1));
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/**
+ * Example idempotent inventory release using a ledger table inside 1 ACID TX.
+ */
+export async function releaseInventoryIdempotent(txRunner, { sku, qty, idempotencyKey }) {
+  return txRunner.withTransaction(async (tx) => {
+    const claimed = await tx.queryOne(
+      `INSERT INTO inventory_movements (idempotency_key, sku, delta, reason)
+       VALUES ($1, $2, $3, 'COMPENSATION_RELEASE')
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING id`,
+      [idempotencyKey, sku, qty]
+    );
+
+    if (!claimed) {
+      return { released: false, duplicate: true };
+    }
+
+    const updated = await tx.queryOne(
+      `UPDATE inventory SET stock = stock + $1 WHERE sku = $2 RETURNING sku, stock`,
+      [qty, sku]
+    );
+    return { released: true, duplicate: false, stock: updated.stock };
   });
 }
 ```
 
-**Explanation:**
-1. **Atomic Gate:** `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING` ensures only 1 concurrent request acquires the key.
-2. **Payload Fingerprint:** Comparing `reqHash` catches buggy clients reusing an old key for a new request (`422`).
-3. **Transactional Replay:** Saving the response in the same ACID TX guarantees retries replay exact results without re-running side effects.
+### Step-by-Step Explanation
+1. **`compStore.upsertPending(compKey)`** checks whether this exact compensation (`sagaId:comp:stepName`) already completed. If so, it returns immediately without re-executing.
+2. **`actionFn({ idempotencyKey: compKey })`** passes the deterministic key to the external API (e.g., Stripe `Idempotency-Key`) or local ledger (`releaseInventoryIdempotent`).
+3. **`releaseInventoryIdempotent`** inserts into `inventory_movements` with `ON CONFLICT (idempotency_key) DO NOTHING` in the same transaction as `stock = stock + $1`, guaranteeing retries never double-restock.
+4. On exhausted retries or permanent errors, **`alertQueue.enqueueDeadLetter`** ensures ops/reconciliation is alerted instead of silently leaking money.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Orch as Saga Orchestrator
+    participant CS as Compensation Store
+    participant Pay as Payment Gateway
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Orch->>CS: upsertPending("ord_9:comp:refund")
+    CS-->>Orch: status = PENDING
+    Orch->>Pay: POST /refunds (Idempotency-Key: ord_9:comp:refund)
+    Pay-->>Orch: 504 Gateway Timeout (but Pay actually processed it!)
+    Note over Orch: Transient failure -> Retry with same Idempotency-Key
+    Orch->>Pay: POST /refunds (Idempotency-Key: ord_9:comp:refund)
+    Pay-->>Orch: 200 OK (replayed original refund)
+    Orch->>CS: markCompleted("ord_9:comp:refund")
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    status TEXT NOT NULL,
-    response_code INTEGER,
-    response_body TEXT,
-    expires_at TIMESTAMP NOT NULL
+CREATE TABLE saga_compensations (
+    comp_key     TEXT PRIMARY KEY,          -- e.g. 'checkout:ord_9:comp:refund'
+    status       TEXT NOT NULL CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
+    result       JSONB,
+    last_error   TEXT,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Ledger for idempotent local inventory compensations
+CREATE TABLE inventory_movements (
+    id               BIGSERIAL PRIMARY KEY,
+    idempotency_key  TEXT NOT NULL UNIQUE,
+    sku              TEXT NOT NULL,
+    delta            INTEGER NOT NULL,
+    reason           TEXT NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`stock = stock + qty` without idempotency key):**
+| Step | Action | `inventory.stock` | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Original reservation (`-2`) | `8` (from `10`) | 2 units held |
+| 2 | Compensation runs (`+2`), response lost | `10` | Stock restored, but caller times out |
+| 3 | Caller retries compensation (`+2`) | `12` | **Corrupted inventory:** phantom +2 units! |
+
+**Fixed (Idempotent Ledger `inventory_movements` + `saga_compensations`):**
+| Step | Action | `inventory_movements` | `inventory.stock` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Reservation (`-2`) | `key='ord9:res'` | `8` | 2 units held |
+| 2 | Compensation #1 (`+2`) | `key='ord9:comp:rel'` inserted | `10` | Stock restored |
+| 3 | Compensation retry (`+2`) | `ON CONFLICT DO NOTHING` (0 rows) | `10` | **Safe:** stock stays `10` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 atomic transaction (gate + mutation + saved response).
-- **Verification note:** 1 atomic transaction (gate + mutation + saved response).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 1 `upsertPending` + 1 external/local compensation + 1 `markCompleted` (all short, independent commits).
+- **Locking / Isolation:** `UNIQUE (idempotency_key)` index lock inside `releaseInventoryIdempotent` prevents concurrent duplicate compensations; safe at `READ COMMITTED`.
+- **Observed verification:** Even if two recovery workers trigger the same compensation simultaneously, `ON CONFLICT (idempotency_key) DO NOTHING` ensures only one mutates `inventory.stock`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Compensating before forward step finished** | Forward `reserve` is still in flight when `release` arrives | Check/cancel forward step or use a [State Machine](./03-state-machines-for-orders-and-payments.md) guarding valid transitions |
+| **External provider rejects refund (e.g., card expired / disputed)** | Permanent `4xx` error; retrying won't help | Classify `isTransient(err)` as `false`, route immediately to `FAILED` + Ops DLQ for manual/store-credit resolution |
+| **Partial refund vs full refund** | Order had coupon or split payment | Pass exact `amountCents` and original `chargeId` in `comp_key` context |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Audit trail:** Never delete rows from `payments` or `inventory_movements` to "undo" an operation; append compensating entries (`REFUND`, `COMPENSATION_RELEASE`) so financial audits remain intact.
+- **DLQ payload hygiene:** Store error codes and IDs in `alertQueue`, never raw card tokens or customer PII.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT INTO inventory_movements ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` | Pair ledger insert + stock update in one TX |
+| **MySQL** | `INSERT IGNORE` + `ROW_COUNT()` or `ON DUPLICATE KEY UPDATE` | Verify `ROW_COUNT() = 1` before adding stock |
+| **SQLite** | `INSERT OR IGNORE` + `changes()` (or `RETURNING id` in 3.35+) | Single-writer TX |
+| **Redis** | `SET comp:<key> 1 NX EX 86400` | Volatile—only use if downstream store also enforces idempotency |
+| **MongoDB** | Unique index on `idempotencyKey` in `movements` collection + multi-doc TX | Catch `E11000` duplicate key |
+| **DynamoDB** | `TransactWriteItems`: `Put` ledger item (`attribute_not_exists`) + `Update` stock | Atomic all-or-nothing |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Idempotent retry | Call `runCompensatingAction` twice with same `(sagaId, stepName)` | `actionFn` runs once; second call returns `alreadyCompensated: true` |
+| Transient failure recovery | Mock `actionFn` throws `503` twice then succeeds | Retries with jitter, marks `COMPLETED`, no DLQ alert |
+| Permanent failure DLQ | Mock `actionFn` throws `400` (`isTransient = false`) | Marks `FAILED`, enqueues DLQ alert, throws `CompensationFailedError` |
+| Inventory ledger dedupe | Call `releaseInventoryIdempotent` twice with same `idempotencyKey` | Stock increases by `qty` exactly once |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Single-DB transactions:** When all state is in one SQL database, a standard `ROLLBACK` is atomic and free—no compensating actions needed.
+- **Irreversible physical/external actions:** Sending an SMS/email cannot be compensated; defer notifications until after the workflow's pivot step succeeds.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Saga in Project Terms](./00-saga-in-project-terms.md)
+- [Designing Idempotent Endpoints](../01-idempotency/01-designing-idempotent-endpoints.md)
+- [Timeouts and Reconciliation Jobs](./04-timeouts-and-reconciliation-jobs.md)
+- [Outbox and Inbox](./01-outbox-and-inbox.md)
 
 ## 16. Interview Questions
+
+1. **Why is a compensation NOT the same as a database rollback?**
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>Answer</summary>
+A database rollback erases uncommitted changes before anyone else sees them. A compensation is a **new forward business action** (like issuing a refund or restocking inventory) that runs *after* earlier steps have already committed and become visible, preserving the audit trail.
 </details>
 
+2. **What happens if a compensating action fails?**
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>Answer</summary>
+You cannot roll back a compensation or silently ignore it—doing so leaks money or inventory. Compensations must be retried with exponential backoff, and if retries are exhausted (or a permanent error occurs), persisted in a `FAILED` state and routed to a Dead-Letter Queue / Ops alert for reconciliation.
+</details>
+
+3. **Why must every compensating action be idempotent?**
+<details>
+<summary>Answer</summary>
+Network timeouts or orchestrator crashes can happen *after* the downstream service executed the compensation (e.g., Stripe processed the refund) but *before* the orchestrator recorded completion. Re-running the compensation with the same `idempotency_key` guarantees the customer isn't refunded twice.
 </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Compensation and Undo</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Compensation and Undo
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Email after pivot:** Design a 4-step signup/checkout saga where `SendWelcomeEmail` is non-compensatable. Show where it sits relative to `ChargeCard` and `ReserveStock`.
+2. **Idempotent refund adapter:** Write a thin adapter around a mock payment gateway that sends `Idempotency-Key: <compKey>` and treats `409 Conflict (already_refunded)` as a successful idempotent compensation.
 
 ## 18. Summary
-- **Compensation and Undo:** - A **compensation** is a new forward business action (e.g., `issueRefund`, `releaseInventory`), not a database rollback.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Compensations are forward actions:** Append ledger entries (`issueRefund`, `releaseInventory`); never erase history.
+- **Idempotent + Retriable:** Always attach deterministic `idempotency_key`s and retry transient errors.
+- **Never fail silently:** Route exhausted or permanent compensation failures to a DLQ + alert.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [Microsoft Azure Architecture: Compensating Transaction Pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction)
+- [Stripe API: Idempotent Requests](https://docs.stripe.com/api/idempotent_requests)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-outbox-and-inbox](./01-outbox-and-inbox.md) | [Module README](./README.md) | [03-state-machines-for-orders-and-payments](./03-state-machines-for-orders-and-payments.md) |
+**Navigation:** [Previous: Outbox and Inbox](./01-outbox-and-inbox.md) | [Section Index](./README.md) | [Next: State Machines for Orders and Payments](./03-state-machines-for-orders-and-payments.md)

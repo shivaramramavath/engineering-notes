@@ -1,14 +1,14 @@
-# Cache-Aside, Write-Through and Invalidation
+# Cache-Aside, Write-Through, and Invalidation
 
-> **Intent:** - **Cache-Aside (Default):** Read checks Redis → on miss, queries DB & `SETEX` with TTL + jitter; on DB write, **`DEL` cache key** after commit (safer than `SET` under concurrent w
+> **Intent:** Speed up read-heavy workloads using Cache-Aside (`GET` cache -> on miss, query DB & `SETEX` with TTL + jitter) and invalidate via `DEL` after DB commit rather than `SET` to avoid stale overwrites under concurrent writes.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Queue vs Cache vs Database](../00-foundations/02-queue-vs-cache-vs-database-decision.md) |
+| **Datastores** | Redis, Primary SQL DB (PostgreSQL / MySQL / SQLite) |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,284 @@
 ---
 
 ## 1. Problem
-In production systems, **Cache-Aside, Write-Through and Invalidation** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Read-heavy endpoints (user profiles, product catalogs, feature flags, permissions) often have a 100:1 read-to-write ratio. Repeatedly querying the primary SQL database for the same immutable or slowly changing rows wastes CPU, saturates connection pools, and adds 5–30 ms of latency to every request.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+However, adding a cache introduces two classic bugs:
+1. **Write-Through / Cache-`SET` races:** Updating the cache with `SET` on every write causes out-of-order concurrent writers to leave stale data in Redis until the TTL expires.
+2. **Pre-commit invalidation:** Deleting the cache *before* the DB transaction commits allows a concurrent reader to re-populate Redis with the old pre-commit row.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Cache SET on write (out-of-order race) + no TTL jitter
+export async function updateProfileNaive(db, redis, userId, name) {
+  await db.query("UPDATE users SET name = $1 WHERE id = $2", [name, userId]);
+  // If Request B commits AFTER Request A, but Request A's Redis SET arrives AFTER B's:
+  // Redis now holds Request A's stale name while SQL holds Request B's new name!
+  await redis.set(`user:${userId}`, JSON.stringify({ id: userId, name }));
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+- **Out-of-order `SET` corruption:** Two concurrent updates (`A` writes `"Alice"`, `B` writes `"Bob"`) can commit in SQL order `A -> B`, but experience a network pause so Redis receives `SET B` followed by `SET A`. Redis is now permanently out of sync with SQL!
+- **No TTL safety net:** Without a finite TTL (`SETEX`), a single missed invalidation (e.g., process crash between DB commit and Redis call) leaves stale data cached forever.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **DB is the source of truth:** Writes must commit to the primary SQL database first; Redis is strictly a derived read acceleration layer.
+- **`DEL` over `SET` on writes:** Deleting the cache key after `COMMIT` is idempotent and avoids writing stale values out of order—the next reader fetches the committed truth from SQL.
+- **Write-Through caveat:** Synchronous Write-Through (writing cache and DB together as one step) is rarely atomic across Redis + SQL; prefer **Cache-Aside + `DEL` after commit**.
+- **Graceful Redis fallback:** If Redis is down on a read, fall back to the primary DB (with circuit breaking/rate limiting) rather than failing the request.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Implement **Cache-Aside with Post-Commit `DEL` Invalidation**:
+1. **Read Path:** Check Redis (`GET key`). On hit, return parsed value. On miss, query the primary DB, write to Redis with `SET key val EX (baseTtl + jitter)`, and return.
+2. **Write Path:** Commit the `UPDATE`/`DELETE` to the primary DB first. **After `COMMIT` succeeds**, issue `DEL key` to Redis.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Read["Read Request"] -->|"1. GET key"| Redis["Redis Cache"]
+    Redis -->|"Hit"| Read
+    Redis -->|"Miss -> 2. SELECT"| DB["Primary SQL DB"]
+    DB -->|"3. SETEX (TTL + jitter)"| Redis
+
+    Write["Write Request"] -->|"1. UPDATE + COMMIT"| DB
+    Write -->|"2. DEL key (post-commit)"| Redis
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION getUserProfile(cache, repo, userId)
+    key = "v1:user:" + userId
+    cached = CALL cache.get(key)
+    IF cached IS NOT NULL THEN
+        RETURN PARSE_JSON(cached)
+    END IF
+
+    user = CALL repo.findById(userId)
+    IF user IS NOT NULL THEN
+        ttl = 300 + RANDOM_INT(0, 60)
+        CALL cache.setEx(key, ttl, TO_JSON(user))
+    END IF
+    RETURN user
+END FUNCTION
+
+FUNCTION updateUserProfile(txRunner, cache, userId, patch)
+    updated = CALL txRunner.inTransaction(FUNCTION(tx)
+        RETURN CALL tx.updateUser(userId, patch)
+    END FUNCTION)
+
+    // Invalidate AFTER SQL COMMIT; best-effort with short TTL safety net
+    CALL cache.del("v1:user:" + userId)
+    RETURN updated
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Cache-Aside with post-commit DEL invalidation and TTL jitter (ES2024+)
+export class UserProfileService {
+  #redis;
+  #userRepo;
+  #baseTtlSeconds;
+  #jitterSeconds;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  constructor({ redis, userRepo, baseTtlSeconds = 300, jitterSeconds = 60 }) {
+    this.#redis = redis;
+    this.#userRepo = userRepo;
+    this.#baseTtlSeconds = baseTtlSeconds;
+    this.#jitterSeconds = jitterSeconds;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  #key(userId) {
+    return `v1:user:${userId}:profile`;
+  }
+
+  async getProfile(userId) {
+    const key = this.#key(userId);
+    try {
+      const cached = await this.#redis.get(key);
+      if (cached !== null) {
+        return JSON.parse(cached);
+      }
+    } catch {
+      // Fail open to DB if Redis is temporarily unavailable
+    }
+
+    const user = await this.#userRepo.findById(userId);
+    if (!user) {
+      return null;
+    }
+
+    const ttl = this.#baseTtlSeconds + Math.floor(Math.random() * this.#jitterSeconds);
+    try {
+      await this.#redis.set(key, JSON.stringify(user), { exSeconds: ttl });
+    } catch {
+      // Cache population failure must not fail the read
+    }
+    return user;
+  }
+
+  async updateProfile(userId, patch) {
+    // 1. Commit to primary DB first
+    const updated = await this.#userRepo.updateAndCommit(userId, patch);
+
+    // 2. Delete cache key AFTER commit (safer than SET under concurrent writes)
+    try {
+      await this.#redis.del(this.#key(userId));
+    } catch {
+      // Bounded staleness: TTL safety net ensures eventual consistency
+    }
+    return updated;
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`getProfile(userId)`** checks Redis first. If Redis returns a value, it parses and returns it in `< 1 ms` without touching SQL.
+2. **Cache miss fallback** queries `userRepo.findById(userId)` and populates Redis using `SET ... EX (baseTtl + randomJitter)`. Jitter prevents bulk-warmed keys from expiring at the exact same second.
+3. **Fail-open Redis `try/catch`** ensures a transient Redis blip degrades latency rather than causing HTTP `500`s.
+4. **`updateProfile(userId, patch)`** commits to SQL *first*, then calls `DEL`—never `SET`—so concurrent writers cannot overwrite newer values with older payloads.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as API Server
+    participant R as Redis
+    participant D as Primary SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over C,D: Read (Cache Miss)
+    C->>A: GET /users/42
+    A->>R: GET v1:user:42:profile
+    R-->>A: nil (miss)
+    A->>D: SELECT * FROM users WHERE id = 42
+    D-->>A: { id: 42, name: "Alice" }
+    A->>R: SET v1:user:42:profile "{...}" EX 342
+    A-->>C: 200 OK
+
+    Note over C,D: Write (Post-Commit DEL)
+    C->>A: PATCH /users/42 { name: "Alicia" }
+    A->>D: BEGIN; UPDATE users SET name='Alicia' WHERE id=42; COMMIT;
+    D-->>A: Committed
+    A->>R: DEL v1:user:42:profile
+    R-->>A: 1
+    A-->>C: 200 OK
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE users (
+    id         BIGINT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+```
+```redis
+# Cache-Aside entry with finite TTL + jitter (300s..359s)
+SET v1:user:42:profile '{"id":42,"name":"Alice"}' EX 342
+
+# Post-commit invalidation
+DEL v1:user:42:profile
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Concurrent Writes with Cache `SET`):**
+| Step | Writer A (`name="Alice"`) | Writer B (`name="Bob"`) | SQL `users.name` | Redis `user:42` |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Commits `"Alice"` | — | `"Alice"` | (empty) |
+| 2 | Network pause before Redis `SET` | Commits `"Bob"` & runs `SET "Bob"` | `"Bob"` | `"Bob"` |
+| 3 | Resumes & runs `SET "Alice"` | — | `"Bob"` | **`"Alice"` (STALE!)** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Post-Commit `DEL`):**
+| Step | Writer A (`name="Alice"`) | Writer B (`name="Bob"`) | SQL `users.name` | Redis `user:42` |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Commits `"Alice"` | — | `"Alice"` | `"Old"` |
+| 2 | Network pause before `DEL` | Commits `"Bob"` & runs `DEL` | `"Bob"` | `(deleted)` |
+| 3 | Resumes & runs `DEL` | — | `"Bob"` | `(deleted)` |
+| 4 | Next Reader misses & reads SQL | — | `"Bob"` | `"Bob"` (Consistent!) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Cache hit:** 1 sub-ms Redis `GET`, 0 SQL queries, 0 SQL locks.
+- **Cache miss:** 1 Redis `GET` + 1 SQL `SELECT` + 1 Redis `SET EX`.
+- **Write:** 1 SQL `UPDATE` transaction + 1 Redis `DEL`.
+- **Consistency:** Eventual consistency with a narrow race window (if a concurrent reader misses between `COMMIT` and `DEL`, or reads a lagging replica). Bounded by the finite TTL safety net.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Process crashes after `COMMIT`, before `DEL`** | Redis keeps stale value until TTL expires. | Always set a finite TTL (e.g., 5 min); for strict invalidation, emit an Outbox event to `DEL` asynchronously. |
+| **Read-then-`SET` race during concurrent write** | Reader reads old SQL row before Writer commits, then Reader runs `SET` *after* Writer's `DEL`. | Keep TTLs short, or use [Stampede Protection](./01-stampede-protection-with-single-flight-and-jitter.md) / versioned writes (`SET` only if `version > cachedVersion`). |
+| **Read from lagging SQL replica on cache miss** | Cache gets populated with stale replica data for the full TTL. | Read from primary on cache-miss rebuilds right after a write, or use short TTLs. |
+| **Caching `null` / missing rows** | Repeated lookups for non-existent IDs hit SQL every time. | Pair with [Negative Caching](./02-negative-caching.md). |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never cache `Set-Cookie`, tokens, or cross-tenant data** in shared keys—always include `tenantId` / `userId` in the key.
+- **Authorization stays on the server:** Even when serving a cached object, verify the caller has permission to view it before returning it.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis (Cache)** | `GET key` / `SET key val EX ttl` / `DEL key` | Use `UNLINK` instead of `DEL` for huge (>1 MB) cached blobs so Redis frees memory asynchronously. |
+| **PostgreSQL / MySQL / SQLite** | Primary source of truth; commit `UPDATE` before calling `DEL` | Never issue `redis.del()` inside an uncommitted SQL transaction—if it rolls back or a reader races, stale data gets re-cached. |
+| **MongoDB** | `findOne` on miss -> `SETEX`; `updateOne` -> `DEL` | Read with `readConcern: "majority"` / primary when rebuilding cache after a write. |
+| **DynamoDB (DAX)** | DAX acts as an automatic write-through/read-through cache for DynamoDB | Write-through in DAX only updates DAX + DynamoDB; not applicable across heterogeneous SQL + Redis. |
+| **Client State (TanStack Query / SWR)** | `stale-while-revalidate` + `queryClient.invalidateQueries(['user', id])` after mutation | Same Cache-Aside + Invalidate pattern on the frontend! |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| **Cache miss populates Redis** | Empty Redis; call `getProfile(42)`. | Queries DB once, writes key with `TTL` in `[300, 360)`, returns user. |
+| **Cache hit skips DB** | Key present in Redis; call `getProfile(42)`. | DB mock is called `0` times; returns parsed user. |
+| **Update invalidates cache** | Key present in Redis; call `updateProfile(42, ...)`. | DB updates first, then `redis.del` is called with `v1:user:42:profile`. |
+| **Redis outage fail-open** | Mock `redis.get` to throw `ECONNREFUSED`. | `getProfile(42)` still returns user from DB. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Write-heavy workloads (1:1 write-to-read ratio):** Constant `DEL` invalidations yield near-0% cache hit rates while adding Redis overhead.
+- **Strictly linearizable reads (balances, inventory):** Never serve financial balances or stock counts from a cache that can lag behind SQL.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Stampede Protection with Single-Flight and Jitter](./01-stampede-protection-with-single-flight-and-jitter.md) — Preventing DB overload when a hot key expires.
+- [Negative Caching](./02-negative-caching.md) — Caching missing IDs safely.
+- [Consistency Risks](./06-consistency-risks.md) — Deep dive into read-your-own-write and stale-cache races.
+- [Cache vs No Cache](../../anti-patterns-and-decisions/15-cache-vs-no-cache.md) — Deciding whether caching is worth the complexity.
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is `DEL` after DB commit preferred over `SET` after DB commit in Cache-Aside?</summary>
+Under concurrent writes, two requests can commit to the DB in order A then B, but reach Redis in order B then A, leaving A's stale value in Redis. `DEL` is order-independent: whichever writer runs `DEL` last leaves the key absent, so the next reader fetches the latest committed value from the DB.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why should you NEVER call `redis.del(key)` *before* `UPDATE` + `COMMIT` in SQL?</summary>
+If you delete the cache key before the SQL transaction commits, a concurrent reader arriving during the transaction will miss the cache, read the **old** uncommitted data from SQL, and write the stale value back into Redis—where it will sit until the TTL expires.
+</details>
+
+<details>
+<summary>3. Why is true atomic Write-Through rarely used across SQL + Redis?</summary>
+Redis and PostgreSQL/MySQL do not share a two-phase commit (2PC) coordinator. Without distributed transactions, updating both synchronously still risks partial failure (SQL succeeds, Redis fails, or vice versa). Cache-Aside with post-commit `DEL` + finite TTL is simpler and safer.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Cache-Aside, Write-Through and Invalidation</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Cache-Aside, Write-Through and Invalidation
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Trace what happens if `redis.del` fails after DB commit</summary>
+```text
+1. DB commits name = "Alicia".
+2. redis.del("v1:user:42:profile") throws network timeout.
+3. Readers see "Alice" (old value) for at most `baseTtl + jitter` seconds (e.g., <= 6 minutes).
+4. Once TTL expires, next reader misses and loads "Alicia" from DB.
+(Optional improvement: if strict invalidation SLA < 5s is needed, insert a `cache.invalidate` row into the Outbox table in the same SQL TX.)
 ```
 </details>
 
 ## 18. Summary
-- **Cache-Aside, Write-Through and Invalidation:** - **Cache-Aside (Default):** Read checks Redis → on miss, queries DB & `SETEX` with TTL + jitter; on DB write, **`DEL` cache key** after commit (safer than `SET` under concurrent w
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Cache-Aside** is the default caching pattern: read cache -> on miss, read DB & `SET EX` with TTL + jitter.
+- On writes, commit to the primary DB first and **`DEL`** the cache key after `COMMIT` (never `SET`).
+- Always attach a finite TTL as a safety net for missed invalidations, and fail open to the DB if Redis is unreachable.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [AWS Caching Best Practices: Lazy Loading & Write-Through](https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/caching-patterns.html)
+- [Redis `SET` and `DEL` Commands](https://redis.io/docs/latest/commands/set/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-stampede-protection-with-single-flight-and-jitter](./01-stampede-protection-with-single-flight-and-jitter.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Stampede Protection with Single-Flight and Jitter](./01-stampede-protection-with-single-flight-and-jitter.md)

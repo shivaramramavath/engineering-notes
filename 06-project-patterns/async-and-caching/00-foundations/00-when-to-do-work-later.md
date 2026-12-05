@@ -1,19 +1,18 @@
 # When to Do Work Later
 
-> **Intent:** Defer work off the synchronous HTTP request path whenever:
+> **Intent:** Keep HTTP request handlers fast and reliable by deferring slow, unreliable, fan-out, or non-urgent work to asynchronous pipelines while keeping core invariant checks and primary writes synchronous.
 
-| Attribute | Value |
+| Field | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Async & Caching — Foundations |
+| **Prerequisites** | HTTP request lifecycle, ACID transactions, basic job queues |
+| **Datastores** | PostgreSQL, Redis / Message Broker |
+| **Estimated Time** | 25 minutes |
 | **Status** | Complete |
 
----
-
 ## Table of Contents
+
 - [1. Problem](#1-problem)
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
@@ -24,7 +23,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +36,344 @@
 ---
 
 ## 1. Problem
-In production systems, **When to Do Work Later** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A typical web request performs a mix of critical state mutations and secondary side effects. For example, when a user publishes a post or completes a checkout:
+- **Critical path:** Validate permissions, check inventory or uniqueness, and commit the primary record to the database.
+- **Secondary work:** Send a confirmation email, call a third-party webhook, generate a PDF receipt, resize uploaded media, fan out notifications to 5,000 followers, reindex search documents, or increment view/analytics counters.
+
+If all of this runs inside the synchronous HTTP handler, a single slow external API or a large fan-out stalls the request thread, exhausts the database/HTTP connection pool, and causes client timeouts—even when the core business action succeeded.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
+The naive implementation executes every step sequentially inside the HTTP route handler before returning `201 Created` or `200 OK`:
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive synchronous handler: mixes core invariants with slow external I/O and fan-out
+async function createOrderHandler(req, res, db, mailer, searchClient, webhookClient) {
+  const { userId, items } = req.body;
+
+  // 1. Core invariant + primary DB write (5-15ms)
+  const order = await db.transaction(async (tx) => {
+    await tx.query('UPDATE inventory SET stock = stock - 1 WHERE sku = $1 AND stock > 0', [items[0].sku]);
+    return tx.query('INSERT INTO orders (user_id, total_cents) VALUES ($1, $2) RETURNING *', [userId, 4900]);
+  });
+
+  // 2. Slow/unreliable external APIs (300ms - 30s)
+  await mailer.sendReceipt(userId, order.id);
+  await webhookClient.post('https://partner.example/order-hook', order);
+
+  // 3. Fan-out / search reindex (200ms - 5s)
+  await searchClient.indexOrder(order);
+
+  return res.status(201).json(order);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why It Fails
+1. **Tail latency amplification:** Adding 3 external network calls turns a 15ms database write into a 1–10 second HTTP request.
+2. **Partial failure ambiguity:** If `mailer.sendReceipt` times out after `db.transaction` committed, returning `500` tells the client the order failed when the user was actually charged.
+3. **Thread/connection pool exhaustion:** Slow downstream APIs hold Node/worker event-loop resources, sockets, or DB connections open, causing cascading 503s across unrelated endpoints.
+4. **No built-in retry:** If the webhook endpoint is down for 2 minutes, the event is lost unless the client retries the entire order creation.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **User expectation** | Users expect immediate feedback on whether their action was accepted (`201`/`202`), not a spinner waiting on email delivery. |
+| **Correctness & invariants** | Inventory checks, balance deductions, and unique constraints cannot be deferred—they must fail synchronously before committing. |
+| **Durability vs latency** | Firing an in-memory `setImmediate` loses jobs on process crash; writing an outbox row in the same SQL transaction adds ~1–2ms but guarantees durability. |
+| **Freshness** | Deferring search indexing or follower feeds introduces eventual consistency (seconds of lag). |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Split every request into a **Synchronous Core** and an **Asynchronous Tail**:
+
+1. **Keep synchronous:** Input validation, authorization, core invariant checks (balance, stock, uniqueness), primary DB writes, and recording durable intent (e.g., an `outbox` row in the same transaction).
+2. **Defer asynchronously:**
+   - **Slow or unreliable external APIs:** Email, SMS, push notifications, webhooks, PDF/video transcoding.
+   - **High fan-out:** Notifying followers, updating feeds, reindexing search clusters.
+   - **Non-urgent metadata:** View counts, `last_seen_at`, analytics events (can even use write-behind).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["HTTP Request"] --> Validate["Validate Input & Auth"]
+    Validate --> Tx["Single ACID Transaction:<br/>1. Check Invariants<br/>2. Write Primary Tables<br/>3. Insert Outbox Event"]
+    Tx -->|Commit Fails| Err["Return 4xx / 5xx"]
+    Tx -->|Commit Succeeds| Resp["Return 201 / 202 Immediately"]
+    Tx -.->|"Async Relay / Worker"| Work["Deferred Work:<br/>Email, Webhooks, Fan-out, Search"]
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+FUNCTION handle_request(request):
+    validate_schema_and_auth(request)
+
+    BEGIN TRANSACTION
+        assert_core_invariants(request)
+        primary_record = insert_primary_entity(request)
+
+        // Record durable async intent inside the same ACID boundary
+        insert_outbox_event(
+            event_type = "OrderCreated",
+            aggregate_id = primary_record.id,
+            payload = serialize(primary_record)
+        )
+    COMMIT TRANSACTION
+
+    // Non-urgent telemetry can be fire-and-forget to Redis
+    try_increment_ephemeral_metric("orders_created_today")
+
+    RETURN 201 Created WITH primary_record
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Classifies work and executes only the synchronous core inside the HTTP request,
+ * persisting deferred work atomically in an outbox table.
+ */
+async function createOrderSyncCore({ db, metrics }, { userId, sku, quantity, totalCents }) {
+  if (!userId || !sku || quantity <= 0) {
+    const err = new Error('Invalid order payload');
+    err.statusCode = 400;
+    throw err;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Core invariant check + atomic mutation
+    const stockRes = await client.query(
+      `UPDATE inventory
+       SET stock = stock - $1
+       WHERE sku = $2 AND stock >= $1
+       RETURNING sku, stock`,
+      [quantity, sku]
+    );
+    if (stockRes.rowCount === 0) {
+      const err = new Error('Insufficient inventory');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    // 2. Primary entity write
+    const orderRes = await client.query(
+      `INSERT INTO orders (user_id, sku, quantity, total_cents, status)
+       VALUES ($1, $2, $3, $4, 'confirmed')
+       RETURNING id, user_id, sku, quantity, total_cents, created_at`,
+      [userId, sku, quantity, totalCents]
+    );
+    const order = orderRes.rows[0];
+
+    // 3. Durable deferred work intent (email, webhook, search reindex)
+    await client.query(
+      `INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, payload)
+       VALUES ('order', $1, 'order.confirmed', $2::jsonb)`,
+      [order.id, JSON.stringify({ orderId: order.id, userId, sku, totalCents })]
+    );
+
+    await client.query('COMMIT');
+
+    // 4. Non-urgent metadata: best-effort, never fails the HTTP response
+    metrics.increment('orders.confirmed').catch(() => {});
+
+    return order;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for When to Do Work Later</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for When to Do Work Later
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **When to Do Work Later:** Defer work off the synchronous HTTP request path whenever:
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Input validation first:** Reject malformed payloads before acquiring a database connection.
+2. **Single `BEGIN ... COMMIT` block:** Combines the inventory decrement (`stock >= $1`), the `orders` insert, and the `outbox_events` insert. Either all three succeed or none do.
+3. **No external I/O inside the transaction:** Email, webhooks, and search indexing are represented solely by the `outbox_events` row, keeping lock duration under a few milliseconds.
+4. **Best-effort non-urgent metrics:** `metrics.increment` runs after `COMMIT` with `.catch(() => {})` so a telemetry hiccup never turns a committed order into a `500`.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant API as API Handler
+    participant DB as Primary SQL DB
+    participant W as Background Worker
+    participant Ext as Mailer / Webhook / Search
+
+    C->>API: POST /orders
+    API->>DB: BEGIN
+    API->>DB: UPDATE inventory (check stock >= qty)
+    API->>DB: INSERT INTO orders
+    API->>DB: INSERT INTO outbox_events ('order.confirmed')
+    API->>DB: COMMIT
+    DB-->>API: OK
+    API-->>C: 201 Created (order)
+
+    Note over W,Ext: Asynchronous Tail (decoupled from HTTP latency)
+    W->>DB: Poll / Claim outbox_events
+    DB-->>W: order.confirmed
+    W->>Ext: Send receipt + post webhook + index search
+    Ext-->>W: 200 OK
+    W->>DB: Mark outbox_event processed
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE orders (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id      BIGINT NOT NULL,
+    sku          TEXT NOT NULL,
+    quantity     INT NOT NULL CHECK (quantity > 0),
+    total_cents  INT NOT NULL CHECK (total_cents >= 0),
+    status       TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE outbox_events (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id   BIGINT NOT NULL,
+    event_type     TEXT NOT NULL,
+    payload        JSONB NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at   TIMESTAMPTZ
+);
+
+CREATE INDEX idx_outbox_unprocessed
+    ON outbox_events (created_at)
+    WHERE processed_at IS NULL;
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: User submits `POST /orders` while the email provider is experiencing a 12-second outage and the search cluster returns `503`.
+
+| Step | Naive Synchronous Handler | Synchronous Core + Deferred Tail |
 | :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-delivery-guarantees](./01-delivery-guarantees.md) |
+| `t=0ms` | Begin DB transaction, deduct stock, insert order | Begin DB transaction, deduct stock, insert order, insert outbox row |
+| `t=8ms` | Commit DB transaction | Commit DB transaction |
+| `t=9ms` | Call `mailer.sendReceipt()` (hangs) | Return `201 Created` to client (request finished in 9ms) |
+| `t=12,009ms` | Mailer times out; handler throws `500` to client | Background worker retries mailer with exponential backoff |
+| `t=12,010ms` | Client retries `POST /orders` -> duplicate order! | Search cluster recovers; worker completes indexing cleanly |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **HTTP Round Trips:** 1 client-to-API round trip; 1 SQL transaction (3–4 statements, or pipelined/CTE into 1 round trip).
+- **Locks:** Row-level lock on `inventory` and insert into `orders`/`outbox_events` held only for ~5ms instead of seconds.
+- **Consistency Level:** **Strong consistency** for core invariants (`inventory`, `orders`); **eventual consistency** for side effects (email, search index, follower feeds).
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **Client expects immediate side effect:** If the UI redirects to `/receipt.pdf` immediately after `201`, the PDF may not exist yet. Fix: return `202 Accepted` with a job status URL or render an HTML/pending state that polls/subscribes.
+2. **Process crashes before enqueuing:** Using in-memory `setTimeout` or publishing to Redis/RabbitMQ *after* `COMMIT` risks losing the job on crash. Fix: write to `outbox_events` inside the DB transaction.
+3. **Unbounded queue growth:** If workers cannot keep up with fan-out jobs, queue depth grows until memory/disk fills. Fix: apply backpressure and concurrency limits.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **PII in payloads:** Avoid storing raw credit card numbers, passwords, or excessive PII in `outbox_events.payload` or queue messages; pass entity IDs (`orderId`, `userId`) and let the worker fetch only what it needs.
+- **Authorization at enqueue time:** Always verify permissions synchronously before writing the outbox row so unauthorized users cannot trigger background jobs.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | How Deferred Work Is Recorded |
+| :--- | :--- |
+| **PostgreSQL** | `outbox_events` table in same transaction + partial index `WHERE processed_at IS NULL` or logical replication (CDC). |
+| **MySQL** | `outbox_events` InnoDB table in same transaction; polled via `SELECT ... FOR UPDATE SKIP LOCKED` (MySQL 8+). |
+| **SQLite** | Same-DB `outbox` table; single-writer lock means keeping transactions short is even more critical. |
+| **Redis** | Used for non-urgent metadata (`HINCRBY` for view counts) or as the downstream broker (`Streams` / `Lists`), not as the atomic partner to SQL. |
+| **MongoDB / DynamoDB** | Multi-document transaction or DynamoDB TransactWriteItems writing entity + outbox item, or DynamoDB Streams for CDC. |
+| **Client State** | Optimistic UI updates with a `pending` badge while polling or listening via SSE/WebSocket for completion. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] Core invariant failure (e.g., `stock = 0`) rolls back both `orders` and `outbox_events` (zero orphaned events).
+- [ ] Downstream outage (mailer/webhook down) does not fail or slow down `POST /orders`.
+- [ ] Non-urgent telemetry failure (`metrics.increment` throws) does not fail a committed request.
+- [ ] Worker processes the deferred `outbox_events` row and marks `processed_at`.
+
+---
+
+## 14. When NOT to Use It
+
+- **Strict synchronous read-your-own-writes for the side effect:** e.g., a payment authorization check with Stripe that *must* approve or decline before creating the order.
+- **Simple, fast, local operations:** Writing a single audit row in the same database takes <1ms and belongs inside the same transaction, not a background queue.
+
+---
+
+## 15. Related Patterns
+
+- [Delivery Guarantees](./01-delivery-guarantees.md)
+- [Queue vs Cache vs Database Decision](./02-queue-vs-cache-vs-database-decision.md)
+- [Enqueue via Outbox](../01-queues-and-workers/00-enqueue-via-outbox.md)
+- [When Not to Defer](../02-write-behind/04-when-not-to-defer.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why shouldn't you call `redis.lpush()` right after `db.commit()` instead of using an outbox table?**
+   <details><summary>Answer</summary>If the process crashes, loses network connectivity, or Redis is briefly unavailable between `db.commit()` and `redis.lpush()`, the database state is committed but the background job is permanently lost (dual-write problem).</details>
+
+2. **Which parts of a "Publish Video" endpoint belong in the synchronous path vs the asynchronous path?**
+   <details><summary>Answer</summary>Synchronous: auth check, quota check, inserting the video metadata row (`status = 'processing'`), and creating the outbox event. Asynchronous: video transcoding, thumbnail generation, CDN invalidation, subscriber notifications, and search indexing.</details>
+
+3. **How do you handle a UI that wants to show a generated PDF right after the user clicks "Generate"?**
+   <details><summary>Answer</summary>Return `202 Accepted` with a `jobId` or `statusUrl`, render a "Generating..." state in the UI, and either poll `GET /jobs/:id` or push completion over SSE/WebSocket.</details>
+
+---
+
+## 17. Exercises
+
+1. Audit an existing `POST /users/signup` handler that validates email uniqueness, hashes the password, inserts the user, sends a welcome email, creates a Stripe customer, and seeds 50 sample records. Classify each step as **Synchronous Core** or **Deferred Tail**.
+2. Refactor the handler to return `201 Created` in under 30ms using an `outbox_events` row.
+
+---
+
+## 18. Summary
+
+Deferring slow external APIs, high fan-out work, and non-urgent metadata off the HTTP request path protects tail latency and prevents cascading failures. Keep **only** core invariant checks, primary DB writes, and durable outbox intent inside the synchronous transaction.
+
+---
+
+## 19. Further Reading
+
+- *Designing Data-Intensive Applications* (Martin Kleppmann) — Chapter 11: Stream Processing & Dual Writes
+- *Enterprise Integration Patterns* (Gregor Hohpe & Bobby Woolf) — Asynchronous Messaging
+
+---
+
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Delivery Guarantees](./01-delivery-guarantees.md)
