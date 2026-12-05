@@ -30,3 +30,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 9 — `async-and-caching/` (Modules `00`–`04`)
 - Authored all 5 modules of `async-and-caching/` (30 notes + 6 `README.md`s), including Redis write-behind for non-urgent DB updates, stampede protection, and realtime transport patterns.
+
+## Batch 10 — `anti-patterns-and-decisions/`, `interview/`, `cheatsheets/`
+- Authored `anti-patterns-and-decisions/` (17 notes + README), `interview/` (6 guides + README), and `cheatsheets/` (7 sheets + README).
