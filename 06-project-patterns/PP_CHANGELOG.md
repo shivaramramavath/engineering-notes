@@ -27,3 +27,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 8 — `api-patterns/` (Modules `00`–`03`)
 - Authored all 4 modules of `api-patterns/` (26 notes + 5 `README.md`s).
+
+## Batch 9 — `async-and-caching/` (Modules `00`–`04`)
+- Authored all 5 modules of `async-and-caching/` (30 notes + 6 `README.md`s), including Redis write-behind for non-urgent DB updates, stampede protection, and realtime transport patterns.

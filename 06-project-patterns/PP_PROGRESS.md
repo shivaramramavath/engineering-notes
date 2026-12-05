@@ -12,6 +12,6 @@
 - [x] **Batch 6** — `frontend/` (all 6 modules) — *Done*
 - [x] **Batch 7** — `end-to-end-flows/` (19 flow notes + README) — *Done*
 - [x] **Batch 8** — `api-patterns/` (all 4 modules) — *Done*
-- [ ] **Batch 9** — `async-and-caching/` (all 5 modules) — *In progress*
-- [ ] **Batch 10** — `anti-patterns-and-decisions/`, `interview/`, `cheatsheets/` — *Not started*
+- [x] **Batch 9** — `async-and-caching/` (all 5 modules) — *Done*
+- [ ] **Batch 10** — `anti-patterns-and-decisions/`, `interview/`, `cheatsheets/` — *In progress*
 - [ ] **Batch 11** — Phase 4 Full Verification, `tree.txt`, `PP_FINAL_REPORT.md` — *Not started*
