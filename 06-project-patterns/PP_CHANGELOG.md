@@ -24,3 +24,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 7 — `end-to-end-flows/` (19 Flows)
 - Authored `end-to-end-flows/README.md` and all 19 end-to-end full-stack flow notes (`00`–`18`).
+
+## Batch 8 — `api-patterns/` (Modules `00`–`03`)
+- Authored all 4 modules of `api-patterns/` (26 notes + 5 `README.md`s).
