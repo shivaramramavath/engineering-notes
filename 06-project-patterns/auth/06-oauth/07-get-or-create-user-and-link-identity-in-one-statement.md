@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Level** | Intermediate → Advanced |
 | **Area** | Backend |
-| **Prerequisites** | [03-social-login.md](./03-social-login.md), [04-account-linking.md](./04-account-linking.md), [Get-or-Create Returning the Row](../../data-access/01-create/02-get-or-create-returning-the-row.md) |
+| **Prerequisites** | [03-social-login.md](./03-social-login.md), [04-account-linking.md](./04-account-linking.md), [Get-or-Create Returning the Row](../../data-access/01-create/01-get-or-create-returning-the-row.md) |
 | **Datastores** | SQL (PostgreSQL, MySQL, SQLite), MongoDB |
 | **Estimated Time** | 25 min |
 | **Status** | Complete |

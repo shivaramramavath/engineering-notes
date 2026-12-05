@@ -182,10 +182,10 @@ CREATE UNIQUE INDEX uq_users_email_lower ON users (LOWER(email));
 | Case sensitivity | `Alice@Example.com` then `alice@example.com` | Second conflicts on `LOWER(email)` unique index |
 
 ## 14. When NOT to Use It
-- When you *always* need the existing user record back on conflict without a second query (use [Get-or-Create Returning the Row](../../data-access/01-create/02-get-or-create-returning-the-row.md) or PostgreSQL 19+ `ON CONFLICT DO SELECT`).
+- When you *always* need the existing user record back on conflict without a second query (use [Get-or-Create Returning the Row](../../data-access/01-create/01-get-or-create-returning-the-row.md) or PostgreSQL 19+ `ON CONFLICT DO SELECT`).
 
 ## 15. Related Patterns
-- [Create-If-Not-Exists in One Statement](../../data-access/01-create/01-create-if-not-exists-in-one-statement.md)
+- [Create-If-Not-Exists in One Statement](../../data-access/01-create/00-create-if-not-exists-in-one-statement.md)
 - [Constant-Time & Uniform Responses](./06-constant-time-and-uniform-responses.md)
 
 ## 16. Interview Questions
