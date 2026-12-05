@@ -285,7 +285,7 @@ it("does not let a user read another user's order", async () => {
 });
 ```
 
-Test the **negative** cases most carefully: they are the security properties. See [09-testing-debugging](../09-testing-debugging/00-testing-auth.md).
+Test the **negative** cases most carefully: they are the security properties. See [09-testing-debugging](../../interview/README.md).
 
 ---
 

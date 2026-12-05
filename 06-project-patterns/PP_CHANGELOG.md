@@ -6,3 +6,8 @@ All conversions, verified corrections, and newly authored pattern families are l
 - Converted all 29 existing notes in `00-setup`–`04-sessions` from `js`/`bash`/`json`/`yaml`/`lua`/`http` fences to `pseudo`/`redis`/`text` only, removing `import`/`require` and framework names.
 - Fixed broken relative links in `00-setup/00`, `01`, `02` and `03-tokens/07`.
 - Added 5 module `README.md` files (`00-setup` through `04-sessions`) and 5 new notes (`02-passwords/04`–`06` and `03-tokens/10`–`11`) with Trace Tables, Round-Trip counts, and SQLite 3.50.4 observed race/fix outputs.
+
+## Batch 3 — `auth/` Modules `05-mfa` through `10-advanced-flows`
+- Added `auth/README.md` and module `README.md`s for `05-mfa` through `10-advanced-flows`.
+- Fixed broken relative links in `07-authorization/02` and `08-hardening/05`.
+- Added `06-oauth/07-get-or-create-user-and-link-identity-in-one-statement.md`, `06-oauth/08-account-linking-takeover-defences.md`, `09-account-lifecycle/` (5 notes), and `10-advanced-flows/` (6 notes).

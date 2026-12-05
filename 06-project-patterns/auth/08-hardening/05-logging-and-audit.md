@@ -239,7 +239,7 @@ IP addresses, user agents, emails and device info are **personal data** under GD
 
 ## Detection and alerting
 
-Logs matter only if someone looks. Turn the highest-signal events into alerts ([02-monitoring-and-alerts.md](../10-production/02-monitoring-and-alerts.md)):
+Logs matter only if someone looks. Turn the highest-signal events into alerts ([02-monitoring-and-alerts.md](../../api-patterns/README.md)):
 
 | Signal | Likely meaning |
 |---|---|
@@ -253,7 +253,7 @@ Logs matter only if someone looks. Turn the highest-signal events into alerts ([
 | `OAUTH_STATE_MISMATCH` bursts | Login CSRF attempts or a broken deploy |
 | Audit write failures, Redis/limiter errors | Control plane degraded |
 
-Pair detection with response: auto-revoke sessions, force step-up, notify the user ([04-logout-and-revocation.md](../04-sessions/04-logout-and-revocation.md), [03-incident-response.md](../10-production/03-incident-response.md)).
+Pair detection with response: auto-revoke sessions, force step-up, notify the user ([04-logout-and-revocation.md](../04-sessions/04-logout-and-revocation.md), [03-incident-response.md](../../end-to-end-flows/README.md)).
 
 Also notify **users**: "New sign-in from ...", "Password changed", "MFA disabled". It's the cheapest detection system, since the real owner spots what you can't.
 
@@ -319,4 +319,4 @@ If a secret **was** logged, treat it as leaked: rotate, purge where possible, an
 - Keep an append-only, access-controlled audit log separate from debug logs; mind privacy and retention.
 - Alert on high-signal events (especially refresh-token reuse) and notify users of sensitive changes.
 
-**Next:** [Testing and debugging: testing auth](../09-testing-debugging/00-testing-auth.md)
+**Next:** [Testing and debugging: testing auth](../../interview/README.md)
