@@ -1,14 +1,14 @@
 # Config and Secrets Boundaries
 
-> **Intent:** - Validate all config at startup (**fail fast** if a required secret/URL is missing) behind a `Config` interface; never scatter `env` lookups across domain services.
+> **Intent:** Validate all configuration and secrets at startup (**fail fast** if a required secret or URL is missing or malformed) behind a typed/frozen `Config` interface; never scatter `process.env` lookups across domain services.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-request-context-and-correlation-ids](./04-request-context-and-correlation-ids.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner–Intermediate |
+| **Area** | Backend / Reliability & Security |
+| **Prerequisites** | [Module Overview](./README.md) |
+| **Datastores** | Environment Variables, Secrets Manager / Vault |
+| **Estimated Time** | 15–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,250 @@
 ---
 
 ## 1. Problem
-In production systems, **Config and Secrets Boundaries** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A deployment succeeds, health checks pass, and the API serves traffic for three hours—until the first customer clicks "Checkout" and the server crashes because `STRIPE_WEBHOOK_SECRET` was misspelled in the production environment. Scattering `process.env.FOO` across dozens of domain files delays missing-config failures until runtime, hides which variables a service actually needs, makes unit testing painful, and risks accidentally serializing or logging raw secrets when dumping config objects.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Scattered process.env lookups + silent undefined fallback
+export async function signJwtNaive(payload) {
+  // 1. If JWT_SECRET is missing, signs with `undefined` or crashes only at login time!
+  // 2. Hardcoded fallback secret in production is a critical vulnerability.
+  const secret = process.env.JWT_SECRET || 'dev-secret-123';
+  return jwt.sign(payload, secret);
+}
+
+export async function connectBillingNaive() {
+  // Missing BILLING_TIMEOUT_MS becomes NaN!
+  const timeout = Number(process.env.BILLING_TIMEOUT_MS);
+  return createClient({ url: process.env.BILLING_URL, timeout });
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Delayed failure:** Missing `BILLING_URL` or `STRIPE_KEY` is only discovered when that specific code path runs in production.
+- **Dangerous fallbacks:** `|| 'dev-secret-123'` allows a misconfigured production container to boot and sign tokens with a publicly known key.
+- **Type bugs:** `process.env` values are always strings (or `undefined`). `Number('5000ms')` yields `NaN`, and `Boolean('false')` evaluates to `true`!
+- **Untestable coupling:** Tests must mutate global `process.env` and remember to restore it between test cases.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Fail Fast at Boot:** Parse, coerce, and validate all required environment variables before opening the HTTP port or accepting queue jobs.
+- **Explicit Boundary:** Only the composition root (`src/config/loadConfig.js`) reads `process.env`. Domain services receive only the narrow config slice they need (e.g., `{ jwtSecret, tokenTtlSec }`).
+- **Immutability & Redaction:** Deep-freeze the resulting `Config` object and keep secrets out of logs and error messages (only report *which* key failed validation, never its value).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Centralize environment parsing in a single `loadConfig(env)` module executed at startup. Validate types, URLs, numeric bounds, and required secrets; crash immediately with a clear list of missing/invalid keys if validation fails; then pass explicit, frozen config slices into services.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Boot["Process Startup"] --> Load["loadConfig(process.env)"]
+    Load --> Validate{"All required keys valid?"}
+    Validate -->|No| Crash["Log missing/invalid key names ONLY -> process.exit(1)"]
+    Validate -->|Yes| Freeze["Deep-freeze Config object"]
+    Freeze --> Inject["Inject narrow config slices into Services"]
+    Inject --> Listen["Start HTTP Server / Workers"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+function loadConfig(env):
+  errors = []
+  port = parseIntInRange(env["PORT"] ?? "3000", 1, 65535, errors)
+  dbUrl = requireValidUrl(env["DATABASE_URL"], ["postgres:", "postgresql:"], errors)
+  jwtSecret = requireMinLength(env["JWT_SECRET"], 32, errors)
+  redisUrl = requireValidUrl(env["REDIS_URL"], ["redis:", "rediss:"], errors)
+
+  if errors is not empty:
+    throw ConfigValidationError("Invalid startup config: " + join(errors, ", "))
+
+  return deepFreeze({
+    server: { port },
+    db: { url: dbUrl },
+    auth: { jwtSecret },
+    redis: { url: redisUrl }
+  })
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+function requireString(env, key, errors, { minLength = 1 } = {}) {
+  const val = env[key];
+  if (typeof val !== 'string' || val.trim().length < minLength) {
+    errors.push(`${key} (required string, minLength=${minLength})`);
+    return null;
+  }
+  return val.trim();
+}
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+function requireUrl(env, key, allowedProtocols, errors) {
+  const raw = requireString(env, key, errors);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (!allowedProtocols.includes(parsed.protocol)) {
+      errors.push(`${key} (protocol must be one of ${allowedProtocols.join(', ')})`);
+      return null;
+    }
+    return raw;
+  } catch {
+    errors.push(`${key} (must be a valid URL)`);
+    return null;
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+function parseIntBounded(env, key, defaultVal, min, max, errors) {
+  const raw = env[key];
+  if (raw === undefined || raw === '') return defaultVal;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    errors.push(`${key} (must be integer between ${min} and ${max})`);
+    return defaultVal;
+  }
+  return num;
+}
+
+function deepFreeze(obj) {
+  if (obj && typeof obj === 'object') {
+    Object.freeze(obj);
+    for (const val of Object.values(obj)) {
+      deepFreeze(val);
+    }
+  }
+  return obj;
+}
+
+export function loadConfig(env = process.env) {
+  const errors = [];
+
+  const config = {
+    nodeEnv: env.NODE_ENV ?? 'development',
+    port: parseIntBounded(env, 'PORT', 3000, 1, 65535, errors),
+    database: {
+      url: requireUrl(env, 'DATABASE_URL', ['postgres:', 'postgresql:'], errors),
+      queryTimeoutMs: parseIntBounded(env, 'DB_QUERY_TIMEOUT_MS', 5000, 100, 60000, errors),
+    },
+    auth: {
+      jwtSecret: requireString(env, 'JWT_SECRET', errors, { minLength: 32 }),
+    },
+    billing: {
+      webhookSecret: requireString(env, 'STRIPE_WEBHOOK_SECRET', errors, { minLength: 16 }),
+    },
+  };
+
+  if (errors.length > 0) {
+    // Report ONLY key names and constraints — never print env values!
+    throw new Error(`Startup configuration failed:\n - ${errors.join('\n - ')}`);
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return deepFreeze(config);
 }
+
+// Composition root usage:
+// const config = loadConfig(process.env);
+// const authService = createAuthService({ jwtSecret: config.auth.jwtSecret });
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Explicit Validators (`requireString`, `requireUrl`, `parseIntBounded`):** Enforce presence, minimum secret length (e.g., 32 chars for `JWT_SECRET`), URL protocol (`postgres:`/`postgresql:`), and integer bounds (`PORT` 1–65535).
+2. **Collect All Errors:** Instead of crashing on the first missing key, `loadConfig` collects all invalid keys so an engineer fixes all missing env vars in one deploy cycle.
+3. **Secret-Safe Error Output:** The thrown error lists only key names and expected constraints—never the raw values of `env[key]`.
+4. **`deepFreeze(config)`:** Guarantees no module can mutate configuration at runtime.
+5. **Narrow Injection:** Services receive `{ jwtSecret: config.auth.jwtSecret }`, never the entire `config` object or `process.env`.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    autonumber
+    participant Runtime as Container / Node.js
+    participant Loader as loadConfig(env)
+    participant Services as Domain Services
+    participant HTTP as HTTP Server
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    Runtime->>Loader: Boot process (process.env)
+    alt Missing or invalid secret/URL
+        Loader-->>Runtime: Throw Error("Startup configuration failed: JWT_SECRET...")
+        Runtime->>Runtime: Exit code 1 (before listening / failing health check)
+    else All config valid
+        Loader-->>Runtime: Frozen Config object
+        Runtime->>Services: Inject narrow config slices
+        Runtime->>HTTP: app.listen(config.port)
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+```text
+Required Startup Contract (Example):
+- PORT                  : integer [1..65535], default 3000
+- DATABASE_URL          : valid URL with protocol postgres: or postgresql:
+- DB_QUERY_TIMEOUT_MS   : integer [100..60000], default 5000
+- JWT_SECRET            : string, minLength 32 (no default in prod)
+- STRIPE_WEBHOOK_SECRET : string, minLength 16 (no default in prod)
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| Step | Naive (`process.env` scattered) | Fixed (`loadConfig` boundary) |
+| :--- | :--- | :--- |
+| 1 | Container boots with missing `JWT_SECRET`. | Container boots; `loadConfig(process.env)` runs first. |
+| 2 | Health check `/health` returns `200 OK`; deploy marked healthy. | `loadConfig` detects missing `JWT_SECRET` and throws immediately. |
+| 3 | 2 hours later, first user logs in -> signs JWT with `'dev-secret-123'` or crashes. | Container exits with code 1; orchestrator halts rollout and keeps old healthy pods. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round Trips:** Zero per-request overhead; `loadConfig` runs once at process startup.
+- **Locks:** None; the frozen config object is read-only across all requests.
+- **Consistency Level:** Immutable per-process snapshot. For zero-downtime secret rotation, support dual-key verification (e.g., `JWT_SECRETS=new,old`) or reload via Secrets Manager hook on a controlled boundary.
 
 ## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+- **Boolean String Trap:** In JavaScript, `Boolean("false")` is `true`. Always parse booleans explicitly: `val === 'true' ? true : val === 'false' ? false : error`.
+- **Optional vs Required by Environment:** Local dev may not use TLS Redis (`redis:` vs `rediss:`); encode environment-specific rules explicitly rather than silently falling back to insecure defaults in production.
+- **Monorepo / CLI Scripts:** Migration scripts or workers should import only the config slice they need (e.g., `loadDbConfig`) so a DB migration doesn't fail because `STRIPE_WEBHOOK_SECRET` isn't set in the migration job.
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never Log Secrets:** Never `console.log(config)` at startup. If you log startup config for debugging, log a redacted summary (`{ port: 3000, jwtSecretSet: true }`).
+- **Never Bake Secrets into Client Bundles:** In frontend builds (Vite/Next.js), only explicitly prefixed public variables (`NEXT_PUBLIC_*` / `VITE_*`) may enter the browser bundle; server secrets must stay strictly behind the API boundary.
+- **No Hardcoded Production Fallbacks:** Never write `process.env.SECRET || 'fallback'` for cryptographic keys.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / MySQL / SQLite:** Validate connection strings and pool/timeout bounds at startup before running migrations or serving traffic.
+- **Redis:** Validate `redis://` or `rediss://` URL and key prefix at startup.
+- **Secrets Managers (AWS Secrets Manager, GCP Secret Manager, Vault):** Fetch secrets into memory during the async bootstrap step *before* calling `loadConfig(mergedEnv)`, keeping the exact same `Config` interface.
+- **Client State:** Client apps should validate public runtime config (e.g., `apiBaseUrl`) at app mount and render a clear error boundary if misconfigured.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Verify `loadConfig({})` throws an error listing all missing required keys (`DATABASE_URL`, `JWT_SECRET`, `STRIPE_WEBHOOK_SECRET`).
+- [ ] Verify `loadConfig` rejects `JWT_SECRET` shorter than 32 characters without including the secret value in the error message.
+- [ ] Verify `loadConfig` rejects `PORT=99999` or `PORT=abc`.
+- [ ] Verify mutating `config.auth.jwtSecret = 'x'` throws a `TypeError` in strict mode because the object is frozen.
+- [ ] Verify domain services accept `{ jwtSecret }` directly in tests without touching `process.env`.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Dynamic per-tenant settings or runtime rollout percentages** — those belong in a database or [Feature Flags](./03-feature-flags.md) store, not static startup environment config.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Feature Flags](./03-feature-flags.md)
+- [Safe Defaults for Limits](./06-safe-defaults-for-limits.md)
+- [Layers and Interfaces](../00-foundations/00-layers-and-interfaces.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why is failing fast at startup better than lazily reading `process.env` inside request handlers?**
+   <details><summary>Answer</summary>If a required secret or URL is missing, failing at startup prevents the container from passing health checks and receiving production traffic. Lazy reading lets a broken deployment go live and fail hours later on specific user paths—or worse, fall back to `undefined` or a weak default.</details>
+2. **Why should `loadConfig` report only the key name on validation failure, not the value?**
+   <details><summary>Answer</summary>Startup crash logs are often shipped to centralized log aggregators or CI output. Printing a partially invalid secret (e.g., a 20-char API key that failed a 32-char check) would leak that secret into logs.</details>
+3. **Why pass narrow config slices (`{ jwtSecret }`) to services instead of importing `config` globally?**
+   <details><summary>Answer</summary>Explicit dependency injection makes each service's configuration requirements visible in its constructor and lets unit tests pass mock values directly without mutating global `process.env`.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Config and Secrets Boundaries</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Config and Secrets Boundaries
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. Add an explicit `parseBoolean(env, key, defaultVal, errors)` helper to `loadConfig` that accepts only `'true'`/`'false'` (case-insensitive) and rejects `'yes'` or `'1'` if strict.
+2. Write a `redactConfigForLog(config)` helper that outputs `{ port, database: { queryTimeoutMs }, auth: { jwtSecret: '[REDACTED]' } }`.
 
 ## 18. Summary
-- **Config and Secrets Boundaries:** - Validate all config at startup (**fail fast** if a required secret/URL is missing) behind a `Config` interface; never scatter `env` lookups across domain services.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Validate all environment variables, URLs, numeric bounds, and secrets once at startup (**fail fast**).
+- Freeze the resulting `Config` object and inject narrow slices into domain services.
+- Never scatter `process.env` lookups across domain logic, never use hardcoded secret fallbacks, and never log secret values.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [The Twelve-Factor App — III. Config](https://12factor.net/config)
+- [OWASP Secrets Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-request-context-and-correlation-ids](./04-request-context-and-correlation-ids.md) | [Module README](./README.md) | [06-safe-defaults-for-limits](./06-safe-defaults-for-limits.md) |
+**Navigation:** [Previous: Request Context and Correlation IDs](./04-request-context-and-correlation-ids.md) | [Section Index](./README.md) | [Next: Safe Defaults for Limits](./06-safe-defaults-for-limits.md)

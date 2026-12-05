@@ -1,14 +1,14 @@
 # Receiving Webhooks (Verify, Dedupe, Acknowledge Fast, Queue)
 
-> **Intent:** 1. **Verify Signature First:** Compute HMAC-SHA256 over the **raw request bytes** + timestamp tolerance (`<= 5 min` replay window) using constant-time comparison.
+> **Intent:** Authenticate inbound webhooks using constant-time HMAC-SHA256 over raw request bytes with a 5-minute replay window, deduplicate via a single-hit inbox `INSERT ... ON CONFLICT DO NOTHING`, and return `200 OK` under 500 ms before heavy worker processing.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Layers and Interfaces](../00-foundations/00-layers-and-interfaces.md), [Enqueue via Outbox](../../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Queue / Worker |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,284 @@
 ---
 
 ## 1. Problem
-In production systems, **Receiving Webhooks (Verify, Dedupe, Acknowledge Fast, Queue)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Third-party providers (Stripe, GitHub, Twilio, Shopify) deliver critical state changes—`invoice.paid`, `charge.refunded`, `pull_request.merged`—by POSTing JSON to your public webhook endpoint.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Three things go wrong in production when webhook endpoints are built naively:
+1. **Forged webhooks:** Because the endpoint is public, anyone on the internet can POST `{ "type": "invoice.paid" }` unless you cryptographically verify the sender.
+2. **Timeout retry storms:** Webhook providers enforce short delivery timeouts (often 3–5 seconds). If your handler synchronously updates 4 tables, generates a PDF, and sends an email, it times out—causing the provider to mark delivery failed and retry repeatedly.
+3. **Duplicate side effects:** Webhook delivery is **at-least-once**. Providers retry on network blips or send duplicate events, double-crediting accounts or sending duplicate receipts.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: Parses JSON first, no replay window, synchronous heavy work, no dedupe
+export async function stripeWebhookHandler(req, res, db, mailer) {
+  // BUG 1: JSON.stringify(req.body) alters whitespace/key order -> HMAC fails or is skipped!
+  // BUG 2: Synchronous heavy processing risks 5s provider timeout -> retry storm!
+  const event = req.body;
+  if (event.type === "invoice.paid") {
+    await db.query("UPDATE subscriptions SET status = 'active' WHERE id = $1", [event.data.subId]);
+    await mailer.sendReceipt(event.data.email); // Slow external SMTP call!
+  }
+  return res.status(200).send("ok");
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+1. **No signature or replay check:** Anyone can spoof `invoice.paid` and activate subscriptions for free.
+2. **Re-serialized body breaks HMAC:** Verifying HMAC over `JSON.stringify(req.body)` instead of the **exact raw request bytes** fails whenever formatting differs.
+3. **Slow synchronous work:** If `mailer.sendReceipt` takes 6 seconds, Stripe times out at 5 seconds and retries—charging or emailing the customer twice.
+4. **No idempotent deduplication:** Retries re-run the `UPDATE` and `sendReceipt`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Raw Bytes Before JSON Parsing:** Signature verification must hash the exact `Buffer` / raw bytes received on the wire, before any JSON parser touches it.
+- **Constant-Time Comparison & Replay Window:** Use `crypto.timingSafeEqual` to prevent timing attacks, and reject timestamps older than `5 minutes` (`300s`).
+- **Fast Acknowledge (< 500 ms):** Only verify, persist to an `inbox_messages` table, enqueue a background job, and immediately return `200 OK`.
+- **Single-Hit Dedupe:** Use `INSERT INTO inbox_messages ... ON CONFLICT (event_id) DO NOTHING RETURNING id` so duplicate deliveries are acknowledged `200 OK` without re-enqueueing work.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Follow the 4-step **Verify → Dedupe → Queue → Acknowledge Fast** pipeline:
+1. **Verify Signature First:** Parse `t=<ts>,v1=<hex>` header, enforce `|now - ts| <= 300s`, and compute `HMAC-SHA256(secret, ts + "." + rawBytes)` with constant-time comparison.
+2. **Deduplicate & Persist (1 DB hit):** `INSERT INTO inbox_messages (provider, event_id, payload) ON CONFLICT DO NOTHING RETURNING id`.
+3. **Enqueue Worker (only if inserted):** If `rows.length === 1`, enqueue `{ inboxId, eventId }` to a background worker; if `0` rows (duplicate), skip enqueue.
+4. **Return `200 OK` Fast (< 500 ms):** Acknowledge immediately so the sender never times out and retries.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    WH["Inbound Webhook (Raw Bytes + Signature Header)"] --> Verify{"Verify HMAC-SHA256 + Timestamp <= 5m"}
+    Verify -->|"Invalid / Stale"| R401["401 Unauthorized"]
+    Verify -->|"Valid"| Parse["Parse JSON + Extract event_id"]
+    Parse --> Inbox["INSERT inbox_messages ON CONFLICT DO NOTHING"]
+    Inbox -->|"Inserted (New Event)"| Q["Enqueue Worker Job"]
+    Inbox -->|"0 Rows (Duplicate)"| Skip["Skip Enqueue"]
+    Q --> R200["200 OK (< 500 ms)"]
+    Skip --> R200
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION receiveWebhook(req, deps)
+    rawBody = req.rawBytes
+    sigHeader = req.headers["X-Webhook-Signature"]
+
+    IF NOT verifyHmacSignature(deps.webhookSecret, sigHeader, rawBody, deps.clock.now(), 300) THEN
+        RETURN { status: 401, body: "Invalid signature" }
+    END IF
+
+    event = parseJson(rawBody)
+    inserted = deps.inboxRepo.insertIfNew(event.id, event.type, rawBody)
+
+    IF inserted.isNew THEN
+        deps.queue.enqueue("webhook.process", { inboxId: inserted.id, eventId: event.id })
+    END IF
+
+    // Always return 200 OK for both new and duplicate valid events
+    RETURN { status: 200, body: { received: true } }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+import crypto from "node:crypto";
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+/**
+ * Verifies "t=<unix_sec>,v1=<hex>" over raw request bytes with a 5-minute replay window.
+ */
+export function verifyWebhookSignature({ secret, signatureHeader, rawBody, nowMs, toleranceSec = 300 }) {
+  if (!signatureHeader || !Buffer.isBuffer(rawBody)) return false;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  const parts = Object.fromEntries(
+    signatureHeader.split(",").map((kv) => kv.trim().split("=", 2))
+  );
+  const tsSec = Number(parts.t);
+  const sigHex = parts.v1;
+
+  if (!Number.isInteger(tsSec) || typeof sigHex !== "string" || sigHex.length !== 64) {
+    return false;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const nowSec = Math.floor(nowMs / 1000);
+  if (Math.abs(nowSec - tsSec) > toleranceSec) {
+    return false; // Replay outside 5-minute window
+  }
+
+  const signedPayload = Buffer.concat([Buffer.from(`${tsSec}.`, "utf8"), rawBody]);
+  const expected = crypto.createHmac("sha256", secret).update(signedPayload).digest();
+  const actual = Buffer.from(sigHex, "hex");
+
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+/**
+ * Webhook receiver service: Verify -> 1-hit Dedupe -> Enqueue -> 200 OK fast.
+ */
+export async function handleInboundWebhook(
+  { signatureHeader, rawBody },
+  { webhookSecret, inboxRepo, queue, clock }
+) {
+  const valid = verifyWebhookSignature({
+    secret: webhookSecret,
+    signatureHeader,
+    rawBody,
+    nowMs: clock.now().getTime(),
+  });
+
+  if (!valid) {
+    return { status: 401, body: { error: "Invalid or expired webhook signature" } };
+  }
+
+  const event = JSON.parse(rawBody.toString("utf8"));
+  const { inserted, inboxId } = await inboxRepo.insertIfAbsent({
+    provider: "billing",
+    eventId: event.id,
+    eventType: event.type,
+    payload: event,
+  });
+
+  if (inserted) {
+    await queue.enqueue("webhook.process", { inboxId, eventId: event.id });
+  }
+
+  return { status: 200, body: { received: true, duplicate: !inserted } };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Raw `Buffer` Verification:** `verifyWebhookSignature` requires `Buffer.isBuffer(rawBody)` and builds `tsSec + "." + rawBody` directly from the unparsed wire bytes.
+2. **Replay Window (`<= 300s`):** Rejects captured payloads replayed more than 5 minutes after signing (`Math.abs(nowSec - tsSec) > 300`).
+3. **Constant-Time Comparison:** `crypto.timingSafeEqual(expected, actual)` prevents byte-by-byte timing side-channel leaks.
+4. **1-Hit Inbox Dedupe:** `inboxRepo.insertIfAbsent` runs `INSERT INTO inbox_messages ... ON CONFLICT (provider, event_id) DO NOTHING RETURNING id`.
+5. **Conditional Enqueue + Fast `200`:** Only when `inserted === true` does it enqueue `"webhook.process"`. Duplicates still return `200 OK` immediately so the sender stops retrying.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant S as Webhook Sender
+    participant API as Webhook Endpoint
+    participant DB as PostgreSQL (inbox_messages)
+    participant Q as Worker Queue
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    S->>API: POST /webhooks/billing (rawBytes, X-Webhook-Signature)
+    API->>API: verifyWebhookSignature(rawBytes, <= 5m, timingSafeEqual)
+    API->>DB: INSERT INTO inbox_messages (...) ON CONFLICT DO NOTHING RETURNING id
+    DB-->>API: 1 row (new) or 0 rows (duplicate)
+    alt New event (1 row)
+        API->>Q: enqueue("webhook.process", { inboxId })
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    API-->>S: 200 OK (< 500 ms)
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE inbox_messages (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider     TEXT NOT NULL,
+    event_id     TEXT NOT NULL,
+    event_type   TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processed', 'failed')),
+    received_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    processed_at TIMESTAMPTZ,
+    CONSTRAINT uq_inbox_provider_event UNIQUE (provider, event_id)
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Sync Processing + No Dedupe):**
+| Step | Delivery 1 (`evt_1`) | Delivery 2 (Retry of `evt_1` after 5s) | DB / Email State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Updates subscription + calls slow SMTP (6s) | — | Subscription active | Sender times out at 5s! |
+| 2 | SMTP finishes | Sender retries `evt_1` | Updates again + sends 2nd email | Customer gets duplicate receipt! |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Verify + 1-Hit Inbox + Fast 200):**
+| Step | Delivery 1 (`evt_1`) | Delivery 2 (Retry of `evt_1`) | `inbox_messages` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Verify HMAC -> `INSERT ON CONFLICT DO NOTHING` -> 1 row | — | `{ evt_1: pending }` | Enqueues job; returns `200 OK` in 12 ms. |
+| 2 | Worker processes `evt_1` asynchronously | Verify HMAC -> `INSERT ON CONFLICT DO NOTHING` -> 0 rows | `{ evt_1: processed }` | Skips enqueue; returns `200 OK` in 5 ms. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** Multiple sync DB writes + external RPCs inside HTTP request.
+- **Fixed round trips:** **1 DB round trip** (`INSERT ... ON CONFLICT DO NOTHING RETURNING`) + 1 fast queue push.
+- **Locking / Isolation:** Unique index lock on `(provider, event_id)` only for the duration of the single `INSERT`.
+- **Consistency:** Eventual consistency for downstream business state (processed by worker); strong at-most-once enqueueing via the unique inbox constraint.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **JSON middleware runs before raw-body capture** | `req.body` is already parsed; `rawBody` is lost and HMAC fails. | Mount raw-buffer body middleware (`express.raw({ type: "application/json" })`) specifically on `/webhooks/*`. |
+| **Queue enqueue fails after `INSERT` commits** | Event is saved in `inbox_messages` as `pending` but never queued. | Run a periodic sweeper that re-enqueues `inbox_messages WHERE status = 'pending' AND received_at < NOW() - INTERVAL '1 minute'`, or insert into an outbox in the same transaction. |
+| **Out-of-order webhook delivery** | `subscription.cancelled` arrives before `subscription.created`. | Worker checks `event_seq` / timestamp or fetches latest state from provider API before applying transition. |
+| **Secret rotation** | Provider rotates signing secret; old secret fails during rollout. | Support verifying against `[currentSecret, previousSecret]` during rotation windows. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Constant-time comparison (`crypto.timingSafeEqual`):** Prevents attackers from guessing HMAC bytes via response-time measurement.
+- **5-minute replay window:** Stops captured legitimate webhooks from being replayed days later.
+- **Strict raw-body size limit:** Cap webhook payloads (e.g., `256 KB`) before buffering to prevent memory exhaustion.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT INTO inbox_messages ... ON CONFLICT (provider, event_id) DO NOTHING RETURNING id` | Check `rows.length === 1` to know whether this delivery won the dedupe race. |
+| **MySQL** | `INSERT IGNORE INTO inbox_messages ...` + check `result.affectedRows === 1` | Ensure `STRICT_TRANS_TABLES` is enabled so `INSERT IGNORE` doesn't mask invalid columns. |
+| **SQLite** | `INSERT INTO inbox_messages ... ON CONFLICT(provider, event_id) DO NOTHING RETURNING id` | Keep HTTP handler fast so `SQLITE_BUSY` doesn't stall sender. |
+| **Redis** | `SET inbox:<provider>:<eventId> 1 NX EX 604800` | Redis keys expire (`7d` TTL) and can evict under memory pressure—SQL `inbox_messages` is safer for financial webhooks. |
+| **MongoDB** | `insertOne()` catching `E11000` duplicate key error on `{ provider: 1, eventId: 1 }` | Unique index must exist before traffic arrives. |
+| **DynamoDB** | `PutItem` with `ConditionExpression: "attribute_not_exists(eventId)"` | Catch `ConditionalCheckFailedException` and return `200 OK` without enqueueing. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Valid new webhook | Valid HMAC, `ts = now`, new `event_id` | `200 OK`, 1 row in `inbox_messages`, 1 job enqueued. |
+| Duplicate webhook | Re-POST exact same valid payload | `200 OK`, still 1 row in `inbox_messages`, job NOT enqueued a second time. |
+| Expired timestamp | Valid HMAC but `ts = now - 360s` | `401 Unauthorized`, 0 DB rows. |
+| Tampered body | Modify 1 byte of `rawBody` after signing | `401 Unauthorized`, 0 DB rows. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Internal trusted service-to-service events on a private queue (Kafka/SQS):** Message brokers already handle authentication via IAM/mTLS; you still need consumer idempotency, but not HTTP HMAC verification.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Sending Webhooks](./01-sending-webhooks.md)
+- [Polling vs Push](./03-polling-vs-push.md)
+- [Enqueue via Outbox](../../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Job Idempotency](../../async-and-caching/01-queues-and-workers/04-job-idempotency.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why must webhook HMAC verification use the raw request bytes instead of `JSON.stringify(req.body)`?</summary>
+JSON parsers do not preserve whitespace, key ordering, or Unicode escaping. Re-serializing `req.body` produces different bytes than what the sender signed, causing valid webhooks to fail signature verification.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why return `200 OK` on a duplicate `event_id` instead of `409 Conflict`?</summary>
+The sender is retrying because it isn't sure you received the event. Returning `4xx` or `5xx` tells the sender delivery failed, triggering more retries. Returning `200 OK` after verifying the signature and confirming it's already in `inbox_messages` cleanly stops the retry loop.
+</details>
+
+<details>
+<summary>3. Why include a timestamp (`t=<ts>`) inside the HMAC signed payload?</summary>
+Without a timestamp inside the signed payload, an attacker who intercepts a valid webhook can replay that exact HTTP request weeks later with the same valid signature. Signing `ts + "." + rawBody` lets the receiver reject stale deliveries outside a 5-minute window.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Receiving Webhooks (Verify, Dedupe, Acknowledge Fast, Queue)</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Receiving Webhooks (Verify, Dedupe, Acknowledge Fast, Queue)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
+<summary>Exercise 1: Support Dual-Secret Rotation in `verifyWebhookSignature`</summary>
+
 ```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
+export function verifyWithRotation(secrets, params) {
+  return secrets.some((secret) => verifyWebhookSignature({ ...params, secret }));
 }
 ```
 </details>
 
 ## 18. Summary
-- **Receiving Webhooks (Verify, Dedupe, Acknowledge Fast, Queue):** 1. **Verify Signature First:** Compute HMAC-SHA256 over the **raw request bytes** + timestamp tolerance (`<= 5 min` replay window) using constant-time comparison.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Verify HMAC-SHA256** over **raw request bytes** + timestamp (`<= 5 min` window) using `crypto.timingSafeEqual`.
+- **Deduplicate in 1 DB hit** via `INSERT INTO inbox_messages ... ON CONFLICT DO NOTHING RETURNING`.
+- **Enqueue to a background worker** only when the insert succeeds, and **return `200 OK` in < 500 ms**.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Stripe Webhooks Signature Verification](https://docs.stripe.com/webhooks/signature)
+- [Standard Webhooks Specification](https://www.standardwebhooks.com/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-sending-webhooks](./01-sending-webhooks.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Sending Webhooks](./01-sending-webhooks.md)

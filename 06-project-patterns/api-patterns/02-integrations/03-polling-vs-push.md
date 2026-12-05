@@ -1,14 +1,14 @@
 # Polling vs Push
 
-> **Intent:** - **Webhooks (Push):** Real-time updates, zero idle polling traffic—always pair with periodic **reconciliation polling** in case webhooks are missed or firewalls block delivery.
+> **Intent:** Choose between push (webhooks/SSE/WebSockets) and conditional polling (`ETag`, `If-Modified-Since`, cursor `since` + idle backoff), and always pair push integrations with periodic reconciliation polling so missed deliveries never leave state permanently stale.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [02-third-party-clients-with-timeouts-retries-and-circuit-breakers](./02-third-party-clients-with-timeouts-retries-and-circuit-breakers.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Both |
+| **Prerequisites** | [Receiving Webhooks](./00-receiving-webhooks.md), [Sending Webhooks](./01-sending-webhooks.md) |
+| **Datastores** | SQL (Sync Cursor / Watermark), HTTP Conditional Headers, Redis |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,270 @@
 ---
 
 ## 1. Problem
-In production systems, **Polling vs Push** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When integrating with an external service (or updating a frontend client from a backend job), engineers must decide how state changes flow from producer to consumer:
+- **Pure tight-loop polling** (`setInterval(fetchAll, 1000)`): Wastes 99% of bandwidth and API rate limits returning identical unchanged data.
+- **Pure push (webhooks only)**: Looks clean on paper, but in production, webhooks get dropped during a 2-hour DNS/TLS outage, blocked by corporate NAT/firewalls, or silently disabled by the sender after a weekend incident—leaving your database stuck in `pending` forever.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+// Naive 1: Unconditional full-table polling every 2 seconds (burns rate limits + bandwidth)
+setInterval(async () => {
+  const res = await fetch("https://api.vendor.com/v1/invoices"); // No ETag, no ?since cursor!
+  const allInvoices = await res.json(); // Re-downloads 500 KB even when 0 changed!
+  await syncAll(allInvoices);
+}, 2000);
+
+// Naive 2: Push-only webhook integration with zero reconciliation
+// If a webhook is missed during a 10-minute deploy or firewall rule change,
+// order #8821 stays "payment_pending" forever!
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+1. **Unconditional polling:** Re-fetching the entire collection at a fixed 2s interval burns `429` rate limits, transfers megabytes of unchanged JSON, and hammers both databases.
+2. **Push-only fragility:** Any missed webhook (expired cert, sender retry exhaustion, firewall block) causes permanent silent drift between your database and the source of truth.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Network Topology (NAT / Firewalls):** Agents running inside private VPCs or customer browsers cannot accept inbound webhooks—they *must* initiate outbound polling, SSE, or WebSockets.
+- **Freshness vs Cost:** Push gives sub-second latency with zero idle traffic; polling trades latency (poll interval) for simplicity and firewall friendliness.
+- **Conditional Requests (`304 Not Modified`) & Cursors:** Polling must use `If-None-Match` (`ETag`), `If-Modified-Since`, or an incremental cursor (`?since=<watermark>&limit=100`) plus adaptive backoff when idle.
+- **Push + Reconciliation Hybrid:** For critical state (payments, shipping, billing), use **Push for real-time speed + Periodic Reconciliation Polling** (e.g., every 15 minutes) to heal missed events.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Select the transport based on topology and latency budget, and apply the **Push + Reconciliation** or **Conditional Backoff Poller** pattern:
+
+| Dimension | Push (Webhooks) | Conditional Polling | Hybrid (Push + Reconciliation) |
+| :--- | :--- | :--- | :--- |
+| **Latency** | Real-time (< 1s) | Poll interval (e.g., 5s–15m) | Real-time (< 1s) + bounded drift |
+| **Idle Traffic** | Zero | Low (`304 Not Modified` / backoff) | Near zero |
+| **Behind NAT/Firewall** | No (needs public HTTPS) | Yes (outbound only) | Public endpoint + outbound sweeper |
+| **Missed-Event Recovery** | Relies on sender retries | Self-healing on next poll | Self-healing via cursor sweep |
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Vendor["External Provider"] -->|"Push: Webhook (Real-time)"| Inbox["Webhook Inbox (Fast Path)"]
+    Inbox --> State[("Local State + Sync Cursor")]
+    Reconcile["Periodic Reconciliation Poller (Every 15m)"] -->|"GET /events?since=cursor + If-None-Match"| Vendor
+    Vendor -->|"304 Not Modified / 200 Delta"| Reconcile
+    Reconcile -->|"Upsert Missed Events + Advance Cursor"| State
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION pollWithConditionalAndBackoff(cursorStore, vendorClient, sleep)
+    delayMs = 5000
+    MAX_DELAY_MS = 300000  // 5 minutes when idle
+
+    LOOP
+        state = cursorStore.load()  // { cursor, etag }
+        res = vendorClient.fetchSince({ cursor: state.cursor, ifNoneMatch: state.etag })
+
+        IF res.status == 304 THEN
+            delayMs = min(MAX_DELAY_MS, delayMs * 2)  // Back off when idle
+        ELSE IF res.status == 200 THEN
+            IF length(res.items) > 0 THEN
+                cursorStore.applyBatchAndAdvanceCursor(res.items, res.nextCursor, res.etag)
+                delayMs = 5000  // Reset to fast interval while active
+            ELSE
+                delayMs = min(MAX_DELAY_MS, delayMs * 2)
+            END IF
+        END IF
+
+        sleep(delayMs)
+    END LOOP
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Adaptive conditional poller: uses ETag (If-None-Match) + cursor `since`
+ * and backs off exponentially when idle.
+ */
+export class ConditionalPoller {
+  constructor({ cursorStore, vendorApi, minIntervalMs = 5000, maxIntervalMs = 300_000 }) {
+    this.cursorStore = cursorStore;
+    this.vendorApi = vendorApi;
+    this.minIntervalMs = minIntervalMs;
+    this.maxIntervalMs = maxIntervalMs;
+    this.currentIntervalMs = minIntervalMs;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  /**
+   * Executes one reconciliation poll cycle and returns the next recommended delay.
+   */
+  async pollOnce() {
+    const { cursor, etag } = await this.cursorStore.getWatermark("billing_events");
+
+    const response = await this.vendorApi.listEvents({
+      since: cursor,
+      ifNoneMatch: etag,
+    });
+
+    if (response.status === 304) {
+      // Nothing changed on server; back off up to maxIntervalMs
+      this.currentIntervalMs = Math.min(this.maxIntervalMs, this.currentIntervalMs * 2);
+      return { changed: false, nextDelayMs: this.currentIntervalMs };
+    }
+
+    if (response.status === 200) {
+      const { items, nextCursor, etag: newEtag } = response;
+      if (items.length > 0) {
+        // Idempotent upsert shared with webhook worker!
+        await this.cursorStore.upsertEventsAndAdvanceWatermark("billing_events", {
+          items,
+          nextCursor,
+          etag: newEtag,
+        });
+        this.currentIntervalMs = this.minIntervalMs;
+        return { changed: true, count: items.length, nextDelayMs: this.currentIntervalMs };
+      }
+
+      this.currentIntervalMs = Math.min(this.maxIntervalMs, this.currentIntervalMs * 2);
+      return { changed: false, nextDelayMs: this.currentIntervalMs };
+    }
+
+    // On 429/5xx, honor Retry-After if provided, otherwise back off
+    const retryAfterMs = response.retryAfterSec ? response.retryAfterSec * 1000 : this.currentIntervalMs * 2;
+    this.currentIntervalMs = Math.min(this.maxIntervalMs, retryAfterMs);
+    return { changed: false, errorStatus: response.status, nextDelayMs: this.currentIntervalMs };
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Watermark Persistence (`cursor` + `etag`):** `cursorStore.getWatermark` loads the last processed cursor (`since`) and `ETag` so restarts resume from where they left off instead of re-scanning history.
+2. **Conditional `If-None-Match` Request:** If nothing changed, the vendor returns `304 Not Modified` with zero JSON body, saving bandwidth and parsing CPU.
+3. **Adaptive Idle Backoff:** When `304` or `items.length === 0` is returned, `currentIntervalMs` doubles (`5s -> 10s -> 20s ... -> 300s`). As soon as new events arrive, it resets to `minIntervalMs` (`5s`).
+4. **Shared Idempotent Upsert:** Both the **Webhook Worker** (push path) and **Reconciliation Poller** (pull path) write through the same idempotent `upsertEvents` / `inbox_messages` logic, so overlapping deliveries never duplicate side effects.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant V as Vendor API
+    participant WH as Webhook Inbox (Push)
+    participant P as Reconciliation Poller (Pull)
+    participant DB as Local DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over V,DB: 1. Normal Real-Time Push Path
+    V->>WH: POST /webhook (evt_101)
+    WH->>DB: Idempotent insert + process evt_101
+    WH-->>V: 200 OK
+
+    Note over V,DB: 2. Firewall Drop / Missed Webhook (evt_102)
+    V--xWH: POST /webhook (evt_102) [Dropped!]
+
+    Note over V,DB: 3. Periodic Reconciliation Poll Heals Drift
+    P->>DB: Load watermark (cursor="cur_100", etag="W/99")
+    P->>V: GET /events?since=cur_100 (If-None-Match: W/99)
+    V-->>P: 200 OK [evt_101, evt_102], nextCursor="cur_102", ETag="W/102"
+    P->>DB: Idempotent upsert (evt_101 skipped, evt_102 applied) + save cursor="cur_102"
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE sync_watermarks (
+    stream_name TEXT PRIMARY KEY,
+    cursor      TEXT NOT NULL,
+    etag        TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Tight Unconditional Polling OR Push-Only):**
+| Step | Strategy | Network / Rate Limit Cost | Missed Webhook (`evt_102`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Unconditional 2s poll | 43,200 full-payload `200 OK` calls/day | Recovered | Burns rate limits & DB I/O even at 3 AM with 0 traffic. |
+| 2 | Push-only (no poller) | 0 idle calls | Never recovered! | Order `evt_102` stuck `pending` permanently. |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Push + Conditional Reconciliation Poller with Idle Backoff):**
+| Step | Strategy | Network / Rate Limit Cost | Missed Webhook (`evt_102`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Push active | Real-time < 1s; 0 idle traffic | — | Instant UX when webhooks work. |
+| 2 | Reconciliation poll (idle) | `304 Not Modified` every 5m (backed off) | Healed on next poll! | Zero drift, minimal bandwidth, rate-limit safe. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round trips:** 1 conditional `GET` per poll interval (`304` transfers headers only); 1 DB transaction to upsert delta + advance watermark.
+- **Locking / Isolation:** Use a single leader/lease lock if running multiple worker pods so two pods don't poll the same vendor cursor simultaneously.
+- **Consistency:** Eventual consistency bounded by the reconciliation poll interval (even in worst-case webhook outage).
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Clock skew on `If-Modified-Since`** | Using local wall-clock `now()` as `since` misses events committed with slightly earlier timestamps. | Always use the **server-provided opaque `cursor` / `nextCursor`** or `ETag`, never client-generated timestamps. |
+| **Two poller instances running concurrently** | Both poll `since=cur_100` and race to apply the same batch. | Acquire a distributed lease (`pg_try_advisory_lock` or Redis `SET NX PX`) before polling, and keep `upsertEvents` idempotent. |
+| **Webhook arrives *after* reconciliation already processed it** | Potential duplicate processing. | Share the same `inbox_messages` / `event_id` unique constraint between push and pull paths. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Outbound polling works behind NAT/firewalls** without exposing any public inbound port or TLS endpoint.
+- **Never pass API keys in URL query strings** when polling; use `Authorization: Bearer <token>` headers so tokens aren't logged in proxy access logs.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Datastore / Layer | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `sync_watermarks` table + `INSERT ... ON CONFLICT DO UPDATE` | Wrap event upsert + watermark advance in one atomic transaction. |
+| **MySQL** | `INSERT INTO sync_watermarks ... ON DUPLICATE KEY UPDATE cursor=VALUES(cursor)` | Same single-transaction guarantee with InnoDB. |
+| **SQLite** | `INSERT INTO sync_watermarks ... ON CONFLICT(stream_name) DO UPDATE SET ...` | Ideal for local edge agents polling a central API behind NAT. |
+| **Redis** | `HSET sync:billing cursor "..." etag "..."` | Fast, but if Redis restarts without persistence, poller falls back to default lookback window. |
+| **Client State (Browser)** | `fetch(url, { headers: { "If-None-Match": etag } })` + `visibilitychange` pause | Pause polling when `document.hidden === true` to save battery and backend load; see [Polling, SSE, or WebSocket Decision](../../async-and-caching/04-realtime/00-polling-sse-or-websocket-decision.md). |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| `304 Not Modified` backoff | Mock vendor returns `304` 3 times | `nextDelayMs` doubles (`5s -> 10s -> 20s -> 40s`), 0 DB writes. |
+| Active delta reset | Mock vendor returns `200` with 3 items | Items upserted, watermark advances, `nextDelayMs` resets to `5s`. |
+| Push + Pull overlap | Webhook delivers `evt_101`, then poller fetches `[evt_101, evt_102]` | `evt_101` deduplicated; `evt_102` applied once. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Sub-second bidirectional interactive apps (chat, collaborative editing):** Use WebSockets or SSE (see [Polling, SSE, or WebSocket Decision](../../async-and-caching/04-realtime/00-polling-sse-or-websocket-decision.md)) rather than HTTP polling.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Receiving Webhooks](./00-receiving-webhooks.md)
+- [Sending Webhooks](./01-sending-webhooks.md)
+- [ETags and Conditional Requests](../01-resources/08-etags-and-conditional-requests.md)
+- [Polling, SSE, or WebSocket Decision](../../async-and-caching/04-realtime/00-polling-sse-or-websocket-decision.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should a webhook-based payment integration still run a periodic reconciliation poller?</summary>
+Webhooks are not guaranteed to succeed 100% of the time—TLS certificate expirations, firewall misconfigurations, or multi-hour outages can exhaust the sender's retry budget. A periodic reconciliation poller (e.g., every 15 minutes querying `?since=last_cursor`) heals any missed events automatically.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why is polling with an opaque server `cursor` safer than polling with `?since=<client_clock_timestamp>`?</summary>
+Client and server clocks skew, and long-running DB transactions on the server can commit *after* a timestamp has already passed. An opaque server-generated cursor (or monotonic sequence ID) guarantees no gaps or missed boundary events.
+</details>
+
+<details>
+<summary>3. When is polling actually *better* than webhooks?</summary>
+When the consumer runs behind a corporate NAT/firewall, on a user's laptop/browser, or in a restricted VPC where opening a public inbound HTTPS endpoint is impossible or undesirable. Polling also gives the consumer natural backpressure control—it only pulls at the rate it can process.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Polling vs Push</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Polling vs Push
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
+<summary>Exercise 1: Add Browser `Page Visibility` Pause to a Frontend Poller</summary>
+
 ```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
+export function scheduleNextPoll(poller, timerRef) {
+  if (typeof document !== "undefined" && document.hidden) {
+    return; // Resume on 'visibilitychange' event instead of polling background tabs
+  }
+  poller.pollOnce().then(({ nextDelayMs }) => {
+    timerRef.id = setTimeout(() => scheduleNextPoll(poller, timerRef), nextDelayMs);
+  });
 }
 ```
 </details>
 
 ## 18. Summary
-- **Polling vs Push:** - **Webhooks (Push):** Real-time updates, zero idle polling traffic—always pair with periodic **reconciliation polling** in case webhooks are missed or firewalls block delivery.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Webhooks (Push)** provide real-time updates with zero idle traffic—always pair with **periodic reconciliation polling** to heal missed deliveries.
+- **Polling** is simpler behind NAT/firewalls; always use **`If-None-Match` (`ETag`) / `If-Modified-Since` / cursor `since`** + **exponential backoff when idle**.
+- Share the same **idempotent ingestion path** between push and pull so overlapping events never duplicate work.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [RFC 9110: Conditional Requests (ETag / If-None-Match)](https://www.rfc-editor.org/rfc/rfc9110#section-13)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-third-party-clients-with-timeouts-retries-and-circuit-breakers](./02-third-party-clients-with-timeouts-retries-and-circuit-breakers.md) | [Module README](./README.md) | [04-api-keys-and-quotas](./04-api-keys-and-quotas.md) |
+**Navigation:** [Previous: Third-Party Clients with Timeouts, Retries & Circuit Breakers](./02-third-party-clients-with-timeouts-retries-and-circuit-breakers.md) | [Section Index](./README.md) | [Next: API Keys and Quotas](./04-api-keys-and-quotas.md)

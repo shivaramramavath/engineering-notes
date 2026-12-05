@@ -1,14 +1,14 @@
 # Filtering, Sorting, and Search Contract
 
-> **Intent:** - **Allow-list sortable columns** (`sort IN ["created_at", "price_cents"]`)—never interpolate user `sort` strings directly into SQL `ORDER BY`!
+> **Intent:** Support flexible collection queries (`filter`, `sort`, `q`) safely by strictly allow-listing sortable/filterable fields, bounding `IN (...)` list lengths, and pairing predicates with composite indexes.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-pagination-contract](./01-pagination-contract.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Pagination Contract](./01-pagination-contract.md), [Request Validation Boundary](../00-foundations/01-request-validation-boundary.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis, MongoDB, DynamoDB, Client State |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,392 @@
 ---
 
 ## 1. Problem
-In production systems, **Filtering, Sorting, and Search Contract** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A product catalog endpoint (`GET /products`) needs to support filtering by category/status/price range, sorting by `created_at` or `price_cents`, and keyword search (`?q=wireless`). Without a strict query contract:
+1. **SQL Injection via `ORDER BY`:** Parameterized queries (`$1`) cannot bind column names or `ASC`/`DESC` keywords, so developers interpolate `req.query.sort` directly into the SQL string.
+2. **Full-table scans & DB CPU exhaustion:** Users sort by unindexed columns (`?sort=description`) or pass `?status=A,B,C,...` with 10,000 items in an `IN (...)` clause.
+3. **Wildcard ReDoS / `LIKE '%term%'` scans:** Leading-wildcard `ILIKE '%term%'` bypasses standard B-tree indexes and scans every row in the table.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: String interpolation in ORDER BY + unbounded IN list + leading-wildcard LIKE
+async function listProductsNaive(db, query) {
+  const sortCol = query.sort || 'created_at';
+  const sortDir = query.dir || 'DESC';
+  const categories = (query.category || '').split(',').filter(Boolean);
+
+  // CRITICAL SQL INJECTION: sortCol and sortDir are user-controlled!
+  let sql = `SELECT * FROM products WHERE tenant_id = $1`;
+  const params = [query.tenantId];
+
+  if (categories.length > 0) {
+    sql += ` AND category = ANY($2)`;
+    params.push(categories); // Unbounded array length!
+  }
+  if (query.q) {
+    sql += ` AND name ILIKE '%${query.q}%'`; // SQLi + full table scan!
+  }
+
+  sql += ` ORDER BY ${sortCol} ${sortDir} LIMIT 50`;
+  return db.query(sql, params);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+- **SQL Injection:** `sort=id; DROP TABLE products--` or `q=' OR 1=1--` executes arbitrary SQL.
+- **Unindexed Sorts:** Sorting by an arbitrary column forces an expensive external `Sort` in PostgreSQL temp disk.
+- **Unbounded `IN (...)` / `ANY(...)`:** A 50,000-element `category` list blows past query-planner thresholds and network packet limits.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Zero dynamic SQL identifiers from user input:** Map API field names through an explicit `Map` / dictionary of allow-listed SQL expressions.
+- **Indexed predicates only:** Every allow-listed sort key and primary filter must have a supporting index (including tie-breaker `, id`).
+- **Bounded input shapes:** Cap `IN (...)` array lengths (e.g., max `25` values), cap `q` length (e.g., `<= 100` chars), and validate range bounds (`minPrice <= maxPrice`).
+- **Consistent 400 errors:** Unknown `sort` keys or oversized filter lists fail fast with `400 Bad Request` Problem Details rather than silently falling back.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Define a declarative **Query Contract** at the API boundary:
+1. **Allow-list `sort`:** Accept `?sort=-price_cents` or `?sort=created_at` and map through a static `SORT_ALLOWLIST` object (`"created_at"`, `"price_cents"`) that specifies exact SQL column + direction + tie-breaker (`id`).
+2. **Bounded, typed filters:** Validate filter enums, numeric ranges (`minPriceCents >= 0`), and cap `IN (...)` list lengths (e.g., `MAX_IN_ITEMS = 25`).
+3. **Indexed Search (`q`):** Bind `q` as a parameter (`$n`) and back it with a GIN trigram (`pg_trgm`) or `tsvector` full-text index—never raw string-interpolated `LIKE`.
+4. **Parameterized Query Builder:** Build `WHERE` clauses using positional parameter placeholders (`$1, $2, ...`) only.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["GET /products?sort=-price_cents&category=audio,cables&q=usb"] --> Val["Validate & Normalize"]
+    Val --> SortCheck{"sort in SORT_ALLOWLIST?"}
+    SortCheck -- No --> R400["400 Bad Request"]
+    SortCheck -- Yes --> ListCheck{"categories.length <= 25?"}
+    ListCheck -- No --> R400
+    ListCheck -- Yes --> Build["Build Parameterized SQL + Static ORDER BY"]
+    Build --> DB["Execute Indexed Query"]
+    DB --> Resp["200 OK { items, pageInfo }"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT SORT_ALLOWLIST = {
+    "created_at": { column: "created_at", dir: "ASC" },
+    "-created_at": { column: "created_at", dir: "DESC" },
+    "price_cents": { column: "price_cents", dir: "ASC" },
+    "-price_cents": { column: "price_cents", dir: "DESC" }
+}
+CONSTANT MAX_FILTER_LIST = 25
+
+FUNCTION buildProductQuery(query)
+    sortKey = query.sort OR "-created_at"
+    IF sortKey NOT IN SORT_ALLOWLIST THEN
+        THROW ValidationError("Unsupported sort field")
+    END IF
+
+    categories = parseCsv(query.category)
+    IF categories.length > MAX_FILTER_LIST THEN
+        THROW ValidationError("Too many category filters; max 25")
+    END IF
+
+    IF query.minPrice IS PRESENT AND query.maxPrice IS PRESENT AND query.minPrice > query.maxPrice THEN
+        THROW ValidationError("minPrice cannot exceed maxPrice")
+    END IF
+
+    RETURN {
+        sort: SORT_ALLOWLIST[sortKey],
+        categories: categories,
+        minPrice: query.minPrice,
+        maxPrice: query.maxPrice,
+        searchQuery: trimToMax(query.q, 100)
+    }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+const SORT_ALLOWLIST = Object.freeze({
+  'created_at': Object.freeze({ sqlOrderBy: 'created_at ASC, id ASC' }),
+  '-created_at': Object.freeze({ sqlOrderBy: 'created_at DESC, id DESC' }),
+  'price_cents': Object.freeze({ sqlOrderBy: 'price_cents ASC, id ASC' }),
+  '-price_cents': Object.freeze({ sqlOrderBy: 'price_cents DESC, id DESC' })
+});
 
-  if (result.conflict) {
+const MAX_IN_LENGTH = 25;
+const MAX_SEARCH_LENGTH = 100;
+
+export function parseProductQuery(rawQuery) {
+  const sortKey = rawQuery.sort || '-created_at';
+  const sortSpec = Object.hasOwn(SORT_ALLOWLIST, sortKey) ? SORT_ALLOWLIST[sortKey] : null;
+  if (!sortSpec) {
     return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      ok: false,
+      error: `Invalid sort '${sortKey}'. Allowed: ${Object.keys(SORT_ALLOWLIST).join(', ')}.`
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  let categories = [];
+  if (rawQuery.category) {
+    categories = String(rawQuery.category)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (categories.length > MAX_IN_LENGTH) {
+      return {
+        ok: false,
+        error: `Too many category filters (${categories.length}). Maximum allowed is ${MAX_IN_LENGTH}.`
+      };
+    }
+  }
+
+  const minPriceCents = rawQuery.minPriceCents !== undefined ? Number(rawQuery.minPriceCents) : null;
+  const maxPriceCents = rawQuery.maxPriceCents !== undefined ? Number(rawQuery.maxPriceCents) : null;
+
+  if (minPriceCents !== null && (!Number.isInteger(minPriceCents) || minPriceCents < 0)) {
+    return { ok: false, error: 'minPriceCents must be a non-negative integer.' };
+  }
+  if (maxPriceCents !== null && (!Number.isInteger(maxPriceCents) || maxPriceCents < 0)) {
+    return { ok: false, error: 'maxPriceCents must be a non-negative integer.' };
+  }
+  if (minPriceCents !== null && maxPriceCents !== null && minPriceCents > maxPriceCents) {
+    return { ok: false, error: 'minPriceCents cannot be greater than maxPriceCents.' };
+  }
+
+  const q = rawQuery.q ? String(rawQuery.q).trim().slice(0, MAX_SEARCH_LENGTH) : null;
+
+  return {
+    ok: true,
+    spec: {
+      sqlOrderBy: sortSpec.sqlOrderBy,
+      categories,
+      minPriceCents,
+      maxPriceCents,
+      q,
+      limit: Math.min(Math.max(Number(rawQuery.limit) || 20, 1), 100)
+    }
+  };
+}
+
+export async function handleSearchProducts(repo, req) {
+  const parsed = parseProductQuery(req.query ?? {});
+  if (!parsed.ok) {
+    return {
+      status: 400,
+      body: {
+        type: 'https://example.com/probs/invalid-query',
+        title: 'Bad Request',
+        status: 400,
+        detail: parsed.error
+      }
+    };
+  }
+
+  const items = await repo.searchProducts(req.tenantId, parsed.spec);
+  return { status: 200, body: { items } };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **Strict `SORT_ALLOWLIST` Lookup:** Uses `Object.hasOwn(SORT_ALLOWLIST, sortKey)` to prevent prototype pollution (`__proto__`, `toString`) and maps directly to static, pre-authored SQL `ORDER BY` clauses with an `id` tie-breaker.
+2. **Bounded `IN (...)` List:** Splits comma-separated categories, strips empties, and rejects any list exceeding `MAX_IN_LENGTH` (`25`) with `400`.
+3. **Range & Search Sanitization:** Validates integer price bounds (`minPriceCents <= maxPriceCents`) and caps `q` at `100` characters before passing to the repository port.
+4. **Parameterized Repository Execution:** The `repo.searchProducts` adapter builds positional `$1, $2, ...` placeholders for `categories` (`ANY($2)`), `minPriceCents`, `maxPriceCents`, and `q` (`plainto_tsquery('english', $n)`).
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Search API
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: GET /products?sort=-price_cents&category=audio,usb&q=mic
+    API->>API: Check SORT_ALLOWLIST["-price_cents"] (valid)
+    API->>API: Check categories.length (2 <= 25)
+    API->>DB: Parameterized SELECT ... WHERE tenant_id=$1 AND category=ANY($2) AND search_tsv @@ plainto_tsquery($3) ORDER BY price_cents DESC, id DESC LIMIT 20
+    DB-->>API: Indexed rows
+    API-->>C: 200 OK { items }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE products (
+    id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    search_tsv  TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED
 );
+
+-- Supporting indexes for every allow-listed sort column + tenant_id
+CREATE INDEX idx_products_tenant_created
+    ON products (tenant_id, created_at DESC, id DESC);
+
+CREATE INDEX idx_products_tenant_price
+    ON products (tenant_id, price_cents DESC, id DESC);
+
+-- GIN index for full-text search (replaces slow ILIKE '%q%')
+CREATE INDEX idx_products_search_tsv
+    ON products USING GIN (search_tsv);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (Unvalidated Query Params):**
+
+| Step | Input | Action | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | `?sort=price_cents;DROP TABLE products--` | Interpolated into `ORDER BY` | **SQL Injection vulnerability** |
+| 2 | `?category=c1,c2,...,c5000` | Passed to `ANY($2)` | Oversized query plan / high latency |
+| 3 | `?q=wireless` | `ILIKE '%wireless%'` | Sequential scan across 5M rows |
+
+**Fixed (Allow-listed Sort + Bounded Filters + GIN Index):**
+
+| Step | Input | Action | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | `?sort=price_cents;DROP TABLE products--` | `Object.hasOwn(SORT_ALLOWLIST, ...)` is `false` | Rejected in <1ms with `400 Bad Request` |
+| 2 | `?category=c1,...,c5000` | `categories.length > 25` | Rejected in <1ms with `400 Bad Request` |
+| 3 | `?q=wireless&sort=-price_cents` | `search_tsv @@ plainto_tsquery($3)` + `idx_products_tenant_price` | Indexed query completes in ~4ms |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 1 (potentially catastrophic full-table scan).
+- **Fixed round trips:** 1 (or 0 on `400` validation rejection).
+- **Locking / Isolation:** Read-only `SELECT` under `READ COMMITTED`, acquiring zero row locks. Every allow-listed sort key has a matching `(tenant_id, sort_col, id)` composite index to avoid `Sort` memory/disk spills.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Prototype pollution key (`?sort=toString`)** | `SORT_ALLOWLIST['toString']` is truthy if using plain `{}` lookup | Use `Object.hasOwn(...)` or a `new Map(...)` |
+| **Empty `category=` param** | Splitting `""` yields `[""]` | `.filter(Boolean)` strips empty strings; skip `AND category = ANY(...)` if empty |
+| **Special chars in `LIKE` (`%`, `_`)** | User searches `?q=100%` and `%` acts as wildcard | Escape `\`, `%`, `_` if using `LIKE`, or prefer `plainto_tsquery` |
+| **Combining `sort` with keyset `cursor`** | Cursor encoded for `created_at` fails if client switches to `sort=price_cents` | Include `sortKey` inside the signed cursor and reject mismatches with `400` |
+| **Zero-result search** | `plainto_tsquery` returns empty for stop-words like `"the"` | Detect empty `tsquery` or return `{ items: [] }` cleanly |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never interpolate column names or directions:** SQL prepared statements only parameterize *values*, never identifiers. Static allow-list mapping is mandatory.
+- **No internal column leakage:** Expose API field names (`price_cents`) in the allow-list, and reject unknown fields without dumping database schema details.
+- **Tenant scoping first:** Always prepend `WHERE tenant_id = $1` before any user-supplied `OR` or search predicates (wrap user filters in parentheses: `WHERE tenant_id = $1 AND (...)`).
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `ANY($n)` for bounded lists + `tsvector` GIN or `pg_trgm` GIN for `q` | Pair `tenant_id` with GIN using `btree_gin` if selective |
+| **MySQL** | `IN (?, ?, ...)` with dynamically generated `?` placeholders + `FULLTEXT` index (`MATCH ... AGAINST`) | Always bind values as `?`, never interpolate array elements |
+| **SQLite** | `IN (?, ...)` + `FTS5` virtual table for keyword search | `FTS5` requires sync triggers from the main `products` table |
+| **MongoDB** | `{ tenantId, category: { $in: categories } }` + `.sort(SORT_ALLOWLIST[sortKey])` | Reject keys starting with `$` to prevent NoSQL operator injection |
+| **DynamoDB** | KeyConditionExpression on GSI per sort order (`GSI1` by `price_cents`, `GSI2` by `created_at`) | DynamoDB cannot dynamically sort by arbitrary attributes without a dedicated GSI |
+| **Redis** | RediSearch (`FT.SEARCH`) with `SORTBY price_cents DESC` and `@category:{a|b}` | Escape RediSearch special punctuation in `q` |
+| **Client State** | Sync filter/sort state to URL query string (`URLSearchParams`); debounce `q` input by 300ms | Reset `cursor` to `null` whenever `sort`, `category`, or `q` changes |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| SQLi in `sort` | `?sort=id;SELECT 1--` | `400 Bad Request`, query never reaches DB |
+| Prototype key in `sort` | `?sort=constructor` | `400 Bad Request` |
+| Oversized `IN` list | `?category=c1,...,c26` (26 items) | `400 Bad Request` |
+| Inverted price range | `?minPriceCents=5000&maxPriceCents=1000` | `400 Bad Request` |
+| Valid combined query | `?sort=-price_cents&category=audio&q=mic` | `200 OK` sorted descending by `price_cents` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Complex faceted/fuzzy analytics:** If users need typo tolerance, synonym expansion, weighted relevance scoring, and 20+ dynamic facets, offload search to OpenSearch/Elasticsearch/Typesense rather than stretching SQL `WHERE` builders.
+- **Single-record lookup:** `GET /products/:id` needs no filter/sort contract.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Pagination Contract](./01-pagination-contract.md)
+- [Request Validation Boundary](../00-foundations/01-request-validation-boundary.md)
+- [Safe Defaults for Limits](../03-cross-cutting/06-safe-defaults-for-limits.md)
+- [Unbounded Queries Anti-Pattern](../../anti-patterns-and-decisions/06-unbounded-queries.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why can't parameterized SQL queries ($1) protect ORDER BY against SQL injection?</summary>
+
+SQL drivers bind `$1` as a literal *value* (e.g., `'price_cents'`), not as an identifier. Writing `ORDER BY $1` sorts by a constant string—doing nothing—or fails syntax checks for `ASC`/`DESC`. Therefore, `ORDER BY` must be selected from a static server-side allow-list.
+
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why should you cap IN (...) filter list lengths even when parameters are bound?</summary>
+
+An unbounded `IN (...)` list (e.g., 50,000 IDs) can exceed database parameter limits (PostgreSQL's 65,535 parameter limit per statement), bloat query-planner parsing time, and force a sequential scan instead of an index lookup.
+
+</details>
+
+<details>
+<summary>3. What happens if a client changes ?sort= while keeping an existing pagination ?cursor=?</summary>
+
+A cursor encodes `(sortValue, id)` for a specific sort order. Applying a `created_at` cursor to a `price_cents` sort produces nonsensical or skipped results. Always bind the `sortKey` (and filter hash) into the cursor or instruct clients to reset `cursor` when filters/sort change.
+
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Filtering, Sorting, and Search Contract</summary>
+<summary>Exercise 1: Build a parameterized PostgreSQL WHERE + ORDER BY query from parsed spec</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Filtering, Sorting, and Search Contract
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
+FUNCTION buildSql(tenantId, spec)
+    clauses = ["tenant_id = $1"]
+    params = [tenantId]
+
+    IF spec.categories.length > 0 THEN
+        params.push(spec.categories)
+        clauses.push("category = ANY($" + params.length + ")")
+    END IF
+
+    IF spec.minPriceCents IS NOT NULL THEN
+        params.push(spec.minPriceCents)
+        clauses.push("price_cents >= $" + params.length)
+    END IF
+
+    IF spec.maxPriceCents IS NOT NULL THEN
+        params.push(spec.maxPriceCents)
+        clauses.push("price_cents <= $" + params.length)
+    END IF
+
+    IF spec.q IS NOT NULL AND spec.q != "" THEN
+        params.push(spec.q)
+        clauses.push("search_tsv @@ plainto_tsquery('english', $" + params.length + ")")
+    END IF
+
+    params.push(spec.limit)
+    sql = "SELECT id, name, category, price_cents, created_at FROM products WHERE "
+        + join(clauses, " AND ")
+        + " ORDER BY " + spec.sqlOrderBy
+        + " LIMIT $" + params.length
+
+    RETURN { sql: sql, params: params }
+END FUNCTION
 ```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+
 </details>
 
 ## 18. Summary
-- **Filtering, Sorting, and Search Contract:** - **Allow-list sortable columns** (`sort IN ["created_at", "price_cents"]`)—never interpolate user `sort` strings directly into SQL `ORDER BY`!
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Allow-list sortable columns** (`sort IN ["created_at", "-created_at", "price_cents", "-price_cents"]`) using `Object.hasOwn` / `Map`—never interpolate user strings into `ORDER BY`.
+- **Cap `IN (...)` lists** (e.g., max 25 items), search string lengths, and `limit` at the validation boundary.
+- **Pair every allowed sort and filter with an index** (composite B-tree for sorts, GIN `tsvector` for search) so dynamic queries stay fast at scale.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [PostgreSQL Full Text Search Documentation](https://www.postgresql.org/docs/current/textsearch.html)
+- [OWASP SQL Injection Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-pagination-contract](./01-pagination-contract.md) | [Module README](./README.md) | [03-partial-failure-in-bulk-endpoints](./03-partial-failure-in-bulk-endpoints.md) |
+**Navigation:** [Previous: Pagination Contract](./01-pagination-contract.md) | [Section Index](./README.md) | [Next: Partial Failure in Bulk Endpoints](./03-partial-failure-in-bulk-endpoints.md)

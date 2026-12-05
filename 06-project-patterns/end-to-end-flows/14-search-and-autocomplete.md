@@ -1,14 +1,14 @@
 # End-to-End Flow 14: Search and Autocomplete
 
-> **Intent:** 1. **Write path:** Product/doc mutations write to SQL + `outbox` in 1 TX; background indexer updates Search Engine asynchronously (never dual-write synchronously!).
+> **Intent:** Keep search indexes eventually consistent via Transactional Outbox + async indexer without synchronous dual-writes, and keep autocomplete UIs responsive and race-free using 300 ms debounce and `AbortController` cancellation.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [13-comments-and-threads](./13-comments-and-threads.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Frontend + Backend + SQL + Search Engine) |
+| **Prerequisites** | [Avoiding Dual Writes](../data-access/05-transactions/03-avoiding-dual-writes.md), [Search-as-You-Type Debounce and Cancel](../frontend/01-data-fetching/04-search-as-you-type-debounce-and-cancel.md) |
+| **Datastores** | PostgreSQL / SQLite, Outbox, Search Engine (OpenSearch / Elasticsearch / Meilisearch) |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,302 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 14: Search and Autocomplete** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A catalog or document app needs fast full-text search and typeahead autocomplete. On the **write path**, if product updates synchronously call both SQL and Elasticsearch/OpenSearch, a transient search outage breaks product saves—or worse, SQL commits while Search fails, leaving stale or missing search results permanently. On the **read path**, a user typing `"laptop"` triggers 6 requests (`"l"`, `"la"`, ..., `"laptop"`). If `"la"` resolves *after* `"laptop"`, the dropdown overwrites the exact results with stale `"la"` results.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE WRITE: Synchronous dual-write (SQL + Search Engine)
+export async function updateProductNaive(db, searchClient, product) {
+  await db.saveProduct(product);          // Commits to SQL
+  await searchClient.index(product);      // If this times out or crashes, index is permanently stale!
+}
+
+// ❌ NAIVE READ: No debounce, no AbortController, no latest-wins check
+export async function onTypeNaive(query, setResults) {
+  const res = await fetch(`/search?q=${encodeURIComponent(query)}`);
+  setResults(await res.json());           // Slow earlier response overwrites newer response!
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+1. **Dual-write inconsistency:** SQL and Search Engine cannot share a 2-phase commit. If Search is down or slow, either `updateProduct` fails or SQL and Search silently diverge.
+2. **Search storm on keystrokes:** Firing an HTTP request on every keystroke wastes backend/Search CPU.
+3. **Out-of-order response race:** Network jitter causes an older query (`"la"`) to resolve after a newer query (`"laptop"`), displaying wrong autocomplete suggestions.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Write resilience:** Product/document mutations must succeed even if the Search Engine is temporarily down or restarting.
+- **Versioned indexing:** Out-of-order outbox retries must never overwrite a newer document version in the Search Engine with an older version.
+- **Client responsiveness:** Debounce (`~300 ms`) reduces QPS by 5–10x while still feeling instant; `AbortController` cancels obsolete in-flight requests.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Separate **authoritative SQL + Outbox writes** from **async versioned indexing**, and pair with **debounce + abort** on the client:
+1. **Write path:** Product/doc mutations write to SQL (`version = version + 1`) and `outbox` in **1 ACID transaction**.
+2. **Async indexer:** Background worker reads outbox events and upserts/deletes into the Search Engine using `external_version = product.version` so stale retries are rejected.
+3. **Read path:** Client debounces input by `300 ms`, aborts any previous in-flight `fetch` via `AbortController`, and calls `GET /search?q=...&cursor=...`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Write["Product Mutation"] -->|"1 TX: SQL + outbox"| DB[("PostgreSQL")]
+    DB -->|"Poll"| Indexer["Async Indexer Worker"]
+    Indexer -->|"Upsert with version"| SE[("Search Engine")]
+    UI["Client Input (300ms debounce + AbortController)"] -->|"GET /search?q=...&cursor=..."| API["Search API"]
+    API --> SE
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
+// Write path
+FUNCTION saveProduct(db, product)
+    BEGIN TRANSACTION
+        saved = db.upsertProductWithIncrementedVersion(product)
+        db.insertOutbox("product.upserted", { id: saved.id, version: saved.version, doc: saved })
     COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+    RETURN saved
+END FUNCTION
+
+// Background indexer
+FUNCTION indexOutboxEvent(searchEngine, event)
+    searchEngine.indexDocument(
+        id = event.payload.id,
+        version = event.payload.version,
+        document = event.payload.doc
+    ) // Search engine ignores if existing version >= event.payload.version
+END FUNCTION
+
+// Client read path
+FUNCTION createSearchController(fetchFn, delayMs = 300)
+    timer = NULL
+    activeController = NULL
+    RETURN FUNCTION onQueryChange(query, onResults)
+        clearTimeout(timer)
+        IF activeController != NULL THEN activeController.abort()
+        IF query.trim() is empty THEN RETURN onResults([])
+        timer = setTimeout(() => {
+            activeController = new AbortController()
+            data = fetchFn("/search?q=" + encode(query), activeController.signal)
+            onResults(data)
+        }, delayMs)
+    END FUNCTION
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+// Backend: Transactional Outbox write + versioned search indexing (ES2024+)
+export async function upsertProduct(txStore, product) {
+  return txStore.runInTransaction(async (tx) => {
+    const saved = await tx.upsertProduct(product); // increments saved.version
+    await tx.insertOutbox({
+      eventType: saved.deletedAt ? 'product.deleted' : 'product.upserted',
+      payload: { id: saved.id, version: saved.version, doc: saved },
+    });
+    return saved;
   });
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export async function processSearchIndexJob(searchClient, event) {
+  const { id, version, doc } = event.payload;
+  if (event.eventType === 'product.deleted') {
+    await searchClient.deleteIfOlderVersion(id, version);
+  } else {
+    await searchClient.upsertWithExternalVersion(id, version, {
+      title: doc.title,
+      category: doc.category,
+      tenantId: doc.tenantId,
+    });
   }
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+// Frontend: 300 ms debounce + AbortController cancellation
+export function createAutocompleteFetcher(onResults, delayMs = 300) {
+  let timerId = null;
+  let controller = null;
+
+  return function search(query) {
+    if (timerId) clearTimeout(timerId);
+    if (controller) controller.abort();
+
+    const trimmed = query.trim();
+    if (!trimmed) {
+      onResults({ items: [], nextCursor: null });
+      return;
+    }
+
+    timerId = setTimeout(async () => {
+      controller = new AbortController();
+      try {
+        const res = await fetch(`/search?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        onResults(data);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          onResults({ items: [], nextCursor: null, error: err.message });
+        }
+      }
+    }, delayMs);
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Single-TX Outbox (`upsertProduct`):** SQL is the single source of truth; writing the product and outbox event together guarantees every committed change will eventually reach the Search Engine.
+2. **External versioning (`upsertWithExternalVersion`):** Passing `version` prevents an out-of-order retry of `version: 2` from overwriting `version: 3` in Elasticsearch/OpenSearch.
+3. **Debounce + `AbortController` (`createAutocompleteFetcher`):** Waiting `300 ms` avoids firing requests mid-word, and `controller.abort()` cancels any still-in-flight previous request so stale responses never overwrite newer ones.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Admin as Admin / Seller
+    participant API as Catalog API
+    participant DB as PostgreSQL
+    participant Idx as Indexer Worker
+    participant SE as Search Engine
+    participant User as Search User
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Admin->>API: PUT /products/p1
+    API->>DB: BEGIN; UPDATE products (v=5); INSERT outbox; COMMIT
+    API-->>Admin: 200 OK
+    Idx->>DB: Claim outbox job
+    Idx->>SE: Index p1 (external_version=5)
+
+    User->>User: Types "lap" -> debounce 300ms
+    User->>API: GET /search?q=lap (req1)
+    User->>User: Types "laptop" -> abort req1, debounce 300ms
+    User->>API: GET /search?q=laptop (req2)
+    API->>SE: Query "laptop" + cursor
+    SE-->>API: Hits
+    API-->>User: 200 OK (hits)
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE products (
+    id         UUID PRIMARY KEY,
+    tenant_id  UUID NOT NULL,
+    title      TEXT NOT NULL,
+    category   TEXT NOT NULL,
+    version    BIGINT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE outbox (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_type   TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    processed_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_outbox_pending ON outbox (id) WHERE processed_at IS NULL;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (Dual-Write + Uncancelled Autocomplete):**
+| Step | Write Path | Read Path | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | SQL `UPDATE` commits `title="Laptop Pro"` | User types `"la"` -> `req1` sent | Search Engine still down |
+| 2 | `searchClient.index()` throws `503` | User types `"laptop"` -> `req2` sent | `req2` finishes first; shows `"laptop"` |
+| 3 | Product missing from Search forever | `req1` (`"la"`) resolves late | **Dropdown overwritten with `"la"`** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Outbox + Debounce/Abort):**
+| Step | Write Path | Read Path | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | SQL + `outbox` commit in 1 TX -> `200` | User types `"la"` -> 300 ms timer | No wasted `req1` sent |
+| 2 | Indexer retries until Search recovers | User types `"laptop"` -> timer resets | Only 1 request sent |
+| 3 | Search indexes `v=5` | `GET /search?q=laptop` resolves | **Consistent index & accurate UI** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 2 synchronous network hops on write (SQL + Search); `N` HTTP requests for `N` keystrokes on read.
+- **Fixed round trips:** 1 SQL TX on write; 1 HTTP request per `300 ms` pause on read.
+- **Locking / Isolation:** `READ COMMITTED`; `version = version + 1` in SQL prevents lost updates on concurrent edits.
+- **Consistency:** Eventual consistency (`100 ms – 2 s` indexing lag) between SQL commit and search visibility.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Search Engine outage** | Indexer fails to push | Outbox retains pending events and retries with exponential backoff + jitter |
+| **Out-of-order worker delivery** | `v=2` arrives after `v=3` | Search Engine rejects `version <= current` (`409` ignored by indexer) |
+| **Empty / whitespace query** | Wasteful wildcard query | Short-circuit on client (`!trimmed`) and return `400` or empty set on server |
+| **Cursor pagination on search** | `OFFSET` fails past 10k results | Use Search Engine `search_after` cursor (`GET /search?q=...&cursor=...`) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Tenant & ACL filtering:** Always enforce `tenant_id` (and user permissions) in the Search Engine query filter on the server—never trust client-supplied filter params.
+- **Query length & rate limits:** Cap `q` length (e.g., 128 chars) and strip expensive regex/wildcard operators to prevent Search Engine DoS.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Native `tsvector` + `GIN` index (for small/medium scale) or Outbox -> OpenSearch | `tsvector` avoids external Search Engine entirely up to millions of rows |
+| **MySQL** | `FULLTEXT` index or Outbox / CDC (Debezium) -> OpenSearch | `FULLTEXT` has stopword/tokenization limits |
+| **SQLite** | `FTS5` virtual table updated via triggers in same TX | Great for local/desktop/edge search |
+| **MongoDB** | Atlas Search (`$search`) synced automatically from oplog | Built-in eventual consistency without custom outbox |
+| **DynamoDB** | DynamoDB Streams -> Lambda -> OpenSearch | Streams preserve per-item order |
+| **Client State** | `setTimeout(300)` + `AbortController` | Always clear timer and abort controller on component unmount |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path | Update product, worker runs, search title | SQL + outbox commit; Search returns updated product |
+| Search down during write | Stop Search Engine, `PUT /products/p1` | `PUT` still returns `200`; when Search returns, indexer catches up |
+| Out-of-order index events | Deliver `v=2` after `v=3` | Search retains `v=3` |
+| Rapid typing | Type `"a"`, `"ab"`, `"abc"` within 100 ms | Only 1 `GET /search?q=abc` request is sent |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Exact primary-key or small-table lookups (< 50k rows):** PostgreSQL `ILIKE` with `pg_trgm` GIN index or `tsvector` eliminates the operational overhead of a separate Search Engine.
+- **Strict read-your-writes after creation:** If a user must immediately see a newly created item in a list, redirect to the SQL-backed detail/list view rather than relying on the async search index.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Avoiding Dual Writes](../data-access/05-transactions/03-avoiding-dual-writes.md)
+- [Search-as-You-Type Debounce and Cancel](../frontend/01-data-fetching/04-search-as-you-type-debounce-and-cancel.md)
+- [Latest-Wins and Cancellation](../frontend/01-data-fetching/02-latest-wins-and-cancellation.md)
+- [Filtering, Sorting, and Search Contract](../api-patterns/01-resources/02-filtering-sorting-and-search-contract.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should you never dual-write directly to SQL and Elasticsearch inside an API handler?</summary>
+There is no atomic commit across SQL and Elasticsearch. If Elasticsearch fails after SQL commits, the index misses the update; if SQL rolls back after Elasticsearch succeeds, search returns phantom records. Using a Transactional Outbox guarantees eventual synchronization.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How does `AbortController` complement debouncing in autocomplete?</summary>
+Debouncing (300 ms) reduces how many requests are sent while typing, whereas `AbortController` cancels an *already-sent* request if the user resumes typing 350 ms later, preventing slow earlier responses from overwriting newer ones.
+</details>
+
+<details>
+<summary>3. How do you prevent stale outbox retries from overwriting newer document versions in the Search Engine?</summary>
+Include a monotonically increasing SQL `version` column in the outbox payload and pass it as `external_version` to the Search Engine. The Search Engine rejects any write with `version <= stored_version`.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 14: Search and Autocomplete</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 14: Search and Autocomplete
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Add PostgreSQL `pg_trgm` trigram index as a zero-infra autocomplete alternative</summary>
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX idx_products_title_trgm ON products USING GIN (title gin_trgm_ops);
+
+SELECT id, title
+FROM products
+WHERE tenant_id = $1 AND deleted_at IS NULL AND title ILIKE '%' || $2 || '%'
+ORDER BY similarity(title, $2) DESC, id ASC
+LIMIT 10;
 ```
 </details>
 
 ## 18. Summary
-- **End-to-End Flow 14: Search and Autocomplete:** 1. **Write path:** Product/doc mutations write to SQL + `outbox` in 1 TX; background indexer updates Search Engine asynchronously (never dual-write synchronously!).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Never dual-write synchronously to SQL and a Search Engine; commit SQL + `outbox` in 1 transaction.
+- Pass monotonic `version` numbers to the Search Engine so out-of-order retries cannot regress documents.
+- Debounce client autocomplete (`300 ms`) and cancel stale in-flight requests with `AbortController`.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [MDN: AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController)
+- [OpenSearch Optimistic Concurrency Control (External Versioning)](https://opensearch.org/docs/latest/api-reference/document-apis/index-document/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [13-comments-and-threads](./13-comments-and-threads.md) | [Module README](./README.md) | [15-admin-approval-workflow](./15-admin-approval-workflow.md) |
+**Navigation:** [Previous: 13-comments-and-threads](./13-comments-and-threads.md) | [Section Index](./README.md) | [Next: 15-admin-approval-workflow](./15-admin-approval-workflow.md)

@@ -1,13 +1,13 @@
 # Authorisation Enforcement Points
 
-> **Intent:** - **Route/Middleware:** Coarse authentication + role gate.
+> **Intent:** Enforce coarse authentication and role gates at the Route/Middleware boundary, and enforce object-level ownership and domain policy checks (`canEdit(actor, resource)`) inside the Service/Domain layer so background jobs and CLI callers also enforce authorization.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [01-multi-tenancy-scoping](./01-multi-tenancy-scoping.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Area** | Backend / Security & Architecture |
+| **Prerequisites** | [Module Overview](./README.md), [Multi-Tenancy Scoping](./01-multi-tenancy-scoping.md) |
+| **Datastores** | Primary SQL DB, Optional Policy Cache (Redis) |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,240 @@
 ---
 
 ## 1. Problem
-In production systems, **Authorisation Enforcement Points** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Teams often put all authorization logic into HTTP middleware (`requireRole('admin')`). That works for coarse endpoint gates, but it breaks down in two ways: (1) HTTP middleware does not have the domain object loaded yet, so it cannot check resource-level rules like "an editor can only edit documents they created unless the document is locked"; and (2) when the same service function is invoked by a webhook handler, a GraphQL resolver, a CLI script, or a queue worker, HTTP middleware is completely bypassed.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Authz only in Express middleware; service assumes caller is authorized
+app.patch('/documents/:id', requireAuth, requireRole('editor', 'admin'), async (req, res) => {
+  // Middleware checked role, NOT ownership or document lock state!
+  const updated = await documentService.updateTitle(req.params.id, req.body.title);
+  res.json(updated);
+});
+
+// Service has zero authorization checks:
+export async function updateTitle(docId, title) {
+  return db.query('UPDATE documents SET title = $1 WHERE id = $2 RETURNING *', [title, docId]);
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Broken Object-Level Authorization (BOLA):** Any `editor` can overwrite another editor's draft or a locked document because the middleware only checked the user's static role.
+- **Non-HTTP bypass:** A background job or internal RPC calling `documentService.updateTitle(...)` bypasses Express middleware entirely, executing un-authorized mutations.
+- **Duplicate DB queries:** Putting object-level checks in middleware forces the middleware to `SELECT` the document, and then the service `SELECT`s it again.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Fail-Closed Default:** Deny by default if actor context is missing or policy returns `false`.
+- **Two-Layer Responsibility:**
+  - **Route / Middleware:** Coarse authentication (valid token/session) + static role/scope check (`requireAuth`, `requireScope('billing:write')`).
+  - **Service / Domain Layer:** Fine-grained, object-level policy (`canEditDocument(actor, doc)`) executed on the fetched entity before mutating.
+- **Pure Policy Functions:** Keep `canEdit(actor, resource)` as pure, synchronous functions where possible so they are trivial to unit test without HTTP or DB mocks.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Split authorization into two explicit enforcement points: a **coarse transport gate** in middleware and a **fine-grained policy gate** inside the domain service.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["Caller (HTTP / Queue / CLI)"] --> Transport{"HTTP Route?"}
+    Transport -->|Yes| MW["Middleware: Verify Auth + Coarse Role/Scope"]
+    MW -->|401/403| Reject1["Reject Early"]
+    MW -->|Pass| Svc["Service Layer: Load Resource (Tenant-Scoped)"]
+    Transport -->|No (Job/CLI)| Svc
+    Svc --> Policy["Domain Policy: canEdit(actor, resource)"]
+    Policy -->|False| Reject2["Throw ForbiddenError (403)"]
+    Policy -->|True| Mutate["Execute Mutation"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+// Pure domain policy
+function canEditDocument(actor, doc):
+  if actor.tenantId != doc.tenantId: return false
+  if doc.status == "locked": return actor.role == "admin"
+  if actor.role == "admin": return true
+  if actor.role == "editor": return doc.ownerId == actor.id
+  return false
+
+// Service layer enforcement
+function updateDocumentTitle(repo, actor, docId, newTitle):
+  doc = repo.findById(actor.tenantId, docId)
+  if not doc: throw NotFoundError()
+  if not canEditDocument(actor, doc):
+    throw ForbiddenError("Actor cannot edit this document")
+  return repo.updateTitle(actor.tenantId, docId, newTitle)
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export class ForbiddenError extends Error {
+  constructor(message = 'Forbidden') {
+    super(message);
+    this.name = 'ForbiddenError';
+    this.status = 403;
   }
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+export class NotFoundError extends Error {
+  constructor(message = 'Not Found') {
+    super(message);
+    this.name = 'NotFoundError';
+    this.status = 404;
+  }
+}
+
+// 1. Coarse Transport Middleware (HTTP boundary)
+export function requireRoles(...allowedRoles) {
+  const allowed = new Set(allowedRoles);
+  return (req, res, next) => {
+    if (!req.ctx?.actorId) {
+      return res.status(401).json({ title: 'Unauthorized', status: 401 });
+    }
+    if (!allowed.has(req.ctx.role)) {
+      return res.status(403).json({ title: 'Insufficient role', status: 403 });
+    }
+    return next();
+  };
+}
+
+// 2. Pure Domain Policy (Reusable across HTTP, Jobs, CLI)
+export function canEditDocument(actor, doc) {
+  if (!actor || !doc) return false;
+  if (actor.tenantId !== doc.tenantId) return false;
+  if (doc.isLocked) return actor.role === 'admin';
+  if (actor.role === 'admin') return true;
+  if (actor.role === 'editor') return doc.ownerId === actor.actorId;
+  return false;
+}
+
+// 3. Service-Layer Enforcement
+export function createDocumentService(docRepo) {
+  return {
+    async updateTitle(actor, docId, newTitle) {
+      if (!actor?.actorId || !actor?.tenantId) {
+        throw new ForbiddenError('Authenticated actor context required');
+      }
+
+      const doc = await docRepo.findById(actor.tenantId, docId);
+      if (!doc) {
+        throw new NotFoundError('Document not found');
+      }
+
+      if (!canEditDocument(actor, doc)) {
+        throw new ForbiddenError('You do not have permission to edit this document');
+      }
+
+      return docRepo.updateTitle(actor.tenantId, docId, newTitle, doc.version);
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`requireRoles` (Middleware):** Rejects unauthenticated callers (`401`) and roles like `viewer` (`403`) at the HTTP edge before any database query runs.
+2. **`canEditDocument` (Pure Policy):** Encodes object-level rules—tenant match, lock status (`isLocked`), admin override, and editor ownership (`doc.ownerId === actor.actorId`). Zero side effects, zero DB dependencies.
+3. **`createDocumentService.updateTitle` (Service Gate):** Enforces that `actor` context exists (protecting CLI/job callers), loads the document once via tenant-scoped `docRepo.findById`, evaluates `canEditDocument(actor, doc)`, and passes `doc.version` for optimistic concurrency on update.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    autonumber
+    participant Client as Editor (user_1)
+    participant MW as Route Middleware
+    participant Svc as DocumentService
+    participant Policy as canEditDocument()
+    participant DB as DocumentRepo
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Client->>MW: PATCH /documents/doc_9 { title: "New" }
+    MW->>MW: Verify auth + role in ['editor', 'admin'] -> Pass
+    MW->>Svc: updateTitle(actor=user_1, "doc_9", "New")
+    Svc->>DB: findById(tenant_1, "doc_9")
+    DB-->>Svc: { id: "doc_9", ownerId: "user_2", isLocked: false }
+    Svc->>Policy: canEditDocument(user_1, doc_9)
+    Policy-->>Svc: false (ownerId "user_2" != "user_1")
+    Svc-->>Client: 403 Forbidden
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE documents (
+  id         UUID PRIMARY KEY,
+  tenant_id  UUID NOT NULL,
+  owner_id   UUID NOT NULL,
+  title      TEXT NOT NULL,
+  is_locked  BOOLEAN NOT NULL DEFAULT FALSE,
+  version    INT NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_documents_tenant_owner
+  ON documents (tenant_id, owner_id);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| Step | Naive (Middleware-Only Authz) | Fixed (Middleware + Service Policy) |
+| :--- | :--- | :--- |
+| 1 | `editor_1` calls `PATCH /documents/doc_2` (owned by `editor_2`). | `editor_1` calls `PATCH /documents/doc_2`. |
+| 2 | Middleware checks `role === 'editor'` -> passes. | Middleware checks `role === 'editor'` -> passes. |
+| 3 | Service runs `UPDATE documents SET title = ...` with no ownership check. | Service loads `doc_2`, runs `canEditDocument(editor_1, doc_2)` -> `false`. |
+| 4 | **Result:** `editor_1` overwrites `editor_2`'s document. | **Result:** Throws `ForbiddenError` (`403`), zero mutation. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round Trips:** Loading the resource once in the service for both policy evaluation and versioned update avoids the double-fetch caused by object-level middleware.
+- **Locks:** Use optimistic concurrency (`WHERE id = $1 AND tenant_id = $2 AND version = $3`) on the update so an admin locking the document concurrently prevents a stale editor write.
+- **Consistency Level:** `READ COMMITTED` with optimistic version check (`version = $3`).
 
 ## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+- **TOCTOU Between Policy Check and Update:** If an admin locks a document between `findById` and `updateTitle`, optimistic locking (`WHERE version = :v AND is_locked = FALSE`) catches the race at the DB boundary.
+- **System / Cron Actors:** Automated background jobs (e.g., auto-archiver) should pass an explicit system actor (`{ actorId: 'system:archiver', role: 'system', tenantId }`) rather than bypassing policy checks with `skipAuth: true` flags.
+- **UI Desync:** The frontend may hide an "Edit" button, but the backend must still enforce `canEditDocument` because clients can craft raw HTTP requests.
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never Rely on UI Hiding:** Hiding buttons in React/Vue is UX, not security. Every mutation endpoint and service method must enforce authorization.
+- **Attribute-Based / ReBAC Scaling:** When rules grow beyond simple owner/role checks (e.g., shared folders, group hierarchies), keep the exact same service-layer `canEdit(actor, resource)` interface and swap the implementation to query a relationship table or policy engine (e.g., OPA/Cedar).
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / MySQL / SQLite:** Store `owner_id`, `role`, and resource state (`is_locked`, `status`) on the entity row; evaluate policy in the service and guard writes with `WHERE tenant_id = ? AND version = ?`.
+- **Redis:** Cache user role/permissions briefly (with invalidation on role change) for coarse middleware, but evaluate object ownership against authoritative DB state.
+- **MongoDB / DynamoDB:** Fetch the document, evaluate `canEdit(actor, doc)` in the service, and apply conditional write (`ConditionExpression: "version = :v"`).
+- **Client State:** Client receives computed `permissions: { canEdit: true, canDelete: false }` in DTOs for UI rendering, while the server remains the sole enforcement authority.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Unit test `canEditDocument` for all role × state combinations (`admin`, `editor` owner, `editor` non-owner, `viewer`, `isLocked = true`, cross-tenant).
+- [ ] Integration test that `requireRoles('admin', 'editor')` returns `401` without auth and `403` for `viewer`.
+- [ ] Integration test calling `documentService.updateTitle` directly (bypassing HTTP) with an unauthorized actor throws `ForbiddenError`.
+- [ ] Integration test verifying `404` is returned when `docId` belongs to another tenant.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Public read endpoints** (e.g., `GET /health`, `GET /public/pricing`) where no user identity or object ownership applies.
+- **Purely static RBAC CRUD** where every resource in a tenant is equally editable by all admins and there are no per-object ownership/state rules (though keeping a `canAccess(actor, resource)` hook in the service is still cheap and future-proof).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Multi-Tenancy Scoping](./01-multi-tenancy-scoping.md)
+- [Audit Logging](./00-audit-logging.md)
+- [Layers and Interfaces](../00-foundations/00-layers-and-interfaces.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why shouldn't object-level ownership checks (`doc.ownerId === user.id`) live in Express/HTTP middleware?**
+   <details><summary>Answer</summary>First, middleware would have to query the database for the resource, causing a duplicate query when the service loads it again. Second, any non-HTTP caller (queue worker, cron job, CLI) would bypass the HTTP middleware and skip the ownership check.</details>
+2. **How do you handle authorization for background workers that have no HTTP user?**
+   <details><summary>Answer</summary>Construct an explicit `actor` context (either the originating user's `actorId` + `tenantId` serialized in the job payload, or a scoped `system` actor) and pass it through the same service-layer policy checks.</details>
+3. **Why keep policy predicates like `canEditDocument(actor, doc)` as pure functions?**
+   <details><summary>Answer</summary>Pure functions have no I/O dependencies, making it fast and trivial to exhaustively unit-test every role, ownership, and state edge case.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Authorisation Enforcement Points</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Authorisation Enforcement Points
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. Extend `canEditDocument` to support a `collaboratorIds` array on `doc` so invited editors can also edit unlocked documents.
+2. Add an `audit_logs` call inside `documentService.updateTitle` so both `403` denials (optional security log) and successful edits are traceable.
 
 ## 18. Summary
-- **Authorisation Enforcement Points:** - **Route/Middleware:** Coarse authentication + role gate.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Route/Middleware:** Enforce coarse authentication and static role/scope gates early.
+- **Service/Domain Layer:** Enforce object-level ownership and state policies (`canEdit(actor, resource)`) so all callers—HTTP, jobs, CLI—are protected.
+- **Pure Policies:** Keep policy functions pure and fail-closed.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [OWASP Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+- [Martin Fowler — PresentationDomainDataLayering](https://martinfowler.com/bliki/PresentationDomainDataLayering.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-multi-tenancy-scoping](./01-multi-tenancy-scoping.md) | [Module README](./README.md) | [03-feature-flags](./03-feature-flags.md) |
+**Navigation:** [Previous: Multi-Tenancy Scoping](./01-multi-tenancy-scoping.md) | [Section Index](./README.md) | [Next: Feature Flags](./03-feature-flags.md)

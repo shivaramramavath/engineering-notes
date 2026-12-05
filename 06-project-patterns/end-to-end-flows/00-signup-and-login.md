@@ -1,14 +1,14 @@
 # End-to-End Flow 00: Signup and Login
 
-> **Intent:** Provision a new user in 1 DB hit with zero enumeration leaks, and log in with 1 DB `SELECT` + Redis write-behind `last_seen`.
+> **Intent:** Provision a new user in 1 database hit with zero email-enumeration leaks, and authenticate returning users with 1 `SELECT` plus Redis write-behind `last_seen` tracking.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Browser, API, Primary DB, Redis, Queue) |
+| **Prerequisites** | [Single-Statement Signup](../auth/02-passwords/04-single-statement-signup-check-and-create.md), [Login in One Query](../auth/02-passwords/05-login-in-one-query-with-lockout-fields.md), [Constant-Time & Uniform Responses](../auth/02-passwords/06-constant-time-and-uniform-responses.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis, Message Queue |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,457 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 00: Signup and Login** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+User registration and login are the front door of almost every web application, yet naive implementations suffer from three classic production failures:
+
+1. **Duplicate-account race conditions:** Two rapid `POST /signup` requests (e.g., double-click or retry) both pass a `SELECT EXISTS` check and collide on `INSERT`, crashing with an unhandled `500` unique-constraint error.
+2. **Account enumeration leaks:** Returning `409 Email already exists` on signup or `404 User not found` vs `401 Wrong password` on login (or skipping Argon2id when the email does not exist, creating a 100ms timing side channel) lets attackers harvest registered emails.
+3. **Write amplification on every login:** Running `UPDATE users SET last_seen_at = NOW()` synchronously on the primary database during every login creates unnecessary row locks, WAL churn, and replication lag under login spikes.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: 3+ round trips, race condition on signup, timing leak on login, synchronous DB write on login
+async function naiveSignup(db, email, password) {
+  const existing = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+  if (existing.rows.length > 0) {
+    return { status: 409, error: 'Email already registered' }; // Enumeration leak!
+  }
+  const hash = await argon2.hash(password);
+  const inserted = await db.query(
+    'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id',
+    [email, hash]
+  );
+  await sendVerificationEmailSync(email); // Blocks HTTP response on SMTP!
+  return { status: 201, userId: inserted.rows[0].id };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Check-then-insert race:** Concurrent requests for `alice@example.com` both observe `existing.rows.length === 0`, then one fails with `23505 unique_violation`.
+- **Enumeration:** Both the `409` status code and the latency difference (no Argon2id hash when email exists) reveal whether `alice@example.com` has an account.
+- **Synchronous SMTP:** Sending email inline adds 300–2,000 ms to `POST /signup` and fails the request if the mail provider hiccups.
+- **Naive login:** Doing `SELECT` without `failed_attempts`/`locked_until`, skipping Argon2id when `user == null`, and running `UPDATE users SET last_seen_at = NOW()` synchronously wastes DB write capacity.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **CPU-heavy hashing vs DB connections:** Argon2id takes ~50–150 ms of CPU time. Never compute it inside an open database transaction, or you will exhaust the DB connection pool under load.
+- **Uniform external responses:** External callers must see the same HTTP status (`202 Accepted` on signup, `401 Unauthorized` on failed login) and roughly constant latency regardless of whether the email exists.
+- **Write-behind tolerance:** `last_seen_at` can tolerate a few seconds of lag or minor loss on Redis restart; session creation and lockout increments cannot.
+- **Concurrency:** Multiple parallel login attempts with wrong passwords must not lose increments to `failed_attempts`.
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Split CPU work, primary DB writes, and non-urgent telemetry across clear boundaries:
+
+1. **Signup (1 DB hit):** Normalize email (`trim().toLowerCase()`), compute Argon2id hash **before** touching the DB, then run `INSERT INTO users (...) VALUES (...) ON CONFLICT (email) DO NOTHING RETURNING id`. If a row is returned, enqueue a verification email; if `0` rows are returned (conflict), enqueue a "someone tried to sign up with your email" security notice (or no-op) and still return `202 Accepted`.
+2. **Login (1 DB `SELECT`, 0 synchronous DB writes on success):** Fetch `id, password_hash, failed_attempts, locked_until, email_verified_at` in one `SELECT`. If no user is found, run Argon2id against a dummy hash so response timing stays constant. On success, store the session in Redis and buffer `last_seen` in a Redis hash (`HSET last_seen <userId> <ts>`) for a background worker to batch-flush to the DB. On failure, atomically increment `failed_attempts` in the DB (`failed_attempts = failed_attempts + 1`).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    B[Browser] -->|POST /signup| API
+    API -->|1. Normalize + Argon2id| API
+    API -->|2. INSERT ON CONFLICT DO NOTHING| DB[(Primary DB)]
+    API -->|3. Enqueue email| Q[Queue]
+    API -->|4. 202 Uniform Response| B
+
+    B -->|POST /login| API
+    API -->|1. SELECT auth fields| DB
+    API -->|2. Argon2id verify or dummy| API
+    API -->|3a. Success: SET session + HSET last_seen| R[(Redis)]
+    API -->|3b. Failure: Atomic failed_attempts + 1| DB
+    API -->|4. 200 HttpOnly Cookie or 401| B
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE UserRepo
+    insertIfAbsent(email, passwordHash) -> UserId | NULL
+    findAuthRecord(email) -> AuthRecord | NULL
+    recordFailedAttempt(userId, now, maxAttempts, lockDuration) -> VOID
+    resetFailedAttempts(userId) -> VOID
+END INTERFACE
+
+INTERFACE Hasher
+    hash(password) -> String
+    verify(hash, password) -> Boolean
+END INTERFACE
+
+INTERFACE SessionStore
+    createSession(userId, meta) -> SessionId
+    bufferLastSeen(userId, timestamp) -> VOID
+END INTERFACE
+
+INTERFACE MailQueue
+    enqueue(jobType, payload) -> VOID
+END INTERFACE
+
+FUNCTION signup(repo, hasher, queue, rawEmail, password)
+    email = LOWER(TRIM(rawEmail))
+    passwordHash = CALL hasher.hash(password) // CPU work outside DB TX
+
+    userId = CALL repo.insertIfAbsent(email, passwordHash)
+    IF userId != NULL
+        ENQUEUE queue.enqueue("email.verify", { userId: userId, email: email })
+    ELSE
+        ENQUEUE queue.enqueue("email.already_registered_notice", { email: email })
+    END IF
+
+    RETURN { status: 202, message: "Check your email to continue." }
+END FUNCTION
+
+FUNCTION login(repo, hasher, sessions, clock, rawEmail, password, dummyHash)
+    email = LOWER(TRIM(rawEmail))
+    now = CALL clock.now()
+    record = CALL repo.findAuthRecord(email)
+
+    IF record == NULL
+        CALL hasher.verify(dummyHash, password) // Constant-time path
+        RETURN { status: 401, error: "Invalid credentials" }
+    END IF
+
+    IF record.lockedUntil != NULL AND record.lockedUntil > now
+        CALL hasher.verify(dummyHash, password)
+        RETURN { status: 401, error: "Invalid credentials" }
+    END IF
+
+    valid = CALL hasher.verify(record.passwordHash, password)
+    IF NOT valid
+        CALL repo.recordFailedAttempt(record.id, now, 5, 900)
+        RETURN { status: 401, error: "Invalid credentials" }
+    END IF
+
+    IF record.failedAttempts > 0
+        CALL repo.resetFailedAttempts(record.id)
+    END IF
+
+    sid = CALL sessions.createSession(record.id, { createdAt: now })
+    CALL sessions.bufferLastSeen(record.id, now)
+    RETURN { status: 200, sessionId: sid }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters implementation (ES2024+)
+export function normalizeEmail(rawEmail) {
+  if (typeof rawEmail !== 'string') throw new TypeError('Email must be a string');
+  return rawEmail.trim().toLowerCase();
+}
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export async function signup({ userRepo, hasher, mailQueue }, { email: rawEmail, password }) {
+  const email = normalizeEmail(rawEmail);
+  // Compute Argon2id hash before acquiring a DB connection.
+  const passwordHash = await hasher.hash(password);
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  const inserted = await userRepo.insertIfAbsent({ email, passwordHash });
+
+  if (inserted) {
+    await mailQueue.enqueue('email.verify', { userId: inserted.id, email });
+  } else {
+    // Uniform flow: notify existing owner without revealing existence to caller.
+    await mailQueue.enqueue('email.already_registered_notice', { email });
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return {
+    status: 202,
+    body: { message: 'If this email can be registered, we have sent next steps.' },
+  };
+}
+
+export async function login(
+  { userRepo, hasher, sessionStore, clock, dummyHash },
+  { email: rawEmail, password, userAgent, ip }
+) {
+  const email = normalizeEmail(rawEmail);
+  const now = clock.now();
+  const record = await userRepo.findAuthRecord(email);
+
+  const isLocked = Boolean(record?.lockedUntil && record.lockedUntil > now);
+  const targetHash = record && !isLocked ? record.passwordHash : dummyHash;
+
+  // Always execute Argon2id verification to equalize response timing.
+  const passwordValid = await hasher.verify(targetHash, password);
+
+  if (!record || isLocked || !passwordValid) {
+    if (record && !isLocked && !passwordValid) {
+      await userRepo.recordFailedAttempt(record.id, now, {
+        maxAttempts: 5,
+        lockSeconds: 900,
+      });
+    }
+    return { status: 401, body: { error: 'Invalid email or password' } };
+  }
+
+  if (record.failedAttempts > 0) {
+    await userRepo.resetFailedAttempts(record.id);
+  }
+
+  const session = await sessionStore.createSession({
+    userId: record.id,
+    createdAt: now,
+    userAgent,
+    ip,
+  });
+
+  // Non-urgent write-behind: buffered in Redis, flushed in batches to Primary DB.
+  await sessionStore.bufferLastSeen(record.id, now);
+
+  return {
+    status: 200,
+    sessionId: session.id,
+    body: { userId: record.id, emailVerified: Boolean(record.emailVerifiedAt) },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 00: Signup and Login</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 00: Signup and Login
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **End-to-End Flow 00: Signup and Login:** Provision a new user in 1 DB hit with zero enumeration leaks, and log in with 1 DB `SELECT` + Redis write-behind `last_seen`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **`normalizeEmail`:** Trims whitespace and lowercases the address so `Alice@Example.com` and `alice@example.com` map to the same canonical key.
+2. **Hash outside DB:** `hasher.hash(password)` runs before `userRepo.insertIfAbsent`, keeping DB connections free during the ~100 ms Argon2id computation.
+3. **One-hit signup:** `insertIfAbsent` executes `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING id`, eliminating the check-then-insert race in a single round trip.
+4. **Uniform `202` response:** Regardless of whether `inserted` is truthy or `null`, the API returns `202 Accepted` with an identical message body.
+5. **Constant-time login path:** When `record` is missing or locked, `hasher.verify(dummyHash, password)` still runs so an attacker cannot distinguish "unknown email" from "wrong password" by measuring response time.
+6. **Zero DB writes on clean login:** When `failedAttempts === 0`, login performs **only 1 DB `SELECT`**; the session and `last_seen` timestamp are written to Redis.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as API
+    participant D as Primary DB
+    participant R as Redis
+    participant Q as Queue
+
+    B->>A: POST /signup (email, password)
+    A->>A: Normalize email + Argon2id hash
+    A->>D: INSERT users ... ON CONFLICT DO NOTHING RETURNING id
+    D-->>A: id (or 0 rows)
+    A->>Q: ENQUEUE verify or notice email
+    A-->>B: 202 Accepted (uniform response)
+
+    B->>A: POST /login (email, password)
+    A->>D: SELECT id, password_hash, failed_attempts, locked_until
+    D-->>A: AuthRecord (or null)
+    A->>A: Argon2id verify (or dummyHash)
+    alt Valid credentials
+        A->>R: SET session:<sid> + HSET last_seen <uid> <ts>
+        A-->>B: 200 OK (Set-Cookie: sid; HttpOnly; Secure; SameSite=Lax)
+    else Invalid or locked
+        A->>D: UPDATE users SET failed_attempts = failed_attempts + 1 ...
+        A-->>B: 401 Unauthorized
+    end
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE users (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email             TEXT NOT NULL,
+    password_hash     TEXT NOT NULL,
+    email_verified_at TIMESTAMPTZ NULL,
+    failed_attempts   INTEGER NOT NULL DEFAULT 0,
+    locked_until      TIMESTAMPTZ NULL,
+    last_seen_at      TIMESTAMPTZ NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Enforces uniqueness atomically for ON CONFLICT (email) DO NOTHING
+CREATE UNIQUE INDEX ux_users_email_lower ON users (LOWER(email));
+```
+
+```sql
+-- 1-hit signup
+INSERT INTO users (email, password_hash)
+VALUES ($1, $2)
+ON CONFLICT (LOWER(email)) DO NOTHING
+RETURNING id;
+
+-- 1-hit atomic lockout increment on failed login
+UPDATE users
+SET failed_attempts = failed_attempts + 1,
+    locked_until = CASE
+        WHEN failed_attempts + 1 >= 5 THEN NOW() + INTERVAL '15 minutes'
+        ELSE locked_until
+    END
+WHERE id = $1
+  AND (locked_until IS NULL OR locked_until <= NOW());
+```
+
+```redis
+-- Session creation & write-behind last_seen
+SET session:<sid> "{\"userId\":42,\"createdAt\":1733400000}" EX 604800
+SADD user:sessions:42 <sid>
+HSET last_seen 42 1733400000
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (Concurrent Double-Submit Signup for `alice@example.com`):**
+
+| Step | Request A | Request B | DB State (`users`) | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `SELECT id WHERE email='alice@...'` -> 0 rows | — | `[]` | A proceeds |
+| 2 | — | `SELECT id WHERE email='alice@...'` -> 0 rows | `[]` | B proceeds |
+| 3 | `INSERT` (`alice@...`) | — | `[1: alice@...]` | A returns `201` |
+| 4 | — | `INSERT` (`alice@...`) | `[1: alice@...]` | **B crashes with `23505` (`500`)** |
+
+**Fixed (One-Hit `ON CONFLICT DO NOTHING` Signup):**
+
+| Step | Request A | Request B | DB State (`users`) | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Argon2id hash (outside DB) | Argon2id hash (outside DB) | `[]` | No locks held |
+| 2 | `INSERT ... ON CONFLICT DO NOTHING RETURNING id` | — | `[1: alice@...]` | Returns `id = 1`; enqueues `email.verify`; returns `202` |
+| 3 | — | `INSERT ... ON CONFLICT DO NOTHING RETURNING id` | `[1: alice@...]` | Returns `0 rows`; enqueues notice; returns **`202` uniform** |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Naive round trips:** 2 DB round trips + 1 blocking SMTP call on signup; 2 DB round trips (`SELECT` + `UPDATE last_seen_at`) on login.
+- **Fixed round trips:** **1 DB round trip** on signup (+1 async queue push); **1 DB round trip** on clean login (+1 Redis pipeline for session + `last_seen`).
+- **Locking / Isolation:** Unique index lock on `ux_users_email_lower` held only for the single `INSERT` statement under `READ COMMITTED`. Lockout increment uses an atomic row-level `UPDATE` expression (`failed_attempts + 1`), preventing lost updates.
+- **Consistency trade-off:** `last_seen_at` buffered in Redis `HSET last_seen` has eventual consistency (flushed every 10–30 seconds by a cron/worker); losing a few seconds of `last_seen` on Redis crash is acceptable.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+| Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-logout-and-refresh-rotation](./01-logout-and-refresh-rotation.md) |
+| **Client double-clicks Signup** | Two parallel `POST /signup` requests arrive | `ON CONFLICT DO NOTHING` ensures 1 row created; both get `202` |
+| **Mail queue / Outbox unavailable** | User row exists in DB, but verification email not sent | Write verification job to an Outbox table in the same DB TX if delivery is strict, or let user request "Resend verification" |
+| **Account already locked** | Attacker keeps sending `POST /login` | `isLocked` short-circuits DB update, runs `dummyHash`, returns `401` |
+| **Redis down during login** | `sessionStore.createSession` fails | Fail closed (`503 Service Unavailable`)—never issue unstored or unsigned sessions |
+| **Case/whitespace variations** | `Alice@Example.com ` vs `alice@example.com` | `normalizeEmail` + `UNIQUE INDEX (LOWER(email))` |
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Password hashing:** Use Argon2id (`memoryCost >= 19 MiB`, `timeCost >= 2`, `parallelism = 1` per OWASP). Never log raw passwords or password hashes.
+- **Enumeration defence:** Return `202` for both new and duplicate signups, and `401` for unknown email, locked account, and wrong password. Equalize timing with `dummyHash`.
+- **Cookie flags:** Set session cookies with `HttpOnly; Secure; SameSite=Lax; Path=/` so JavaScript cannot read them via XSS.
+- **Rate limiting:** Apply IP + email-bucket rate limits at the edge/API gateway before Argon2id hashing to prevent CPU-exhaustion DoS.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `INSERT ... ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id` | Supports expression indexes directly |
+| **MySQL** | `INSERT IGNORE INTO users ...` + check `affectedRows === 1`, or store `email_normalized` column with `UNIQUE` | `INSERT IGNORE` also suppresses other warnings (e.g. truncation); prefer `ON DUPLICATE KEY UPDATE id = id` + `affectedRows` check |
+| **SQLite** | `INSERT INTO users ... ON CONFLICT(email) DO NOTHING RETURNING id` (SQLite 3.35+) | Store normalized lowercase email; `NOCASE` collation only covers ASCII |
+| **MongoDB** | `updateOne({ email }, { $setOnInsert: doc }, { upsert: true })` | Check `upsertedCount === 1` to know if user was newly created |
+| **DynamoDB** | `PutItem` with `ConditionExpression: "attribute_not_exists(email)"` | Catch `ConditionalCheckFailedException` and still return `202` |
+| **Redis** | `SET session:<sid> <json> EX <ttl>` + `HSET last_seen <uid> <ts>` | `last_seen` is write-behind; persist sessions with AOF if durability is required |
+
+---
+
+## 13. Test Checklist
+
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| Happy-path signup | Fresh email, valid password | `202 Accepted`, 1 row in `users`, `email.verify` enqueued |
+| Concurrent duplicate signup | 5 parallel `POST /signup` for same email | All 5 return `202`, exactly 1 row in `users`, 1 `email.verify` job |
+| Unknown email login | Non-existent email | `401 Unauthorized`, Argon2id dummy verification executed (timing matches real user) |
+| Brute-force lockout | 5 consecutive wrong passwords | 5th failure sets `locked_until`; 6th attempt with **correct** password still returns `401` |
+| Clean login | Valid credentials, `failed_attempts = 0` | `200 OK`, `HttpOnly` cookie set, 1 DB `SELECT`, 0 DB `UPDATE`s, `last_seen` in Redis |
+
+---
+
+## 14. When NOT to Use It
+
+- **B2B / Invite-only apps:** Where self-serve signup does not exist and an admin must explicitly see `409 User already in org` (see [Flow 05: Invite & Onboard Team Member](./05-invite-and-onboard-team-member.md)).
+- **Strict compliance audit of every login:** If regulations require synchronous, durable DB logging of every `last_seen_at` or login event, write an append-only `login_events` row in the DB instead of Redis write-behind.
+
+---
+
+## 15. Related Patterns
+
+- [Single-Statement Signup Check and Create](../auth/02-passwords/04-single-statement-signup-check-and-create.md)
+- [Login in One Query with Lockout Fields](../auth/02-passwords/05-login-in-one-query-with-lockout-fields.md)
+- [Constant-Time and Uniform Responses](../auth/02-passwords/06-constant-time-and-uniform-responses.md)
+- [Check-Then-Insert Anti-Pattern](../anti-patterns-and-decisions/00-check-then-insert.md)
+- [Flow 01: Logout and Refresh Rotation](./01-logout-and-refresh-rotation.md)
+- [Flow 03: Email Verification](./03-email-verification.md)
+
+---
+
+## 16. Interview Questions
+
+<details>
+<summary>1. Why should Argon2id hashing happen before opening a database transaction?</summary>
+Argon2id intentionally consumes 50–150 ms of CPU time. Holding a database connection/transaction open during CPU-bound hashing starves the connection pool under moderate concurrency and causes cascading timeouts.
+</details>
+
+<details>
+<summary>2. How do you prevent email enumeration on both signup and login without breaking UX?</summary>
+On signup, always return `202 Accepted` with a generic "check your email" message; if the email already exists, send a security notice to the existing inbox instead of returning `409`. On login, always return `401` for unknown email, locked account, and wrong password, and run Argon2id against a dummy hash when the user is not found so timing stays uniform.
+</details>
+
+<details>
+<summary>3. Why buffer `last_seen` in Redis instead of updating `users.last_seen_at` on every login?</summary>
+Every `UPDATE` on `users` acquires a row lock, generates WAL/undo logs, and dirties index pages. Buffering `last_seen` in a Redis hash (`HSET last_seen <uid> <ts>`) and flushing in batches reduces primary DB write load by orders of magnitude while trading only a few seconds of staleness.
+</details>
+
+---
+
+## 17. Exercises
+
+<details>
+<summary>Exercise 1: Extend login to require verified email before issuing a full session</summary>
+
+```pseudo
+FUNCTION loginRequireVerified(repo, hasher, sessions, clock, rawEmail, password, dummyHash)
+    // Run the standard constant-time verification first
+    // Only after passwordValid == TRUE, check record.emailVerifiedAt
+    IF record.emailVerifiedAt == NULL
+        ENQUEUE mailQueue.enqueue("email.verify", { userId: record.id, email: email })
+        RETURN { status: 403, error: "Email verification required" }
+    END IF
+    // Issue session only for verified accounts
+END FUNCTION
+```
+</details>
+
+---
+
+## 18. Summary
+
+- Hash passwords with Argon2id **outside** database transactions.
+- Use `INSERT ... ON CONFLICT DO NOTHING RETURNING id` for race-free, 1-hit signup and return `202` uniformly.
+- Run a single `SELECT` on login, equalize timing with a dummy hash, and atomically increment `failed_attempts` on failure.
+- Offload `last_seen` updates to Redis write-behind so clean logins perform zero synchronous DB writes.
+
+---
+
+## 19. Further Reading
+
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
+- [PostgreSQL `INSERT ... ON CONFLICT` Documentation](https://www.postgresql.org/docs/current/sql-insert.html)
+
+---
+
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Logout and Refresh Rotation](./01-logout-and-refresh-rotation.md)

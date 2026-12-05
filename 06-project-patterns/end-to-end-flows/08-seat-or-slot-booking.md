@@ -1,14 +1,14 @@
 # End-to-End Flow 08: Seat or Slot Booking
 
-> **Intent:** 1. User clicks seat `A12` → `POST /events/:id/seats/A12/hold` runs 1-hit `UPDATE seats SET status = 'HELD', held_by = :uid, hold_expires_at = :now_plus_10m, version = version + 1 W
+> **Intent:** Reserve high-contention seats or time slots in 1 atomic conditional `UPDATE` with self-expiring holds, and confirm bookings with an ownership + expiry guard.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [07-checkout-and-payment-webhook](./07-checkout-and-payment-webhook.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Browser, API, Primary DB) |
+| **Prerequisites** | [Conditional Update (Compare-and-Set)](../data-access/02-update/01-conditional-update-compare-and-set.md), [Optimistic Locking with a Version Column](../data-access/02-update/04-optimistic-locking-with-a-version-column.md), [Select-Then-Update Anti-Pattern](../anti-patterns-and-decisions/01-select-then-update.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis (optional seat-map cache) |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,398 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 08: Seat or Slot Booking** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Ticketed events, appointment schedulers, and flight check-ins all face extreme contention on a single seat or time slot (`A12`):
+
+1. **Double booking:** Two users click seat `A12` at the same second. A naive `SELECT status` -> `UPDATE status = 'HELD'` lets both users proceed to checkout for the same seat.
+2. **Abandoned holds:** A user selects `A12` and closes their browser tab without paying. If holds don't expire automatically—or require a slow cron job to unlock—the seat stays unavailable for hours.
+3. **Late-payment hijack:** User A's 10-minute hold expires, User B holds `A12`, and then User A's delayed payment completes and overwrites `BOOKED` for User A.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
+// NAIVE: Check-then-update race + no hold expiry or ownership check on confirm
+async function naiveHoldSeat(db, eventId, seatCode, userId) {
+  const seat = await db.query(
+    'SELECT status FROM seats WHERE event_id = $1 AND seat_code = $2',
+    [eventId, seatCode]
+  );
+  if (seat.rows[0]?.status !== 'AVAILABLE') {
+    return { status: 409, error: 'Seat unavailable' };
+  }
+  await db.query(
+    "UPDATE seats SET status = 'HELD', held_by = $1 WHERE event_id = $2 AND seat_code = $3",
+    [userId, eventId, seatCode]
+  );
   return { status: 200 };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Lost update race:** Two concurrent callers both see `status === 'AVAILABLE'` and both overwrite `held_by`; the second user silently steals the seat from the first!
+- **Stuck holds:** Without `hold_expires_at < NOW()` in the predicate, expired holds block new buyers until a sweeper runs.
+- **Unverified confirmation:** Confirming without `AND held_by = $uid AND hold_expires_at >= NOW()` lets an expired hold steal a seat.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **1-hit atomic claim:** Checking availability (including expired holds) and claiming the hold must happen in a single `UPDATE ... WHERE ... RETURNING *`.
+- **Self-healing expiry:** Expired holds (`status = 'HELD' AND hold_expires_at < NOW()`) should be immediately reclaimable by the next buyer without waiting for a background sweeper.
+- **Strict confirmation guard:** Transitioning `HELD -> BOOKED` must verify `held_by = :userId` and `hold_expires_at >= NOW()`.
+- **Conflict UX:** When `0` rows are updated, return `409 Conflict` so the UI immediately refreshes the seat map.
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Hold (`POST /events/:id/seats/:code/hold`):** Run 1 conditional `UPDATE`:
+   ```sql
+   UPDATE seats
+   SET status = 'HELD',
+       held_by = $3,
+       hold_expires_at = $4,
+       version = version + 1
+   WHERE event_id = $1
+     AND seat_code = $2
+     AND (
+       status = 'AVAILABLE'
+       OR (status = 'HELD' AND hold_expires_at < $5)
+     )
+   RETURNING *;
+   ```
+   If 0 rows are returned, return **`409 Conflict`** and prompt the browser to refresh the seat map.
+2. **Confirm (`POST /events/:id/seats/:code/confirm` or inside payment webhook):** Run 1 conditional `UPDATE`:
+   ```sql
+   UPDATE seats
+   SET status = 'BOOKED',
+       booked_at = $4,
+       version = version + 1
+   WHERE event_id = $1
+     AND seat_code = $2
+     AND status = 'HELD'
+     AND held_by = $3
+     AND hold_expires_at >= $4
+   RETURNING *;
+   ```
+   If 0 rows are returned, the hold expired or was claimed by someone else—return `409` (or trigger an automatic refund if payment already settled).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+stateDiagram-v2
+    [*] --> AVAILABLE
+    AVAILABLE --> HELD: "1-hit UPDATE (held_by, expires + 10m)"
+    HELD --> HELD: "Expired hold reclaimed by new user"
+    HELD --> AVAILABLE: "Explicit release (Cancel)"
+    HELD --> BOOKED: "Confirm WHERE held_by=uid AND expires >= NOW()"
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE SeatRepo
+    tryHoldSeat(eventId, seatCode, userId, now, expiresAt) -> Seat | NULL
+    tryBookSeat(eventId, seatCode, userId, now) -> Seat | NULL
+    releaseHold(eventId, seatCode, userId) -> Boolean
+END INTERFACE
+
+FUNCTION holdSeat(repo, clock, eventId, seatCode, userId)
+    now = CALL clock.now()
+    expiresAt = now + 600 // 10-minute hold
+
+    seat = CALL repo.tryHoldSeat(eventId, seatCode, userId, now, expiresAt)
+    IF seat == NULL
+        RETURN { status: 409, error: "Seat is no longer available" }
+    END IF
+
+    RETURN { status: 200, seat: seat }
+END FUNCTION
+
+FUNCTION confirmSeatBooking(repo, clock, eventId, seatCode, userId)
+    now = CALL clock.now()
+    seat = CALL repo.tryBookSeat(eventId, seatCode, userId, now)
+    IF seat == NULL
+        RETURN { status: 409, error: "Seat hold expired or not owned by user" }
+    END IF
+
+    RETURN { status: 200, seat: seat }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+### Clean JavaScript Implementation
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+```js
+// Ports & Adapters implementation (ES2024+)
+const HOLD_DURATION_MS = 10 * 60 * 1000;
+
+export async function holdSeat(
+  { seatRepo, clock },
+  { eventId, seatCode, userId }
+) {
+  const now = clock.now();
+  const holdExpiresAt = new Date(now.getTime() + HOLD_DURATION_MS);
+
+  // 1 DB hit: claims AVAILABLE or expired HELD seat atomically.
+  const seat = await seatRepo.tryAcquireHold({
+    eventId,
+    seatCode,
+    userId,
+    now,
+    holdExpiresAt,
   });
 
-  if (result.conflict) {
+  if (!seat) {
     return {
       status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      body: {
+        error: 'Seat is currently held or booked by another user',
+        code: 'SEAT_UNAVAILABLE',
+      },
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return {
+    status: 200,
+    body: {
+      eventId: seat.eventId,
+      seatCode: seat.seatCode,
+      status: seat.status,
+      holdExpiresAt: seat.holdExpiresAt.toISOString(),
+      version: seat.version,
+    },
+  };
+}
+
+export async function confirmSeatBooking(
+  { seatRepo, clock },
+  { eventId, seatCode, userId }
+) {
+  const now = clock.now();
+
+  // 1 DB hit: transitions HELD -> BOOKED only if owned by userId and unexpired.
+  const booked = await seatRepo.tryConfirmBooking({
+    eventId,
+    seatCode,
+    userId,
+    now,
+  });
+
+  if (!booked) {
+    return {
+      status: 409,
+      body: {
+        error: 'Hold has expired or belongs to another user',
+        code: 'HOLD_EXPIRED',
+      },
+    };
+  }
+
+  return { status: 200, body: booked };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 08: Seat or Slot Booking</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 08: Seat or Slot Booking
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **End-to-End Flow 08: Seat or Slot Booking:** 1. User clicks seat `A12` → `POST /events/:id/seats/A12/hold` runs 1-hit `UPDATE seats SET status = 'HELD', held_by = :uid, hold_expires_at = :now_plus_10m, version = version + 1 W
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Single-query hold acquisition:** `tryAcquireHold` combines availability checking, expired-hold reclamation (`hold_expires_at < now`), and `version + 1` in one `UPDATE ... RETURNING *`.
+2. **No sweeper dependency:** Even if no background job cleans up abandoned holds, any user can immediately claim a seat whose `hold_expires_at` has passed.
+3. **`409 Conflict` signal:** When `seat` is `null`, the API returns `409` with `SEAT_UNAVAILABLE`, instructing the frontend to re-fetch the live seat map.
+4. **Ownership + expiry check on confirm:** `tryConfirmBooking` requires `status = 'HELD' AND held_by = $userId AND hold_expires_at >= $now` so an expired hold can never overwrite a new buyer's hold.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant U1 as User 1 Browser
+    participant U2 as User 2 Browser
+    participant A as API
+    participant D as Primary DB
+
+    par Concurrent clicks on A12
+        U1->>A: POST /events/5/seats/A12/hold
+        U2->>A: POST /events/5/seats/A12/hold
+    end
+
+    A->>D: User 1: UPDATE seats SET status='HELD' WHERE ... RETURNING *
+    A->>D: User 2: UPDATE seats (waits on row lock)
+    D-->>A: User 1 gets 1 row (HELD, version=2)
+    A-->>U1: 200 OK (holdExpiresAt = +10m)
+    D-->>A: User 2 resumes -> sees status='HELD' -> 0 rows
+    A-->>U2: 409 Conflict (UI refreshes seat map)
+
+    Note over U1,D: User 1 completes payment within 10m
+    U1->>A: POST /events/5/seats/A12/confirm
+    A->>D: UPDATE seats SET status='BOOKED' WHERE held_by=U1 AND expires >= NOW()
+    D-->>A: 1 row (BOOKED, version=3)
+    A-->>U1: 200 OK
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE seats (
+    event_id        BIGINT NOT NULL REFERENCES events(id),
+    seat_code       TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('AVAILABLE', 'HELD', 'BOOKED')),
+    held_by         BIGINT NULL REFERENCES users(id),
+    hold_expires_at TIMESTAMPTZ NULL,
+    booked_at       TIMESTAMPTZ NULL,
+    version         INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (event_id, seat_code)
+);
+
+-- Fast lookup for seat map rendering & optional expired-hold sweeper
+CREATE INDEX ix_seats_event_status ON seats (event_id, status, hold_expires_at);
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (`SELECT` then `UPDATE`):**
+
+| Step | User 1 | User 2 | `seats(A12)` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `SELECT` -> `AVAILABLE` | `SELECT` -> `AVAILABLE` | `AVAILABLE` | Both think seat is free |
+| 2 | `UPDATE held_by = U1` | — | `HELD (U1)` | U1 proceeds to pay |
+| 3 | — | `UPDATE held_by = U2` | **`HELD (U2)`** | **U2 silently overwrites U1!** |
+
+**Fixed (1-Hit Conditional `UPDATE`):**
+
+| Step | User 1 | User 2 | `seats(A12)` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `UPDATE ... WHERE AVAILABLE OR expired` | `UPDATE ... WHERE AVAILABLE OR expired` (blocks on row lock) | `AVAILABLE -> HELD (U1)` | U1 acquires row lock & commits |
+| 2 | Returns `200` (1 row) | Resumes `UPDATE`, predicate evaluates `FALSE` | `HELD (U1)` | **U2 gets `0` rows -> `409 Conflict`** |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Naive round trips:** 2+ (`SELECT` + `UPDATE`).
+- **Fixed round trips:** **1 DB round trip** for hold; **1 DB round trip** for confirm.
+- **Locking / Isolation:** Single-row exclusive lock held only for the duration of the `UPDATE` under `READ COMMITTED`. No long-lived pessimistic `SELECT ... FOR UPDATE` across user think-time!
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+| Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| [07-checkout-and-payment-webhook](./07-checkout-and-payment-webhook.md) | [Module README](./README.md) | [09-file-upload-and-processing](./09-file-upload-and-processing.md) |
+| **User 1 double-clicks Hold** | 2nd request sees `held_by = U1` and returns `409` | Include `OR (status = 'HELD' AND held_by = $3)` if you want idempotent hold refresh for the same user |
+| **Payment succeeds after 10m hold expired** | `tryConfirmBooking` returns `0` rows | Never force-book; trigger automatic refund via Outbox and notify user |
+| **User clicks Back / cancels checkout** | Seat remains `HELD` until 10m expiry | Expose `DELETE /events/:id/seats/:code/hold` (`WHERE held_by = $uid AND status = 'HELD'`) to release immediately |
+| **Clock skew between API nodes** | `clock.now()` differs slightly across servers | Use DB `NOW()` in SQL predicates so all nodes share one authoritative clock |
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Authorization:** Always verify `held_by = authenticatedUserId` on release and confirmation; never accept `held_by` from the request body.
+- **Hold hoarding / DoS:** Limit max concurrent active holds per user (`SELECT COUNT(*) ... WHERE held_by = $uid AND status = 'HELD' AND hold_expires_at >= NOW()`) to prevent bots from locking an entire stadium.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `UPDATE seats SET ... WHERE (status = 'AVAILABLE' OR hold_expires_at < NOW()) RETURNING *` | 1 round trip; use DB `NOW()` |
+| **MySQL** | `UPDATE seats SET ... WHERE ...` + `SELECT` if needed (check `affectedRows === 1`) | No `UPDATE ... RETURNING` in MySQL 8.0 |
+| **SQLite** | `UPDATE seats SET ... WHERE ... RETURNING *` (3.35+) | Use `datetime('now')` consistently |
+| **MongoDB** | `findOneAndUpdate({ eventId, seatCode, $or: [{ status: 'AVAILABLE' }, { status: 'HELD', holdExpiresAt: { $lt: now } }] }, { $set: { ... }, $inc: { version: 1 } })` | Atomic per document |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "#s = :avail OR (#s = :held AND holdExpiresAt < :now)"` | Single-item conditional write |
+| **Redis** | `SET seat:<eid>:<code> <uid> NX EX 600` (for temporary holds) + Lua CAS for confirm | Durable `BOOKED` state should still live in primary DB |
+
+---
+
+## 13. Test Checklist
+
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| Happy path | Seat `AVAILABLE` -> Hold -> Confirm within 10m | Hold `200` (`version=2`), Confirm `200` (`BOOKED`, `version=3`) |
+| Concurrent hold race | 10 users request `A12` simultaneously | Exactly 1 returns `200`, 9 return `409` |
+| Expired hold takeover | User 1 holds `A12`; clock advances +11m; User 2 holds `A12` | User 2 succeeds (`200`, `held_by = U2`); User 1 confirm returns `409` |
+| Wrong-user confirm | User 1 holds `A12`; User 2 calls `/confirm` | `409 Conflict`, seat stays `HELD` by User 1 |
+
+---
+
+## 14. When NOT to Use It
+
+- **General-admission (unassigned) tickets:** Don't create 50,000 individual `seats` rows for general admission; use an atomic inventory counter (`available >= qty`) as in [Flow 06](./06-create-order-with-idempotency.md).
+
+---
+
+## 15. Related Patterns
+
+- [Conditional Update (Compare-and-Set)](../data-access/02-update/01-conditional-update-compare-and-set.md)
+- [Optimistic Locking with a Version Column](../data-access/02-update/04-optimistic-locking-with-a-version-column.md)
+- [Conflict Handling 409/412 UI](../frontend/02-mutations/02-conflict-handling-409-412-ui.md)
+- [Select-Then-Update Anti-Pattern](../anti-patterns-and-decisions/01-select-then-update.md)
+- [Flow 06: Create Order with Idempotency](./06-create-order-with-idempotency.md)
+
+---
+
+## 16. Interview Questions
+
+<details>
+<summary>1. How do you make seat holds self-healing without relying on a cron job to unlock abandoned seats?</summary>
+Include `OR (status = 'HELD' AND hold_expires_at < NOW())` directly in the hold `UPDATE`'s `WHERE` clause. Any expired hold is immediately claimable by the next buyer in 1 round trip, even if no background sweeper has run yet.
+</details>
+
+<details>
+<summary>2. What happens if a user's payment webhook arrives *after* their 10-minute seat hold expired?</summary>
+The `UPDATE seats SET status = 'BOOKED' WHERE ... AND held_by = $uid AND hold_expires_at >= NOW()` returns 0 rows. The system must **not** double-book the seat; instead, it emits a refund job via Outbox and notifies the customer.
+</details>
+
+<details>
+<summary>3. Why use a conditional `UPDATE` instead of `SELECT ... FOR UPDATE` across the checkout flow?</summary>
+Holding a database row lock while a user enters credit card details for 5 minutes would block connections and cause lock timeouts. A conditional `UPDATE` holds the row lock for microseconds and models the 10-minute hold as data (`status`, `hold_expires_at`).
+</details>
+
+---
+
+## 17. Exercises
+
+<details>
+<summary>Exercise 1: Add an explicit "Release Hold" endpoint when the user clicks Cancel</summary>
+
+```sql
+UPDATE seats
+SET status = 'AVAILABLE',
+    held_by = NULL,
+    hold_expires_at = NULL,
+    version = version + 1
+WHERE event_id = $1
+  AND seat_code = $2
+  AND status = 'HELD'
+  AND held_by = $3
+RETURNING seat_code, version;
+```
+</details>
+
+---
+
+## 18. Summary
+
+- Claim seats in 1 conditional `UPDATE ... WHERE (status = 'AVAILABLE' OR hold_expires_at < NOW()) RETURNING *`.
+- Return `409 Conflict` when 0 rows match so the client refreshes the seat map.
+- Confirm bookings with `WHERE status = 'HELD' AND held_by = $uid AND hold_expires_at >= NOW()`.
+- Use the database's `NOW()` to avoid API-server clock skew.
+
+---
+
+## 19. Further Reading
+
+- [PostgreSQL Concurrency Control (`READ COMMITTED`)](https://www.postgresql.org/docs/current/transaction-iso.html)
+- [Martin Fowler: Optimistic Offline Lock](https://martinfowler.com/eaaCatalog/optimisticOfflineLock.html)
+
+---
+
+**Navigation:** [Previous: Checkout and Payment Webhook](./07-checkout-and-payment-webhook.md) | [Section Index](./README.md) | [Next: File Upload and Processing](./09-file-upload-and-processing.md)

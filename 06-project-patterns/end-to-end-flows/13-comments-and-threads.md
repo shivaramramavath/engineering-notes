@@ -1,14 +1,14 @@
 # End-to-End Flow 13: Comments and Threads
 
-> **Intent:** 1. Client submits `POST /posts/:id/comments` with `Idempotency-Key` and optional `parentCommentId`.
+> **Intent:** Create idempotent threaded comments with a single-statement parent-existence and lock check, and load replies without N+1 queries using keyset pagination and batched author lookups.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [12-likes-and-counters](./12-likes-and-counters.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Frontend + Backend + SQL) |
+| **Prerequisites** | [Insert with Parent Existence Check](../data-access/01-create/05-insert-with-parent-existence-check.md), [Keyset Pagination](../data-access/04-read/03-keyset-pagination.md), [Avoiding N+1](../data-access/04-read/02-avoiding-n-plus-one.md) |
+| **Datastores** | PostgreSQL / SQLite |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,332 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 13: Comments and Threads** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Users post comments and nested replies on articles or issues. A moderator may lock a thread at any moment (`posts.locked_at`), or a user may double-click **Post Comment** on a slow connection. Meanwhile, when rendering a thread with 200 comments, the UI must paginate smoothly even as new comments arrive, without triggering 200 separate `SELECT * FROM users WHERE id = ?` queries (the N+1 problem).
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Separate parent check, no idempotency key, N+1 author queries, OFFSET pagination
+export async function addCommentNaive(db, req) {
+  const post = await db.query('SELECT locked_at FROM posts WHERE id = $1', [req.postId]);
+  if (!post.rowCount) throw new Error('Not found');
+  if (post.rows[0].locked_at) throw new Error('Locked'); // Race: locked right after SELECT!
+
+  // Retry creates duplicate comment!
+  return db.query(
+    'INSERT INTO comments (post_id, author_id, body) VALUES ($1, $2, $3) RETURNING *',
+    [req.postId, req.userId, req.body]
+  );
+}
+
+export async function listCommentsNaive(db, postId, page) {
+  const rows = await db.query(
+    'SELECT * FROM comments WHERE post_id = $1 ORDER BY created_at LIMIT 20 OFFSET $2',
+    [postId, page * 20]
+  );
+  for (const c of rows.rows) {
+    c.author = await db.query('SELECT id, name FROM users WHERE id = $1', [c.author_id]); // N+1!
+  }
+  return rows.rows;
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+1. **Lock-check race:** A moderator locking the post between `SELECT locked_at` and `INSERT INTO comments` still lets the comment through.
+2. **Duplicate comments on retry:** Without `Idempotency-Key`, a network retry posts the exact same comment twice.
+3. **N+1 reads & `OFFSET` drift:** Fetching authors in a loop executes 21 queries per page, and `OFFSET` skips or duplicates comments whenever a new comment is inserted or deleted.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Write atomicity:** Post existence, `locked_at IS NULL`, optional `parentCommentId` belonging to the same `postId`, and idempotency must be enforced without extra round trips.
+- **Read efficiency:** Loading a page of `K` comments must take at most **2** queries (1 keyset-paginated comment query + 1 batched author lookup `WHERE id = ANY(...)`), or 1 `JOIN` query.
+- **Stable pagination:** Keyset cursor `(created_at, id)` guarantees deterministic ordering with zero page drift.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Combine **1-hit guarded `INSERT ... SELECT`** on the write path with **keyset pagination + batched author hydration** on the read path:
+1. **Write (`POST /posts/:id/comments`):** Client sends `Idempotency-Key` and optional `parentCommentId`. The API executes **1 SQL statement** that `SELECT`s from `posts WHERE id = :pid AND locked_at IS NULL` (and validates `parentCommentId` belongs to `:pid` if provided), inserting with `ON CONFLICT (post_id, idempotency_key) DO NOTHING`.
+2. **Read (`GET /posts/:id/comments?cursor=...`):** API fetches `limit + 1` comments using `WHERE post_id = :pid AND (created_at, id) > (:ts, :id) ORDER BY created_at ASC, id ASC LIMIT :limit + 1`, then batch-loads unique `author_id`s in 1 query (`WHERE id = ANY($1)`).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Write["POST /posts/:id/comments (Idempotency-Key)"] -->|"1 SQL: INSERT ... SELECT FROM posts WHERE locked_at IS NULL ON CONFLICT DO NOTHING"| DB[("PostgreSQL")]
+    Read["GET /posts/:id/comments?cursor=..."] -->|"1. Keyset SELECT (limit+1)"| DB
+    Read -->|"2. Batched SELECT authors WHERE id IN (...)"| DB
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION createComment(db, postId, authorId, idempotencyKey, parentCommentId, body)
+    result = db.insertCommentGuarded(postId, authorId, idempotencyKey, parentCommentId, body)
+    IF result.inserted THEN
+        RETURN { status: 201, comment: result.comment }
+    END IF
+    IF result.existingComment != NULL THEN
+        RETURN { status: 200, comment: result.existingComment }
+    END IF
+    IF NOT result.postExists THEN RETURN Error(404, "Post not found")
+    IF result.postLocked THEN RETURN Error(403, "Thread is locked")
+    RETURN Error(400, "Invalid parentCommentId")
+END FUNCTION
+
+FUNCTION listComments(db, postId, cursor, limit = 20)
+    rows = db.fetchCommentsKeyset(postId, cursor, limit + 1)
+    hasMore = rows.length > limit
+    items = rows.slice(0, limit)
+
+    authorIds = unique(items.map(c -> c.authorId))
+    authorsById = db.fetchUsersByIds(authorIds)
+
+    RETURN {
+        items: items.map(c -> { ...c, author: authorsById[c.authorId] }),
+        nextCursor: hasMore ? encodeCursor(items.last) : NULL
+    }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+// Dependency-free Ports & Adapters implementation (ES2024+)
+export async function createComment(commentStore, { postId, authorId, idempotencyKey, parentCommentId = null, body }) {
+  const trimmed = typeof body === 'string' ? body.trim() : '';
+  if (!trimmed || trimmed.length > 5000) {
+    return { status: 400, error: 'Comment body must be 1..5000 characters' };
+  }
+  if (!idempotencyKey) {
+    return { status: 400, error: 'Idempotency-Key header is required' };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // 1-hit SQL statement checks post existence, unlocked state, parent validity, and idempotency
+  const res = await commentStore.insertGuarded({
+    postId,
+    authorId,
+    idempotencyKey,
+    parentCommentId,
+    body: trimmed,
+  });
+
+  if (res.comment) {
+    return { status: res.created ? 201 : 200, comment: res.comment };
+  }
+  if (!res.postExists) return { status: 404, error: 'Post not found' };
+  if (res.postLocked) return { status: 403, error: 'Comments are locked on this post' };
+  return { status: 400, error: 'Invalid parentCommentId for this post' };
+}
+
+export async function listComments(commentStore, userStore, { postId, cursor = null, limit = 20 }) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
+  const rows = await commentStore.fetchByPostKeyset({
+    postId,
+    cursor,
+    limit: safeLimit + 1,
+  });
+
+  const hasMore = rows.length > safeLimit;
+  const pageItems = hasMore ? rows.slice(0, safeLimit) : rows;
+
+  // Batched author lookup: 1 query instead of N queries
+  const uniqueAuthorIds = [...new Set(pageItems.map((c) => c.authorId))];
+  const authors = uniqueAuthorIds.length
+    ? await userStore.findPublicProfilesByIds(uniqueAuthorIds)
+    : [];
+  const authorMap = new Map(authors.map((u) => [u.id, u]));
+
+  const items = pageItems.map((c) => ({
+    ...c,
+    author: authorMap.get(c.authorId) ?? { id: c.authorId, name: 'Deleted User' },
+  }));
+
+  const last = pageItems[pageItems.length - 1];
+  const nextCursor = hasMore && last ? { createdAt: last.createdAt, id: last.id } : null;
+
+  return { items, nextCursor };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Guarded single-hit insert (`insertGuarded`):** The SQL CTE inspects `posts` (`locked_at IS NULL`) and optionally `comments` (`parent_id` belongs to `post_id`) before inserting with `ON CONFLICT (post_id, idempotency_key) DO NOTHING`.
+2. **Accurate failure diagnosis:** When no comment is returned, the same CTE projects `postExists` and `postLocked` flags so the API returns `404`, `403`, or `400` without an extra `SELECT` round trip.
+3. **Keyset pagination (`limit + 1` trick):** Fetching `safeLimit + 1` rows tells us whether a next page exists (`hasMore`) without running a `COUNT(*)` query.
+4. **Batched author lookup:** Deduplicating `authorId`s with `new Set(...)` and querying `findPublicProfilesByIds` turns `N` queries into `1` query (and handles deleted/missing users gracefully).
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Comments API
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /posts/p1/comments (Idempotency-Key: k1)
+    API->>DB: CTE: check post unlocked + parent valid + INSERT ON CONFLICT DO NOTHING
+    DB-->>API: { comment, created: true }
+    API-->>C: 201 Created (comment)
+
+    C->>API: GET /posts/p1/comments?limit=20
+    API->>DB: SELECT ... WHERE post_id = p1 ORDER BY created_at, id LIMIT 21
+    DB-->>API: 21 comments
+    API->>DB: SELECT id, name, avatar FROM users WHERE id = ANY(authorIds)
+    DB-->>API: authors[]
+    API-->>C: 200 OK { items (20), nextCursor }
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE posts (
+    id        UUID PRIMARY KEY,
+    locked_at TIMESTAMPTZ
 );
+
+CREATE TABLE comments (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    post_id         UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    parent_id       UUID REFERENCES comments(id) ON DELETE CASCADE,
+    author_id       UUID NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    body            TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 5000),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_comment_idempotency UNIQUE (post_id, idempotency_key)
+);
+
+CREATE INDEX idx_comments_post_keyset ON comments (post_id, created_at ASC, id ASC);
+
+-- 1-hit guarded insert CTE
+WITH post_state AS (
+    SELECT id, (locked_at IS NOT NULL) AS is_locked
+    FROM posts
+    WHERE id = $1
+),
+parent_ok AS (
+    SELECT 1 AS ok
+    WHERE $4::uuid IS NULL
+       OR EXISTS (SELECT 1 FROM comments WHERE id = $4 AND post_id = $1)
+),
+inserted AS (
+    INSERT INTO comments (post_id, author_id, idempotency_key, parent_id, body)
+    SELECT $1, $2, $3, $4, $5
+    FROM post_state ps
+    JOIN parent_ok po ON TRUE
+    WHERE ps.is_locked = FALSE
+    ON CONFLICT (post_id, idempotency_key) DO NOTHING
+    RETURNING *, TRUE AS created
+),
+existing AS (
+    SELECT c.*, FALSE AS created
+    FROM comments c
+    WHERE c.post_id = $1 AND c.idempotency_key = $3
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+)
+SELECT
+    EXISTS (SELECT 1 FROM post_state) AS post_exists,
+    COALESCE((SELECT is_locked FROM post_state), FALSE) AS post_locked,
+    COALESCE(i.id, e.id) AS id,
+    COALESCE(i.created, e.created) AS created
+FROM (SELECT 1) d
+LEFT JOIN inserted i ON TRUE
+LEFT JOIN existing e ON TRUE;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Concurrent Moderator Lock):**
+| Step | Commenter | Moderator | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `SELECT locked_at` -> `NULL` | — | `posts.locked_at = NULL` | Passes check |
+| 2 | — | `UPDATE posts SET locked_at = now()` | `posts.locked_at = T1` | Thread locked |
+| 3 | `INSERT INTO comments` | — | 1 comment added after lock! | **Policy violated** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (1-Hit Guarded CTE):**
+| Step | Commenter | Moderator | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | — | `UPDATE posts SET locked_at = now()` | `posts.locked_at = T1` | Thread locked |
+| 2 | CTE checks `ps.is_locked = FALSE` -> 0 rows | — | `comments`: 0 new rows | **Returns `403 Locked`** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 2–3 on write; `1 + N` on read.
+- **Fixed round trips:** 1 on write; 2 on read (or 1 if joined with `users`).
+- **Locking / Isolation:** `READ COMMITTED`; `INSERT ... SELECT` reads the committed `posts.locked_at` snapshot and `ON CONFLICT` locks only the `(post_id, idempotency_key)` index entry.
+- **Consistency:** Strong consistency for thread lock enforcement and idempotency.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Cross-post `parentCommentId`** | Attacker passes a `parentId` from another post | `parent_ok` CTE checks `WHERE id = $4 AND post_id = $1`, rejecting with `400` |
+| **Client retry on timeout** | `ON CONFLICT DO NOTHING` + `existing` CTE | Returns `200 OK` with original comment; no duplicate |
+| **Deeply nested replies** | Recursive rendering degrades UI | Cap visual indentation at depth 3–5 or use flat `parent_id` + "View replies" |
+| **Deleted author** | `users` row missing | `authorMap.get(...)` falls back to `"Deleted User"` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Cross-post parent injection:** Always verify `parentCommentId` belongs to the target `postId` in SQL so users cannot link comments across private/public posts.
+- **Body sanitization:** Escape or sanitize Markdown/HTML on render; enforce max length (`5000` chars) at API and DB `CHECK` constraint.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | CTE with `INSERT ... SELECT ... ON CONFLICT DO NOTHING` + keyset `(created_at, id)` | Tuple comparison `(created_at, id) > ($2, $3)` uses composite index cleanly |
+| **MySQL** | `INSERT IGNORE INTO comments ... SELECT ...` | Expand tuple comparison to `(created_at > ? OR (created_at = ? AND id > ?))` for older versions |
+| **SQLite** | `INSERT OR IGNORE ... SELECT ...` | Use `(created_at > ? OR (created_at = ? AND id > ?))` |
+| **MongoDB** | Embed small comments or store in `comments` collection with `{ postId, createdAt, _id }` index | Parent lock check requires multi-doc transaction or post `commentCount` guard |
+| **DynamoDB** | `PK = POST#<id>`, `SK = COMMENT#<ts>#<id>` | `TransactWriteItems` with `ConditionCheck` on post's `lockedAt` |
+| **Redis** | Optional ZSET cache for hot comment IDs | SQL remains authoritative for persistence and locking |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path | Post unlocked, valid `Idempotency-Key` | `201 Created`, 1 comment row |
+| Idempotent retry | Same `Idempotency-Key` sent twice | `201` then `200`, still 1 row |
+| Locked post | Set `posts.locked_at = now()`, post comment | `403 Forbidden`, 0 rows inserted |
+| Cross-post parent | `parentCommentId` belongs to post B, submit to post A | `400 Bad Request`, 0 rows inserted |
+| Keyset + N+1 | 25 comments from 5 authors, `limit=20` | Page 1 returns 20 items + `nextCursor`; total 2 SQL queries |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Real-time live chat:** Use [Chat Message Send](./10-chat-message-send.md) with WebSocket fan-out instead of polling/keyset `GET` pages.
+- **Arbitrary deep tree reordering:** If comments need full-tree recursive CTEs at huge depth, consider materialized paths (`ltree`) or closure tables.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Insert with Parent Existence Check](../data-access/01-create/05-insert-with-parent-existence-check.md)
+- [Keyset Pagination](../data-access/04-read/03-keyset-pagination.md)
+- [Avoiding N+1](../data-access/04-read/02-avoiding-n-plus-one.md)
+- [Pagination Contract](../api-patterns/01-resources/01-pagination-contract.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why use `(created_at, id) > (:ts, :id)` instead of `created_at > :ts` for keyset pagination?</summary>
+Two comments can be created in the same millisecond (identical `created_at`). Adding `id` as a deterministic tie-breaker guarantees no rows are skipped or duplicated across page boundaries.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How does the 1-hit CTE prevent a comment from slipping in when a moderator locks the post?</summary>
+The `INSERT` reads `posts` in the same statement (`FROM post_state WHERE is_locked = FALSE`). In `READ COMMITTED`, if the moderator's `UPDATE` committed first, `is_locked` is `TRUE` and 0 rows are inserted.
+</details>
+
+<details>
+<summary>3. Why fetch `limit + 1` rows instead of running a separate `SELECT COUNT(*)`?</summary>
+`COUNT(*)` scans all matching index entries for the post just to answer "is there a next page?". Fetching `limit + 1` rows and discarding the extra row costs almost zero extra I/O and eliminates an entire DB round trip.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 13: Comments and Threads</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 13: Comments and Threads
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Write the keyset pagination SQL query for `comments`</summary>
+
+```sql
+SELECT id, post_id, parent_id, author_id, body, created_at
+FROM comments
+WHERE post_id = $1
+  AND (
+      $2::timestamptz IS NULL
+      OR (created_at, id) > ($2::timestamptz, $3::uuid)
+  )
+ORDER BY created_at ASC, id ASC
+LIMIT $4;
 ```
 </details>
 
 ## 18. Summary
-- **End-to-End Flow 13: Comments and Threads:** 1. Client submits `POST /posts/:id/comments` with `Idempotency-Key` and optional `parentCommentId`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Validate post existence, `locked_at IS NULL`, `parentCommentId`, and `Idempotency-Key` in 1 SQL statement.
+- Use keyset pagination `(created_at, id)` with `limit + 1` for stable, fast thread scrolling.
+- Batch author lookups (`WHERE id = ANY(...)`) to eliminate N+1 queries.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Use The Index, Luke — Keyset Pagination](https://use-the-index-luke.com/no-offset)
+- [PostgreSQL Row-Value Comparisons](https://www.postgresql.org/docs/current/functions-comparisons.html#ROW-WISE-COMPARISON)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [12-likes-and-counters](./12-likes-and-counters.md) | [Module README](./README.md) | [14-search-and-autocomplete](./14-search-and-autocomplete.md) |
+**Navigation:** [Previous: 12-likes-and-counters](./12-likes-and-counters.md) | [Section Index](./README.md) | [Next: 14-search-and-autocomplete](./14-search-and-autocomplete.md)

@@ -1,14 +1,14 @@
 # CRUD with Conflict Semantics (`409`, `412`, `428`)
 
-> **Intent:** - Use **`428 Precondition Required`** (RFC 6585) when a `PUT`/`PATCH` omits a required `If-Match` header.
+> **Intent:** Prevent silent lost updates and illegal state transitions on mutable resources by enforcing explicit preconditions (`428`/`412`) and domain state guards (`409`) in a single atomic database write.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md), [Status Code Decision Table](../00-foundations/04-status-code-decision-table.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis, MongoDB, DynamoDB, Client State |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -24,7 +24,7 @@
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
 - [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
 - [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
-- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [11. Security & Privacy Notes](#11-security-and-privacy-notes)
 - [12. Datastore Variants](#12-datastore-variants)
 - [13. Test Checklist](#13-test-checklist)
 - [14. When NOT to Use It](#14-when-not-to-use-it)
@@ -37,220 +37,442 @@
 ---
 
 ## 1. Problem
-In production systems, **CRUD with Conflict Semantics (`409`, `412`, `428`)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Two support agents open the same order (`ord_901`, `status = 'PENDING'`, `version = 3`, `shipping_address = '10 Oak St'`). Agent A edits the shipping address to `'22 Pine Ave'` and hits Save. Three seconds later, Agent B—whose browser tab still holds the stale `version = 3` representation—clicks "Cancel Order" or updates the note field.
+
+Without conflict semantics, Agent B's `PUT` or `PATCH` blindly overwrites Agent A's address change (the **lost update** problem), or cancels an order that a background worker already transitioned to `'SHIPPED'`. Worse, when APIs return generic `400 Bad Request` or `500 Internal Server Error` for all write failures, clients cannot distinguish between "you forgot the `If-Match` header" (`428`), "someone else edited this resource since you read it" (`412`), and "the resource's current domain state forbids this transition" (`409`).
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
+// NAIVE: Blind UPDATE or application-level check-then-act
+async function updateOrderNaive(db, orderId, patch) {
+  const existing = await db.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+  if (!existing) return { status: 404 };
+
+  if (existing.status !== 'PENDING') {
+    return { status: 400, error: 'Cannot edit non-pending order' };
+  }
+
+  // Race window: another request can modify or ship the order right here!
+  await db.query(
+    'UPDATE orders SET shipping_address = $1, updated_at = NOW() WHERE id = $2',
+    [patch.shippingAddress, orderId]
+  );
   return { status: 200 };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+1. **Lost Update Race:** Between the `SELECT` and the `UPDATE`, a concurrent `PATCH` or `POST /orders/:id/ship` can commit. The second `UPDATE` overwrites the first without knowing anything changed.
+2. **Missing Precondition Enforcement:** Clients that omit `If-Match` (or `version`) succeed silently, making stale-tab overwrites the default behavior.
+3. **Ambiguous Status Codes:** Returning `400` for a stale write or illegal state transition misleads clients into thinking their payload syntax is invalid rather than prompting a refresh-and-merge flow.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Optimistic over pessimistic:** HTTP `GET` -> human think time -> `PATCH` spans seconds or minutes; holding database row locks across user think time is impossible.
+- **Standard HTTP semantics:** RFC 6585 defines `428 Precondition Required`; RFC 9110 defines `412 Precondition Failed` for `If-Match` mismatches; `409 Conflict` covers domain state conflicts, unique-constraint collisions, and body-level `version` mismatches.
+- **Single-round-trip atomicity:** Distinguishing `404` (not found), `412` (version mismatch), and `409` (domain state conflict) must not introduce a vulnerable check-then-act race.
+- **Zero-trust client input:** Never trust a client-supplied `version` without verifying it inside the `UPDATE ... WHERE` predicate.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Require an explicit concurrency token on mutating `PUT`/`PATCH`/`DELETE` requests and enforce both version and state predicates atomically in the database:
+
+1. **`428 Precondition Required` (RFC 6585):** If the endpoint requires `If-Match` and the client omits it (or sends an unparseable ETag), reject immediately at the HTTP boundary before touching the database.
+2. **`412 Precondition Failed` (RFC 9110):** When `If-Match: "v3"` is provided, execute an atomic conditional update (`WHERE id = $1 AND version = $2`). If 0 rows are updated, inspect the current row (or use a single-statement CTE) to return `404` if missing, `412` if `version` changed, or `409` if a domain state guard failed.
+3. **`409 Conflict`:** Used when:
+   - A body-level `expectedVersion` (rather than HTTP `If-Match`) mismatches, or
+   - A domain state transition fails (e.g., `status = 'PENDING'` guard fails because the order is `'SHIPPED'`), or
+   - A unique constraint (`23505` in PostgreSQL) collides with another resource.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["PATCH /orders/:id"] --> HasHeader{"If-Match header present?"}
+    HasHeader -- No --> R428["428 Precondition Required"]
+    HasHeader -- Yes --> Parse["Parse ETag version v"]
+    Parse -- Invalid --> R400["400 Bad Request"]
+    Parse -- Valid --> Atomic["Atomic UPDATE ... WHERE id=$1 AND version=$2 AND status='PENDING'"]
+    Atomic -- "1 row updated" --> R200["200 OK + new ETag"]
+    Atomic -- "0 rows updated" --> Inspect["Fetch current id, version, status"]
+    Inspect -- "Not found" --> R404["404 Not Found"]
+    Inspect -- "version != v" --> R412["412 Precondition Failed"]
+    Inspect -- "status != PENDING" --> R409["409 Conflict (Invalid State)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE OrderStore
+    FUNCTION updateIfVersionAndStateMatch(orderId, expectedVersion, requiredStatus, patch) -> UpdateResult
+    FUNCTION findConflictDiagnostics(orderId) -> { exists, version, status }
+END INTERFACE
+
+FUNCTION handlePatchOrder(store, request)
+    IF request.headers["if-match"] IS MISSING THEN
+        RETURN { status: 428, problem: "Missing If-Match precondition header" }
+    END IF
+
+    expectedVersion = parseStrongEtagVersion(request.headers["if-match"])
+    IF expectedVersion IS INVALID THEN
+        RETURN { status: 400, problem: "Malformed If-Match ETag" }
+    END IF
+
+    result = store.updateIfVersionAndStateMatch(
+        request.params.id,
+        expectedVersion,
+        "PENDING",
+        request.body
+    )
+
+    IF result.updatedRow IS PRESENT THEN
+        RETURN {
+            status: 200,
+            headers: { "ETag": formatStrongEtag(result.updatedRow.version) },
+            body: result.updatedRow
+        }
+    END IF
+
+    diag = store.findConflictDiagnostics(request.params.id)
+    IF NOT diag.exists THEN
+        RETURN { status: 404, problem: "Order not found" }
+    END IF
+    IF diag.version != expectedVersion THEN
+        RETURN { status: 412, problem: "Resource modified; refresh and retry" }
+    END IF
+    RETURN { status: 409, problem: "Order state '" + diag.status + "' cannot be edited" }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export function parseStrongEtagVersion(headerValue) {
+  if (typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  const match = /^"v(\d+)"$/.exec(trimmed);
+  if (!match) return null;
+  const version = Number(match[1]);
+  return Number.isSafeInteger(version) && version > 0 ? version : null;
+}
 
-  if (result.conflict) {
+export function formatStrongEtag(version) {
+  return `"v${version}"`;
+}
+
+export async function handlePatchOrder(store, req) {
+  const ifMatch = req.headers?.['if-match'];
+  if (!ifMatch) {
     return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      status: 428,
+      body: {
+        type: 'https://example.com/probs/precondition-required',
+        title: 'Precondition Required',
+        status: 428,
+        detail: 'An If-Match header with the current ETag is required for updates.'
+      }
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const expectedVersion = parseStrongEtagVersion(ifMatch);
+  if (expectedVersion === null) {
+    return {
+      status: 400,
+      body: {
+        type: 'https://example.com/probs/invalid-etag',
+        title: 'Bad Request',
+        status: 400,
+        detail: 'If-Match must be a strong ETag of the form "v<number>".'
+      }
+    };
+  }
+
+  try {
+    const outcome = await store.conditionalUpdate({
+      id: req.params.id,
+      expectedVersion,
+      requiredStatus: 'PENDING',
+      shippingAddress: req.body.shippingAddress
+    });
+
+    if (outcome.updated) {
+      return {
+        status: 200,
+        headers: { ETag: formatStrongEtag(outcome.row.version) },
+        body: outcome.row
+      };
+    }
+
+    if (!outcome.exists) {
+      return {
+        status: 404,
+        body: { title: 'Not Found', status: 404, detail: `Order ${req.params.id} not found.` }
+      };
+    }
+
+    if (outcome.currentVersion !== expectedVersion) {
+      return {
+        status: 412,
+        headers: { ETag: formatStrongEtag(outcome.currentVersion) },
+        body: {
+          type: 'https://example.com/probs/precondition-failed',
+          title: 'Precondition Failed',
+          status: 412,
+          detail: `Expected version v${expectedVersion}, but current version is v${outcome.currentVersion}.`
+        }
+      };
+    }
+
+    return {
+      status: 409,
+      body: {
+        type: 'https://example.com/probs/conflict',
+        title: 'Conflict',
+        status: 409,
+        detail: `Order cannot be modified while in status '${outcome.currentStatus}'.`
+      }
+    };
+  } catch (err) {
+    if (err.code === '23505') {
+      return {
+        status: 409,
+        body: {
+          type: 'https://example.com/probs/unique-conflict',
+          title: 'Conflict',
+          status: 409,
+          detail: 'A resource with the same unique key already exists.'
+        }
+      };
+    }
+    throw err;
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **`parseStrongEtagVersion` & `428` Guard:** Rejects missing `If-Match` headers with `428 Precondition Required` before any database connection is acquired. Rejects weak (`W/"v3"`) or malformed ETags with `400`.
+2. **Atomic `conditionalUpdate` Port:** The adapter executes a single SQL CTE (shown in Section 7) that attempts `UPDATE orders SET ..., version = version + 1 WHERE id = $1 AND version = $2 AND status = $3 RETURNING *` and, if 0 rows match, returns diagnostic metadata (`exists`, `currentVersion`, `currentStatus`) in the same round trip.
+3. **Exact Error Mapping:**
+   - Missing row -> `404 Not Found`.
+   - `currentVersion !== expectedVersion` -> `412 Precondition Failed` (returning the fresh `ETag` header so the client can inspect/refresh).
+   - Version matched, but `status !== 'PENDING'` -> `409 Conflict`.
+   - Unique index violation (`23505`) -> `409 Conflict`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Client A
+    participant B as Client B
+    participant API as Order API
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    A->>API: GET /orders/ord_901
+    API->>DB: SELECT * FROM orders WHERE id = 'ord_901'
+    DB-->>API: row (version=3, status='PENDING')
+    API-->>A: 200 OK, ETag: "v3"
+
+    B->>API: GET /orders/ord_901
+    API-->>B: 200 OK, ETag: "v3"
+
+    A->>API: PATCH /orders/ord_901 (If-Match: "v3")
+    API->>DB: CTE: UPDATE WHERE id='ord_901' AND version=3 AND status='PENDING'
+    DB-->>API: updated=true, version=4
+    API-->>A: 200 OK, ETag: "v4"
+
+    B->>API: PATCH /orders/ord_901 (If-Match: "v3")
+    API->>DB: CTE: UPDATE WHERE id='ord_901' AND version=3 AND status='PENDING'
+    DB-->>API: updated=false, exists=true, currentVersion=4
+    API-->>B: 412 Precondition Failed, ETag: "v4"
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE orders (
+    id               TEXT PRIMARY KEY,
+    customer_id      TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('PENDING', 'SHIPPED', 'CANCELLED')),
+    shipping_address TEXT NOT NULL,
+    version          INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Single-round-trip CTE to update atomically or diagnose why 0 rows matched
+WITH target AS (
+    SELECT id, version, status
+    FROM orders
+    WHERE id = $1
+),
+attempted AS (
+    UPDATE orders
+    SET shipping_address = $2,
+        version = version + 1,
+        updated_at = NOW()
+    WHERE id = $1
+      AND version = $3
+      AND status = 'PENDING'
+    RETURNING *
+)
+SELECT
+    (SELECT COUNT(*) > 0 FROM attempted) AS updated,
+    (SELECT COUNT(*) > 0 FROM target) AS exists,
+    (SELECT version FROM target) AS current_version,
+    (SELECT status FROM target) AS current_status,
+    (SELECT row_to_json(attempted.*) FROM attempted) AS row;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Select-then-Update):**
+
+| Step | Client A (`v3`) | Client B (`v3`) | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `SELECT` sees `v3, PENDING` | — | `addr='10 Oak', v3` | Both pass check |
+| 2 | — | `SELECT` sees `v3, PENDING` | `addr='10 Oak', v3` | Both pass check |
+| 3 | `UPDATE addr='22 Pine'` | — | `addr='22 Pine', v3` | A gets `200 OK` |
+| 4 | — | `UPDATE addr='99 Elm'` | `addr='99 Elm', v3` | B overwrites A! Lost update |
+
+**Fixed (Atomic Conditional CTE + `428`/`412`/`409`):**
+
+| Step | Client A (`If-Match: "v3"`) | Client B (`If-Match: "v3"`) | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Sends `PATCH` without `If-Match` | — | `addr='10 Oak', v3` | A rejected with `428` |
+| 2 | Retries with `If-Match: "v3"` | — | `addr='22 Pine', v4` | A gets `200`, `ETag: "v4"` |
+| 3 | — | Sends `PATCH` with `If-Match: "v3"` | `addr='22 Pine', v4` | `WHERE version=3` matches 0 rows |
+| 4 | — | CTE reads `current_version=4` | `addr='22 Pine', v4` | B gets `412 Precondition Failed` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 2 (`SELECT` + `UPDATE`) with a race window between them.
+- **Fixed round trips:** 1 (single CTE executing `target` + `attempted` `UPDATE`), or 0 when `If-Match` is missing (`428`).
+- **Locking / Isolation:** PostgreSQL `READ COMMITTED` takes a row-level `EXCLUSIVE` lock during `UPDATE`. If two concurrent `PATCH`es with `If-Match: "v3"` arrive simultaneously, the first acquires the row lock and increments `version` to `4`; the second blocks until commit, re-evaluates `WHERE version = 3`, finds it false, and updates 0 rows.
+- **Note on CTE snapshot:** In PostgreSQL `READ COMMITTED`, `target` inside the same CTE sees the snapshot at statement start, while `UPDATE` re-fetches the latest committed row if locked. If exact post-lock diagnostics are needed on high-contention rows, run the diagnostic `SELECT` only in the `0 rows updated` branch.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client omits `If-Match`** | Risk of blind overwrite | Reject at API boundary with `428 Precondition Required` |
+| **Weak ETag (`W/"v3"`) sent on write** | Weak ETags do not guarantee byte-for-byte equivalence | Reject with `400` or `412`; require strong ETags for mutations |
+| **Wildcard `If-Match: *`** | Means "update only if resource exists" | Allow only on idempotent upsert/create-if-absent, not optimistic edits |
+| **Network timeout after commit** | Client retries `PATCH` with `If-Match: "v3"`, gets `412` | Combine with `Idempotency-Key` if retries must replay the original `200` |
+| **Read-replica lag** | Client reads stale `v3` from replica, writes fail with `412` | Route read-after-write or precondition-fetching `GET`s to primary |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Tenant isolation in predicate:** Always include `AND tenant_id = $tenantId` in the `UPDATE ... WHERE` clause so a caller cannot probe whether an arbitrary `id` exists via `412` vs `404` (IDOR prevention).
+- **Opaque version tokens:** Sequential integers (`"v3"`) are fine for non-sensitive resources, but if version counts leak business activity (e.g., number of edits on a contract), hash or HMAC the `(id, version)` pair into an opaque strong ETag.
+- **No PII in Problem Details:** Never echo raw `shipping_address` or sensitive fields inside `409`/`412` error `detail` strings.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE ... WHERE id=$1 AND version=$2 RETURNING *` | Catch `23505` for `409` unique constraint conflicts |
+| **MySQL** | `UPDATE ... WHERE id=? AND version=?`; check `affectedRows === 1` | No `RETURNING *`; issue follow-up `SELECT` only on `affectedRows === 0` |
+| **SQLite** | `UPDATE ... WHERE id=? AND version=? RETURNING *` (3.35+) | Single-writer lock (`SQLITE_BUSY`) serializes concurrent writes |
+| **MongoDB** | `findOneAndUpdate({ _id, version, status: 'PENDING' }, { $set: ..., $inc: { version: 1 } })` | Returns `null` when predicate fails; run `findOne` for `404`/`412`/`409` |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "version = :v AND #s = :pending"` | Throws `ConditionalCheckFailedException`; use `ReturnValuesOnConditionCheckFailure` to distinguish `404`/`412`/`409` |
+| **Redis** | Lua script comparing `HGET key version` and `HGET key status` before `HSET` + `HINCRBY` | Atomic single-threaded execution; no row locks needed |
+| **Client State** | Store `etag` alongside normalized entity; send `If-Match` on `PATCH`; on `412`, trigger conflict resolution modal | Never auto-retry `412` without re-reading server state |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Missing `If-Match` | `PATCH /orders/ord_1` with no `If-Match` header | `428 Precondition Required`, DB untouched |
+| Happy path | `PATCH` with `If-Match: "v1"` on `PENDING` order | `200 OK`, `ETag: "v2"`, `version` incremented to `2` |
+| Stale ETag | `PATCH` with `If-Match: "v1"` when DB is at `v2` | `412 Precondition Failed` with current `ETag: "v2"` |
+| Invalid state transition | `PATCH` with `If-Match: "v2"` when `status = 'SHIPPED'` | `409 Conflict` |
+| Missing resource | `PATCH` with `If-Match: "v1"` for nonexistent ID | `404 Not Found` |
+| Concurrent `PATCH` race | Two simultaneous `PATCH`es both sending `If-Match: "v1"` | Exactly one `200 OK` (`"v2"`), one `412 Precondition Failed` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Append-only / immutable resources:** Events, ledger entries, and audit logs never mutate in place—use idempotency keys instead.
+- **Last-write-wins (LWW) telemetry:** High-frequency IoT heartbeats or user presence timestamps where overwriting older values is intentional.
+- **Purely additive counters:** Use atomic increments (`SET views = views + 1`) rather than read-modify-write with `If-Match`.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [ETags and Conditional Requests](./08-etags-and-conditional-requests.md)
+- [Soft Delete and Restore](./04-soft-delete-and-restore.md)
+- [Select-Then-Update Anti-Pattern](../../anti-patterns-and-decisions/01-select-then-update.md)
+- [Optimistic vs Pessimistic Locking](../../anti-patterns-and-decisions/13-optimistic-vs-pessimistic.md)
+- [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. When should an API return 412 Precondition Failed vs 409 Conflict vs 428 Precondition Required?</summary>
+
+- **`428 Precondition Required`**: The request omitted a required conditional header (`If-Match`).
+- **`412 Precondition Failed`**: The client sent `If-Match` (or `If-Unmodified-Since`), and that HTTP precondition evaluated to false against the current resource state.
+- **`409 Conflict`**: No HTTP precondition header failed, but the request conflicts with the current resource state—such as an illegal domain state transition (`status = 'SHIPPED'`), a unique index collision, or a body-level `version` field mismatch.
+
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why is a single conditional UPDATE better than SELECT ... FOR UPDATE for HTTP CRUD APIs?</summary>
+
+`SELECT ... FOR UPDATE` only protects the brief window inside a single database transaction; it cannot protect against the multi-second gap between a user's `GET` and their subsequent `PATCH`. Optimistic concurrency via `If-Match` + `WHERE version = $expected` spans the entire HTTP think-time without holding any database locks while the user edits the form.
+
+</details>
+
+<details>
+<summary>3. If two clients send PATCH with If-Match: "v3" at the exact same millisecond, how does PostgreSQL prevent both from succeeding?</summary>
+
+PostgreSQL acquires an exclusive row lock on the target tuple when executing the `UPDATE`. The first transaction updates `version` to `4` and commits. The second transaction blocks on the row lock, wakes up upon commit, re-evaluates `WHERE version = 3` against the newly committed tuple (`version = 4`), finds it false, and updates `0` rows—allowing the API to return `412 Precondition Failed`.
+
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for CRUD with Conflict Semantics (`409`, `412`, `428`)</summary>
+<summary>Exercise 1: Extend handlePatchOrder to support DELETE with If-Match</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for CRUD with Conflict Semantics (`409`, `412`, `428`)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
+FUNCTION handleDeleteOrder(store, request)
+    IF request.headers["if-match"] IS MISSING THEN
+        RETURN { status: 428, problem: "Missing If-Match header" }
+    END IF
+    expectedVersion = parseStrongEtagVersion(request.headers["if-match"])
+    IF expectedVersion IS INVALID THEN
+        RETURN { status: 400, problem: "Invalid ETag" }
+    END IF
+
+    deleted = store.deleteIfVersionMatches(request.params.id, expectedVersion)
+    IF deleted THEN
+        RETURN { status: 204 }
+    END IF
+    IF store.exists(request.params.id) THEN
+        RETURN { status: 412, problem: "Version mismatch" }
+    END IF
+    RETURN { status: 404, problem: "Order not found" }
+END FUNCTION
 ```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+
 </details>
 
 ## 18. Summary
-- **CRUD with Conflict Semantics (`409`, `412`, `428`):** - Use **`428 Precondition Required`** (RFC 6585) when a `PUT`/`PATCH` omits a required `If-Match` header.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Require `If-Match` on mutable `PUT`/`PATCH`/`DELETE` endpoints and reject missing headers with **`428 Precondition Required`**.
+- Enforce `WHERE id = $id AND version = $expected` atomically in the database; return **`412 Precondition Failed`** when the version changed.
+- Return **`409 Conflict`** for domain state-machine violations (`status != 'PENDING'`), body-level version mismatches, or unique-key collisions.
+- Always scope predicates by `tenant_id` to prevent cross-tenant existence probing.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [RFC 6585 — Additional HTTP Status Codes (428 Precondition Required)](https://www.rfc-editor.org/rfc/rfc6585#section-3)
+- [RFC 9110 — HTTP Semantics: Conditional Requests & 412](https://www.rfc-editor.org/rfc/rfc9110#name-412-precondition-failed)
+- [RFC 9457 — Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-pagination-contract](./01-pagination-contract.md) |
+**Navigation:** — | [Section Index](./README.md) | [Next: Pagination Contract](./01-pagination-contract.md)

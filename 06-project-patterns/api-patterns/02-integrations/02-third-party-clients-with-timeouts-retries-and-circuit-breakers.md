@@ -1,14 +1,14 @@
 # Third-Party Clients with Timeouts, Retries & Circuit Breakers
 
-> **Intent:** - Wrap every external SDK/HTTP client behind a narrow **Gateway interface** (Ports & Adapters).
+> **Intent:** Isolate every external vendor SDK behind a narrow Gateway port with explicit connect/read timeouts, keyed-idempotent retries (`429`/`502`/`503`/`504`) with jitter, a per-vendor Circuit Breaker, and a concurrency Bulkhead.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-sending-webhooks](./01-sending-webhooks.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Layers and Interfaces](../00-foundations/00-layers-and-interfaces.md), [Sending Webhooks](./01-sending-webhooks.md) |
+| **Datastores** | In-Memory per-process / Redis (optional shared breaker state) |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,336 @@
 ---
 
 ## 1. Problem
-In production systems, **Third-Party Clients with Timeouts, Retries & Circuit Breakers** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Every production API depends on external vendors: Stripe for payments, Twilio for SMS, SendGrid for email, or an LLM/KYC provider. When one of those vendors degrades—dropping TCP packets, returning `503 Service Unavailable`, or taking 30 seconds to respond—a naive integration drags your entire API down with it:
+- **Thread/socket starvation:** Hanging 30-second requests pile up until your Node.js/worker pool runs out of memory or file descriptors, taking down unrelated endpoints like `/healthz` and `/login`.
+- **Retry amplification & double charges:** Retrying a non-idempotent `POST /charges` after a read timeout charges the customer twice.
+- **Thundering herd during vendor recovery:** Blindly retrying every failed request without a circuit breaker keeps hammering a struggling vendor.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: Raw vendor SDK called directly in service with no timeout, unsafe retries, no breaker
+import Stripe from "stripe";
+const stripe = new Stripe(process.env.STRIPE_KEY);
+
+export async function chargeCustomer(orderId, amountCents, customerId) {
+  // BUG 1: Leaks Stripe SDK types across the codebase (hard to test/swap)
+  // BUG 2: No explicit per-attempt timeout or concurrency bulkhead
+  // BUG 3: Retrying without an idempotencyKey risks double-charging on timeout!
+  for (let i = 0; i < 3; i++) {
+    try {
+      return await stripe.charges.create({ amount: amountCents, currency: "usd", customer: customerId });
+    } catch (err) {
+      // BUG 4: Retries 400 Bad Request / 402 Card Declined just like 503!
+      if (i === 2) throw err;
+    }
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+1. **Double charges:** If attempt 1 succeeds at Stripe but times out on the response, attempt 2 creates a second charge because no `idempotencyKey` was sent.
+2. **Wasted retries on `4xx`:** Retrying `400` or `402 Card Declined` wastes latency and quota.
+3. **No Circuit Breaker or Bulkhead:** If Stripe is down for 5 minutes, 1,000 incoming checkouts each wait for 3 sequential timeouts, exhausting all server connections.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Gateway Interface (Ports & Adapters):** Services depend on a narrow domain port (`PaymentGateway.charge({ orderId, amountCents, idempotencyKey })`), never importing vendor SDKs directly.
+- **Explicit Connect + Read Timeouts:** Never rely on OS defaults (which can be 60–120s). Bound each attempt (e.g., 1s connect, 3s read).
+- **Retry Only Idempotent / Keyed Transient Errors:** Retry *only* `429`, `502`, `503`, `504`, or network errors—and **only** when the request is `GET`/`HEAD` or carries an `Idempotency-Key`. Respect `Retry-After` on `429`.
+- **Per-Vendor Circuit Breaker + Bulkhead:** Trip the breaker `OPEN` after consecutive failures (failing fast in < 1 ms), probe via `HALF_OPEN` after cooldown, and cap max in-flight concurrent calls per vendor (Bulkhead) so one slow vendor cannot starve the rest of the process.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Wrap every external vendor client in a **Resilient Gateway Adapter** composed of four nested defenses:
+1. **Bulkhead:** Caps concurrent in-flight calls to Vendor X (e.g., `maxConcurrent = 20`); rejects excess immediately.
+2. **Circuit Breaker:** State machine (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`) per vendor.
+3. **Retry with Backoff + Jitter:** Retries only `429`, `502`, `503`, `504` (or `ETIMEDOUT`) when `idempotencyKey` is present or method is safe.
+4. **Timeout:** `AbortSignal.timeout(attemptTimeoutMs)` on every individual HTTP attempt.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Svc["Domain Service"] -->|"Port: PaymentGateway"| GW["Resilient Gateway Adapter"]
+    GW --> BH{"Bulkhead (In-Flight < Max?)"}
+    BH -->|"Full"| FastFail["Fail Fast (503 Bulkhead Full)"]
+    BH -->|"Slot Acquired"| CB{"Circuit Breaker State"}
+    CB -->|"OPEN"| FastFailCB["Fail Fast (503 Breaker Open)"]
+    CB -->|"CLOSED / HALF_OPEN"| Retry["Retry Loop (429/502/503/504 + Idempotency-Key)"]
+    Retry --> Timeout["HTTP Call (Connect + Read Timeout)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+INTERFACE PaymentGateway
+    FUNCTION charge(orderId, amountCents, idempotencyKey) -> Result<ChargeId, GatewayError>
+END INTERFACE
+
+CLASS ResilientGateway
+    FIELDS maxConcurrent, breakerState, failureCount, openUntilMs, clock
+
+    FUNCTION execute(isIdempotent, idempotencyKey, fn)
+        IF inFlight >= maxConcurrent THEN RETURN Err("BULKHEAD_REJECTED")
+        IF breakerState == "OPEN" AND clock.nowMs() < openUntilMs THEN RETURN Err("CIRCUIT_OPEN")
+        IF breakerState == "OPEN" THEN breakerState = "HALF_OPEN"
+
+        increment inFlight
+        TRY
+            FOR attempt = 0 TO maxRetries
+                res = callWithTimeout(fn, timeoutMs = 3000)
+                IF res.ok THEN
+                    resetBreaker()
+                    RETURN Ok(res.value)
+                END IF
+                IF NOT isRetryableStatus(res.status) OR (NOT isIdempotent AND NOT idempotencyKey) THEN
+                    RETURN Err(res.error)
+                END IF
+                sleep(backoffWithJitter(attempt, res.retryAfterMs))
+            END FOR
+            recordBreakerFailure()
+            RETURN Err("UPSTREAM_UNAVAILABLE")
+        FINALLY
+            decrement inFlight
+        END TRY
+    END FUNCTION
+END CLASS
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class ResilientVendorClient {
+  constructor({
+    name,
+    timeoutMs = 3000,
+    maxRetries = 2,
+    maxConcurrent = 20,
+    failureThreshold = 5,
+    cooldownMs = 15_000,
+    clock = { now: () => new Date() },
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    rng = Math.random,
+  }) {
+    this.name = name;
+    this.timeoutMs = timeoutMs;
+    this.maxRetries = maxRetries;
+    this.maxConcurrent = maxConcurrent;
+    this.failureThreshold = failureThreshold;
+    this.cooldownMs = cooldownMs;
+    this.clock = clock;
+    this.sleep = sleep;
+    this.rng = rng;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+    this.inFlight = 0;
+    this.state = "CLOSED"; // CLOSED | OPEN | HALF_OPEN
+    this.consecutiveFailures = 0;
+    this.openUntilMs = 0;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  async execute({ idempotencyKey, isSafeMethod = false }, operationFn) {
+    if (this.inFlight >= this.maxConcurrent) {
+      return { ok: false, error: { code: "BULKHEAD_FULL", vendor: this.name } };
+    }
+
+    const nowMs = this.clock.now().getTime();
+    if (this.state === "OPEN") {
+      if (nowMs < this.openUntilMs) {
+        return { ok: false, error: { code: "CIRCUIT_OPEN", vendor: this.name } };
+      }
+      this.state = "HALF_OPEN";
+    }
+
+    this.inFlight += 1;
+    try {
+      const canRetry = isSafeMethod || Boolean(idempotencyKey);
+
+      for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+        try {
+          const signal = AbortSignal.timeout(this.timeoutMs);
+          const res = await operationFn({ signal, idempotencyKey });
+
+          if (res.status >= 200 && res.status < 300) {
+            this.#recordSuccess();
+            return { ok: true, value: res.body };
+          }
+
+          if (!canRetry || !RETRYABLE_STATUSES.has(res.status) || attempt === this.maxRetries) {
+            if (res.status >= 500 || res.status === 429) this.#recordFailure();
+            return { ok: false, error: { code: "UPSTREAM_ERROR", status: res.status, vendor: this.name } };
+          }
+
+          const delayMs = this.#computeDelayMs(attempt, res.retryAfterSec);
+          await this.sleep(delayMs);
+        } catch (err) {
+          // Network/timeout error (AbortError, ECONNRESET, ETIMEDOUT)
+          if (!canRetry || attempt === this.maxRetries) {
+            this.#recordFailure();
+            return { ok: false, error: { code: "UPSTREAM_TIMEOUT", vendor: this.name, detail: err.message } };
+          }
+          await this.sleep(this.#computeDelayMs(attempt));
+        }
+      }
+    } finally {
+      this.inFlight -= 1;
+    }
+  }
+
+  #computeDelayMs(attempt, retryAfterSec) {
+    if (retryAfterSec && Number.isFinite(retryAfterSec)) {
+      return Math.min(10_000, retryAfterSec * 1000);
+    }
+    const base = 200 * 2 ** attempt;
+    return Math.floor(base * (0.5 + 0.5 * this.rng()));
+  }
+
+  #recordSuccess() {
+    this.state = "CLOSED";
+    this.consecutiveFailures = 0;
+  }
+
+  #recordFailure() {
+    this.consecutiveFailures += 1;
+    if (this.state === "HALF_OPEN" || this.consecutiveFailures >= this.failureThreshold) {
+      this.state = "OPEN";
+      this.openUntilMs = this.clock.now().getTime() + this.cooldownMs;
+    }
+  }
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Bulkhead First:** Checks `this.inFlight >= this.maxConcurrent` before touching the network. If 20 calls to Stripe are already hung, the 21st fails immediately in < 1 ms instead of queuing unbounded sockets.
+2. **Circuit Breaker State Machine:** When `state === "OPEN"` and `nowMs < openUntilMs`, returns `CIRCUIT_OPEN` immediately. Once `cooldownMs` elapses, transitions to `HALF_OPEN` to let a probe request test recovery.
+3. **Per-Attempt `AbortSignal.timeout`:** Each attempt gets a fresh timeout (`3000 ms`), ensuring a single hung TCP read never blocks indefinitely.
+4. **Safe Retry Guard (`canRetry`):** Only retries `429`, `502`, `503`, `504`, or network timeouts if `isSafeMethod === true` (`GET`) or an `idempotencyKey` is supplied. Non-transient `400`/`402`/`404` errors fail immediately without tripping the breaker.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Svc as CheckoutService
+    participant GW as ResilientVendorClient
+    participant V as External Payment API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Svc->>GW: execute({ idempotencyKey: "ord_1" }, fn)
+    GW->>GW: Bulkhead OK (1/20) + Breaker CLOSED
+    GW->>V: POST /charges (Idempotency-Key: ord_1, timeout 3s)
+    V-->>GW: 503 Service Unavailable
+    GW->>GW: 503 is retryable + idempotencyKey present -> sleep(jitter)
+    GW->>V: POST /charges (Idempotency-Key: ord_1, timeout 3s)
+    V-->>GW: 200 OK { chargeId: "ch_99" }
+    GW->>GW: #recordSuccess() -> Breaker CLOSED, inFlight--
+    GW-->>Svc: { ok: true, value: { chargeId: "ch_99" } }
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+Circuit breakers and bulkheads are typically **per-process in-memory** state (zero external DB latency), optionally backed by a per-vendor configuration:
+```text
+VendorClientConfig {
+  name: "stripe",
+  connectTimeoutMs: 1000,
+  readTimeoutMs: 3000,
+  maxRetries: 2,
+  maxConcurrent: 20,        // Bulkhead limit
+  failureThreshold: 5,      // Consecutive 5xx/timeouts to trip OPEN
+  cooldownMs: 15000         // Time before HALF_OPEN probe
+}
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (No Timeout, Blind Retries, No Breaker):**
+| Step | Vendor Status | Incoming Checkout Requests (100/s) | Server Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Hanging (30s timeout) | 100 requests pile up waiting 30s * 3 retries = 90s | 9,000 open sockets; Node process OOMs; `/healthz` fails! |
+| 2 | Returns `504` after charging | Retries without `Idempotency-Key` | Customer charged twice! |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Bulkhead + Circuit Breaker + Keyed Retries + 3s Timeout):**
+| Step | Vendor Status | Incoming Checkout Requests (100/s) | Server Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | Hanging (> 3s) | First 20 hit Bulkhead cap; 5 fail at 3s -> Breaker trips `OPEN` | Remaining 80/s fail fast in < 1 ms (`503`); `/healthz` & other APIs stay 100% healthy! |
+| 2 | Recovers after 15s | `HALF_OPEN` probe succeeds | Breaker returns to `CLOSED`; normal traffic resumes. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round trips:** 1 external HTTP round trip on happy path; 0 external round trips when `OPEN` or `BULKHEAD_FULL`.
+- **Locking / Isolation:** Single-threaded JS event loop makes `inFlight` and `state` updates atomic with zero mutexes.
+- **Consistency:** Circuit breaker state is per-instance (eventual convergence across pods is usually ideal—each pod independently protects itself without adding a Redis dependency to the hot path).
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **`400`/`404` tripping the Circuit Breaker** | Bad user input (e.g., invalid zip code) opens the breaker for all users! | Only count `5xx`, `429`, and network/timeout errors toward `consecutiveFailures`. |
+| **Retry budget / total request timeout exceeded** | 3 attempts * 3s + backoff = 12s exceeds the caller's 8s HTTP gateway timeout. | Bound total deadline (`overallTimeoutMs`) across all retries, not just per-attempt timeout. |
+| **Half-open thundering herd** | 50 concurrent requests arrive the exact millisecond `openUntilMs` expires. | In `HALF_OPEN`, allow only 1 probe in flight while others fail fast until the probe resolves. |
+| **DNS lookup hanging** | `AbortSignal.timeout` covers connect+read in Node `fetch`, but older HTTP agents may hang on DNS. | Use `undici` / Node 20+ `fetch` with `AbortSignal.timeout` and explicit `connectTimeout`. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never log `Authorization` headers or `apiKey`s** in retry/breaker error logs.
+- **Separate credentials per environment** and inject them only inside the Gateway Adapter—never pass vendor API keys into Services.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Scope / Store | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **In-Memory (Per-Pod)** | JS class fields (`inFlight`, `state`, `openUntilMs`) | Zero latency, zero SPOF; preferred default for bulkheads and breakers. |
+| **Redis (Shared Breaker)** | `SET breaker:<vendor>:open 1 EX 15` / `INCR` sliding window | Adds a Redis round trip to every vendor call; only use if global cross-pod coordination is strictly required (e.g., vendor rate-limit `429` pause). |
+| **PostgreSQL / SQLite** | Not recommended for hot-path breakers | Too slow for per-request circuit state; use SQL only for durable **Outbox** retries. |
+| **Client State (Frontend)** | Per-endpoint backoff + abort controller (`AbortSignal.timeout`) | Always cancel superseded `GET` searches when user types a new query. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Retryable `503` with `idempotencyKey` | Mock vendor returns `503`, then `200` | Retries once with jitter, returns `{ ok: true }`. |
+| Non-idempotent `POST` timeout | `idempotencyKey: undefined`, `isSafeMethod: false` | Does NOT retry on `503`/timeout; returns failure immediately. |
+| Circuit breaker trips `OPEN` | 5 consecutive `503`s | 6th call returns `CIRCUIT_OPEN` with 0 calls to mock vendor. |
+| Half-open recovery | Advance fake `Clock` by `15_001 ms`, mock returns `200` | Probe runs, succeeds, breaker transitions back to `CLOSED`. |
+| Bulkhead saturation | Hold 20 concurrent calls pending, send 21st | 21st immediately returns `BULKHEAD_FULL`. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Async background jobs with durable queues:** If a webhook/email worker can simply nack the message back to SQS/Outbox with exponential backoff, a long in-process retry sleep blocks the worker slot unnecessarily—keep retries short or defer to the queue.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Layers and Interfaces](../00-foundations/00-layers-and-interfaces.md)
+- [Sending Webhooks](./01-sending-webhooks.md)
+- [Polling vs Push](./03-polling-vs-push.md)
+- [Retries, Backoff, Jitter, and Dead Letters](../../async-and-caching/01-queues-and-workers/02-retries-backoff-jitter-and-dead-letters.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should you never retry a `POST` request on timeout unless you have an `Idempotency-Key`?</summary>
+A read timeout means you do not know whether the vendor processed the request or not—the request may have succeeded on the vendor's server while the response packet was dropped. Retrying without an `Idempotency-Key` causes duplicate charges, duplicate orders, or duplicate emails.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What is the difference between a Circuit Breaker and a Bulkhead?</summary>
+A **Bulkhead** limits the maximum number of concurrent in-flight calls to a dependency (bounding resource consumption even when the dependency is just slow, not erroring). A **Circuit Breaker** stops sending requests altogether for a cooldown period once failure rates cross a threshold.
+</details>
+
+<details>
+<summary>3. Why shouldn't `400 Bad Request` or `404 Not Found` trip a Circuit Breaker?</summary>
+`400` and `404` indicate client/input errors, not vendor health degradation. If one user submits malformed input 5 times in a row and trips the breaker, every healthy user is blocked from using the vendor.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Third-Party Clients with Timeouts, Retries & Circuit Breakers</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Third-Party Clients with Timeouts, Retries & Circuit Breakers
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
+<summary>Exercise 1: Enforce a Single Probe in `HALF_OPEN` State</summary>
+
 ```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
+// Track this.halfOpenProbeInFlight = false;
+// When transitioning OPEN -> HALF_OPEN:
+if (this.halfOpenProbeInFlight) {
+  return { ok: false, error: { code: "CIRCUIT_OPEN", vendor: this.name } };
 }
+this.halfOpenProbeInFlight = true;
+// Reset this.halfOpenProbeInFlight = false inside finally { ... }
 ```
 </details>
 
 ## 18. Summary
-- **Third-Party Clients with Timeouts, Retries & Circuit Breakers:** - Wrap every external SDK/HTTP client behind a narrow **Gateway interface** (Ports & Adapters).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Wrap every external SDK behind a narrow **Gateway interface** (Ports & Adapters).
+- Set explicit **connect + read timeouts** per attempt.
+- Retry **only idempotent/keyed transient errors** (`429`, `502`, `503`, `504`) with backoff + jitter.
+- Protect your process with a per-vendor **Circuit Breaker** and **Bulkhead**.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Microsoft Cloud Design Patterns: Circuit Breaker](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker)
+- [Microsoft Cloud Design Patterns: Bulkhead](https://learn.microsoft.com/en-us/azure/architecture/patterns/bulkhead)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-sending-webhooks](./01-sending-webhooks.md) | [Module README](./README.md) | [03-polling-vs-push](./03-polling-vs-push.md) |
+**Navigation:** [Previous: Sending Webhooks](./01-sending-webhooks.md) | [Section Index](./README.md) | [Next: Polling vs Push](./03-polling-vs-push.md)

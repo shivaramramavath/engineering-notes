@@ -1,14 +1,14 @@
 # File Upload with Presigned and Resumable Uploads
 
-> **Intent:** - Never stream 500 MB files through your API app servers!
+> **Intent:** Keep large binary payloads off API application servers by issuing short-lived, strictly constrained presigned object-storage URLs (`POST /uploads/init`) and finalizing via `POST /uploads/:id/complete` for async virus and magic-byte verification.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [05-long-running-operations-with-202-and-polling](./05-long-running-operations-with-202-and-polling.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Intermediate–Advanced |
+| **Area** | Both (Backend Control Plane + Object Storage + Client Uploader) |
+| **Prerequisites** | [Long-Running Operations with `202` and Polling](./05-long-running-operations-with-202-and-polling.md), [Upload Progress and Resumable Uploads](../../frontend/04-realtime-and-media/03-upload-progress-and-resumable-uploads.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Object Storage (S3/GCS/R2), Redis, Client State |
+| **Estimated Time** | 30–40 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,403 @@
 ---
 
 ## 1. Problem
-In production systems, **File Upload with Presigned and Resumable Uploads** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A web or mobile client needs to upload 50 MB PDFs or 500 MB videos. If the client `POST`s `multipart/form-data` directly to your Node/API server:
+1. **Bandwidth & Memory Exhaustion:** 200 concurrent 500 MB uploads saturate your API servers' NICs, disk `/tmp`, and Node heap, starving lightweight JSON endpoints (`/login`, `/orders`).
+2. **Gateway Timeouts:** Slow mobile connections take > 60s to upload 500 MB, hitting ALB/Nginx proxy timeouts and forcing the user to restart from byte 0.
+3. **Unverified uploads:** Trusting client-supplied `Content-Type: image/png` without checking magic bytes or scanning for malware allows attackers to host malicious HTML/executables.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Buffering/proxying 500 MB files through the API application server
+async function uploadFileNaive(req, res) {
+  const fileBuffer = await readWholeMultipartBody(req); // OOMs API process on 500 MB!
+  const key = `uploads/${req.body.filename}`;          // Path traversal / overwrite risk!
+  await s3.putObject({ Bucket: 'app-files', Key: key, Body: fileBuffer });
+  await db.query('INSERT INTO files (id, key) VALUES ($1, $2)', [req.id, key]);
+  res.status(201).json({ key });
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+- **Double network hop:** Every byte travels Client -> Load Balancer -> API Server -> S3, doubling ingress/egress cost and tying up API workers.
+- **No resumability:** A dropped Wi-Fi packet at 95% forces a full re-upload.
+- **Client-controlled keys & types:** Using `req.body.filename` directly allows overwriting another user's object key.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Control plane vs data plane:** The API server acts only as the **control plane** (metadata, authz, quota, presigned URL generation, state transitions); Object Storage (S3/GCS/R2) handles the **data plane**.
+- **Strict signed conditions:** Presigned URLs / POST policies must expire quickly (e.g., 5–15 minutes) and bind exact `Content-Length`, `Content-Type`, and server-generated `object_key`.
+- **Two-phase commit + quarantine:** An upload is `PENDING` until `POST /uploads/:id/complete` verifies the object exists in storage (`HeadObject`) and transitions it to `SCANNING` -> `READY` (or `REJECTED`) after async virus & magic-byte verification.
+- **Resumable multipart for large files:** Files > 5–10 MB should use S3 Multipart Upload (presigned part URLs) or `tus` protocol so failed chunks retry individually.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Init (`POST /uploads/init`):** Client sends `{ filename, contentType, sizeBytes }`. Server validates MIME allow-list and size quota, generates a UUID `uploadId` and quarantine `objectKey` (`quarantine/<tenantId>/<uploadId>`), inserts an `uploads` row (`status = 'PENDING'`), and returns a short-lived presigned `PUT` URL (or multipart part URLs) locked to `Content-Length` and `Content-Type`.
+2. **Direct Upload:** Client `PUT`s bytes directly to Object Storage (zero bytes touch the API server).
+3. **Complete (`POST /uploads/:id/complete`):** Client notifies the API. Server runs `HeadObject` on Object Storage to verify actual size/ETag, atomically transitions `PENDING` -> `SCANNING` (via `WHERE id = $1 AND status = 'PENDING'`), enqueues an async verification job (magic-byte check + ClamAV/malware scan), and returns `202 Accepted`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    C["Client"] -- "1. POST /uploads/init" --> API["API Control Plane"]
+    API -- "2. Presigned PUT URL (5 min, exact Content-Length & Type)" --> C
+    C -- "3. Direct PUT bytes" --> S3["Object Storage (Quarantine Bucket)"]
+    C -- "4. POST /uploads/:id/complete" --> API
+    API -- "5. HeadObject + Enqueue Scan (202)" --> W["Async Scanner Worker"]
+    W -- "6. Magic-byte + AV Pass -> Move to Clean Bucket (READY)" --> S3
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT ALLOWED_TYPES = { "application/pdf", "image/png", "image/jpeg" }
+CONSTANT MAX_FILE_BYTES = 524288000 // 500 MB
+
+FUNCTION handleInitUpload(uploadStore, signer, request)
+    { filename, contentType, sizeBytes } = request.body
+    IF contentType NOT IN ALLOWED_TYPES THEN
+        RETURN { status: 415, problem: "Unsupported media type" }
+    END IF
+    IF sizeBytes <= 0 OR sizeBytes > MAX_FILE_BYTES THEN
+        RETURN { status: 400, problem: "Invalid file size" }
+    END IF
+
+    uploadId = generateUuid()
+    objectKey = "quarantine/" + request.tenantId + "/" + uploadId
+    uploadStore.createPending(uploadId, request.tenantId, objectKey, contentType, sizeBytes)
+
+    presignedUrl = signer.createPresignedPutUrl({
+        key: objectKey,
+        contentType: contentType,
+        contentLength: sizeBytes,
+        expiresInSeconds: 300
+    })
+
+    RETURN { status: 201, body: { uploadId, uploadUrl: presignedUrl, expiresInSeconds: 300 } }
+END FUNCTION
+
+FUNCTION handleCompleteUpload(uploadStore, storageClient, request)
+    upload = uploadStore.findById(request.tenantId, request.params.id)
+    IF upload IS NULL THEN RETURN { status: 404 } END IF
+
+    head = storageClient.headObject(upload.objectKey)
+    IF NOT head.exists OR head.contentLength != upload.sizeBytes THEN
+        RETURN { status: 409, problem: "Uploaded object missing or size mismatch" }
+    END IF
+
+    transitioned = uploadStore.markScanningAndEnqueue(upload.id, head.etag)
+    IF NOT transitioned THEN
+        RETURN { status: 409, problem: "Upload already completed or expired" }
+    END IF
+
+    RETURN { status: 202, headers: { "Location": "/uploads/" + upload.id }, body: { uploadId: upload.id, status: "SCANNING" } }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+const ALLOWED_CONTENT_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'video/mp4'
+]);
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+const PRESIGN_TTL_SECONDS = 300; // 5 minutes
 
-  if (result.conflict) {
+export async function handleInitUpload({ uploadStore, objectSigner, idGenerator }, req) {
+  const { filename, contentType, sizeBytes } = req.body ?? {};
+
+  if (typeof filename !== 'string' || filename.trim() === '' || filename.length > 255) {
+    return { status: 400, body: { title: 'Bad Request', status: 400, detail: 'Valid filename is required.' } };
+  }
+  if (!ALLOWED_CONTENT_TYPES.has(contentType)) {
     return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      status: 415,
+      body: { title: 'Unsupported Media Type', status: 415, detail: `Content-Type '${contentType}' is not allowed.` }
+    };
+  }
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
+    return {
+      status: 400,
+      body: { title: 'Bad Request', status: 400, detail: `sizeBytes must be between 1 and ${MAX_UPLOAD_BYTES}.` }
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const uploadId = idGenerator();
+  const objectKey = `quarantine/${req.tenantId}/${uploadId}`;
+  const expiresAt = new Date(Date.now() + PRESIGN_TTL_SECONDS * 1000).toISOString();
+
+  await uploadStore.createPending({
+    id: uploadId,
+    tenantId: req.tenantId,
+    originalFilename: filename.trim(),
+    objectKey,
+    contentType,
+    sizeBytes,
+    expiresAt
+  });
+
+  const presigned = await objectSigner.presignPut({
+    key: objectKey,
+    contentType,
+    contentLength: sizeBytes,
+    expiresInSeconds: PRESIGN_TTL_SECONDS
+  });
+
+  return {
+    status: 201,
+    body: {
+      uploadId,
+      uploadUrl: presigned.url,
+      requiredHeaders: {
+        'Content-Type': contentType,
+        'Content-Length': String(sizeBytes)
+      },
+      expiresAt
+    }
+  };
+}
+
+export async function handleCompleteUpload({ uploadStore, objectStorage }, req) {
+  const upload = await uploadStore.findById(req.tenantId, req.params.id);
+  if (!upload) {
+    return { status: 404, body: { title: 'Not Found', status: 404, detail: 'Upload not found.' } };
+  }
+  if (upload.status === 'SCANNING' || upload.status === 'READY') {
+    return {
+      status: 202,
+      headers: { Location: `/uploads/${upload.id}` },
+      body: { uploadId: upload.id, status: upload.status }
+    };
+  }
+  if (upload.status !== 'PENDING') {
+    return { status: 409, body: { title: 'Conflict', status: 409, detail: `Upload is in state '${upload.status}'.` } };
+  }
+
+  const head = await objectStorage.headObject(upload.objectKey);
+  if (!head || head.contentLength !== upload.sizeBytes) {
+    return {
+      status: 409,
+      body: {
+        title: 'Conflict',
+        status: 409,
+        detail: 'Object not found in storage or uploaded byte count does not match declared sizeBytes.'
+      }
+    };
+  }
+
+  const transitioned = await uploadStore.transitionToScanningAndEnqueue({
+    id: upload.id,
+    tenantId: req.tenantId,
+    storageEtag: head.etag
+  });
+
+  if (!transitioned) {
+    return { status: 409, body: { title: 'Conflict', status: 409, detail: 'Upload state changed concurrently.' } };
+  }
+
+  return {
+    status: 202,
+    headers: { Location: `/uploads/${upload.id}`, 'Retry-After': '2' },
+    body: { uploadId: upload.id, status: 'SCANNING' }
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **Strict `POST /uploads/init`:** Validates `contentType` against an explicit allow-list (`415` on mismatch) and `sizeBytes` against `MAX_UPLOAD_BYTES`, then generates a server-owned `objectKey` (`quarantine/<tenantId>/<uploadId>`).
+2. **Constrained Presigned URL:** Signs `Content-Type` and `Content-Length` into the presigned `PUT` URL with a 300-second TTL so the client cannot upload a 10 GB executable using a URL issued for a 100 KB PNG.
+3. **`POST /uploads/:id/complete`:** Performs `HeadObject` to confirm the file actually landed in storage with the exact declared byte length, then atomically transitions `PENDING` -> `SCANNING` (with outbox job) and returns `202 Accepted`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Upload API
+    participant DB as PostgreSQL
+    participant S3 as Object Storage
+    participant W as Scanner Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /uploads/init { filename, contentType, sizeBytes }
+    API->>DB: INSERT uploads (status='PENDING', object_key='quarantine/...')
+    API-->>C: 201 Created { uploadId, uploadUrl, expiresAt }
+
+    C->>S3: PUT <uploadUrl> (Content-Length, Content-Type, binary body)
+    S3-->>C: 200 OK (ETag)
+
+    C->>API: POST /uploads/:id/complete
+    API->>S3: HeadObject(quarantine/...)
+    S3-->>API: contentLength matches
+    API->>DB: UPDATE uploads SET status='SCANNING' WHERE status='PENDING' + outbox
+    API-->>C: 202 Accepted, Location: /uploads/:id
+
+    W->>S3: Read header magic bytes & run AV scan
+    W->>S3: Copy to clean/<tenant>/<id> & delete quarantine
+    W->>DB: UPDATE uploads SET status='READY'
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE uploads (
+    id                TEXT PRIMARY KEY,
+    tenant_id         TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    object_key        TEXT NOT NULL UNIQUE,
+    content_type      TEXT NOT NULL,
+    size_bytes        BIGINT NOT NULL CHECK (size_bytes > 0),
+    storage_etag      TEXT NULL,
+    status            TEXT NOT NULL CHECK (status IN ('PENDING', 'SCANNING', 'READY', 'REJECTED', 'EXPIRED')),
+    expires_at        TIMESTAMPTZ NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_uploads_pending_expiry
+    ON uploads (expires_at)
+    WHERE status = 'PENDING';
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (Proxy 500 MB through API server):**
+
+| Step | Action | API Server Memory/Network | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | 50 clients `POST` 500 MB files | 25 GB buffered/streamed through API | API workers starve; health checks fail |
+| 2 | Client #12 drops Wi-Fi at 450 MB | Partial temp file leaked on API disk | Must restart from byte 0 |
+
+**Fixed (Presigned URL + Quarantine + Async Verification):**
+
+| Step | Action | API Server Load | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | `POST /uploads/init` | ~1 KB JSON, 1 DB `INSERT` | `201` with 5-min presigned URL |
+| 2 | Client `PUT`s 500 MB directly to S3 | **0 bytes** touch API server | S3 absorbs 500 MB at edge |
+| 3 | `POST /uploads/:id/complete` | `HeadObject` + 1 DB `UPDATE` | `202 Accepted`; worker verifies magic bytes & AV |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **API round trips:** 2 lightweight JSON calls (`init` + `complete`) plus async `GET /uploads/:id` poll.
+- **Data-plane round trips:** 1 `PUT` (or $K$ parallel resumable `UploadPart` `PUT`s for > 10 MB files) directly to Object Storage.
+- **Locking / Isolation:** `UPDATE uploads SET status = 'SCANNING' WHERE id = $1 AND tenant_id = $2 AND status = 'PENDING'` guarantees idempotent single-enqueue even if the client double-clicks `complete`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client abandons upload after `init`** | Orphaned `PENDING` DB row (or partial S3 multipart parts) | S3 Lifecycle rule aborts incomplete multipart uploads after 24h; DB reaper marks expired `PENDING` rows `EXPIRED` |
+| **Spoofed `Content-Type` (exe renamed `.pdf`)** | S3 accepts bytes matching signed `Content-Type` header | Scanner worker reads first bytes (magic bytes `%PDF-`) and marks `REJECTED` + deletes object on mismatch |
+| **Presigned URL expires mid-upload** | S3 returns `403 Request has expired` | For large files (> 10 MB), use S3 Multipart Upload and let client request refreshed part URLs for remaining parts |
+| **Duplicate `complete` call** | Client retries `POST /uploads/:id/complete` | `handleCompleteUpload` returns `202` idempotently when already `SCANNING`/`READY` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never trust `original_filename` as an S3 key:** Always generate a server-side UUID `object_key` to prevent path traversal (`../../`) and object overwrites.
+- **Quarantine before serving:** Never expose or serve files from the `quarantine/` prefix; only serve from `clean/` after magic-byte + malware scan passes, with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- **Short TTLs & strict CORS:** Set presigned URL TTL to 5–15 minutes and restrict bucket CORS `AllowedOrigins` to your exact frontend origins.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Datastore / Storage | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **AWS S3 / Cloudflare R2** | `PutObjectCommand` presigned URL (<= 5 GB) or `CreateMultipartUpload` + `UploadPart` | Presigning `Content-Length` + `Content-Type` forces S3 to reject mismatched uploads with `403` |
+| **Google Cloud Storage** | Signed URL v4 with `x-goog-content-length-range` or `tus` resumable protocol | GCS XML/JSON resumable session URI allows `Content-Range` chunk resume |
+| **PostgreSQL** | `uploads` metadata table + `outbox_events` in 1 TX | Partial index on `WHERE status = 'PENDING'` makes expiry cleanup fast |
+| **Redis** | Optional short-lived upload session cache `SET upload:<id> ... EX 300` | Keep durable `uploads` state in SQL so completed file metadata isn't lost on eviction |
+| **Client State** | Track `{ uploadId, bytesUploaded, totalBytes, partETags[] }` in IndexedDB/state | Supports pause/resume and `XMLHttpRequest.upload.onprogress` / `tus-js-client` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Disallowed MIME type | `POST /uploads/init` with `application/x-msdownload` | `415 Unsupported Media Type` |
+| Oversized file | `POST /uploads/init` with `sizeBytes: 9999999999` | `400 Bad Request` |
+| Tampered upload size | Client uploads 10 bytes when `init` declared 1000 bytes | S3 rejects `PUT` (`403`) or `complete` rejects (`409`) |
+| Complete before uploading | Call `POST /uploads/:id/complete` without `PUT` to S3 | `409 Conflict` (`HeadObject` missing) |
+| Idempotent complete | Call `POST /uploads/:id/complete` twice after S3 `PUT` | Both return `202 Accepted`; only 1 scan job enqueued |
+| Spoofed magic bytes | Upload ELF binary with `Content-Type: image/png` | Scanner marks `REJECTED` and deletes quarantined object |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Tiny payloads (< 100 KB):** Small JSON payloads or tiny user avatars where the extra `init` + `complete` round trips add more latency than direct upload, and API server memory impact is negligible.
+- **Server-generated files:** Reports generated by your own backend workers should be written directly to S3 by the worker.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Long-Running Operations with `202` and Polling](./05-long-running-operations-with-202-and-polling.md)
+- [Upload Progress and Resumable Uploads](../../frontend/04-realtime-and-media/03-upload-progress-and-resumable-uploads.md)
+- [Enqueue via Outbox](../../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should you never stream 500 MB file uploads through your API application servers?</summary>
+
+Streaming large files through API servers consumes worker threads/event-loop memory, saturates API network interfaces, risks load-balancer timeouts (e.g., 60s), and doubles bandwidth costs. Presigned URLs offload the entire binary data plane directly to Object Storage.
+
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. If the client uploads directly to S3, how do you stop an attacker from uploading a 10 GB malware binary?</summary>
+
+1) Sign exact `Content-Length` (or `content-length-range` in POST policy) and `Content-Type` into the short-lived presigned URL so S3 rejects mismatched sizes/types with `403`. 2) Upload into a private `quarantine/` prefix. 3) On `POST /uploads/:id/complete`, verify `HeadObject` and run an async worker to inspect magic bytes and scan for malware before promoting to `clean/`.
+
+</details>
+
+<details>
+<summary>3. How do you handle resumable uploads for a 500 MB video on flaky mobile networks?</summary>
+
+Use S3 Multipart Upload (or the `tus` resumable upload protocol). Split the file into 5–10 MB parts, request presigned `UploadPart` URLs from the API, persist completed `{ partNumber, etag }` pairs on the client, and call `CompleteMultipartUpload` once all parts succeed.
+
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for File Upload with Presigned and Resumable Uploads</summary>
+<summary>Exercise 1: Design the multipart init/complete flow for files > 10 MB</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for File Upload with Presigned and Resumable Uploads
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
+FUNCTION handleInitMultipart(uploadStore, s3Client, request)
+    uploadId = generateUuid()
+    key = "quarantine/" + request.tenantId + "/" + uploadId
+    s3UploadId = s3Client.createMultipartUpload(key, request.body.contentType)
+    partCount = ceil(request.body.sizeBytes / 10485760) // 10 MB parts
+
+    partUrls = []
+    FOR partNumber = 1 TO partCount DO
+        partUrls.push({
+            partNumber: partNumber,
+            url: s3Client.presignUploadPart(key, s3UploadId, partNumber, 900)
+        })
+    END FOR
+
+    uploadStore.createPendingMultipart(uploadId, key, s3UploadId, partCount)
+    RETURN { status: 201, body: { uploadId, partUrls } }
+END FUNCTION
 ```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+
 </details>
 
 ## 18. Summary
-- **File Upload with Presigned and Resumable Uploads:** - Never stream 500 MB files through your API app servers!
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Never stream large files through API app servers;** use the API strictly as a control plane.
+- Issue short-lived presigned URLs (`POST /uploads/init`) with strict `Content-Length`, `Content-Type`, and server-generated `quarantine/` keys.
+- Verify existence via `HeadObject` in `POST /uploads/:id/complete`, transition to `SCANNING` (`202 Accepted`), and run async magic-byte + malware verification before marking `READY`.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [AWS S3 — Uploading Objects Using Presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/PresignedUrlUploadObject.html)
+- [tus — Open Protocol for Resumable File Uploads](https://tus.io/protocols/resumable-upload)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [05-long-running-operations-with-202-and-polling](./05-long-running-operations-with-202-and-polling.md) | [Module README](./README.md) | [07-versioning-and-compatibility](./07-versioning-and-compatibility.md) |
+**Navigation:** [Previous: Long-Running Operations with 202 and Polling](./05-long-running-operations-with-202-and-polling.md) | [Section Index](./README.md) | [Next: Versioning and Compatibility](./07-versioning-and-compatibility.md)

@@ -1,14 +1,14 @@
 # Long-Running Operations with `202` and Polling
 
-> **Intent:** - For work > 2–5 seconds (exports, imports, transcoding), return **`202 Accepted`** with `Location: /jobs/:id`, `Retry-After: 3`, and `{ jobId, status: "PENDING" }`.
+> **Intent:** Decouple slow work (> 2–5 seconds) from HTTP request timeouts by returning `202 Accepted` with `Location` and `Retry-After` headers, persisting a job resource, and letting clients poll `GET /jobs/:id` with bounded backoff.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-soft-delete-and-restore](./04-soft-delete-and-restore.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Backend API + Worker + Frontend Polling) |
+| **Prerequisites** | [Enqueue via Outbox](../../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md), [Queue vs Inline](../../anti-patterns-and-decisions/14-queue-vs-inline.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis, MongoDB, DynamoDB, Client State |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,406 @@
 ---
 
 ## 1. Problem
-In production systems, **Long-Running Operations with `202` and Polling** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A user clicks "Export 250,000 Invoices to CSV" or uploads a video for transcoding. The work takes 15–90 seconds. If the API tries to complete it synchronously inside `POST /exports`:
+1. **Gateway & Browser Timeouts:** CDNs, load balancers (AWS ALB default 60s, Cloudflare 100s), and mobile networks drop the connection with `504 Gateway Timeout`.
+2. **Duplicate work on retry:** The client sees `504` and retries `POST /exports`, spawning a second 90-second export while the first is still burning CPU.
+3. **Worker/thread starvation:** Holding open HTTP connections ties up Node/API worker slots and database connections.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Synchronous heavy work inside HTTP request handler
+async function createExportNaive(req, res, db) {
+  const rows = await db.query('SELECT * FROM invoices WHERE tenant_id = $1', [req.tenantId]);
+  const csv = convertRowsToCsv(rows); // Blocks event loop for 20s, OOMs on 250k rows
+  const url = await uploadToS3(csv);  // Gateway times out at 60s -> 504!
+  res.status(200).json({ downloadUrl: url });
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+- **504 Gateway Timeout:** Upstream proxies sever the socket before `uploadToS3` finishes, leaving the client with no result and no handle to check progress.
+- **No visibility:** Users cannot refresh the page and see whether their export is still running, completed, or failed.
+- **Aggressive client polling:** Even when teams switch to async jobs, without `Retry-After` and client backoff, 1,000 clients polling every 200ms create a self-inflicted DDoS ("polling storm").
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Fast admission (< 100ms):** `POST /exports` must durably persist the job record (and outbox/queue message) and return `202 Accepted` immediately.
+- **Standard HTTP headers:** Return `Location: /jobs/:id` and `Retry-After: 3` (in seconds) on `202` and `PENDING`/`RUNNING` poll responses.
+- **Idempotent submission:** Support `Idempotency-Key` on `POST /exports` so network retries return the existing `jobId` instead of starting duplicate exports.
+- **Explicit state machine:** `PENDING` -> `RUNNING` -> `COMPLETED` (with `result` / `downloadUrl`) or `FAILED` (with RFC 9457 `error` Problem Details).
+- **Bounded polling:** Clients must respect `Retry-After` + exponential backoff with jitter + max poll budget.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Enqueue & Return `202`:** Client sends `POST /exports`. Server inserts a `jobs` row with `status = 'PENDING'` (and outbox event in the same TX), then returns:
+   - Status: **`202 Accepted`**
+   - Headers: `Location: /jobs/job_123`, `Retry-After: 3`
+   - Body: `{ jobId: "job_123", status: "PENDING" }`
+2. **Background Execution:** A worker claims the job (`PENDING` -> `RUNNING`), executes the export, and transitions it to `COMPLETED` (storing `resultUrl`) or `FAILED` (storing sanitized Problem Details `error`).
+3. **Poll `GET /jobs/:id`:** Client polls `GET /jobs/job_123` respecting `Retry-After` and backoff until `status` is terminal (`COMPLETED` or `FAILED`).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+stateDiagram-v2
+    [*] --> PENDING: "POST /exports -> 202 Accepted"
+    PENDING --> RUNNING: "Worker claims job"
+    RUNNING --> COMPLETED: "Result ready -> GET /jobs/:id returns result"
+    RUNNING --> FAILED: "Permanent error -> GET /jobs/:id returns Problem Details"
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE JobStore
+    FUNCTION createJobWithOutbox(tenantId, type, payload, idempotencyKey) -> Job
+    FUNCTION getJob(tenantId, jobId) -> Job OR NULL
+END INTERFACE
+
+FUNCTION handleCreateExport(store, request)
+    job = store.createJobWithOutbox(
+        request.tenantId,
+        "INVOICE_EXPORT",
+        request.body,
+        request.headers["idempotency-key"]
+    )
+    RETURN {
+        status: 202,
+        headers: {
+            "Location": "/jobs/" + job.id,
+            "Retry-After": "3"
+        },
+        body: { jobId: job.id, status: job.status }
+    }
+END FUNCTION
+
+FUNCTION handleGetJob(store, request)
+    job = store.getJob(request.tenantId, request.params.id)
+    IF job IS NULL THEN
+        RETURN { status: 404, problem: "Job not found" }
+    END IF
+
+    IF job.status == "PENDING" OR job.status == "RUNNING" THEN
+        RETURN {
+            status: 200,
+            headers: { "Retry-After": "3", "Cache-Control": "no-store" },
+            body: { jobId: job.id, status: job.status, progress: job.progress }
+        }
+    END IF
+
+    IF job.status == "COMPLETED" THEN
+        RETURN {
+            status: 200,
+            headers: { "Cache-Control": "private, max-age=60" },
+            body: { jobId: job.id, status: "COMPLETED", result: job.result }
+        }
+    END IF
+
+    RETURN {
+        status: 200,
+        body: { jobId: job.id, status: "FAILED", error: job.errorProblemDetails }
+    }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+### Clean JavaScript Implementation
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+
+export async function handleCreateExport(store, req) {
+  const idempotencyKey = req.headers?.['idempotency-key'] ?? null;
+  const job = await store.createJob({
+    tenantId: req.tenantId,
+    type: 'INVOICE_EXPORT',
+    params: req.body ?? {},
+    idempotencyKey
   });
 
-  if (result.conflict) {
+  return {
+    status: 202,
+    headers: {
+      Location: `/jobs/${job.id}`,
+      'Retry-After': '3'
+    },
+    body: {
+      jobId: job.id,
+      status: job.status // "PENDING"
+    }
+  };
+}
+
+export async function handleGetJob(store, req) {
+  const job = await store.findJob(req.tenantId, req.params.id);
+  if (!job) {
     return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      status: 404,
+      body: {
+        type: 'https://example.com/probs/job-not-found',
+        title: 'Not Found',
+        status: 404,
+        detail: `Job ${req.params.id} was not found.`
+      }
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  if (job.status === 'PENDING' || job.status === 'RUNNING') {
+    return {
+      status: 200,
+      headers: {
+        'Retry-After': String(job.recommendedPollSeconds ?? 3),
+        'Cache-Control': 'no-store'
+      },
+      body: {
+        jobId: job.id,
+        status: job.status,
+        progressPct: job.progressPct ?? 0
+      }
+    };
+  }
+
+  if (job.status === 'COMPLETED') {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'private, max-age=60' },
+      body: {
+        jobId: job.id,
+        status: 'COMPLETED',
+        result: job.result
+      }
+    };
+  }
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'private, max-age=60' },
+    body: {
+      jobId: job.id,
+      status: 'FAILED',
+      error: job.error // RFC 9457 Problem Details object
+    }
+  };
+}
+
+// Client-side polling helper with Retry-After + exponential backoff + jitter
+export async function pollJobUntilDone(fetchJson, jobPath, { maxWaitMs = 120_000, signal } = {}) {
+  const deadline = Date.now() + maxWaitMs;
+  let attempt = 0;
+
+  while (Date.now() < deadline) {
+    const { status, headers, body } = await fetchJson(jobPath, { signal });
+    if (status === 404) {
+      throw new Error(`Job not found at ${jobPath}`);
+    }
+    if (body.status === 'COMPLETED') {
+      return body.result;
+    }
+    if (body.status === 'FAILED') {
+      const err = new Error(body.error?.detail || 'Async job failed');
+      err.problem = body.error;
+      throw err;
+    }
+
+    const retryAfterSec = Number(headers?.['retry-after']) || 3;
+    const backoffMs = Math.min(retryAfterSec * 1000 * Math.pow(1.5, attempt), 15_000);
+    const jitterMs = Math.floor(Math.random() * 500);
+    attempt += 1;
+
+    await new Promise((resolve) => setTimeout(resolve, backoffMs + jitterMs));
+  }
+
+  throw new Error('Polling timed out waiting for job completion.');
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **`handleCreateExport` (`202 Accepted`):** Creates the job row (deduplicating via `idempotencyKey` if provided) and immediately returns `202` with `Location: /jobs/:id`, `Retry-After: 3`, and `{ jobId, status: "PENDING" }`.
+2. **`handleGetJob`:** Returns `no-store` while `PENDING` or `RUNNING` so browsers/CDNs never cache an in-progress status, and returns `result` on `COMPLETED` or RFC 9457 Problem Details `error` on `FAILED`.
+3. **`pollJobUntilDone`:** Respects the server's `Retry-After` header, applies capped exponential backoff (`1.5^attempt`, max 15s) plus random jitter (`0–500ms`), and enforces a `maxWaitMs` deadline and `AbortSignal`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Jobs API
+    participant DB as PostgreSQL
+    participant W as Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /exports (Idempotency-Key: k1)
+    API->>DB: INSERT jobs (PENDING) + outbox_events in 1 TX
+    DB-->>API: job_123
+    API-->>C: 202 Accepted, Location: /jobs/job_123, Retry-After: 3
+
+    W->>DB: Claim job_123 (PENDING -> RUNNING)
+    C->>API: GET /jobs/job_123 (after 3s)
+    API->>DB: SELECT status FROM jobs WHERE id='job_123'
+    DB-->>API: RUNNING (45%)
+    API-->>C: 200 OK { status: "RUNNING", progressPct: 45 }, Retry-After: 3
+
+    W->>DB: UPDATE jobs SET status='COMPLETED', result={ downloadUrl }
+    C->>API: GET /jobs/job_123 (after backoff)
+    API->>DB: SELECT * FROM jobs WHERE id='job_123'
+    DB-->>API: COMPLETED
+    API-->>C: 200 OK { status: "COMPLETED", result: { downloadUrl } }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE jobs (
+    id              TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL,
+    type            TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED')),
+    progress_pct    INTEGER NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
+    idempotency_key TEXT NULL,
+    result          JSONB NULL,
+    error           JSONB NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX uq_jobs_tenant_idempotency
+    ON jobs (tenant_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX idx_jobs_tenant_created
+    ON jobs (tenant_id, created_at DESC);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Synchronous `POST /exports`):**
+
+| Step | Time | Client | Server | Gateway | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `0s` | `POST /exports` | Queries 250k rows | Open connection | Waiting |
+| 2 | `60s` | Waiting | Still building CSV | Hits 60s timeout | **`504 Gateway Timeout`** |
+| 3 | `62s` | Retries `POST /exports` | Starts 2nd export | 2 jobs burning CPU | Duplicate work + failure |
+
+**Fixed (`202 Accepted` + `Location` + Backoff Polling):**
+
+| Step | Time | Client | Server / Worker | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `0.05s` | `POST /exports` | Inserts `job_123 (PENDING)` | `202 Accepted, Location: /jobs/job_123, Retry-After: 3` |
+| 2 | `3.1s` | `GET /jobs/job_123` | Worker is `RUNNING (40%)` | `200 OK { status: "RUNNING" }` |
+| 3 | `8.0s` | `GET /jobs/job_123` | Worker finished (`COMPLETED`) | `200 OK { status: "COMPLETED", result: { downloadUrl } }` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Submission round trips:** 1 ACID transaction inserting `jobs` + `outbox_events`.
+- **Poll round trips:** 1 primary-key indexed `SELECT` per poll interval (`Cache-Control: no-store` while active).
+- **Locking / Isolation:** Worker uses `UPDATE jobs SET status = 'RUNNING' WHERE id = $1 AND status = 'PENDING'` (or `FOR UPDATE SKIP LOCKED`) so two workers never execute the same job.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Worker crashes mid-job** | Job stays `RUNNING` forever | Store `lease_expires_at`; reaper resets expired `RUNNING` jobs to `PENDING` or `FAILED` |
+| **Client closes tab** | Polling stops, but job still completes | List recent jobs at `GET /jobs` so user can download on return |
+| **Polling storm** | Thousands of clients poll every 200ms | Return `Retry-After: 3–10` and enforce server-side rate limits on `GET /jobs/:id` |
+| **Expired download URL** | Signed S3 URL in `result` expires after 15 min | Regenerate a fresh short-lived signed URL on `GET /jobs/:id` rather than persisting expired URLs |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Tenant scoping on `GET /jobs/:id`:** Always query `WHERE id = $1 AND tenant_id = $2`. Never allow unauthenticated or cross-tenant access to `Location: /jobs/:id` (use unguessable UUIDv4/ULID job IDs).
+- **Sanitized `FAILED` errors:** Store internal stack traces in structured logs, and persist only safe, user-facing Problem Details in `jobs.error`.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `jobs` + `outbox_events` in 1 TX; `JSONB` for `result`/`error` | Use `FOR UPDATE SKIP LOCKED` if polling DB directly as a queue |
+| **MySQL** | `jobs` table + `JSON` columns (`8.0+`) | Use `SKIP LOCKED` (`8.0.1+`) for worker claims |
+| **SQLite** | `jobs` table with `TEXT` JSON columns | Single-writer lock; keep poll reads fast with WAL mode |
+| **MongoDB** | `jobs` collection with TTL index `{ expiresAt: 1 }` (`expireAfterSeconds: 0`) | Auto-purges old completed job records after 7 days |
+| **DynamoDB** | `PutItem` with `ConditionExpression: "attribute_not_exists(id)"` + DynamoDB TTL attribute | Enable DynamoDB Streams to trigger Lambda worker without separate outbox |
+| **Redis** | `HSET job:<id>` with `EX 86400` + `LPUSH`/`XADD` stream | Only use Redis alone if losing in-flight job status on Redis restart is acceptable |
+| **Client State** | Track `jobId` + `status` in query cache; cancel `setTimeout` on component unmount via `AbortController` | Stop polling immediately when tab unmounts or `maxWaitMs` expires |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Job submission | `POST /exports` | `202 Accepted`, `Location: /jobs/...`, `Retry-After: 3`, `{ jobId, status: "PENDING" }` |
+| Idempotent retry | `POST /exports` twice with same `Idempotency-Key` | Both return same `jobId`; only 1 job row created |
+| Poll while running | `GET /jobs/:id` when `RUNNING` | `200 OK`, `Cache-Control: no-store`, `Retry-After` header |
+| Poll on completion | `GET /jobs/:id` when `COMPLETED` | `200 OK`, `status: "COMPLETED"`, `result` present |
+| Poll on failure | `GET /jobs/:id` when `FAILED` | `200 OK`, `status: "FAILED"`, Problem Details `error` present |
+| Cross-tenant access | Tenant B calls `GET /jobs/:id` owned by Tenant A | `404 Not Found` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Fast operations (< 500ms):** Returning `202` and forcing a poll round trip adds unnecessary latency for operations that finish well within HTTP budgets.
+- **True real-time streaming:** If the client needs sub-second token-by-token updates (e.g., LLM streaming or live chat), use SSE or WebSockets instead of polling.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Enqueue via Outbox](../../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Polling Storms Anti-Pattern](../../anti-patterns-and-decisions/10-polling-storms.md)
+- [Queue vs Inline](../../anti-patterns-and-decisions/14-queue-vs-inline.md)
+- [File Upload with Presigned and Resumable Uploads](./06-file-upload-with-presigned-and-resumable-uploads.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why return 202 Accepted instead of 200 OK or 201 Created when starting an async job?</summary>
+
+`200 OK` implies the operation is complete; `201 Created` implies the target resource (e.g., the exported file) already exists. `202 Accepted` (RFC 9110) specifically means the request has been accepted for processing, processing has not completed, and the `Location` header points to a status monitor (`/jobs/:id`).
+
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you prevent clients from DDoSing GET /jobs/:id with polling storms?</summary>
+
+Return a `Retry-After` header (e.g., `3` seconds) on `202` and `RUNNING` responses, instruct clients to use exponential backoff with random jitter, set a maximum poll timeout, and apply per-user rate limiting on `GET /jobs/:id`.
+
+</details>
+
+<details>
+<summary>3. Should GET /jobs/:id return 500 or 200 when the background job FAILED?</summary>
+
+Return **`200 OK`** with `{ status: "FAILED", error: { ...ProblemDetails } }` because the `GET /jobs/:id` request itself succeeded in retrieving the job's terminal state. Returning `500` would trick HTTP clients and proxies into thinking the status endpoint is broken and retrying `GET /jobs/:id`.
+
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Long-Running Operations with `202` and Polling</summary>
+<summary>Exercise 1: Add a cancel endpoint POST /jobs/:id/cancel</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Long-Running Operations with `202` and Polling
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
+FUNCTION handleCancelJob(store, request)
+    updated = store.cancelIfPendingOrRunning(request.tenantId, request.params.id)
+    IF updated THEN
+        RETURN { status: 200, body: { jobId: request.params.id, status: "CANCELLED" } }
+    END IF
+
+    job = store.findJob(request.tenantId, request.params.id)
+    IF job IS NULL THEN
+        RETURN { status: 404, problem: "Job not found" }
+    END IF
+    RETURN { status: 409, problem: "Job already in terminal state: " + job.status }
+END FUNCTION
 ```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+
 </details>
 
 ## 18. Summary
-- **Long-Running Operations with `202` and Polling:** - For work > 2–5 seconds (exports, imports, transcoding), return **`202 Accepted`** with `Location: /jobs/:id`, `Retry-After: 3`, and `{ jobId, status: "PENDING" }`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Offload work taking > 2–5 seconds to a background worker and return **`202 Accepted`** with `Location: /jobs/:id`, `Retry-After: 3`, and `{ jobId, status: "PENDING" }`.
+- Persist the job record (and outbox event) atomically in 1 transaction, supporting `Idempotency-Key` on submission.
+- Poll `GET /jobs/:id` with `Retry-After` + exponential backoff + jitter until `COMPLETED` (returns `result`) or `FAILED` (returns Problem Details).
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [RFC 9110 — 202 Accepted](https://www.rfc-editor.org/rfc/rfc9110#name-202-accepted)
+- [Azure Architecture Center — Asynchronous Request-Reply Pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-soft-delete-and-restore](./04-soft-delete-and-restore.md) | [Module README](./README.md) | [06-file-upload-with-presigned-and-resumable-uploads](./06-file-upload-with-presigned-and-resumable-uploads.md) |
+**Navigation:** [Previous: Soft Delete and Restore](./04-soft-delete-and-restore.md) | [Section Index](./README.md) | [Next: File Upload with Presigned and Resumable Uploads](./06-file-upload-with-presigned-and-resumable-uploads.md)

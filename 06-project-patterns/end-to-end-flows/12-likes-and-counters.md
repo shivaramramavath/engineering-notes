@@ -1,14 +1,14 @@
 # End-to-End Flow 12: Likes and Counters
 
-> **Intent:** 1. Client optimistically toggles heart icon and sends `PUT /posts/:id/like` (naturally idempotent!).
+> **Intent:** Handle high-concurrency likes with optimistic UI, idempotent `PUT` persistence, and Redis write-behind delta buffering so hot posts never suffer SQL row-lock contention.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [11-notifications-fan-out](./11-notifications-fan-out.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Frontend + Backend + SQL + Redis Write-Behind) |
+| **Prerequisites** | [Non-Urgent Database Updates via Redis](../async-and-caching/02-write-behind/00-non-urgent-database-updates-via-redis.md), [Optimistic Update and Rollback](../frontend/02-mutations/00-optimistic-update-and-rollback.md) |
+| **Datastores** | PostgreSQL / SQLite, Redis (`HINCRBY`, `HGETALL`) |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,279 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 12: Likes and Counters** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A viral post receives 5,000 likes per second. If every like executes `UPDATE posts SET likes_count = likes_count + 1 WHERE id = $1` synchronously in PostgreSQL or MySQL, all 5,000 transactions queue behind the **same single row lock** on `posts`. Connection pools saturate, p99 latency spikes to seconds, and unrelated queries on `posts` stall—all for a counter that users do not need to be accurate to the millisecond.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Toggle POST + synchronous UPDATE posts.likes_count on every click
+export async function toggleLikeNaive(db, req) {
+  const exists = await db.query(
+    'SELECT 1 FROM likes WHERE post_id = $1 AND user_id = $2',
+    [req.postId, req.userId]
+  );
+
+  if (exists.rowCount > 0) {
+    await db.query('DELETE FROM likes WHERE post_id = $1 AND user_id = $2', [req.postId, req.userId]);
+    await db.query('UPDATE posts SET likes_count = likes_count - 1 WHERE id = $1', [req.postId]);
+  } else {
+    await db.query('INSERT INTO likes (post_id, user_id) VALUES ($1, $2)', [req.postId, req.userId]);
+    // Hot row lock bottleneck! 5,000 concurrent requests serialize on this single row!
+    await db.query('UPDATE posts SET likes_count = likes_count + 1 WHERE id = $1', [req.postId]);
+  }
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+1. **Hot-row lock contention:** Synchronously updating `posts.likes_count` serializes every concurrent like on the same post onto one B-tree row lock.
+2. **Non-idempotent toggle:** A `POST /like` toggle breaks on retry—if the first request timed out after succeeding, the retry *unlikes* the post!
+3. **Check-then-act race:** Two rapid double-clicks can both pass `SELECT 1` before either `INSERT`s, causing a `23505` unique violation or double-decrementing `likes_count`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Idempotency:** Use `PUT /posts/:id/like` to like and `DELETE /posts/:id/like` to unlike—both are naturally idempotent under retries.
+- **Exactness of relationship vs counter:** Whether user `U` likes post `P` (`likes` table) must be **strictly accurate**; the aggregate `likes_count` can tolerate **5–10 seconds** of eventual consistency.
+- **Zero hot-row contention:** Never `UPDATE posts SET likes_count = ...` synchronously in the request path.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Separate **authoritative membership (`likes` table)** from **buffered aggregate counting (Redis write-behind)**:
+1. Client optimistically flips the heart icon and increments the local count, sending `PUT /posts/:id/like` (or `DELETE /posts/:id/like`).
+2. API executes **1 SQL statement**: `INSERT INTO likes (post_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING post_id` (or `DELETE ... RETURNING post_id`).
+3. **Only if 1 row was inserted/deleted**, API increments/decrements the delta in Redis: `HINCRBY post_likes_delta <post_id> 1` (or `-1`).
+4. Every 5–10 seconds, a background flusher atomically swaps/reads deltas from Redis and applies **one batched `UPDATE posts`** per post ID.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    UI["Client UI (Optimistic Heart)"] -->|"PUT /posts/:id/like"| API["API Server"]
+    API -->|"1. INSERT ON CONFLICT DO NOTHING RETURNING post_id"| DB[("SQL (likes)")]
+    API -->|"2. If 1 row affected: HINCRBY post_likes_delta"| Redis[("Redis Delta Hash")]
+    Worker["Flusher Worker (every 5-10s)"] -->|"3. Atomic RENAME/HGETALL"| Redis
+    Worker -->|"4. 1 Batched UPDATE posts"| DB
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION likePost(db, redis, postId, userId)
+    inserted = db.execute(
+        "INSERT INTO likes (post_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING post_id",
+        postId, userId
+    )
+    IF inserted.rowCount == 1 THEN
+        redis.hincrby("post_likes_delta", postId, 1)
+    END IF
+    RETURN { liked: TRUE }
+END FUNCTION
+
+FUNCTION unlikePost(db, redis, postId, userId)
+    deleted = db.execute(
+        "DELETE FROM likes WHERE post_id = ? AND user_id = ? RETURNING post_id",
+        postId, userId
+    )
+    IF deleted.rowCount == 1 THEN
+        redis.hincrby("post_likes_delta", postId, -1)
+    END IF
+    RETURN { liked: FALSE }
+END FUNCTION
+
+FUNCTION flushLikeDeltas(db, redis)
+    deltas = redis.atomicDrainHash("post_likes_delta")
+    IF deltas is empty THEN RETURN
+    db.batchApplyLikeDeltas(deltas) // UPDATE posts SET likes_count = GREATEST(0, likes_count + delta)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+// Dependency-free Ports & Adapters implementation (ES2024+)
+export async function likePost(likeStore, deltaBuffer, { postId, userId }) {
+  // 1 SQL statement: returns true only if this call actually created the like
+  const created = await likeStore.insertLikeIfAbsent(postId, userId);
+  if (created) {
+    await deltaBuffer.increment('post_likes_delta', postId, 1);
   }
+  return { status: 200, liked: true };
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+export async function unlikePost(likeStore, deltaBuffer, { postId, userId }) {
+  // 1 SQL statement: returns true only if a row was actually removed
+  const removed = await likeStore.deleteLikeIfPresent(postId, userId);
+  if (removed) {
+    await deltaBuffer.increment('post_likes_delta', postId, -1);
+  }
+  return { status: 200, liked: false };
+}
+
+// Background worker run every 5-10 seconds
+export async function flushLikeDeltas(postStore, deltaBuffer) {
+  // Atomically rename key (or Lua HGETALL + DEL) so concurrent HINCRBYs go to a fresh hash
+  const deltas = await deltaBuffer.drainHash('post_likes_delta');
+  const entries = Object.entries(deltas)
+    .map(([postId, delta]) => ({ postId, delta: Number(delta) }))
+    .filter((e) => e.delta !== 0);
+
+  if (entries.length === 0) return 0;
+
+  await postStore.applyLikeDeltasBatch(entries);
+  return entries.length;
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Idempotent `PUT` / `DELETE`:** `likePost` always returns `{ liked: true }` whether it inserted a row or hit `ON CONFLICT DO NOTHING`. Retrying a timed-out `PUT` never toggles the like off.
+2. **Guarded Redis increment:** `deltaBuffer.increment` is **only** called when `created === true` (or `removed === true`), guaranteeing that duplicate retries do not inflate `post_likes_delta`.
+3. **Atomic drain (`drainHash`):** The flusher renames `post_likes_delta` to a temporary processing key (or uses a Redis Lua script to `HGETALL` + `DEL` atomically) before running the SQL batch `UPDATE`, so incoming `HINCRBY` calls during the SQL update are never lost.
+4. **Single batched SQL update:** Instead of 5,000 `UPDATE posts` statements, the flusher issues **1** batched `UPDATE` per 5–10 second window.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C as Client UI
+    participant API as Likes API
+    participant DB as PostgreSQL
+    participant R as Redis
+    participant W as Flusher Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    C->>C: Optimistically fill heart (+1)
+    C->>API: PUT /posts/p1/like
+    API->>DB: INSERT INTO likes ... ON CONFLICT DO NOTHING RETURNING post_id
+    DB-->>API: 1 row (created=true)
+    API->>R: HINCRBY post_likes_delta p1 1
+    API-->>C: 200 OK { liked: true }
+    Note over C,API: If client retries PUT, DB returns 0 rows -> no HINCRBY
+    loop Every 5-10 seconds
+        W->>R: Lua: HGETALL + DEL post_likes_delta
+        R-->>W: { p1: 423 }
+        W->>DB: UPDATE posts SET likes_count = GREATEST(0, likes_count + 423) WHERE id = p1
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE posts (
+    id          UUID PRIMARY KEY,
+    author_id   UUID NOT NULL,
+    likes_count BIGINT NOT NULL DEFAULT 0 CHECK (likes_count >= 0)
 );
+
+CREATE TABLE likes (
+    post_id    UUID NOT NULL,
+    user_id    UUID NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (post_id, user_id)
+);
+
+-- Batched delta flush in PostgreSQL
+UPDATE posts AS p
+SET likes_count = GREATEST(0, p.likes_count + d.delta)
+FROM unnest($1::uuid[], $2::bigint[]) AS d(post_id, delta)
+WHERE p.id = d.post_id;
+```
+
+```redis
+# Write-behind delta buffer
+HINCRBY post_likes_delta "post-uuid-1" 1
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Concurrent Likes + Retry):**
+| Step | Request A (User 1) | Request B (User 1 Retry) | `posts.likes_count` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `SELECT` -> not found | — | `10` | Proceeds to insert |
+| 2 | `INSERT` + `UPDATE +1` | — | `11` | Row lock held; client times out |
+| 3 | — | `SELECT` -> found! | `11` | Toggle treats retry as unlike! |
+| 4 | — | `DELETE` + `UPDATE -1` | `10` | **User's like accidentally removed** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Idempotent `PUT` + Redis Delta):**
+| Step | Request A (User 1) | Request B (User 1 Retry) | `likes` Table | `post_likes_delta` | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `INSERT ON CONFLICT DO NOTHING` -> 1 row | — | `(p1, u1)` | `p1: +1` | Client times out |
+| 2 | — | `INSERT ON CONFLICT DO NOTHING` -> 0 rows | `(p1, u1)` | `p1: +1` (untouched) | Returns `200 { liked: true }` |
+| 3 | Flusher drains `p1: +1` | — | `(p1, u1)` | `0` | `posts.likes_count` += 1 |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 3 SQL round trips per like, with a heavy exclusive row lock on `posts`.
+- **Fixed round trips:** 1 SQL round trip (`likes` table only) + 1 Redis `HINCRBY`.
+- **Locking / Isolation:** `likes` PK `(post_id, user_id)` only locks the `(post_id, user_id)` pair—different users never contend with each other.
+- **Consistency:** Strong consistency for `likes` membership; eventual consistency (5–10 s lag) for `posts.likes_count`.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Un-persisted Redis crash** | Deltas from the last 5–10 s are lost | Acceptable for social likes; run a nightly reconciliation job `COUNT(*)` from `likes` |
+| **Flusher crashes after draining Redis** | Drained deltas not written to SQL | Rename to `post_likes_delta:processing:<id>` and `DEL` only after SQL commit succeeds |
+| **Like then immediate unlike** | `+1` then `-1` in Redis | Net delta is `0`; flusher skips zero-delta entries |
+| **Post deleted before flush** | `UPDATE posts` matches 0 rows | Safe no-op; `WHERE p.id = d.post_id` ignores missing posts |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Authentication:** Derive `userId` strictly from the authenticated session; never accept `userId` in the request body.
+- **Abuse / bot protection:** Rate-limit `PUT /posts/:id/like` per user/IP to prevent automated like-spamming.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT ... ON CONFLICT DO NOTHING RETURNING post_id` + `unnest` batch `UPDATE` | Add `CHECK (likes_count >= 0)` |
+| **MySQL** | `INSERT IGNORE` + check `ROW_COUNT() = 1` | `INSERT IGNORE` also ignores other errors; check `affectedRows` carefully |
+| **SQLite** | `INSERT OR IGNORE` + `changes()` check | Use WAL mode; batch flush in a single transaction |
+| **MongoDB** | `updateOne(..., { $setOnInsert: ... }, { upsert: true })` checking `upsertedCount === 1` | `bulkWrite` for batched counter increments |
+| **DynamoDB** | `PutItem` with `attribute_not_exists(pk)` | Use DynamoDB Streams + Lambda to aggregate and update post item |
+| **Redis** | `HINCRBY post_likes_delta <postId> 1` | Use Lua `HGETALL` + `DEL` (or `RENAME`) to drain without losing concurrent writes |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path | User likes post, flusher runs | `likes` has 1 row, `likes_count` increases by 1 after flush |
+| Duplicate `PUT` retry | Send `PUT /like` twice for same user | `likes` has 1 row, Redis delta is `+1` (not `+2`) |
+| Unlike after like | `PUT /like` then `DELETE /like` before flush | `likes` has 0 rows, net Redis delta is `0` |
+| 1,000 concurrent users | 1,000 distinct users like same post | 0 row-lock timeouts on `posts`, `likes_count` = 1,000 after flush |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Financial balances or inventory counts:** Never use Redis write-behind for money or stock—a 5-second Redis crash would lose authoritative debits/credits.
+- **Low-traffic internal tools:** If a table gets `< 5` updates/sec, a direct `UPDATE` in SQL is simpler and avoids operating a flusher worker.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Non-Urgent Database Updates via Redis](../async-and-caching/02-write-behind/00-non-urgent-database-updates-via-redis.md)
+- [Reconciliation and Acceptable Loss](../async-and-caching/02-write-behind/03-reconciliation-and-acceptable-loss.md)
+- [Optimistic Update and Rollback](../frontend/02-mutations/00-optimistic-update-and-rollback.md)
+- [Created vs Already Existed Signal](../data-access/01-create/02-created-vs-already-existed-signal.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why use PUT /posts/:id/like and DELETE /posts/:id/like instead of POST /posts/:id/toggle-like?</summary>
+`PUT` and `DELETE` are idempotent. If a network timeout causes the client to retry `PUT /like`, the server leaves the post liked. With a toggle endpoint, retrying a timed-out request flips the state back to unliked.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you drain `post_likes_delta` in Redis without losing increments that arrive during the SQL flush?</summary>
+Use `RENAME post_likes_delta post_likes_delta:flushing` (or a Lua script that reads and deletes the key atomically). New `HINCRBY` calls immediately create a fresh `post_likes_delta` hash while the worker safely flushes the renamed snapshot to SQL.
+</details>
+
+<details>
+<summary>3. What happens if Redis crashes and loses the last 5 seconds of `post_likes_delta`?</summary>
+The `likes` table in SQL still has every authoritative `(post_id, user_id)` row. A periodic reconciliation job (`SELECT post_id, COUNT(*) FROM likes GROUP BY post_id`) heals any drift in `posts.likes_count`.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 12: Likes and Counters</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 12: Likes and Counters
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Write the Redis Lua script to atomically drain `post_likes_delta`</summary>
+
+```redis
+-- EVAL script 1 post_likes_delta
+local data = redis.call('HGETALL', KEYS[1])
+if #data > 0 then
+    redis.call('DEL', KEYS[1])
+end
+return data
 ```
 </details>
 
 ## 18. Summary
-- **End-to-End Flow 12: Likes and Counters:** 1. Client optimistically toggles heart icon and sends `PUT /posts/:id/like` (naturally idempotent!).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Model likes as idempotent `PUT` / `DELETE` operations backed by `PRIMARY KEY (post_id, user_id)`.
+- Buffer counter deltas in Redis (`HINCRBY`) only when a row was actually inserted or deleted.
+- Flush deltas to SQL in batches every 5–10 seconds, eliminating hot-row lock contention on viral posts.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Redis HINCRBY Command](https://redis.io/commands/hincrby/)
+- [PostgreSQL Row-Level Locks](https://www.postgresql.org/docs/current/explicit-locking.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [11-notifications-fan-out](./11-notifications-fan-out.md) | [Module README](./README.md) | [13-comments-and-threads](./13-comments-and-threads.md) |
+**Navigation:** [Previous: 11-notifications-fan-out](./11-notifications-fan-out.md) | [Section Index](./README.md) | [Next: 13-comments-and-threads](./13-comments-and-threads.md)

@@ -1,14 +1,14 @@
 # End-to-End Flow 03: Email Verification
 
-> **Intent:** 1. Signup inserts `email_verification_tokens(token_hash, user_id, expires_at)` and enqueues verification email.
+> **Intent:** Verify user email ownership without falling prey to email-scanner pre-consumption or double-verification races, using `POST`-only consumption and a single atomic transaction.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [02-password-reset](./02-password-reset.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Both (Browser, API, Primary DB, Queue) |
+| **Prerequisites** | [Email Verification Tokens](../auth/03-tokens/08-email-verification-tokens.md), [Atomic One-Time Token Consumption](../auth/03-tokens/10-atomic-one-time-token-consumption.md), [Flow 00: Signup and Login](./00-signup-and-login.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Message Queue |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,353 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 03: Email Verification** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Confirming that a user actually controls their email address seems simple until it meets real-world email infrastructure:
+
+1. **Link-scanner auto-verification or token burn:** Corporate mail filters pre-fetch `GET /verify-email?token=...`. If `GET` verifies the account, an attacker who signed up with a victim's email gets auto-verified; if `GET` burns the token and fails on the second click, the real user is locked out.
+2. **Double-click / retry races:** Clicking the "Verify Email" button twice fires two concurrent requests. Without atomic consumption, one succeeds and the second may throw a confusing error.
+3. **Resend spam:** Unthrottled "Resend verification email" endpoints can be abused to mail-bomb victims.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: GET endpoint mutates state and burns token on scanner pre-fetch
+async function naiveVerifyGet(req, res, db) {
+  const { token } = req.query;
+  const row = await db.query('SELECT user_id FROM verification_tokens WHERE token = $1', [token]);
+  if (!row.rows[0]) return res.status(400).send('Invalid or expired link');
+
+  await db.query('UPDATE users SET email_verified_at = NOW() WHERE id = $1', [row.rows[0].user_id]);
+  await db.query('DELETE FROM verification_tokens WHERE token = $1', [token]);
+  return res.redirect('/dashboard?verified=1');
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **GET mutates state:** Violates HTTP idempotency and allows automated email scanners to verify accounts without human interaction.
+- **Unbound `UPDATE`:** Re-running `UPDATE users SET email_verified_at = NOW()` overwrites the original verification timestamp if multiple tokens exist.
+- **3 separate DB round trips** with no transaction boundary.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Human-in-the-loop confirmation:** `GET /verify-email?token=...` must only render a confirmation page (or SPA route) with a button that submits `POST /verify-email`.
+- **Single-use hashed tokens:** Store `SHA-256(token)` with a 24-hour TTL (`expires_at`).
+- **Idempotent UX vs strict token consumption:** If the user is already verified (`email_verified_at IS NOT NULL`), handle gracefully without corrupting the original timestamp.
+- **Rate-limited resend:** Resending verification emails must be rate-limited per user/email and return a uniform `202 Accepted`.
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Issue on Signup (or Resend):** Generate a 32-byte CSPRNG token, insert `SHA-256(token)` into `email_verification_tokens`, and enqueue the verification email via Outbox/Queue.
+2. **Render (`GET /verify-email?token=...`):** Serve the verification page containing the token in a hidden form field or SPA state.
+3. **Consume (`POST /verify-email`):** In **1 ACID transaction** (or 1 CTE):
+   - `DELETE FROM email_verification_tokens WHERE token_hash = $1 AND expires_at > NOW() RETURNING user_id`
+   - `UPDATE users SET email_verified_at = NOW() WHERE id = $2 AND email_verified_at IS NULL`
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    S[Signup / Resend] -->|INSERT token_hash + Outbox| DB[(Primary DB)]
+    W[Worker] -->|Email link| U[User Browser]
+    U -->|GET /verify-email?token=T| UI[Render Confirm Button]
+    UI -->|POST /verify-email T| API
+    API -->|1 TX: DELETE token RETURNING + UPDATE users| DB
+    API -->|200 Verified| U
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE VerificationRepo
+    createTokenAndOutbox(userId, email, tokenHash, expiresAt, rawToken) -> VOID
+    consumeAndVerifyUser(tokenHash, now) -> { verified: Boolean, userId: UserId | NULL }
+END INTERFACE
+
+FUNCTION verifyEmail(repo, hasher, clock, rawToken)
+    IF rawToken == NULL OR rawToken == ""
+        RETURN { status: 400, error: "Verification token is required" }
+    END IF
+
+    tokenHash = CALL hasher.sha256(rawToken)
+    now = CALL clock.now()
+
+    result = CALL repo.consumeAndVerifyUser(tokenHash, now)
+    IF result.userId == NULL
+        RETURN { status: 400, error: "Verification link is invalid or expired" }
+    END IF
+
+    RETURN { status: 200, userId: result.userId, newlyVerified: result.verified }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+### Clean JavaScript Implementation
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+```js
+// Ports & Adapters implementation (ES2024+)
+export async function issueVerificationEmail(
+  { verificationRepo, randomToken, sha256, clock },
+  { userId, email }
+) {
+  const rawToken = randomToken(32);
+  const tokenHash = sha256(rawToken);
+  const expiresAt = new Date(clock.now().getTime() + 24 * 60 * 60 * 1000);
+
+  await verificationRepo.saveTokenWithOutbox({
+    userId,
+    tokenHash,
+    expiresAt,
+    outboxPayload: { userId, email: email.trim().toLowerCase(), token: rawToken },
   });
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  return { status: 202 };
+}
+
+export async function verifyEmail(
+  { verificationRepo, sha256, clock },
+  { token: rawToken }
+) {
+  if (typeof rawToken !== 'string' || rawToken.length === 0) {
+    return { status: 400, body: { error: 'Verification token is required' } };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const tokenHash = sha256(rawToken);
+  const now = clock.now();
+
+  // Single atomic CTE / transaction:
+  // DELETE ... RETURNING user_id -> UPDATE users ... WHERE email_verified_at IS NULL
+  const result = await verificationRepo.consumeAndMarkVerified({ tokenHash, now });
+
+  if (!result) {
+    return { status: 400, body: { error: 'Verification link is invalid or expired' } };
+  }
+
+  return {
+    status: 200,
+    body: {
+      userId: result.userId,
+      verified: true,
+      alreadyVerified: !result.newlyVerified,
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 03: Email Verification</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 03: Email Verification
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **End-to-End Flow 03: Email Verification:** 1. Signup inserts `email_verification_tokens(token_hash, user_id, expires_at)` and enqueues verification email.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **24-hour token TTL:** Verification links have a longer TTL than password reset links (24 hours vs 15 minutes) because users may not check their inbox immediately after signup.
+2. **SHA-256 at rest:** Only `tokenHash` is persisted in `email_verification_tokens`.
+3. **Atomic consume + verify:** `consumeAndMarkVerified` runs `DELETE ... RETURNING user_id` and `UPDATE users SET email_verified_at = NOW() WHERE id = $1 AND email_verified_at IS NULL` in one atomic unit.
+4. **Preserves original timestamp:** The `AND email_verified_at IS NULL` guard ensures a second token from an earlier resend cannot overwrite the original `email_verified_at` timestamp.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as API
+    participant D as Primary DB
+    participant W as Outbox Worker
+
+    Note over A,D: On Signup or Resend
+    A->>D: TX: INSERT email_verification_tokens(hash) + outbox
+    W->>D: Poll outbox -> send verification email
+
+    Note over B,A: User clicks link in email
+    B->>A: GET /verify-email?token=T
+    A-->>B: 200 OK (Render "Confirm Email" button)
+
+    B->>A: POST /verify-email { token: T }
+    A->>D: 1 TX / CTE: DELETE token RETURNING user_id + UPDATE users
+    D-->>A: { userId, newlyVerified }
+    A-->>B: 200 OK (Email Verified)
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE email_verification_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX ix_evt_user_id ON email_verification_tokens (user_id);
+```
+
+```sql
+-- Single-statement PostgreSQL CTE (1 DB round trip)
+WITH consumed AS (
+    DELETE FROM email_verification_tokens
+    WHERE token_hash = $1
+      AND expires_at > NOW()
+    RETURNING user_id
+),
+updated AS (
+    UPDATE users
+    SET email_verified_at = NOW()
+    WHERE id = (SELECT user_id FROM consumed)
+      AND email_verified_at IS NULL
+    RETURNING id
+)
+SELECT
+    (SELECT user_id FROM consumed) AS user_id,
+    EXISTS (SELECT 1 FROM updated) AS newly_verified;
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (`GET` endpoint + separate queries):**
+
+| Step | Actor | Action | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Email Scanner | `GET /verify-email?token=T` | `email_verified_at = NOW()`, token deleted | **Account verified without user!** |
+| 2 | Real User | Clicks link in email | Token missing | User sees `400 Invalid` |
+
+**Fixed (`GET` renders + `POST` atomic CTE):**
+
+| Step | Actor | Action | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Email Scanner | `GET /verify-email?token=T` | Token intact, `email_verified_at = NULL` | Scanner gets static HTML form |
+| 2 | Real User | Clicks link -> submits `POST /verify-email` | Token deleted, `email_verified_at = NOW()` | User verified (`200 OK`) |
+| 3 | Double-click | Second `POST /verify-email` | Token already gone | Returns `400` (UI can show "Already verified" if logged in) |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Naive round trips:** 3 sequential DB statements (`SELECT`, `UPDATE`, `DELETE`).
+- **Fixed round trips:** **1 DB round trip** in PostgreSQL/SQLite using a writable CTE (`WITH consumed AS (DELETE ... RETURNING) UPDATE ...`).
+- **Locking / Isolation:** Exclusive row lock on `email_verification_tokens` row, then row lock on `users(id)` for microseconds. Safe under `READ COMMITTED`.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+| Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| [02-password-reset](./02-password-reset.md) | [Module README](./README.md) | [04-oauth-social-login-get-or-create](./04-oauth-social-login-get-or-create.md) |
+| **User changes email before verifying** | Old token points to `user_id` | Store `email` on `email_verification_tokens` and add `AND LOWER(users.email) = LOWER(consumed.email)` to the `UPDATE` |
+| **Token expired after 24h** | `DELETE` returns 0 rows | Prompt user to click "Resend verification email" |
+| **Resend button spammed** | Dozens of emails sent | Rate-limit resend to 1 per 60s per user/IP via Redis `SETNX` with 60s TTL |
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Bind token to email if email changes are allowed:** Always check that the verified email matches the user's current email, otherwise a user could request a verification link for `a@example.com`, change their email to `victim@example.com`, and click the old link.
+- **No auto-login on verification:** Verifying an email proves inbox access, not possession of the account password (unless explicitly designing a passwordless magic-link flow).
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | Writable CTE: `WITH consumed AS (DELETE ... RETURNING) UPDATE users ...` | 1 round trip total |
+| **MySQL** | `BEGIN; SELECT user_id ... FOR UPDATE; DELETE ...; UPDATE users ...; COMMIT;` | No writable CTEs; requires 1 explicit transaction |
+| **SQLite** | `DELETE ... RETURNING` + `UPDATE users` inside `BEGIN IMMEDIATE` | Writable CTEs with `DELETE` are not supported in SQLite |
+| **MongoDB** | `findOneAndDelete` + `updateOne({ _id, emailVerifiedAt: null }, { $set: { emailVerifiedAt: now } })` | Wrap in a multi-document TX on a replica set |
+| **DynamoDB** | `TransactWriteItems`: `Delete` token (`ConditionExpression: expiresAt > :now`) + `Update` user | `ConditionExpression: attribute_not_exists(emailVerifiedAt)` |
+| **Redis** | `GETDEL verify:<sha256>` -> SQL `UPDATE users` | Prefer SQL table so token + user update share 1 ACID TX |
+
+---
+
+## 13. Test Checklist
+
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| Happy path | Valid token `T`, `email_verified_at IS NULL` | `200 OK`, `email_verified_at` set, token deleted |
+| Scanner pre-fetch | `GET /verify-email?token=T` | `email_verified_at` remains `NULL`, token still exists |
+| Expired token | `expires_at` in the past | `400 Bad Request`, `email_verified_at` remains `NULL` |
+| Concurrent `POST` | 2 parallel `POST /verify-email` with `T` | 1 succeeds (`200`), 1 returns `400` |
+
+---
+
+## 14. When NOT to Use It
+
+- **Trusted OIDC/OAuth logins where `email_verified: true`:** Social providers (Google, Apple, Microsoft) already assert email verification; don't force a second verification email (see [Flow 04](./04-oauth-social-login-get-or-create.md)).
+
+---
+
+## 15. Related Patterns
+
+- [Email Verification Tokens](../auth/03-tokens/08-email-verification-tokens.md)
+- [Atomic One-Time Token Consumption](../auth/03-tokens/10-atomic-one-time-token-consumption.md)
+- [Delete-Returning for One-Time Tokens](../data-access/03-consume-and-claim/00-delete-returning-for-one-time-tokens.md)
+- [Flow 00: Signup and Login](./00-signup-and-login.md)
+- [Flow 02: Password Reset](./02-password-reset.md)
+
+---
+
+## 16. Interview Questions
+
+<details>
+<summary>1. Why can't we just verify the user on `GET /verify-email?token=...`?</summary>
+Automated email security scanners, link previewers, and browser pre-fetchers issue `GET` requests to URLs in emails. A mutating `GET` endpoint lets scanners verify accounts without the user ever clicking, or consumes the one-time token before the user clicks it.
+</details>
+
+<details>
+<summary>2. How do you prevent a user from verifying a *changed* email address with an old token?</summary>
+Store the target `email` alongside `user_id` in `email_verification_tokens`, and include `AND LOWER(users.email) = LOWER(consumed.email)` in the `UPDATE users` predicate.
+</details>
+
+<details>
+<summary>3. Why use a writable CTE in PostgreSQL for email verification?</summary>
+A writable CTE (`WITH consumed AS (DELETE ... RETURNING) UPDATE users ...`) executes both the token consumption and the user verification in **1 database round trip** while remaining atomic.
+</details>
+
+---
+
+## 17. Exercises
+
+<details>
+<summary>Exercise 1: Add email-match protection to the verification CTE</summary>
+
+```sql
+WITH consumed AS (
+    DELETE FROM email_verification_tokens
+    WHERE token_hash = $1 AND expires_at > NOW()
+    RETURNING user_id, email
+)
+UPDATE users u
+SET email_verified_at = NOW()
+FROM consumed c
+WHERE u.id = c.user_id
+  AND LOWER(u.email) = LOWER(c.email)
+  AND u.email_verified_at IS NULL
+RETURNING u.id;
+```
+</details>
+
+---
+
+## 18. Summary
+
+- Serve a confirmation form on `GET /verify-email` and only consume tokens on `POST /verify-email`.
+- Hash tokens with SHA-256 and enforce a 24-hour expiry.
+- Use `DELETE ... RETURNING` + `UPDATE users WHERE email_verified_at IS NULL` in 1 atomic statement/TX.
+- Rate-limit resend requests to prevent inbox flooding.
+
+---
+
+## 19. Further Reading
+
+- [OWASP Input Validation & Email Verification](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
+- [PostgreSQL Writable CTEs (`WITH` Queries)](https://www.postgresql.org/docs/current/queries-with.html#QUERIES-WITH-MODIFYING)
+
+---
+
+**Navigation:** [Previous: Password Reset](./02-password-reset.md) | [Section Index](./README.md) | [Next: OAuth Social Login (Get-or-Create)](./04-oauth-social-login-get-or-create.md)

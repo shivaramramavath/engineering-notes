@@ -1,13 +1,13 @@
 # Request Context and Correlation IDs
 
-> **Intent:** - Accept or generate `X-Request-Id` / W3C `traceparent` at the API edge, attach it to all structured logs, Problem Details `traceId`, Outbox events, and outbound HTTP calls.
+> **Intent:** Accept or generate `X-Request-Id` / W3C `traceparent` at the API edge, and propagate it into all structured logs, Problem Details `traceId`, Outbox events, and outbound HTTP calls.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [03-feature-flags](./03-feature-flags.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Area** | Backend / Observability & Distributed Tracing |
+| **Prerequisites** | [Module Overview](./README.md), [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md) |
+| **Datastores** | Structured Logs, Outbox Table, Audit Logs |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,248 @@
 ---
 
 ## 1. Problem
-In production systems, **Request Context and Correlation IDs** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A customer reports: *"My checkout failed with a 500 error two minutes ago."* Without a correlation ID linking the client's HTTP response, the API gateway logs, the application structured logs, the database outbox event, and any downstream third-party API call, debugging requires guessing by timestamp across thousands of concurrent requests. Worse, if every internal function signature has to manually accept `(reqId, traceId, userId, tenantId)` as 4 extra arguments, developers inevitably forget to pass them into logger calls or outbound `fetch` requests.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Uncorrelated console.log + trusting arbitrary client headers
+export async function handleOrderNaive(req, res) {
+  console.log('Processing order for user', req.user.id); // No requestId or traceId!
+  try {
+    await fetch('https://billing.internal/charge', { method: 'POST', body: '...' });
+  } catch (err) {
+    console.error('Billing failed:', err.message); // Impossible to match to client response!
+    return res.status(500).json({ error: 'Internal error' }); // No traceId returned to user
+  }
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Orphaned logs:** Under 500 RPS, `console.log('Billing failed')` cannot be tied back to the specific `POST /orders` request or the downstream billing service's logs.
+- **Lost async causality:** When an Outbox worker processes an event 200ms later, without the original `requestId` / `traceparent` stored in the event, the background trace is severed.
+- **Header injection risk:** Blindly echoing an unvalidated `X-Request-Id` from an untrusted client (e.g., containing newlines or 10KB of garbage) can cause log injection or header bloat.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Edge Normalization:** Accept a valid incoming `X-Request-Id` (alphanumeric/UUID, max 64 chars) or W3C `traceparent`, or generate a fresh UUIDv4 / 128-bit `traceId` at the API edge.
+- **Implicit Async Propagation:** Use `AsyncLocalStorage` (in Node.js) or explicit `ctx` passing so loggers, error handlers, and outbound HTTP wrappers automatically attach `requestId` and `traceId` without polluting every helper signature.
+- **End-to-End Continuity:** Echo `X-Request-Id` in response headers, include `traceId` in RFC 9457 Problem Details errors, store `request_id` in `audit_logs` and `outbox_events`, and forward `X-Request-Id` / `traceparent` on outbound `fetch` calls.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Create a `RequestContext` at the outermost HTTP middleware (or worker job entry), bind it with `AsyncLocalStorage`, and inject it automatically into your logger, error serializer, SQL outbox helper, and outbound HTTP client.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Client["Client"] -->|"X-Request-Id / traceparent"| Edge["Edge Middleware (Validate or Generate ID)"]
+    Edge --> ALS["AsyncLocalStorage.run(ctx)"]
+    ALS --> Logger["Structured Logger (auto-attaches requestId, tenantId)"]
+    ALS --> Problem["Problem Details Error (traceId)"]
+    ALS --> Outbox["Outbox / Audit Table (request_id)"]
+    ALS --> Outbound["Outbound HTTP Client (forwards X-Request-Id, traceparent)"]
+    Edge -->|"Echo X-Request-Id"| Client
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
-END FUNCTION
+function correlationMiddleware(req, res, next):
+  incomingId = req.header("X-Request-Id")
+  requestId = isValidRequestId(incomingId) ? incomingId : generateUuid()
+  traceParent = parseOrCreateTraceParent(req.header("traceparent"))
+
+  ctx = { requestId: requestId, traceId: traceParent.traceId, traceParent: traceParent.raw }
+  res.setHeader("X-Request-Id", requestId)
+
+  ContextStore.run(ctx, () => next())
+
+function logInfo(message, fields):
+  ctx = ContextStore.current() ?? {}
+  writeJsonLog({ level: "info", msg: message, requestId: ctx.requestId, traceId: ctx.traceId, ...fields })
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'node:crypto';
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+const requestContextStorage = new AsyncLocalStorage();
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{8,64}$/;
+const W3C_TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
-  }
+export function getRequestContext() {
+  return requestContextStorage.getStore() ?? null;
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+function generateTraceParent() {
+  const traceId = crypto.randomBytes(16).toString('hex');
+  const spanId = crypto.randomBytes(8).toString('hex');
+  return { traceId, raw: `00-${traceId}-${spanId}-01` };
+}
+
+export function requestContextMiddleware(req, res, next) {
+  const rawReqId = req.headers['x-request-id'];
+  const requestId =
+    typeof rawReqId === 'string' && SAFE_REQUEST_ID_RE.test(rawReqId)
+      ? rawReqId
+      : crypto.randomUUID();
+
+  const rawTraceParent = req.headers['traceparent'];
+  const traceMatch =
+    typeof rawTraceParent === 'string' ? W3C_TRACEPARENT_RE.exec(rawTraceParent) : null;
+
+  const trace = traceMatch
+    ? { traceId: traceMatch[1], raw: rawTraceParent }
+    : generateTraceParent();
+
+  const ctx = {
+    requestId,
+    traceId: trace.traceId,
+    traceParent: trace.raw,
+    tenantId: null,
+    actorId: null,
+  };
+
+  res.setHeader('X-Request-Id', requestId);
+  return requestContextStorage.run(ctx, () => next());
+}
+
+export function logStructured(level, message, fields = {}) {
+  const ctx = getRequestContext();
+  const entry = {
+    ts: new Date().toISOString(),
+    level,
+    msg: message,
+    requestId: ctx?.requestId ?? null,
+    traceId: ctx?.traceId ?? null,
+    tenantId: ctx?.tenantId ?? null,
+    ...fields,
+  };
+  console.log(JSON.stringify(entry));
+}
+
+export function toProblemDetails(err) {
+  const ctx = getRequestContext();
+  return {
+    type: err.type ?? 'about:blank',
+    title: err.title ?? 'Internal Server Error',
+    status: err.status ?? 500,
+    traceId: ctx?.traceId ?? ctx?.requestId ?? null,
+  };
+}
+
+export async function tracedFetch(url, options = {}) {
+  const ctx = getRequestContext();
+  const headers = new Headers(options.headers);
+  if (ctx?.requestId) headers.set('X-Request-Id', ctx.requestId);
+  if (ctx?.traceParent) headers.set('traceparent', ctx.traceParent);
+  return fetch(url, { ...options, headers });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Input Sanitization (`SAFE_REQUEST_ID_RE`, `W3C_TRACEPARENT_RE`):** Validates client-supplied `X-Request-Id` and `traceparent` against strict formats; rejects malformed or oversized values and generates a fresh UUID / 128-bit `traceId` instead.
+2. **Response Echo:** Sets `X-Request-Id` on the HTTP response immediately so even `400` or `500` responses give the caller an ID to paste into a support ticket.
+3. **`AsyncLocalStorage.run(ctx, next)`:** Binds `ctx` to the async execution tree of the request so `logStructured`, `toProblemDetails`, and `tracedFetch` automatically read the current `requestId` and `traceId` without manual parameter threading.
+4. **Outbound Propagation:** `tracedFetch` forwards both `X-Request-Id` and `traceparent` to downstream microservices.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    autonumber
+    participant Client
+    participant Edge as Context Middleware
+    participant Svc as OrderService
+    participant Outbox as Outbox Table
+    participant Downstream as Billing API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Client->>Edge: POST /orders (no X-Request-Id)
+    Edge->>Edge: Generate requestId="req_a1", traceparent="00-..."
+    Edge->>Svc: Run inside AsyncLocalStorage(ctx)
+    Svc->>Downstream: tracedFetch() -> forwards X-Request-Id: req_a1, traceparent
+    Downstream-->>Svc: 502 Bad Gateway
+    Svc->>Outbox: Log error with requestId="req_a1", traceId
+    Svc-->>Client: 502 Problem Details { traceId } + Header X-Request-Id: req_a1
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+-- Outbox & Audit tables store request_id for async worker correlation
+CREATE TABLE outbox_events (
+  id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id    UUID NOT NULL,
+  event_type   TEXT NOT NULL,
+  request_id   TEXT NOT NULL,
+  traceparent  TEXT NULL,
+  payload      JSONB NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_outbox_request_id ON outbox_events (request_id);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| Step | Naive Approach | Fixed Approach |
+| :--- | :--- | :--- |
+| 1 | Client sends `POST /orders` with invalid/missing header. | Middleware generates `requestId = "9f2c..."` and `traceId = "4b1a..."`. |
+| 2 | `console.log` prints plain text with no ID. | `logStructured` outputs JSON with `requestId` and `traceId`. |
+| 3 | Outbound `fetch` sends no trace headers. | `tracedFetch` attaches `X-Request-Id` and `traceparent`. |
+| 4 | Client receives `{ error: "Internal error" }`. | Client receives `X-Request-Id` header + Problem Details `{ traceId }`. |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round Trips:** Zero network round trips; ID generation and `AsyncLocalStorage` binding are purely in-memory.
+- **Locks:** None.
+- **Consistency Level:** Request-scoped immutable IDs; `AsyncLocalStorage` isolates concurrent async requests even across `await` boundaries.
 
 ## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+- **Callback-Based Libraries Dropping Async Context:** Older callback-based DB drivers or event emitters can occasionally lose `AsyncLocalStorage` context; bind callbacks with `AsyncLocalStorage.bind()` or also pass `ctx` explicitly to domain services.
+- **Queue / Worker Entry Points:** Workers have no HTTP edge. When dequeuing an `outbox_events` row, wrap the handler in `requestContextStorage.run({ requestId: job.request_id, traceParent: job.traceparent, tenantId: job.tenant_id }, ...)` so worker logs link back to the originating HTTP request.
+- **Edge Proxy Overwrite:** Configure your reverse proxy (Nginx/ALB/Cloudflare) to preserve or generate `X-Request-Id` consistently so edge access logs and app logs share the same ID.
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Log Injection Prevention:** Strictly validate `X-Request-Id` with `^[A-Za-z0-9._-]{8,64}$`. Never log raw unvalidated headers, which could inject fake JSON lines or ANSI escape sequences.
+- **Public vs Internal IDs:** `requestId` / `traceId` are opaque random identifiers and contain zero PII, making them safe to return in `500` Problem Details responses.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / MySQL / SQLite:** Store `request_id` (and optional `traceparent`) as `TEXT` columns in `audit_logs` and `outbox_events` with an index on `request_id` for support lookups.
+- **Redis:** When pushing background jobs to Redis Streams/BullMQ, include `{ requestId, traceParent, tenantId }` in the job envelope.
+- **MongoDB / DynamoDB:** Include `requestId` in audit/outbox documents and structured log sinks.
+- **Client State:** Frontend API clients can generate a per-action `X-Request-Id` UUID (or read the echoed response header) and display it in "Something went wrong (Ref: ...)" error banners.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Verify a request without `X-Request-Id` receives a generated UUID in the response `X-Request-Id` header.
+- [ ] Verify a valid incoming `X-Request-Id` is preserved and echoed, while an invalid one (e.g., containing `\n` or `> 64` chars) is replaced with a fresh UUID.
+- [ ] Verify `tracedFetch` includes `X-Request-Id` and `traceparent` headers on outbound calls.
+- [ ] Verify two concurrent requests running `await` delays do not bleed each other's `AsyncLocalStorage` `requestId`.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- Never skip correlation IDs in production APIs; the only thing to avoid is **over-sampling** full distributed spans (e.g., OpenTelemetry spans) at 100% under extreme throughput—keep `requestId` in logs at 100% while head/tail-sampling heavy trace spans.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Audit Logging](./00-audit-logging.md)
+- [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md)
+- [Sending Webhooks](../02-integrations/01-sending-webhooks.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why must you validate an incoming `X-Request-Id` header before logging or echoing it?**
+   <details><summary>Answer</summary>An untrusted client can send megabytes of data, CRLF characters, or fake JSON in `X-Request-Id`, causing log injection, header bloat, or parser errors. Restricting it to `^[A-Za-z0-9._-]{8,64}$` and regenerating on mismatch neutralizes the risk.</details>
+2. **How does `AsyncLocalStorage` help with correlation IDs in Node.js?**
+   <details><summary>Answer</summary>It provides continuation-local storage across `async/await` boundaries so loggers, error formatters, and outbound HTTP clients can read the current request's `requestId` and `traceId` without threading them through every function parameter.</details>
+3. **How do you preserve correlation across an asynchronous Outbox or message queue?**
+   <details><summary>Answer</summary>Persist `request_id` and `traceparent` on the `outbox_events` row inside the producing transaction, and have the worker re-enter `AsyncLocalStorage.run(...)` with those IDs before executing the job.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Request Context and Correlation IDs</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Request Context and Correlation IDs
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. Write a Vitest/Jest test that fires 20 parallel requests with distinct `X-Request-Id` headers through an `async` delay and asserts every log entry matches its own request.
+2. Update your Outbox worker loop to extract `request_id` and `traceparent` from the event row and bind them into `requestContextStorage`.
 
 ## 18. Summary
-- **Request Context and Correlation IDs:** - Accept or generate `X-Request-Id` / W3C `traceparent` at the API edge, attach it to all structured logs, Problem Details `traceId`, Outbox events, and outbound HTTP calls.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Accept (after strict validation) or generate `X-Request-Id` and W3C `traceparent` at the API edge.
+- Bind the context with `AsyncLocalStorage` so structured logs, Problem Details `traceId`, `audit_logs`, Outbox events, and outbound HTTP calls all share the same correlation IDs.
+- Always echo `X-Request-Id` in response headers for instant support and debugging.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [W3C Trace Context Specification (`traceparent`)](https://www.w3.org/TR/trace-context/)
+- [Node.js `AsyncLocalStorage` Documentation](https://nodejs.org/api/async_context.html)
+- [RFC 9457 — Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [03-feature-flags](./03-feature-flags.md) | [Module README](./README.md) | [05-config-and-secrets-boundaries](./05-config-and-secrets-boundaries.md) |
+**Navigation:** [Previous: Feature Flags](./03-feature-flags.md) | [Section Index](./README.md) | [Next: Config and Secrets Boundaries](./05-config-and-secrets-boundaries.md)

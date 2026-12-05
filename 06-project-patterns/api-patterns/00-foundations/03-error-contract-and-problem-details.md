@@ -1,14 +1,14 @@
 # Error Contract and Problem Details (RFC 9457)
 
-> **Intent:** - Return `Content-Type: application/problem+json` (RFC 9457, superseding RFC 7807) with standard fields:
+> **Intent:** Standardize all HTTP error responses using `application/problem+json` (RFC 9457, superseding RFC 7807) with machine-readable `type` URIs, `traceId` correlation, and zero leaked SQL errors or stack traces.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [02-dto-vs-domain-vs-persistence-models](./02-dto-vs-domain-vs-persistence-models.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Both |
+| **Prerequisites** | [Layers and Interfaces](./00-layers-and-interfaces.md), [Request Validation Boundary](./01-request-validation-boundary.md) |
+| **Datastores** | Stateless (HTTP error boundary; logs correlated via `traceId`) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,328 @@
 ---
 
 ## 1. Problem
-In production systems, **Error Contract and Problem Details (RFC 9457)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+In many APIs, every endpoint invents its own error JSON shape:
+- `/login` returns `{ "error": "Invalid credentials" }`
+- `/orders` returns `{ "message": "Out of stock", "code": 409 }`
+- Unhandled DB exceptions return Express's default HTML stack trace or `{ "err": "pq: duplicate key value violates unique constraint \"orders_pkey\"" }`.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Frontend and SDK clients cannot reliably parse errors, retry logic breaks because `code` means different things on different endpoints, and attackers harvest table/column names and internal file paths from raw stack traces.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive: Inconsistent error shapes + raw DB/stack trace leakage
+export async function createOrderHandler(req, res, db) {
+  try {
+    const order = await db.query("INSERT INTO orders ...");
+    return res.status(201).json(order);
+  } catch (err) {
+    // BUG 1: Leaks raw SQL constraint names, table schema, or stack traces!
+    // BUG 2: Returns 500 for everything or inconsistent { error } vs { message }
+    return res.status(500).json({
+      error: err.message,
+      stack: err.stack,
+    });
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why it fails:**
+1. **Information disclosure:** `err.message` exposes `duplicate key value violates unique constraint "uq_users_email"` or `connect ECONNREFUSED 10.0.4.12:5432`, aiding attackers.
+2. **Unparseable by clients:** Clients cannot distinguish `insufficient-stock` from `payment-declined` without fragile substring matching on human-readable English strings.
+3. **No support correlation:** Without a `traceId` in the response, support engineers cannot grep logs when a user reports `"Something went wrong"`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Standardized Wire Format:** Use RFC 9457 (`Content-Type: application/problem+json`) so HTTP clients, API gateways, and OpenAPI tools understand errors uniformly.
+- **Machine-Readable `type` URI:** Clients switch on `type` (e.g., `https://api.example.com/errors/insufficient-stock`), never on `title` or `detail`, allowing copyedits without breaking integrations.
+- **Sanitization Boundary:** Internal infrastructure errors (`ECONNREFUSED`, SQL `23505`, unhandled `TypeError`) must be logged server-side with full stack traces and `traceId`, while the HTTP response returns a safe, generic `detail` + the same `traceId`.
+- **Single Global Error Mapper:** Controllers and validation middleware produce structured domain/validation errors; one central serializer formats all `4xx`/`5xx` responses consistently.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Return `Content-Type: application/problem+json` (RFC 9457, superseding RFC 7807) for every error response, containing:
+- `type`: Stable URI identifying the error category (e.g., `https://api.example.com/errors/insufficient-stock`).
+- `title`: Short, human-readable summary of the problem type (constant per `type`).
+- `status`: HTTP status code matching the response status (`409`).
+- `detail`: Safe, occurrence-specific explanation (`"SKU-123 has 2 units available, 5 requested."`).
+- `instance`: Request path or correlation resource URI (`"/orders/req-99a"`).
+- `traceId`: Distributed trace/correlation ID for log lookup (`"4bf92f3577b34da6a3ce929d0e0e4736"`).
+- Optional extension members (e.g., `errors: [{ field, message }]` for `422` validation failures).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Outcome["Domain Error / Validation Error / Unexpected Exception"] --> Mapper["Central ProblemDetails Mapper"]
+    Mapper -->|"Known 4xx"| Safe4xx["Build RFC 9457 JSON (type, title, status, detail, instance, traceId)"]
+    Mapper -->|"Unknown 5xx"| Log["Log Full Stack + SQL Error + traceId (Server Only)"]
+    Log --> Safe5xx["Build Generic 500 Problem Details (No Stack / No SQL)"]
+    Safe4xx --> Resp["HTTP Response (Content-Type: application/problem+json)"]
+    Safe5xx --> Resp
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+RECORD ProblemDetails
+    type     : URI
+    title    : String
+    status   : Integer
+    detail   : String
+    instance : String
+    traceId  : String
+    errors   : Optional List<{ field, message }>
+END RECORD
+
+FUNCTION sendProblem(res, problem)
+    res.setHeader("Content-Type", "application/problem+json")
+    res.status(problem.status)
+    res.sendJson(problem)
+END FUNCTION
+
+FUNCTION globalErrorHandler(err, req, res, logger)
+    traceId = req.traceId
+    IF err IS DomainOrValidationError THEN
+        RETURN sendProblem(res, toProblemDetails(err, req.path, traceId))
+    END IF
+
+    logger.error({ traceId, path: req.path, errMessage: err.message, stack: err.stack })
+    RETURN sendProblem(res, {
+        type: "https://api.example.com/errors/internal-error",
+        title: "Internal Server Error",
+        status: 500,
+        detail: "An unexpected error occurred. Reference traceId when contacting support.",
+        instance: req.path,
+        traceId: traceId
+    })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+const ERROR_CATALOG = {
+  INSUFFICIENT_STOCK: {
+    type: "https://api.example.com/errors/insufficient-stock",
+    title: "Insufficient inventory",
+    status: 409,
+  },
+  VALIDATION_FAILED: {
+    type: "https://api.example.com/errors/validation-failed",
+    title: "Request validation failed",
+    status: 422,
+  },
+  NOT_FOUND: {
+    type: "https://api.example.com/errors/resource-not-found",
+    title: "Resource not found",
+    status: 404,
+  },
+};
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export function buildProblemDetails({ code, detail, instance, traceId, errors }) {
+  const entry = ERROR_CATALOG[code] ?? {
+    type: "https://api.example.com/errors/internal-error",
+    title: "Internal Server Error",
+    status: 500,
+  };
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  const body = {
+    type: entry.type,
+    title: entry.title,
+    status: entry.status,
+    detail,
+    instance,
+    traceId,
+  };
+
+  if (Array.isArray(errors) && errors.length > 0) {
+    body.errors = errors;
   }
+  return body;
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+export function writeProblemResponse(res, problem) {
+  res.setHeader("Content-Type", "application/problem+json; charset=utf-8");
+  return res.status(problem.status).json(problem);
+}
+
+/**
+ * Central Express/HTTP error-handling middleware.
+ * Never leaks raw SQL errors or stack traces in `detail`.
+ */
+export function makeProblemErrorMiddleware(logger) {
+  return function problemErrorMiddleware(err, req, res, _next) {
+    const traceId = req.traceId ?? "unknown";
+    const instance = req.originalUrl ?? req.url;
+
+    if (err && err.isDomainError === true) {
+      const problem = buildProblemDetails({
+        code: err.code,
+        detail: err.safeDetail,
+        instance,
+        traceId,
+        errors: err.errors,
+      });
+      return writeProblemResponse(res, problem);
+    }
+
+    // Unexpected infrastructure / SQL / programmer error: log full details internally only
+    logger.error("Unhandled request error", {
+      traceId,
+      instance,
+      errorName: err?.name,
+      errorMessage: err?.message,
+      stack: err?.stack,
+    });
+
+    const fallback = buildProblemDetails({
+      code: "INTERNAL_ERROR",
+      detail: "An unexpected error occurred. Please retry or quote traceId to support.",
+      instance,
+      traceId,
+    });
+    return writeProblemResponse(res, fallback);
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Central `ERROR_CATALOG`:** Maps internal domain codes (`INSUFFICIENT_STOCK`) to stable RFC 9457 `type` URIs, constant `title` strings, and HTTP `status` codes (`409`).
+2. **`buildProblemDetails`:** Assembles the standard 6 fields (`type`, `title`, `status`, `detail`, `instance`, `traceId`) plus optional `errors[]` extension for field-level `422` validation errors.
+3. **`Content-Type: application/problem+json`:** `writeProblemResponse` explicitly sets the RFC 9457 media type rather than generic `application/json`.
+4. **Sanitized `500` Fallback:** If an unexpected SQL exception (`err.isDomainError !== true`) reaches `problemErrorMiddleware`, full details (`err.message`, `err.stack`) go *only* to `logger.error` with `traceId`, while the client receives a safe generic message and the matching `traceId`.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Ctrl as Controller
+    participant Svc as OrderService
+    participant ErrMW as ProblemErrorMiddleware
+    participant Log as Structured Logger
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>Ctrl: POST /orders/req-99a { sku: "SKU-123", qty: 5 }
+    Ctrl->>Svc: placeOrder(...)
+    Svc-->>Ctrl: { ok: false, code: "INSUFFICIENT_STOCK", detail: "SKU-123 has 2 units available, 5 requested." }
+    Ctrl->>ErrMW: next(DomainError)
+    ErrMW->>ErrMW: buildProblemDetails(409, traceId)
+    ErrMW-->>C: 409 Conflict (application/problem+json)
+
+    Note over C,Log: --- Contrast: Unexpected SQL Crash ---
+    C->>Ctrl: POST /orders/req-99b
+    Ctrl->>Svc: placeOrder(...)
+    Svc--xErrMW: Throws PostgresError("ECONNREFUSED 10.0.4.12:5432")
+    ErrMW->>Log: error({ traceId, stack, message })
+    ErrMW-->>C: 500 Internal Server Error (safe detail + traceId, zero SQL)
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+RFC 9457 is a wire contract, not a database table. Example serialized response:
+```text
+HTTP/1.1 409 Conflict
+Content-Type: application/problem+json; charset=utf-8
+
+{
+  "type": "https://api.example.com/errors/insufficient-stock",
+  "title": "Insufficient inventory",
+  "status": 409,
+  "detail": "SKU-123 has 2 units available, 5 requested.",
+  "instance": "/orders/req-99a",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+}
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Ad-Hoc `res.status(500).json({ error: err.message, stack })`):**
+| Step | Failure | Server Response | Client Impact | Security Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Insufficient stock | `{ "err": "Not enough SKU-123" }` (`400`) | Client checks string `"Not enough"` (fragile) | Minor |
+| 2 | Postgres unique/syntax error | `{ "error": "pq: column \"secret_col\" ...", "stack": "at /app/src/..." }` (`500`) | Unhandled crash | Leaks DB schema + server paths! |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (RFC 9457 Problem Details):**
+| Step | Failure | Server Response | Client Impact | Security Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Insufficient stock | `application/problem+json`, `status: 409`, `type: ".../insufficient-stock"` | Client switches on `type` URI reliably | Safe domain detail only |
+| 2 | Postgres unique/syntax error | `application/problem+json`, `status: 500`, generic `detail` + `traceId` | Client shows friendly retry + `traceId` | Zero SQL/stack leakage |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Round trips:** 0 DB round trips; error serialization is pure in-memory JSON formatting.
+- **Locking / Isolation:** None.
+- **Consistency:** Every endpoint, gateway, and validation layer emits the exact same JSON schema.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **`JSON.parse` syntax error in body parser** | Express/Fastify throws `SyntaxError` before reaching controllers. | Register `problemErrorMiddleware` *after* body-parser so malformed JSON returns `400` `application/problem+json`, not HTML. |
+| **Status mismatch** | HTTP status header says `400` while JSON `"status"` says `409`. | Set `res.status(problem.status)` directly from `problem.status`. |
+| **Circular reference in `err`** | Custom logger or serializer crashes on `JSON.stringify(err)`. | Extract primitive fields (`err.name`, `err.message`, `err.stack`) rather than serializing raw `err` objects. |
+| **Missing `traceId` on early auth failure** | Auth middleware rejects before trace middleware runs. | Mount correlation/trace-ID middleware as the *very first* middleware in the chain. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never include raw SQL errors, constraint names, connection strings, or stack traces** in `detail` (even in staging if exposed publicly; keep them in structured server logs).
+- **Avoid user enumeration in auth errors:** Login failures should return a uniform `401` Problem Details (`"Invalid email or password"`) rather than distinguishing `"User not found"` vs `"Wrong password"`.
+- **PII in `instance`:** Avoid putting email addresses or tokens in URL query strings, because `instance` echoes the request path.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Datastore / Layer | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Map `err.code` (`23505`, `23503`, `22P02`) inside Repository Adapter to typed Domain errors | Never forward `err.detail` from `pg`—it contains conflicting key values! |
+| **MySQL** | Map `err.errno` (`1062` duplicate, `1452` FK) inside Repository Adapter | Translate to domain error before leaving Repository. |
+| **SQLite** | Map `SQLITE_CONSTRAINT_UNIQUE` / `SQLITE_BUSY` inside Repository Adapter | Return `503` Problem Details with `Retry-After` on `SQLITE_BUSY` exhaustion. |
+| **Redis** | Catch `ECONNREFUSED` / `READONLY` in gateway/cache adapter | Degrade gracefully on cache misses; return `503` Problem Details if rate-limiter/session store is fail-closed. |
+| **MongoDB / DynamoDB** | Map `E11000` / `ConditionalCheckFailedException` to `409` Problem Details | Strip raw `keyValue` or condition expressions from client-facing `detail`. |
+| **Client State (Frontend)** | Parse `Content-Type` for `application/problem+json` and dispatch UI by `problem.type` | Fall back gracefully if a reverse proxy (Nginx/Cloudflare) returns HTML `502`/`504`. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Domain conflict (`409`) | Trigger `INSUFFICIENT_STOCK` | `Content-Type: application/problem+json`, `status: 409`, `type`, `title`, `detail`, `instance`, `traceId` all present. |
+| Validation failure (`422`) | Send invalid payload | `status: 422`, `errors: [{ field, message }]` included. |
+| Unhandled DB error (`500`) | Mock `pool.query` to throw `new Error("relation \"users\" does not exist")` | `status: 500`, `detail` does NOT contain `"relation"` or `"users"`, `logger.error` received full stack + `traceId`. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **GraphQL endpoints:** GraphQL uses HTTP `200` with a top-level `errors[]` array per the GraphQL spec (though `extensions` can mirror `type` and `traceId`).
+- **gRPC / binary protocols:** gRPC uses `google.rpc.Status` and rich error details instead of HTTP Problem Details.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+- [Status Code Decision Table](./04-status-code-decision-table.md)
+- [Request Validation Boundary](./01-request-validation-boundary.md)
+- [Request Context and Correlation IDs](../03-cross-cutting/04-request-context-and-correlation-ids.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why does RFC 9457 use a `type` URI instead of an integer error code like `10042`?</summary>
+URIs are globally namespaced and collision-free across microservices without a central registry, and they can optionally resolve to human-readable documentation explaining how to fix the error.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What changed between RFC 7807 and RFC 9457?</summary>
+RFC 9457 (published July 2023) obsoletes RFC 7807. It clarifies that `type` defaults to `"about:blank"` when omitted, permits multiple `type` values/registries more cleanly, and refines guidance on `status` and extension members while keeping the exact same `application/problem+json` wire format.
+</details>
+
+<details>
+<summary>3. How do you debug a `500` error in production if stack traces are stripped from the HTTP response?</summary>
+Include a `traceId` (from OpenTelemetry or your request-ID middleware) in both the structured server log and the Problem Details JSON body. The user or frontend reports the `traceId`, and engineers look up the exact stack trace in centralized logs in seconds.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Error Contract and Problem Details (RFC 9457)</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Error Contract and Problem Details (RFC 9457)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
+<summary>Exercise 1: Map PostgreSQL `23505` (unique violation) safely without leaking `err.detail`</summary>
+
 ```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
+export function mapPgErrorToDomain(err) {
+  if (err?.code === "23505") {
+    return { isDomainError: true, code: "RESOURCE_CONFLICT", safeDetail: "A conflicting record already exists." };
+  }
+  return err; // Let global middleware log and return sanitized 500
 }
 ```
 </details>
 
 ## 18. Summary
-- **Error Contract and Problem Details (RFC 9457):** - Return `Content-Type: application/problem+json` (RFC 9457, superseding RFC 7807) with standard fields:
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Use **`Content-Type: application/problem+json`** (RFC 9457) for all HTTP error responses.
+- Always include `type`, `title`, `status`, `detail`, `instance`, and `traceId`.
+- **Never expose raw SQL errors, constraint names, or stack traces** in `detail`—log them server-side keyed by `traceId`.
+- Clients should branch on `type` URIs, not human-readable `title` or `detail` strings.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-dto-vs-domain-vs-persistence-models](./02-dto-vs-domain-vs-persistence-models.md) | [Module README](./README.md) | [04-status-code-decision-table](./04-status-code-decision-table.md) |
+**Navigation:** [Previous: DTO vs Domain vs Persistence Models](./02-dto-vs-domain-vs-persistence-models.md) | [Section Index](./README.md) | [Next: Status Code Decision Table](./04-status-code-decision-table.md)

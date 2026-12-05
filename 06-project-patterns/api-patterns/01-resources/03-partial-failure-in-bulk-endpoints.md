@@ -1,14 +1,14 @@
 # Partial Failure in Bulk Endpoints
 
-> **Intent:** - Cap batch size (e.g., max 100 items).
+> **Intent:** Prevent unbounded batch payloads and ambiguous partial-commit states by capping batch size and explicitly choosing either All-or-Nothing ACID transactions or Best-Effort Itemized (`207 Multi-Status` / `200`) reporting.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [02-filtering-sorting-and-search-contract](./02-filtering-sorting-and-search-contract.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Backend API + Client Batch UI) |
+| **Prerequisites** | [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md), [Safe Defaults for Limits](../03-cross-cutting/06-safe-defaults-for-limits.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Redis, MongoDB, DynamoDB, Client State |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,390 @@
 ---
 
 ## 1. Problem
-In production systems, **Partial Failure in Bulk Endpoints** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A bulk endpoint (`POST /users/bulk-invite` or `PATCH /orders/bulk-cancel`) receives an array of 50 items. Item #1 through #29 are valid, but item #30 has an invalid email, a duplicate key, or is already in a terminal state.
+
+If the server loops through the array and inserts each item without a clear contract:
+1. **Mystery `500` after partial commits:** Items 1–29 are committed in the database, item 30 throws an unhandled exception, and the server returns `500 Internal Server Error`. The client retries all 50 items, causing duplicate-key errors on items 1–29.
+2. **N+1 DB round trips & long locks:** Issuing 1,000 sequential `INSERT`s inside a single transaction holds row/table locks for seconds, causing connection-pool exhaustion.
+3. **Unbounded batch abuse:** A client sends 50,000 items in one `POST`, timing out the HTTP gateway.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
+// NAIVE: Unbounded loop without transaction or per-item result tracking
+async function bulkCancelOrdersNaive(db, orderIds) {
+  for (const id of orderIds) {
+    const res = await db.query(
+      `UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`,
+      [id]
+    );
+    if (res.rowCount === 0) {
+      throw new Error(`Order ${id} could not be cancelled`); // Crashes mid-loop!
+    }
+  }
   return { status: 200 };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+- **Half-applied state:** Orders 1..29 are cancelled in auto-commit mode, order 30 throws, and the caller receives `500` with no idea which orders succeeded.
+- **No batch cap:** Sending 100,000 IDs executes 100,000 sequential round trips.
+- **Unsafe retries:** Retrying the failed request fails again on order 1 because order 1 is already `'CANCELLED'`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Bounded payload:** Cap batch size strictly (e.g., `1 <= items.length <= 100`), returning `400`/`413` if exceeded.
+- **Explicit semantics:** Every bulk endpoint must document and implement one of two contracts:
+  1. **All-or-Nothing (Atomic):** Pre-validate all items; execute in 1 ACID transaction (preferably 1 set-based SQL statement). If any item fails, roll back everything and return `400` or `422` with per-index errors.
+  2. **Best-Effort Itemized:** Process each item independently (or in a set-based `CTE`/`SAVEPOINT` batch) and return `207 Multi-Status` (or `200 OK`) with `{ results: [{ id, status: "ok" | "error", error }] }`.
+- **Order-preserving & deterministic:** Sort or preserve input index `0..N-1` in `results` so clients can map outcomes back to UI rows, and sort lock acquisitions by `id` in All-or-Nothing mode to prevent deadlocks.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Validate Envelope:** Enforce `Array.isArray(items)`, `1 <= items.length <= 100`, and schema-validate every element before touching the database.
+2. **Branch by Contract:**
+   - **All-or-Nothing:** Run a single set-based `UPDATE ... FROM UNNEST(...)` or single `BEGIN ... COMMIT` transaction. If `updatedCount !== items.length`, `ROLLBACK` and return `422 Unprocessable Content` with the failing item IDs.
+   - **Best-Effort Itemized:** Evaluate each item against DB constraints (via set-based query or per-item `SAVEPOINT` / independent statement) and return `207 Multi-Status` containing `{ summary: { total, succeeded, failed }, results: [...] }`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["POST /orders/bulk-cancel { ids }"] --> Cap{"1 <= ids.length <= 100?"}
+    Cap -- No --> R400["400 Bad Request (Batch size invalid)"]
+    Cap -- Yes --> Mode{"Endpoint Contract?"}
+    Mode -- "All-or-Nothing" --> TX["1 ACID TX: Set-based UPDATE"]
+    TX -- "All N matched" --> R200A["200 OK (All committed)"]
+    TX -- "< N matched" --> Rollback["ROLLBACK + 422 / 409 with failing IDs"]
+    Mode -- "Best-Effort Itemized" --> Each["Set-based CTE / Independent item execution"]
+    Each --> R207["207 Multi-Status { results: [{ id, status, error }] }"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+CONSTANT MAX_BATCH_SIZE = 100
+
+FUNCTION handleBulkCancelBestEffort(store, request)
+    ids = request.body.orderIds
+    IF NOT isArray(ids) OR ids.length == 0 OR ids.length > MAX_BATCH_SIZE THEN
+        RETURN { status: 400, problem: "orderIds must contain 1 to 100 items" }
+    END IF
+
+    uniqueIds = deduplicatePreservingOrder(ids)
+    outcomes = store.cancelOrdersItemized(request.tenantId, uniqueIds)
+
+    results = []
+    FOR EACH id IN uniqueIds DO
+        outcome = outcomes.get(id)
+        IF outcome.updated THEN
+            results.push({ id: id, status: "ok", error: NULL })
+        ELSE IF NOT outcome.exists THEN
+            results.push({ id: id, status: "error", error: { code: "NOT_FOUND", message: "Order not found" } })
+        ELSE
+            results.push({ id: id, status: "error", error: { code: "INVALID_STATE", message: "Order is " + outcome.currentStatus } })
+        END IF
+    END FOR
+
+    RETURN { status: 207, body: { results: results } }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+const MAX_BATCH_SIZE = 100;
 
-  if (result.conflict) {
+export function validateBatchIds(orderIds) {
+  if (!Array.isArray(orderIds) || orderIds.length === 0) {
+    return { ok: false, detail: 'orderIds must be a non-empty array.' };
+  }
+  if (orderIds.length > MAX_BATCH_SIZE) {
+    return { ok: false, detail: `Batch size ${orderIds.length} exceeds maximum of ${MAX_BATCH_SIZE}.` };
+  }
+  const seen = new Set();
+  const deduped = [];
+  for (let i = 0; i < orderIds.length; i++) {
+    const id = orderIds[i];
+    if (typeof id !== 'string' || id.trim() === '') {
+      return { ok: false, detail: `Invalid orderId at index ${i}.` };
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+  return { ok: true, ids: deduped };
+}
+
+// Contract A: Best-Effort Itemized (207 Multi-Status)
+export async function handleBulkCancelBestEffort(store, req) {
+  const check = validateBatchIds(req.body?.orderIds);
+  if (!check.ok) {
     return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
+      status: 400,
+      body: { title: 'Bad Request', status: 400, detail: check.detail }
     };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // Single set-based DB round trip returning per-id outcome
+  const outcomesById = await store.cancelOrdersSetBased(req.tenantId, check.ids);
+
+  const results = check.ids.map((id) => {
+    const row = outcomesById.get(id);
+    if (!row) {
+      return {
+        id,
+        status: 'error',
+        error: { code: 'NOT_FOUND', detail: 'Order does not exist.' }
+      };
+    }
+    if (row.cancelledNow) {
+      return { id, status: 'ok', error: null };
+    }
+    return {
+      id,
+      status: 'error',
+      error: {
+        code: 'INVALID_STATE',
+        detail: `Cannot cancel order in status '${row.status}'.`
+      }
+    };
+  });
+
+  const failedCount = results.filter((r) => r.status === 'error').length;
+  return {
+    status: 207,
+    body: {
+      summary: {
+        total: results.length,
+        succeeded: results.length - failedCount,
+        failed: failedCount
+      },
+      results
+    }
+  };
+}
+
+// Contract B: All-or-Nothing Atomic (200 OK or 422 Unprocessable Content)
+export async function handleBulkCancelAtomic(store, req) {
+  const check = validateBatchIds(req.body?.orderIds);
+  if (!check.ok) {
+    return {
+      status: 400,
+      body: { title: 'Bad Request', status: 400, detail: check.detail }
+    };
+  }
+
+  // Sort IDs deterministically to avoid row-lock deadlocks across concurrent bulk calls
+  const sortedIds = [...check.ids].sort();
+  const txResult = await store.cancelAllOrNothing(req.tenantId, sortedIds);
+
+  if (!txResult.committed) {
+    return {
+      status: 422,
+      body: {
+        type: 'https://example.com/probs/bulk-validation-failed',
+        title: 'Bulk Operation Rolled Back',
+        status: 422,
+        detail: 'One or more orders could not be cancelled; no changes were applied.',
+        errors: txResult.failures // [{ id, code, detail }]
+      }
+    };
+  }
+
+  return {
+    status: 200,
+    body: { cancelledCount: sortedIds.length, ids: check.ids }
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **`validateBatchIds`:** Caps the batch at `100` items, validates every element is a non-empty string, and deduplicates IDs so duplicate IDs in the same request don't count as failures against themselves.
+2. **Best-Effort (`207 Multi-Status`):** Executes a single set-based `CTE` (`cancelOrdersSetBased`) that cancels all eligible `PENDING` orders and inspects ineligible/missing ones, returning `{ summary, results: [{ id, status: "ok" | "error", error }] }`.
+3. **All-or-Nothing (`200` vs `422`):** Sorts IDs lexicographically before locking to prevent AB-BA deadlocks, runs inside 1 ACID transaction, and rolls back the entire batch if any single ID is missing or not `'PENDING'`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Bulk API
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /orders/bulk-cancel { orderIds: ["ord_1", "ord_2", "ord_3"] }
+    API->>API: Validate & cap (3 <= 100), deduplicate
+    API->>DB: Single CTE: UPDATE orders ... WHERE id = ANY($2) AND status = 'PENDING'
+    DB-->>API: ord_1: ok, ord_2: SHIPPED (not updated), ord_3: ok
+    API-->>C: 207 Multi-Status { summary: { total: 3, succeeded: 2, failed: 1 }, results: [...] }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+-- Single-round-trip Best-Effort Bulk Cancel CTE (PostgreSQL)
+WITH input_ids AS (
+    SELECT unnest($2::text[]) AS id
+),
+updated AS (
+    UPDATE orders o
+    SET status = 'CANCELLED',
+        version = o.version + 1,
+        updated_at = NOW()
+    FROM input_ids i
+    WHERE o.id = i.id
+      AND o.tenant_id = $1
+      AND o.status = 'PENDING'
+    RETURNING o.id, o.status
+)
+SELECT
+    i.id,
+    (u.id IS NOT NULL) AS cancelled_now,
+    COALESCE(u.status, o.status) AS status,
+    (o.id IS NOT NULL) AS exists
+FROM input_ids i
+LEFT JOIN updated u ON u.id = i.id
+LEFT JOIN orders o ON o.id = i.id AND o.tenant_id = $1;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Auto-commit loop throwing on item 2):**
+
+| Step | Item | DB Action | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `ord_1` (`PENDING`) | `UPDATE` commits | `ord_1 = CANCELLED` | Committed |
+| 2 | `ord_2` (`SHIPPED`) | `rowCount === 0` -> `throw` | `ord_1 = CANCELLED, ord_2 = SHIPPED, ord_3 = PENDING` | `500` returned; `ord_1` mutated! |
+| 3 | Client retries all 3 | `ord_1` now fails `status='PENDING'` | Same | Permanent retry loop |
+
+**Fixed (Best-Effort Itemized CTE):**
+
+| Step | Input | DB Action | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `["ord_1", "ord_2", "ord_3"]` | 1 CTE updates `ord_1` & `ord_3` | `ord_1, ord_3 = CANCELLED; ord_2 = SHIPPED` | `207 Multi-Status` |
+| 2 | Client reads `results` | Sees `ord_1: ok`, `ord_2: error`, `ord_3: ok` | — | Client only surfaces `ord_2` error to user |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** $N$ (up to batch size).
+- **Fixed round trips:** 1 (single set-based `CTE` or single ACID `BEGIN ... COMMIT` block).
+- **Locking / Isolation:** In PostgreSQL `READ COMMITTED`, `UPDATE ... FROM input_ids` acquires row-level `EXCLUSIVE` locks only on matched rows. In All-or-Nothing mode, sorting `ids` before `SELECT ... FOR UPDATE` or `UPDATE` guarantees a global lock acquisition order, eliminating AB-BA deadlocks between concurrent bulk requests.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Duplicate IDs in same request** | `["ord_1", "ord_1"]` could report `ord_1` as both `ok` and `error` | Deduplicate `ids` before DB execution |
+| **AB-BA Deadlock in concurrent bulk calls** | Request A locks `[ord_1, ord_2]`, Request B locks `[ord_2, ord_1]` | Sort IDs lexicographically before acquiring locks |
+| **All items fail in Best-Effort mode** | Every item in `results` has `status: "error"` | Still return `207` (or `200` per contract) with `succeeded: 0, failed: N` so client parser stays uniform |
+| **Batch > 100 items** | High lock duration & timeout risk | Reject at boundary with `400` / `413`; for 10,000+ items, use `202 Accepted` async job |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Tenant scoping on every element:** Include `AND tenant_id = $1` in the `WHERE` / `JOIN` clause so a bulk request cannot mutate or probe another tenant's IDs (report cross-tenant IDs identically to `NOT_FOUND`).
+- **Payload size limit:** Enforce both item count (`<= 100`) and raw HTTP body size (e.g., `1 MB` max) at the reverse proxy / framework middleware.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UNNEST($2::text[])` + CTE for Best-Effort; `BEGIN ... COMMIT` for All-or-Nothing | Set-based CTE avoids N+1 round trips |
+| **MySQL** | `JSON_TABLE` or multi-row `UPDATE ... WHERE id IN (...)` | No `RETURNING`; `SELECT` before/after inside TX |
+| **SQLite** | `BEGIN IMMEDIATE` + prepared statement loop in single TX | `BEGIN IMMEDIATE` prevents `SQLITE_BUSY` upgrade deadlocks |
+| **MongoDB** | `bulkWrite(ops, { ordered: false })` for Best-Effort; `withTransaction` for All-or-Nothing | `ordered: false` continues after individual item errors and reports `writeErrors` |
+| **DynamoDB** | `BatchWriteItem` (max 25, Best-Effort, returns `UnprocessedItems`) vs `TransactWriteItems` (max 100, All-or-Nothing) | `BatchWriteItem` does not support `ConditionExpression` |
+| **Redis** | `MULTI/EXEC` (atomic queue) or Lua script iterating `KEYS`/`ARGV` | Lua runs atomically without interleaving |
+| **Client State** | Map `results` by `id`; show green/red badge per row; offer "Retry Failed Items Only" button | Never auto-retry `207` blindly; only retry transient `5xx` or network errors |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Oversized batch | Send 101 IDs | `400 Bad Request`, 0 DB writes |
+| Mixed success/failure (Best-Effort) | 2 valid `PENDING` + 1 `SHIPPED` + 1 nonexistent | `207 Multi-Status`, 2 `ok`, 2 `error` |
+| Mixed success/failure (All-or-Nothing) | 2 valid `PENDING` + 1 `SHIPPED` | `422 Unprocessable Content`, 0 rows updated in DB |
+| Duplicate IDs in payload | `["ord_1", "ord_1"]` | Deduplicated; `ord_1` processed once |
+| Concurrent overlapping bulk calls | `[ord_1, ord_2]` and `[ord_2, ord_1]` simultaneously | Zero deadlocks due to sorted IDs |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Massive imports (10,000+ rows):** Synchronous bulk HTTP endpoints will hit gateway timeouts. Use [Long-Running Operations with `202` and Polling](./05-long-running-operations-with-202-and-polling.md) instead.
+- **Single-item operations:** Standard `PATCH /orders/:id` is simpler and supports `ETag`/`If-Match` directly.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [CRUD with Conflict Semantics](./00-crud-with-conflict-semantics.md)
+- [Long-Running Operations with `202` and Polling](./05-long-running-operations-with-202-and-polling.md)
+- [Safe Defaults for Limits](../03-cross-cutting/06-safe-defaults-for-limits.md)
+- [Error Contract and Problem Details](../00-foundations/03-error-contract-and-problem-details.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. What is the difference between 207 Multi-Status and 422 in bulk endpoints?</summary>
+
+`207 Multi-Status` (or `200 OK` with an itemized `results` array) is used for **Best-Effort Itemized** bulk endpoints where valid items succeed and invalid items report per-item errors. `422 Unprocessable Content` (or `400`/`409`) is used for **All-or-Nothing** bulk endpoints where any single failure rolls back the entire ACID transaction.
+
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you prevent deadlocks when two clients submit overlapping bulk updates simultaneously?</summary>
+
+Deduplicate and **sort** the target resource IDs in a canonical order (e.g., lexicographical `id ASC`) before acquiring row locks in the database transaction. Consistent lock ordering eliminates circular wait conditions (AB-BA deadlocks).
+
+</details>
+
+<details>
+<summary>3. Why cap bulk endpoints at ~100 items even when using set-based SQL?</summary>
+
+Capping at ~100 items bounds HTTP payload parsing memory, keeps database lock-hold duration under a few milliseconds, prevents response timeouts, and keeps itemized `results` arrays fast for clients to render. Larger batches belong in an async `202` job.
+
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Partial Failure in Bulk Endpoints</summary>
+<summary>Exercise 1: Implement a client-side retry helper for 207 Multi-Status responses</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Partial Failure in Bulk Endpoints
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
+FUNCTION retryFailedTransientItems(apiClient, items)
+    response = apiClient.post("/orders/bulk-cancel", { orderIds: items })
+    IF response.status != 207 THEN
+        RETURN response
+    END IF
+
+    retryableIds = []
+    FOR EACH r IN response.body.results DO
+        IF r.status == "error" AND r.error.code == "TRANSIENT_LOCK_TIMEOUT" THEN
+            retryableIds.push(r.id)
+        END IF
+    END FOR
+
+    IF retryableIds.length > 0 THEN
+        RETURN apiClient.post("/orders/bulk-cancel", { orderIds: retryableIds })
+    END IF
+    RETURN response
+END FUNCTION
 ```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+
 </details>
 
 ## 18. Summary
-- **Partial Failure in Bulk Endpoints:** - Cap batch size (e.g., max 100 items).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Cap batch sizes** (e.g., max 100 items) and deduplicate IDs at the validation boundary.
+- Choose explicit semantics per endpoint: **All-or-Nothing** (1 ACID TX, `200` or `422`/`409` rollback) OR **Best-Effort Itemized** (`207 Multi-Status` / `200` returning `{ results: [{ id, status: "ok" | "error", error }] }`).
+- Use set-based SQL (`UNNEST` + CTE) and deterministic ID sorting to achieve 1 round trip and zero deadlocks.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [RFC 4918 — HTTP 207 Multi-Status](https://www.rfc-editor.org/rfc/rfc4918#section-11.1)
+- [Google API Design Guide — Batch Methods](https://cloud.google.com/apis/design/design_patterns#batch_methods)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-filtering-sorting-and-search-contract](./02-filtering-sorting-and-search-contract.md) | [Module README](./README.md) | [04-soft-delete-and-restore](./04-soft-delete-and-restore.md) |
+**Navigation:** [Previous: Filtering, Sorting, and Search Contract](./02-filtering-sorting-and-search-contract.md) | [Section Index](./README.md) | [Next: Soft Delete and Restore](./04-soft-delete-and-restore.md)

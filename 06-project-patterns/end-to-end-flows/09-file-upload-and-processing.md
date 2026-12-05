@@ -1,14 +1,14 @@
 # End-to-End Flow 09: File Upload and Processing
 
-> **Intent:** 1. Client requests `POST /uploads/init` (filename, size, mimeType) → API inserts `uploads(id, status='PENDING')` and returns a short-lived **presigned PUT URL**.
+> **Intent:** Offload binary bytes from the API server using short-lived presigned Object Storage URLs, transition `PENDING -> PROCESSING` atomically with an Outbox event (`202 Accepted`), and validate magic bytes asynchronously in a worker.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [08-seat-or-slot-booking](./08-seat-or-slot-booking.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Both (Browser, API, Object Storage, Primary DB, Queue/Worker) |
+| **Prerequisites** | [File Upload with Presigned & Resumable Uploads](../api-patterns/01-resources/06-file-upload-with-presigned-and-resumable-uploads.md), [Long-Running Operations with 202 & Polling](../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md), [Upload Progress & Resumable Uploads](../frontend/04-realtime-and-media/03-upload-progress-and-resumable-uploads.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Object Storage (S3/GCS/R2), Message Queue |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,392 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 09: File Upload and Processing** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Accepting user-uploaded images, PDFs, or videos directly through your API server breaks down quickly in production:
+
+1. **API memory & worker exhaustion:** Streaming 50 MB files through Node.js/Python API workers ties up event loops, memory buffers, and load-balancer connections.
+2. **Synchronous processing timeouts:** Generating thumbnails, scanning for malware, or transcoding video inline causes HTTP `504 Gateway Timeout` errors.
+3. **Spoofed MIME types:** Trusting the client's `Content-Type: image/png` header lets an attacker upload an HTML/SVG script or executable disguised as an image.
+4. **Duplicate completion jobs:** A client retrying `POST /uploads/:id/complete` triggers two thumbnail/transcode jobs if the `PENDING -> PROCESSING` transition isn't guarded.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: Buffers entire upload in API memory and processes thumbnails synchronously
+async function naiveUpload(req, res, db, s3, sharp) {
+  const fileBuffer = req.file.buffer; // Ties up API RAM & bandwidth!
+  await s3.putObject({ Key: req.file.originalname, Body: fileBuffer });
+  const thumb = await sharp(fileBuffer).resize(200, 200).toBuffer(); // Blocks HTTP!
+  await s3.putObject({ Key: `thumb_${req.file.originalname}`, Body: thumb });
+  await db.query('INSERT INTO uploads (key, status) VALUES ($1, $2)', [req.file.originalname, 'READY']);
+  return res.status(201).json({ status: 'READY' });
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Double bandwidth & RAM:** Every byte travels Client -> API -> S3, saturating API servers.
+- **No `PENDING` tracking:** Crashed or abandoned uploads leave orphaned objects in S3 with no metadata.
+- **Unsafe filename & MIME trust:** Using `originalname` risks path traversal and overwrites; trusting `req.file.mimetype` skips magic-byte verification.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Direct-to-storage bytes:** The browser must upload bytes directly to Object Storage (S3/GCS/R2) using a short-lived presigned `PUT` URL (e.g., 5-minute TTL) scoped to a server-generated `object_key`.
+- **Signed size & content-type constraints:** Enforce `maxBytes` and `contentLength` / `Content-Type` in the presigned policy so clients cannot upload a 5 GB file on a 5 MB avatar URL.
+- **Guarded completion + Outbox:** `POST /uploads/:id/complete` must atomically transition `PENDING -> PROCESSING` (`WHERE id = $1 AND user_id = $2 AND status = 'PENDING'`) and write `'media.uploaded'` to `outbox` in 1 TX, returning `202 Accepted`.
+- **Async magic-byte validation:** The worker inspects the actual file header bytes (magic bytes), strips EXIF metadata, generates derivatives, and marks `'READY'` (or `'FAILED'`).
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Init (`POST /uploads/init`):** Validate `filename`, `sizeBytes <= MAX_SIZE`, and `mimeType` against an allowlist. Generate a UUID `uploadId` and server-controlled `objectKey` (`uploads/<userId>/<uploadId>`). Insert `uploads (id, user_id, object_key, status = 'PENDING')` and return `{ uploadId, putUrl }` (5-min presigned URL).
+2. **Direct Upload:** Browser `PUT`s the file directly to `putUrl` (emitting upload progress events; using S3 multipart for large files).
+3. **Complete (`POST /uploads/:id/complete`):** Verify the object exists in Object Storage (HEAD request outside DB TX), then in **1 ACID transaction**:
+   - `UPDATE uploads SET status = 'PROCESSING', completed_at = NOW() WHERE id = $1 AND user_id = $2 AND status = 'PENDING' RETURNING *`
+   - `INSERT INTO outbox ('media.uploaded', { uploadId, objectKey })`
+   Return **`202 Accepted`** with a polling URL (`GET /uploads/:id`).
+4. **Worker:** Consumes `'media.uploaded'`, verifies magic bytes, generates thumbnails, and runs `UPDATE uploads SET status = 'READY' WHERE id = $1 AND status = 'PROCESSING'`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    B[Browser] -->|1. POST /uploads/init| API
+    API -->|INSERT PENDING + Sign PUT URL| DB[(Primary DB)]
+    API -->|201 uploadId + putUrl| B
+    B -->|2. PUT bytes directly| S3[(Object Storage)]
+    B -->|3. POST /uploads/:id/complete| API
+    API -->|1 TX: PENDING->PROCESSING + Outbox| DB
+    API -->|202 Accepted| B
+    W[Media Worker] -->|4. Read bytes, check magic bytes, resize| S3
+    W -->|5. PROCESSING->READY| DB
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE UploadRepo
+    createPending(uploadId, userId, objectKey, declaredMime, declaredSize) -> Upload
+    markProcessingWithOutbox(uploadId, userId, now) -> Upload | NULL
+END INTERFACE
+
+INTERFACE ObjectStorageSigner
+    createPresignedPut(objectKey, mimeType, maxBytes, ttlSeconds) -> Url
+    headObject(objectKey) -> { exists: Boolean, sizeBytes: Number }
+END INTERFACE
+
+FUNCTION initUpload(repo, signer, idGen, userId, filename, sizeBytes, mimeType)
+    IF sizeBytes <= 0 OR sizeBytes > 10_485_760 OR mimeType NOT IN ["image/png", "image/jpeg", "image/webp"]
+        RETURN { status: 400, error: "Unsupported file type or size" }
+    END IF
+
+    uploadId = CALL idGen.uuid()
+    objectKey = "uploads/" + userId + "/" + uploadId
+    CALL repo.createPending(uploadId, userId, objectKey, mimeType, sizeBytes)
+    putUrl = CALL signer.createPresignedPut(objectKey, mimeType, sizeBytes, 300)
+
+    RETURN { status: 201, uploadId: uploadId, putUrl: putUrl }
+END FUNCTION
+
+FUNCTION completeUpload(repo, storage, clock, uploadId, userId)
+    // Optional HEAD check outside DB TX to confirm bytes landed in Object Storage
+    upload = CALL repo.markProcessingWithOutbox(uploadId, userId, CALL clock.now())
+    IF upload == NULL
+        RETURN { status: 409, error: "Upload not found or already completed" }
+    END IF
+
+    RETURN { status: 202, uploadId: upload.id, statusUrl: "/uploads/" + upload.id }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Ports & Adapters implementation (ES2024+)
+const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export async function initUpload(
+  { uploadRepo, objectSigner, randomUuid },
+  { userId, sizeBytes, mimeType }
+) {
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    return { status: 400, body: { error: 'Unsupported MIME type' } };
+  }
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
+    return { status: 400, body: { error: 'File size out of allowed bounds' } };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const uploadId = randomUuid();
+  const objectKey = `uploads/${userId}/${uploadId}`;
+
+  await uploadRepo.insertPending({
+    id: uploadId,
+    userId,
+    objectKey,
+    declaredMime: mimeType,
+    declaredSize: sizeBytes,
+  });
+
+  // Signing is purely local cryptography (HMAC-SHA256 SigV4), 0 network calls.
+  const putUrl = await objectSigner.signPutUrl({
+    objectKey,
+    contentType: mimeType,
+    contentLength: sizeBytes,
+    expiresInSeconds: 300,
+  });
+
+  return {
+    status: 201,
+    body: { uploadId, putUrl, expiresInSeconds: 300 },
+  };
+}
+
+export async function completeUpload(
+  { uploadRepo, objectStorage, clock },
+  { uploadId, userId }
+) {
+  const record = await uploadRepo.findOwnedById({ uploadId, userId });
+  if (!record) {
+    return { status: 404, body: { error: 'Upload not found' } };
+  }
+
+  // Verify object actually landed in S3/GCS *outside* any DB transaction.
+  const head = await objectStorage.headObject(record.objectKey);
+  if (!head.exists || head.sizeBytes > MAX_UPLOAD_BYTES) {
+    return { status: 400, body: { error: 'Uploaded object missing or exceeds size limit' } };
+  }
+
+  // 1 ACID TX: transition PENDING -> PROCESSING + enqueue 'media.uploaded'
+  const transitioned = await uploadRepo.transitionPendingToProcessingWithOutbox({
+    uploadId,
+    userId,
+    now: clock.now(),
+    outboxPayload: { uploadId, userId, objectKey: record.objectKey },
+  });
+
+  if (!transitioned) {
+    return { status: 409, body: { error: 'Upload already completed or invalid state' } };
+  }
+
+  return {
+    status: 202,
+    body: { uploadId, status: 'PROCESSING', pollUrl: `/uploads/${uploadId}` },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 09: File Upload and Processing</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 09: File Upload and Processing
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **End-to-End Flow 09: File Upload and Processing:** 1. Client requests `POST /uploads/init` (filename, size, mimeType) → API inserts `uploads(id, status='PENDING')` and returns a short-lived **presigned PUT URL**.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Allowlist & server-owned `objectKey`:** Never use the user's raw `filename` as the storage key; generate `uploads/<userId>/<uploadId>` to prevent path traversal and collisions.
+2. **Exact-size presigned `PUT`:** Binding `Content-Type` and `Content-Length` into the presigned URL stops a user from requesting a 1 MB URL and uploading 5 GB.
+3. **External `headObject` outside TX:** Confirming the object exists in S3 happens before opening the DB transaction.
+4. **Guarded `PENDING -> PROCESSING` + Outbox:** `WHERE id = $1 AND user_id = $2 AND status = 'PENDING'` guarantees that retrying `/complete` cannot emit duplicate `'media.uploaded'` worker jobs.
+5. **`202 Accepted`:** Signals to the client that async processing has started and provides `pollUrl` (or SSE/WebSocket updates) to watch for `'READY'`.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as API
+    participant D as Primary DB
+    participant S as Object Storage
+    participant W as Media Worker
+
+    B->>A: POST /uploads/init (size, mimeType)
+    A->>D: INSERT uploads (status='PENDING')
+    A->>A: Sign 5-min presigned PUT URL
+    A-->>B: 201 { uploadId, putUrl }
+
+    B->>S: PUT <putUrl> (binary bytes + progress)
+    S-->>B: 200 OK
+
+    B->>A: POST /uploads/:id/complete
+    A->>S: HEAD uploads/<uid>/<id>
+    S-->>A: 200 OK (exists, size)
+    A->>D: TX: UPDATE uploads SET status='PROCESSING' WHERE status='PENDING' + INSERT outbox
+    D-->>A: Committed
+    A-->>B: 202 Accepted { status: 'PROCESSING', pollUrl }
+
+    W->>D: Poll outbox ('media.uploaded')
+    W->>S: GET object -> check magic bytes -> resize -> PUT thumbnail
+    W->>D: UPDATE uploads SET status='READY' WHERE status='PROCESSING'
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE uploads (
+    id            UUID PRIMARY KEY,
+    user_id       BIGINT NOT NULL REFERENCES users(id),
+    object_key    TEXT NOT NULL UNIQUE,
+    declared_mime TEXT NOT NULL,
+    declared_size BIGINT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('PENDING', 'PROCESSING', 'READY', 'FAILED')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at  TIMESTAMPTZ NULL
+);
+
+CREATE INDEX ix_uploads_user_status ON uploads (user_id, status);
+```
+
+```sql
+-- Guarded transition inside /complete TX
+UPDATE uploads
+SET status = 'PROCESSING',
+    completed_at = $3
+WHERE id = $1
+  AND user_id = $2
+  AND status = 'PENDING'
+RETURNING id, object_key;
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (Double `/complete` Call Without Guard):**
+
+| Step | Request 1 | Request 2 | `uploads.status` | Outbox Jobs |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `UPDATE status='PROCESSING'` | — | `'PROCESSING'` | `media.uploaded` #1 |
+| 2 | — | `UPDATE status='PROCESSING'` | `'PROCESSING'` | **`media.uploaded` #2 (duplicate!)** |
+
+**Fixed (`WHERE status = 'PENDING'` Guard):**
+
+| Step | Request 1 | Request 2 | `uploads.status` | Outbox Jobs |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `UPDATE ... WHERE status='PENDING'` (1 row) | `UPDATE ... WHERE status='PENDING'` (waits on lock) | `'PROCESSING'` | `media.uploaded` #1 |
+| 2 | Returns `202 Accepted` | Resumes `UPDATE`, sees `'PROCESSING'` -> `0` rows | `'PROCESSING'` | **0 extra jobs; returns `409`** |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Init round trips:** 1 DB `INSERT` (signing is local CPU crypto).
+- **Complete round trips:** 1 S3 `HEAD` (outside TX) + **1 ACID DB transaction** (`UPDATE` + Outbox `INSERT`).
+- **Locking / Isolation:** Row lock on `uploads(id)` held only for the single `UPDATE` under `READ COMMITTED`.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+| Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| [08-seat-or-slot-booking](./08-seat-or-slot-booking.md) | [Module README](./README.md) | [10-chat-message-send](./10-chat-message-send.md) |
+| **User abandons upload after `/init`** | `PENDING` row sits in DB; maybe partial object in S3 | S3 lifecycle rule deletes unreferenced objects after 24h; DB cleanup sweeps `PENDING` rows older than 24h |
+| **Spoofed MIME type (`evil.html` as `image/png`)** | Passes `/init` | Worker reads magic bytes (`file-type` check); if mismatch, marks `'FAILED'` and deletes object from S3 |
+| **Large file (> 100 MB) drops mid-upload** | Single `PUT` restarts from 0% | Use S3 Multipart Upload (`/init` returns `uploadId` + part URLs) or tus resumable protocol |
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Magic-byte verification & EXIF stripping:** Always verify file headers in the worker and re-encode images to strip GPS/EXIF metadata and embedded payloads.
+- **Separate CDN/bucket domain:** Serve user-uploaded files from a separate origin (e.g., `cdn.example-usercontent.com`) with `Content-Disposition: attachment` or strict `CSP: default-src 'none'` to prevent stored XSS.
+- **Ownership check:** Every `/complete` and `GET /uploads/:id` must filter by `user_id = currentUser.id`.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `UPDATE uploads SET status = 'PROCESSING' WHERE id = $1 AND user_id = $2 AND status = 'PENDING' RETURNING *` | Shares TX with `outbox` |
+| **MySQL** | `UPDATE uploads SET status = 'PROCESSING' WHERE id = ? AND user_id = ? AND status = 'PENDING'` | Check `affectedRows === 1` |
+| **SQLite** | `UPDATE uploads ... WHERE id = ? AND status = 'PENDING' RETURNING *` inside `BEGIN IMMEDIATE` | Good for single-node apps |
+| **MongoDB** | `findOneAndUpdate({ _id, userId, status: 'PENDING' }, { $set: { status: 'PROCESSING' } })` | Wrap with `outbox` in multi-doc TX |
+| **DynamoDB** | `TransactWriteItems`: `Update` upload (`#s = :pending AND userId = :uid`) + `Put` outbox | Atomic transition + event |
+| **Object Storage** | S3 Presigned `PUT` / GCS Signed URL / Cloudflare R2 | Configure CORS on the bucket for browser `PUT`s |
+
+---
+
+## 13. Test Checklist
+
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| Init validation | `mimeType = 'text/html'` or `sizeBytes = 50MB` | `400 Bad Request`, 0 DB rows |
+| Happy path | `/init` -> `PUT` to S3 -> `/complete` -> worker | `/complete` returns `202`, worker marks `'READY'` |
+| `/complete` before S3 `PUT` | Call `/complete` without uploading bytes | `headObject` returns `exists: false` -> `400`, status stays `'PENDING'` |
+| Duplicate `/complete` | 2 concurrent `POST /uploads/:id/complete` | 1 returns `202` (1 outbox row), 1 returns `409` |
+| Spoofed PNG | Upload text file with `image/png` header | Worker detects invalid magic bytes -> marks `'FAILED'` |
+
+---
+
+## 14. When NOT to Use It
+
+- **Tiny configuration JSON or < 50 KB payloads:** Direct `POST` to the API is simpler when files are tiny and require no async transcoding.
+
+---
+
+## 15. Related Patterns
+
+- [File Upload with Presigned and Resumable Uploads](../api-patterns/01-resources/06-file-upload-with-presigned-and-resumable-uploads.md)
+- [Long-Running Operations with 202 and Polling](../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md)
+- [Upload Progress and Resumable Uploads](../frontend/04-realtime-and-media/03-upload-progress-and-resumable-uploads.md)
+- [State Transitions in One Statement](../data-access/02-update/02-state-transitions-in-one-statement.md)
+- [Flow 10: Chat Message Send](./10-chat-message-send.md)
+
+---
+
+## 16. Interview Questions
+
+<details>
+<summary>1. Why use presigned Object Storage URLs instead of streaming uploads through the API server?</summary>
+Streaming large files through the API server doubles network bandwidth, consumes worker memory/connections, and hits reverse-proxy timeouts. Presigned URLs let the browser upload directly to S3/GCS while the API only handles lightweight metadata and authorization.
+</details>
+
+<details>
+<summary>2. Why isn't checking `Content-Type` during `/uploads/init` enough for security?</summary>
+`Content-Type` is an untrusted client-supplied string. An attacker can declare `image/png` and upload an HTML file or polyglot payload. The async worker must inspect the actual file magic bytes and re-encode images.
+</details>
+
+<details>
+<summary>3. How do you clean up abandoned `PENDING` uploads where the user closed the browser mid-upload?</summary>
+Attach an Object Storage lifecycle rule (e.g., delete uncompleted multipart uploads or temporary prefix objects after 24 hours) and run a periodic DB sweep for `PENDING` rows older than 24 hours.
+</details>
+
+---
+
+## 17. Exercises
+
+<details>
+<summary>Exercise 1: Make `POST /uploads/:id/complete` idempotent if already `PROCESSING` or `READY`</summary>
+
+```pseudo
+// If transitionPendingToProcessingWithOutbox returns NULL:
+existing = CALL uploadRepo.findOwnedById(uploadId, userId)
+IF existing != NULL AND existing.status IN ["PROCESSING", "READY"]
+    RETURN { status: 202, uploadId: existing.id, currentStatus: existing.status }
+END IF
+RETURN { status: 409, error: "Cannot complete upload in state " + existing.status }
+```
+</details>
+
+---
+
+## 18. Summary
+
+- Issue short-lived presigned `PUT` URLs with server-generated `object_key`s and strict size/MIME bounds.
+- Run `headObject` outside DB transactions, then atomically transition `PENDING -> PROCESSING` + write `'media.uploaded'` to `outbox` in 1 TX (`202 Accepted`).
+- Validate magic bytes, strip EXIF, and generate thumbnails asynchronously in a worker.
+
+---
+
+## 19. Further Reading
+
+- [AWS S3: Uploading Objects with Presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/PresignedUrlUploadObject.html)
+- [OWASP File Upload Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+
+---
+
+**Navigation:** [Previous: Seat or Slot Booking](./08-seat-or-slot-booking.md) | [Section Index](./README.md) | [Next: Chat Message Send](./10-chat-message-send.md)

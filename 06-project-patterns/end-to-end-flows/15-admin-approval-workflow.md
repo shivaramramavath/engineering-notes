@@ -1,13 +1,13 @@
 # End-to-End Flow 15: Admin Approval Workflow
 
-> **Intent:** 1. Two admins open the same pending request (`version = 4`).
+> **Intent:** Prevent conflicting concurrent admin decisions (Approve vs Reject) using optimistic-locked single-statement state transitions, transactional audit logging, and clear `409 Conflict` UI feedback.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [14-search-and-autocomplete](./14-search-and-autocomplete.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Area** | Both (Frontend + Backend + SQL) |
+| **Prerequisites** | [State Transitions in One Statement](../data-access/02-update/02-state-transitions-in-one-statement.md), [Optimistic Locking with a Version Column](../data-access/02-update/04-optimistic-locking-with-a-version-column.md), [Conflict Handling 409/412 UI](../frontend/02-mutations/02-conflict-handling-409-412-ui.md) |
+| **Datastores** | PostgreSQL / SQLite |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,298 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 15: Admin Approval Workflow** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Two admins open the same pending payout or KYC request (`status = 'PENDING'`, `version = 4`). Admin A clicks **Approve**, and 500 ms later Admin B—whose screen still shows `PENDING`—clicks **Reject**. Without optimistic locking and state-guarded updates, Admin B silently overwrites Admin A's approval, leaving the audit log and downstream payout state corrupted.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Unconditional UPDATE (Last-Write-Wins) + separate audit insert
+export async function reviewRequestNaive(db, req) {
+  // Overwrites whatever status Admin A just set!
+  await db.query(
+    'UPDATE requests SET status = $1, reviewed_by = $2 WHERE id = $3',
+    [req.decision, req.adminId, req.requestId]
+  );
+  // If process crashes here, request changed status with NO audit trail!
+  await db.query(
+    'INSERT INTO audit_logs (request_id, actor_id, action) VALUES ($1, $2, $3)',
+    [req.requestId, req.adminId, req.decision]
+  );
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+1. **Lost update / conflicting decision:** Admin B's `Reject` blindly overwrites Admin A's `Approve` because the `WHERE` clause only checks `id = $3`.
+2. **Audit trail gap:** Writing `audit_logs` outside the transaction means a crash between queries leaves an un-audited state change.
+3. **Confusing UI:** Admin B gets `200 OK` believing the request is rejected, while the payout worker may have already been triggered by Admin A.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Terminal state integrity:** Only `PENDING` requests at the exact `version` seen by the admin may transition to `APPROVED` or `REJECTED`.
+- **Atomic auditability:** The state transition and `audit_logs` entry (plus any `outbox` event) must commit in **1 ACID transaction**.
+- **Actionable conflict UX:** When a transition fails because another admin acted first, the API must return `409 Conflict` with the current state (`"Already approved by Admin A"`) so the UI refreshes cleanly.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Use a **guarded Compare-And-Set `UPDATE` + transactional `audit_logs` insert**:
+1. Both admins load the request (`status: 'PENDING'`, `version: 4`).
+2. Admin A submits `POST /requests/:id/approve` with `{ version: 4 }`.
+3. Inside **1 transaction**, the API executes:
+   `UPDATE requests SET status = 'APPROVED', version = version + 1, reviewed_by = :adminA, reviewed_at = now() WHERE id = :id AND status = 'PENDING' AND version = 4 RETURNING *`
+   and inserts into `audit_logs` (and `outbox` if downstream actions are needed).
+4. Admin B submits `POST /requests/:id/reject` with `{ version: 4 }`. The guarded `UPDATE` affects **0 rows**. The API fetches the current row (`status: 'APPROVED'`, `reviewed_by: 'Admin A'`) and returns **`409 Conflict`**. Admin B's UI displays `"Already approved by Admin A"` and updates the view.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    A["Admin A (version=4)"] -->|"POST /approve"| API["Approval API"]
+    B["Admin B (version=4)"] -->|"POST /reject"| API
+    API -->|"1 TX: UPDATE WHERE status='PENDING' AND version=4 + INSERT audit_logs"| DB[("PostgreSQL")]
+    DB -->|"1 row (A)"| OK["200 OK (APPROVED)"]
+    DB -->|"0 rows (B)"| Conflict["409 Conflict: Already approved by Admin A"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION decideRequest(db, requestId, adminId, expectedVersion, decision)
+    IF decision NOT IN ["APPROVED", "REJECTED"] THEN RETURN Error(400, "Invalid decision")
+
+    BEGIN TRANSACTION
+        updated = db.execute(
+            "UPDATE requests SET status = ?, version = version + 1, reviewed_by = ?, reviewed_at = NOW() " +
+            "WHERE id = ? AND status = 'PENDING' AND version = ? RETURNING *",
+            decision, adminId, requestId, expectedVersion
+        )
+
+        IF updated.rowCount == 1 THEN
+            db.insertAuditLog(requestId, adminId, decision, expectedVersion)
+            db.insertOutbox("request." + lowercase(decision), updated.row)
+            COMMIT
+            RETURN { status: 200, request: updated.row }
+        END IF
+    ROLLBACK
+
+    current = db.findRequestById(requestId)
+    IF current == NULL THEN RETURN Error(404, "Request not found")
+    RETURN { status: 409, error: "Conflict", currentStatus: current.status, reviewedBy: current.reviewedBy }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters implementation (ES2024+)
+const ALLOWED_DECISIONS = new Set(['APPROVED', 'REJECTED']);
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export async function reviewApprovalRequest(
+  txStore,
+  { requestId, adminId, expectedVersion, decision, reason = null }
+) {
+  if (!ALLOWED_DECISIONS.has(decision)) {
+    return { status: 400, error: 'Decision must be APPROVED or REJECTED' };
+  }
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+    return { status: 400, error: 'Valid expectedVersion is required' };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const updated = await txStore.runInTransaction(async (tx) => {
+    // 1-hit guarded transition: only succeeds if still PENDING at expectedVersion
+    const row = await tx.transitionRequestIfPending({
+      requestId,
+      expectedVersion,
+      newStatus: decision,
+      reviewedBy: adminId,
+      reason,
+    });
+
+    if (!row) return null;
+
+    await tx.insertAuditLog({
+      entityType: 'approval_request',
+      entityId: requestId,
+      actorId: adminId,
+      action: `request.${decision.toLowerCase()}`,
+      metadata: { expectedVersion, newVersion: row.version, reason },
+    });
+
+    await tx.insertOutbox({
+      eventType: `request.${decision.toLowerCase()}`,
+      payload: { requestId, status: row.status, reviewedBy: adminId },
+    });
+
+    return row;
+  });
+
+  if (updated) {
+    return { status: 200, request: updated };
+  }
+
+  // 0 rows updated: diagnose 404 vs 409 Conflict with helpful context for Admin B's UI
+  const current = await txStore.findRequestWithReviewer(requestId);
+  if (!current) {
+    return { status: 404, error: 'Approval request not found' };
+  }
+
+  return {
+    status: 409,
+    error: `Already ${current.status.toLowerCase()} by ${current.reviewedByName}`,
+    current,
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Guarded transition (`transitionRequestIfPending`):** The `WHERE id = $1 AND status = 'PENDING' AND version = $2` predicate ensures only the first concurrent admin wins; the second gets `null` (0 rows).
+2. **Atomic audit & outbox:** `insertAuditLog` and `insertOutbox` run inside the exact same transaction as the `UPDATE`. If either fails, the status change rolls back.
+3. **Informative `409 Conflict`:** When `updated` is `null`, the handler reads the current state outside the failed transaction and returns `409` with `"Already approved by Admin A"` so the UI can immediately show who resolved it.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Admin A
+    participant B as Admin B
+    participant API as Approval API
+    participant DB as PostgreSQL
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over A,B: Both view Request #99 (status=PENDING, version=4)
+    A->>API: POST /requests/99/approve { version: 4 }
+    API->>DB: BEGIN; UPDATE ... WHERE id=99 AND status='PENDING' AND version=4; INSERT audit_logs; COMMIT
+    DB-->>API: 1 row (APPROVED, version=5)
+    API-->>A: 200 OK
+
+    B->>API: POST /requests/99/reject { version: 4 }
+    API->>DB: UPDATE ... WHERE id=99 AND status='PENDING' AND version=4
+    DB-->>API: 0 rows
+    API->>DB: SELECT current state + reviewer
+    DB-->>API: { status: APPROVED, reviewedBy: Admin A }
+    API-->>B: 409 Conflict ("Already approved by Admin A")
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE approval_requests (
+    id          UUID PRIMARY KEY,
+    status      TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+    version     INTEGER NOT NULL DEFAULT 1,
+    reviewed_by UUID,
+    reviewed_at TIMESTAMPTZ,
+    reason      TEXT
 );
+
+CREATE TABLE audit_logs (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id   UUID NOT NULL,
+    actor_id    UUID NOT NULL,
+    action      TEXT NOT NULL,
+    metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Guarded 1-hit transition
+UPDATE approval_requests
+SET status = $3,
+    version = version + 1,
+    reviewed_by = $4,
+    reviewed_at = now(),
+    reason = $5
+WHERE id = $1
+  AND status = 'PENDING'
+  AND version = $2
+RETURNING *;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Unconditional UPDATE):**
+| Step | Admin A (`v=4`) | Admin B (`v=4`) | `approval_requests` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `UPDATE SET status='APPROVED'` | — | `APPROVED` | A thinks it's approved |
+| 2 | — | `UPDATE SET status='REJECTED'` | `REJECTED` | **B silently overwrites A!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Guarded `status='PENDING' AND version=4`):**
+| Step | Admin A (`v=4`) | Admin B (`v=4`) | `approval_requests` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `UPDATE ... WHERE status='PENDING' AND version=4` | — | `APPROVED, v=5` | A gets `200 OK` + audit log |
+| 2 | — | `UPDATE ... WHERE status='PENDING' AND version=4` | `APPROVED, v=5` | 0 rows; **B gets `409 Conflict`** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 2+ uncoordinated round trips.
+- **Fixed round trips:** 1 transaction (1 `UPDATE` + `INSERT audit_logs` + `INSERT outbox`) on the winning path; +1 `SELECT` only on `409 Conflict`.
+- **Locking / Isolation:** `READ COMMITTED`; PostgreSQL acquires a row-level lock during the `UPDATE`. If Admin A and Admin B hit the DB simultaneously, Admin B waits for A's commit, then re-evaluates the `WHERE` clause against the committed row (`version = 5 != 4`), updating 0 rows.
+- **Consistency:** Linearizable single-row state machine.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Same admin double-clicks Approve** | Click 1 wins (`v=4 -> 5`), Click 2 sends `v=4` | Click 2 gets `409`; UI refreshes to show `APPROVED` (or use `Idempotency-Key` to return `200`) |
+| **Self-approval attempt** | Request creator is also an admin | Add `AND requester_id <> $4` in `WHERE` clause or check in policy layer |
+| **Deleted / missing request** | 0 rows updated | Follow-up `SELECT` returns `null` -> `404 Not Found` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Role & self-approval enforcement:** Verify admin RBAC role and forbid self-approval (`requester_id <> adminId`) on the server—never rely on hiding buttons in the UI.
+- **Immutable audit logs:** Grant `INSERT` only (no `UPDATE`/`DELETE`) to the application DB role on `audit_logs`.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE ... WHERE id=$1 AND status='PENDING' AND version=$2 RETURNING *` | Re-evaluates `WHERE` after lock wait in `READ COMMITTED` |
+| **MySQL** | `UPDATE ... WHERE id=? AND status='PENDING' AND version=?` | Check `affectedRows === 1`, then `SELECT` if needed |
+| **SQLite** | Same SQL inside `BEGIN IMMEDIATE` | Single writer guarantees serialization |
+| **MongoDB** | `findOneAndUpdate({ _id, status: 'PENDING', version: 4 }, { $set: { status: 'APPROVED' }, $inc: { version: 1 } })` | Audit log requires multi-document transaction on replica set |
+| **DynamoDB** | `TransactWriteItems`: `Update` with `ConditionExpression: "#s = :pending AND version = :v"` + `Put` audit item | Atomic across both tables |
+| **Redis** | `WATCH` / `MULTI` / `EXEC` or Lua CAS | Not recommended as primary system of record for compliance approvals |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path | Request `PENDING, v=4`, Admin A approves with `v=4` | `200 OK`, `APPROVED, v=5`, 1 `audit_logs` row |
+| Concurrent conflict | Admin A approves (`v=4`), Admin B rejects (`v=4`) | A gets `200`, B gets `409 Conflict` with `"Already approved by Admin A"` |
+| Missing request | Unknown `requestId` | `404 Not Found` |
+| Invalid decision | `decision = 'MAYBE'` | `400 Bad Request` |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Collaborative rich-text editing:** Optimistic locking on a whole document frustrates users; use CRDTs/OT instead of `409 Conflict`.
+- **Single-owner draft saves where last-write-wins is desired:** Simpler `PUT` without `version` suffices.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [State Transitions in One Statement](../data-access/02-update/02-state-transitions-in-one-statement.md)
+- [Optimistic Locking with a Version Column](../data-access/02-update/04-optimistic-locking-with-a-version-column.md)
+- [Conflict Handling 409/412 UI](../frontend/02-mutations/02-conflict-handling-409-412-ui.md)
+- [Audit Logging](../api-patterns/03-cross-cutting/00-audit-logging.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why check BOTH `status = 'PENDING'` AND `version = 4` in the `WHERE` clause?</summary>
+Checking `status = 'PENDING'` enforces the state machine invariant (cannot approve an already-rejected request), while `version = 4` catches any intermediate metadata edits (like amount or reviewer notes changing) before the admin clicked Approve.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. What happens in PostgreSQL `READ COMMITTED` if Admin A and Admin B execute the `UPDATE` at the exact same microsecond?</summary>
+Admin A acquires the row lock first. Admin B blocks until Admin A commits. Once A commits `status = 'APPROVED', version = 5`, PostgreSQL re-evaluates B's `WHERE` clause against the newly committed row, sees `version != 4`, and updates 0 rows.
+</details>
+
+<details>
+<summary>3. Why return `409 Conflict` with the current reviewer's name instead of a generic `400` or `500`?</summary>
+`409 Conflict` tells the client the request failed due to a state conflict, and including `"Already approved by Admin A"` lets the UI immediately update its view and reassure Admin B that the item is already handled.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 15: Admin Approval Workflow</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 15: Admin Approval Workflow
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Extend the workflow to support a "Claim / Assign" step before Approval</summary>
+
+```sql
+UPDATE approval_requests
+SET assigned_to = $2, version = version + 1
+WHERE id = $1 AND status = 'PENDING' AND assigned_to IS NULL AND version = $3
+RETURNING *;
 ```
 </details>
 
 ## 18. Summary
-- **End-to-End Flow 15: Admin Approval Workflow:** 1. Two admins open the same pending request (`version = 4`).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Guard every workflow transition with `WHERE id = :id AND status = 'PENDING' AND version = :expectedVersion`.
+- Write `audit_logs` and `outbox` inside the same ACID transaction as the state change.
+- Return `409 Conflict` with current state context when 0 rows match so the UI resolves cleanly.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [PostgreSQL Transaction Isolation (Read Committed)](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)
+- [MDN: 409 Conflict](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [14-search-and-autocomplete](./14-search-and-autocomplete.md) | [Module README](./README.md) | [16-subscription-billing-and-entitlements](./16-subscription-billing-and-entitlements.md) |
+**Navigation:** [Previous: 14-search-and-autocomplete](./14-search-and-autocomplete.md) | [Section Index](./README.md) | [Next: 16-subscription-billing-and-entitlements](./16-subscription-billing-and-entitlements.md)

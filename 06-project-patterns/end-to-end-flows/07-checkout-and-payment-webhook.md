@@ -1,14 +1,14 @@
 # End-to-End Flow 07: Checkout and Payment Webhook
 
-> **Intent:** 1. Client creates order (`PENDING`) and initiates payment with `Idempotency-Key: orderId`.
+> **Intent:** Initiate payments outside DB transactions, process duplicate or out-of-order provider webhooks exactly once using HMAC verification + an Inbox table + guarded state transitions, and recover stuck orders via reconciliation.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [06-create-order-with-idempotency](./06-create-order-with-idempotency.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Advanced |
+| **Area** | Backend (API, Payment Gateway, Primary DB, Queue) |
+| **Prerequisites** | [Inbox Table for Exactly-Once Effects](../data-access/03-consume-and-claim/04-inbox-table-for-exactly-once-effects.md), [State Transitions in One Statement](../data-access/02-update/02-state-transitions-in-one-statement.md), [Receiving Webhooks](../api-patterns/02-integrations/00-receiving-webhooks.md) |
+| **Datastores** | SQL (PostgreSQL / MySQL / SQLite), Message Queue |
+| **Estimated Time** | 30–40 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,389 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 07: Checkout and Payment Webhook** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Payment gateways (Stripe, Adyen, Razorpay) deliver webhooks asynchronously with **at-least-once** semantics. Without careful design, checkout systems suffer from:
+
+1. **Duplicate fulfillment:** The provider sends `payment_intent.succeeded` twice (due to a timeout or retry), triggering two fulfillment jobs or double-crediting a wallet.
+2. **Out-of-order state regression:** `payment.succeeded` arrives, then a delayed `payment.processing` or `payment.failed` webhook arrives later and overwrites `status = 'PAID'` back to `'FAILED'`.
+3. **Spoofed webhooks:** An attacker `POST`s a fake `{"type": "payment.succeeded", "orderId": 123}` to `/webhooks/payments` without a valid HMAC signature.
+4. **DB lock exhaustion during checkout:** Calling the payment gateway API *inside* a database transaction holds DB locks for 500–3,000 ms.
+5. **Silent webhook loss:** If the webhook is dropped permanently, orders stay stuck in `'PENDING'` forever.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// NAIVE: No signature check, no inbox deduplication, unguarded state overwrite
+async function naivePaymentWebhook(req, res, db) {
+  const { eventId, type, orderId } = req.body;
+  if (type === 'payment.succeeded') {
+    await db.query("UPDATE orders SET status = 'PAID' WHERE id = $1", [orderId]);
+    await sendReceiptEmailSync(orderId); // Slow + duplicates on webhook retry!
+  } else if (type === 'payment.failed') {
+    await db.query("UPDATE orders SET status = 'FAILED' WHERE id = $1", [orderId]);
+  }
+  return res.status(200).send('ok');
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Zero authentication:** Anyone on the internet can mark any order `PAID`.
+- **No Inbox deduplication:** Retried webhooks run `sendReceiptEmailSync` (or grant credits) multiple times.
+- **Unguarded state transition:** A late `payment.failed` webhook overwrites a `'PAID'` order!
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **External gateway calls outside DB TX:** Create the payment intent at the gateway (`Idempotency-Key: orderId`) **outside** any DB transaction.
+- **Constant-time HMAC verification on raw bytes:** Verify the provider's HMAC-SHA256 signature over the **raw** HTTP request body before parsing JSON or touching the DB.
+- **Inbox + State-Machine Guard + Outbox in 1 TX:** Deduplicate `message_id`, transition `WHERE id = $1 AND status = 'PENDING'`, and emit `'order.paid'` in 1 ACID transaction.
+- **Fast `200 OK` + Reconciliation:** Return `200 OK` immediately after DB commit; sweep stuck `PENDING` orders older than 10 minutes via a background reconciliation job.
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Checkout Initiation:** Client creates `PENDING` order ([Flow 06](./06-create-order-with-idempotency.md)). API calls Payment Gateway (`Idempotency-Key: orderId`) outside any DB TX to get a `clientSecret` / checkout URL.
+2. **Webhook Ingestion (`POST /webhooks/payments`):**
+   - Verify HMAC signature (`timingSafeEqual`) + timestamp tolerance (e.g., 5 min) on the raw body.
+   - Open **1 ACID transaction**:
+     - `INSERT INTO inbox_messages (provider, message_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING message_id`. If 0 rows → duplicate delivery → commit/return `200 OK` immediately.
+     - For `payment.succeeded`: `UPDATE orders SET status = 'PAID', paid_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`.
+     - If updated, `INSERT INTO outbox ('order.paid', ...)` to trigger fulfillment/receipts asynchronously.
+   - Return `200 OK`.
+3. **Reconciliation Sweep:** Every 5 minutes, a worker queries `orders WHERE status = 'PENDING' AND created_at < NOW() - INTERVAL '10 minutes'` and polls the gateway's authoritative status.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    P[Payment Provider] -->|POST /webhooks/payments| API
+    API -->|1. Constant-time HMAC check| API
+    API -->|2. TX: INSERT inbox ON CONFLICT| DB[(Primary DB)]
+    DB -->|Duplicate| API -->|200 OK| P
+    DB -->|New Event| API2[3. UPDATE orders WHERE status='PENDING' + Outbox]
+    API2 -->|Commit + 200 OK| P
+    R[Reconciler Job] -->|Sweep stuck PENDING > 10m| P
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE PaymentWebhookVerifier
+    verifySignature(rawBody, signatureHeader, timestampHeader) -> Boolean
+END INTERFACE
+
+INTERFACE WebhookTxRepo
+    inTransaction(fn) -> Result
+END INTERFACE
+
+FUNCTION handlePaymentWebhook(verifier, repo, rawBody, headers)
+    IF NOT CALL verifier.verifySignature(rawBody, headers.signature, headers.timestamp)
+        RETURN { status: 401, error: "Invalid webhook signature" }
+    END IF
+
+    event = JSON_PARSE(rawBody)
+
+    RETURN CALL repo.inTransaction(FUNCTION(tx)
+        claimed = tx.insertInboxIfAbsent("stripe", event.id)
+        IF NOT claimed
+            RETURN { status: 200, body: { deduplicated: TRUE } }
+        END IF
+
+        IF event.type == "payment.succeeded"
+            updated = tx.transitionOrderStatus(event.orderId, "PENDING", "PAID")
+            IF updated != NULL
+                tx.insertOutbox("order.paid", { orderId: event.orderId, paymentId: event.paymentId })
+            END IF
+        ELSE IF event.type == "payment.failed"
+            tx.transitionOrderStatus(event.orderId, "PENDING", "FAILED")
+        END IF
+
+        RETURN { status: 200, body: { processed: TRUE } }
+    END FUNCTION)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+import crypto from 'node:crypto';
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export function verifyHmacSignature({ rawBody, signatureHex, secret }) {
+  if (!signatureHex || !rawBody) return false;
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest();
+  const actual = Buffer.from(signatureHex, 'hex');
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export async function handlePaymentWebhook(
+  { webhookRepo, webhookSecret, clock },
+  { rawBody, signatureHex }
+) {
+  if (!verifyHmacSignature({ rawBody, signatureHex, secret: webhookSecret })) {
+    return { status: 401, body: { error: 'Invalid webhook signature' } };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const event = JSON.parse(rawBody.toString('utf8'));
+  const now = clock.now();
+
+  return webhookRepo.inTransaction(async (tx) => {
+    // 1. Inbox deduplication: 1 statement, 0 prior SELECT
+    const claimed = await tx.claimInboxMessage({
+      provider: 'gateway',
+      messageId: event.id,
+      receivedAt: now,
+    });
+
+    if (!claimed) {
+      return { status: 200, body: { status: 'already_processed' } };
+    }
+
+    // 2. Guarded state transition: only PENDING -> PAID or PENDING -> FAILED
+    if (event.type === 'payment.succeeded') {
+      const updated = await tx.transitionOrder({
+        orderId: event.data.orderId,
+        fromStatus: 'PENDING',
+        toStatus: 'PAID',
+        paidAt: now,
+      });
+
+      if (updated) {
+        await tx.insertOutbox({
+          eventType: 'order.paid',
+          payload: { orderId: updated.id, paymentId: event.data.paymentId },
+        });
+      }
+    } else if (event.type === 'payment.failed') {
+      await tx.transitionOrder({
+        orderId: event.data.orderId,
+        fromStatus: 'PENDING',
+        toStatus: 'FAILED',
+      });
+    }
+
+    return { status: 200, body: { status: 'processed' } };
+  });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 07: Checkout and Payment Webhook</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 07: Checkout and Payment Webhook
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **End-to-End Flow 07: Checkout and Payment Webhook:** 1. Client creates order (`PENDING`) and initiates payment with `Idempotency-Key: orderId`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+### Step-by-Step Explanation
+1. **Constant-time HMAC check:** `crypto.timingSafeEqual` compares equal-length buffers of the HMAC-SHA256 digest over `rawBody`, rejecting forged payloads before touching the DB.
+2. **Inbox deduplication:** `claimInboxMessage` runs `INSERT INTO inbox_messages ... ON CONFLICT DO NOTHING RETURNING message_id`. Duplicate deliveries return `200 OK` immediately so the provider stops retrying.
+3. **Guarded state transition:** `WHERE id = $1 AND status = 'PENDING'` ensures a late `payment.failed` webhook cannot regress a `PAID` order, and a duplicate `payment.succeeded` cannot emit `order.paid` twice.
+4. **Same-TX Outbox:** Fulfillment and receipt emails are written to `outbox` inside the same transaction so the webhook handler returns `200 OK` in milliseconds.
 
 ---
 
-| Previous | Section Index | Next |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as API
+    participant G as Payment Gateway
+    participant D as Primary DB
+    participant R as Reconciler
+
+    B->>A: POST /checkout (orderId=77)
+    A->>G: Create PaymentIntent (Idempotency-Key: 77) [Outside DB TX]
+    G-->>A: clientSecret
+    A-->>B: 200 { clientSecret }
+    B->>G: Confirm card payment
+
+    G->>A: POST /webhooks/payments (evt_1, payment.succeeded)
+    A->>A: Verify HMAC-SHA256 (timingSafeEqual)
+    A->>D: TX: INSERT inbox_messages(evt_1) ON CONFLICT DO NOTHING
+    A->>D: TX: UPDATE orders SET status='PAID' WHERE id=77 AND status='PENDING'
+    A->>D: TX: INSERT outbox('order.paid')
+    D-->>A: Committed
+    A-->>G: 200 OK
+
+    Note over G,A: Duplicate webhook evt_1 arrives
+    G->>A: POST /webhooks/payments (evt_1)
+    A->>D: TX: INSERT inbox_messages(evt_1) -> 0 rows
+    A-->>G: 200 OK (Deduplicated)
+
+    Note over R,G: Fallback for lost webhooks
+    R->>D: SELECT orders WHERE status='PENDING' AND age > 10m
+    R->>G: GET /payment_intents?order=77
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE inbox_messages (
+    provider    TEXT NOT NULL,
+    message_id  TEXT NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (provider, message_id)
+);
+```
+
+```sql
+-- 1. Claim webhook event
+INSERT INTO inbox_messages (provider, message_id)
+VALUES ($1, $2)
+ON CONFLICT (provider, message_id) DO NOTHING
+RETURNING message_id;
+
+-- 2. Guarded state transition
+UPDATE orders
+SET status = 'PAID',
+    paid_at = NOW()
+WHERE id = $1
+  AND status = 'PENDING'
+RETURNING id;
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (Out-of-Order + Duplicate Webhooks):**
+
+| Step | Event Arriving | `orders.status` | Side Effects | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `payment.succeeded` (`evt_1`) | `'PENDING'` -> `'PAID'` | Receipt #1 sent | OK |
+| 2 | `payment.succeeded` (`evt_1` retry) | `'PAID'` -> `'PAID'` | **Receipt #2 sent!** | Duplicate effect |
+| 3 | Delayed `payment.failed` (`evt_0`) | **`'PAID'` -> `'FAILED'`** | Order corrupted | **Paid order marked FAILED!** |
+
+**Fixed (Inbox + `WHERE status = 'PENDING'`):**
+
+| Step | Event Arriving | `inbox_messages` | `orders.status` | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `payment.succeeded` (`evt_1`) | `[evt_1]` inserted | `'PENDING'` -> `'PAID'` | 1 `'order.paid'` outbox row; `200 OK` |
+| 2 | `payment.succeeded` (`evt_1` retry) | Conflict (`0` rows) | `'PAID'` (untouched) | `200 OK` (no-op) |
+| 3 | Delayed `payment.failed` (`evt_0`) | `[evt_1, evt_0]` inserted | `WHERE status='PENDING'` -> `0` rows | **Order stays `'PAID'`; `200 OK`** |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+- **Naive round trips:** Multiple unguarded queries + blocking email/fulfillment HTTP calls.
+- **Fixed round trips:** **1 ACID transaction** (Inbox `INSERT` + Order `UPDATE` + Outbox `INSERT`) on 1 DB connection.
+- **Locking / Isolation:** Unique PK lock on `inbox_messages(provider, message_id)` + row lock on `orders(id)` under `READ COMMITTED`.
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+| Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| [06-create-order-with-idempotency](./06-create-order-with-idempotency.md) | [Module README](./README.md) | [08-seat-or-slot-booking](./08-seat-or-slot-booking.md) |
+| **Webhook lost or delayed > 10m** | Order stays `'PENDING'` | Reconciliation job polls gateway for `PENDING` orders older than 10 minutes |
+| **User cancels order before webhook arrives** | `orders.status` is `'CANCELLED'`, then `payment.succeeded` arrives | `WHERE status = 'PENDING'` returns 0 rows; log alert or trigger automatic refund via Outbox |
+| **JSON body middleware alters whitespace** | HMAC signature check fails | Configure HTTP router to preserve raw `Buffer` on `/webhooks/*` |
+| **Slow fulfillment blocks webhook** | Provider times out (> 5s) and retries | Never run fulfillment inline; write to `outbox` and return `200 OK` immediately |
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Raw body HMAC + replay window:** Always verify the signature on raw bytes using `timingSafeEqual` and reject timestamps older than 5 minutes.
+- **Amount & currency check:** Verify `event.data.amount === order.totalCents` and `event.data.currency === order.currency` before transitioning to `'PAID'`.
+
+---
+
+## 12. Datastore Variants
+
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `INSERT INTO inbox_messages ... ON CONFLICT DO NOTHING RETURNING` + `UPDATE orders ... WHERE status = 'PENDING'` | Single ACID TX |
+| **MySQL** | `INSERT IGNORE INTO inbox_messages` (check `affectedRows === 1`) + `UPDATE orders ... WHERE id = ? AND status = 'PENDING'` | Same `InnoDB` TX |
+| **SQLite** | `BEGIN IMMEDIATE` + `INSERT ... ON CONFLICT DO NOTHING RETURNING` + `UPDATE ... WHERE status = 'PENDING'` | Single-writer serialization |
+| **MongoDB** | Multi-doc TX: `insertOne` on `inbox` (catch `E11000`) + `findOneAndUpdate({ _id, status: 'PENDING' }, { $set: { status: 'PAID' } })` | Requires replica set |
+| **DynamoDB** | `TransactWriteItems`: `Put` inbox (`attribute_not_exists`) + `Update` order (`#status = :pending`) | Atomic across items |
+| **Redis** | `SET inbox:<id> 1 NX EX 604800` | Not transactional with SQL `orders`; keep `inbox_messages` in SQL |
+
+---
+
+## 13. Test Checklist
+
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| Invalid HMAC | Tampered body or wrong signature | `401 Unauthorized`, 0 DB writes |
+| Happy path | Valid `payment.succeeded` for `PENDING` order | `200 OK`, `inbox_messages` row, `status = 'PAID'`, 1 `outbox` row |
+| Duplicate webhook | Same `message_id` sent twice concurrently | Both return `200 OK`, exactly 1 `outbox` row |
+| Out-of-order `failed` after `PAID` | Order already `'PAID'`, `payment.failed` arrives | `200 OK`, order remains `'PAID'` |
+
+---
+
+## 14. When NOT to Use It
+
+- **Synchronous internal RPCs with no webhooks:** If you control both caller and callee synchronously, use standard `Idempotency-Key` ([Flow 06](./06-create-order-with-idempotency.md)) rather than an Inbox + Reconciliation loop.
+
+---
+
+## 15. Related Patterns
+
+- [Inbox Table for Exactly-Once Effects](../data-access/03-consume-and-claim/04-inbox-table-for-exactly-once-effects.md)
+- [State Transitions in One Statement](../data-access/02-update/02-state-transitions-in-one-statement.md)
+- [Receiving Webhooks](../api-patterns/02-integrations/00-receiving-webhooks.md)
+- [Locks Held Across Network Calls](../anti-patterns-and-decisions/08-locks-held-across-network-calls.md)
+- [Flow 06: Create Order with Idempotency](./06-create-order-with-idempotency.md)
+
+---
+
+## 16. Interview Questions
+
+<details>
+<summary>1. Why do we need both an `inbox_messages` table AND `WHERE status = 'PENDING'` on `orders`?</summary>
+`inbox_messages` deduplicates exact retries of the same `message_id` (so we don't re-process `evt_1`), while `WHERE status = 'PENDING'` enforces the state machine against *different* events arriving out of order (like `payment.failed` arriving after `payment.succeeded`).
+</details>
+
+<details>
+<summary>2. Why should you verify the HMAC signature against the raw request buffer instead of `JSON.stringify(req.body)`?</summary>
+Re-serializing parsed JSON can change key ordering, whitespace, or number formatting, causing the HMAC digest to differ from the provider's signature.
+</details>
+
+<details>
+<summary>3. How do you handle a webhook that never arrives due to a network outage?</summary>
+Run a periodic reconciliation job that finds `orders` stuck in `'PENDING'` past a threshold (e.g., 10 minutes) and queries the payment gateway's API directly to sync the final state.
+</details>
+
+---
+
+## 17. Exercises
+
+<details>
+<summary>Exercise 1: Add amount & currency verification inside the webhook transaction</summary>
+
+```sql
+UPDATE orders
+SET status = 'PAID', paid_at = NOW()
+WHERE id = $1
+  AND status = 'PENDING'
+  AND total_cents = $2
+  AND currency = $3
+RETURNING id;
+-- If 0 rows when order exists, flag for manual fraud/mismatch review.
+```
+</details>
+
+---
+
+## 18. Summary
+
+- Call payment gateways **outside** DB transactions using `Idempotency-Key: orderId`.
+- Verify webhook HMAC-SHA256 signatures in constant time on raw bytes before touching the DB.
+- Combine `inbox_messages`, `WHERE status = 'PENDING'`, and `outbox` in **1 ACID transaction**, then return `200 OK` fast.
+- Run a reconciliation sweep for stuck `PENDING` orders.
+
+---
+
+## 19. Further Reading
+
+- [Stripe: Best Practices for Webhooks](https://docs.stripe.com/webhooks/best-practices)
+- [Node.js `crypto.timingSafeEqual`](https://nodejs.org/api/crypto.html#cryptotimingsafeequala-b)
+
+---
+
+**Navigation:** [Previous: Create Order with Idempotency](./06-create-order-with-idempotency.md) | [Section Index](./README.md) | [Next: Seat or Slot Booking](./08-seat-or-slot-booking.md)

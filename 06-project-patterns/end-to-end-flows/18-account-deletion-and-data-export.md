@@ -1,14 +1,14 @@
 # End-to-End Flow 18: Account Deletion and Data Export
 
-> **Intent:** 1. User triggers **Export Data** → `POST /me/export` returns `202 Accepted` + `jobId`; client polls with backoff until download link (presigned URL) is ready.
+> **Intent:** Handle GDPR/privacy data exports asynchronously via `202 Accepted` + backoff polling for presigned URLs, and enforce account deletion with step-up re-authentication, immediate session/token revocation, and Outbox-driven PII purge.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Both (Frontend + Backend + Store + Queue) |
-| **Prerequisites** | [17-audit-trail-and-activity-feed](./17-audit-trail-and-activity-feed.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Advanced |
+| **Area** | Both (Frontend + Backend + Auth + SQL + Object Storage + Queue) |
+| **Prerequisites** | [Step-Up Auth](../auth/05-mfa/05-step-up-auth.md), [Deactivation and Deletion](../auth/09-account-lifecycle/02-deactivation-and-deletion.md), [Long-Running Operations with 202 and Polling](../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md) |
+| **Datastores** | PostgreSQL / SQLite, Redis (Sessions), Object Storage (S3), Outbox Queue |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,299 @@
 ---
 
 ## 1. Problem
-In production systems, **End-to-End Flow 18: Account Deletion and Data Export** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Under GDPR/CCPA, users must be able to **export all their personal data** and **delete their account** permanently:
+- **Export:** Gathering years of posts, comments, orders, and uploaded files into a ZIP archive takes seconds to minutes. Doing this synchronously inside `POST /me/export` hits HTTP gateway timeouts (`504`).
+- **Delete:** Deleting a user touches dozens of tables and S3 objects, while an attacker with a hijacked cookie on an unlocked laptop must not be able to wipe an account with one click—and once deleted, all active sessions, refresh tokens, and API keys must stop working **immediately**.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Synchronous ZIP generation & unauthenticated-step-up cascading delete
+export async function exportNaive(db, res) {
+  const everything = await db.dumpAllUserData(req.userId); // OOM / 504 timeout!
+  res.send(zip(everything));
+}
+
+export async function deleteAccountNaive(db, req) {
+  // No step-up re-auth! Stolen cookie can delete account!
+  // Synchronous CASCADE across 20 tables + S3 locks DB and times out!
+  await db.query('DELETE FROM users WHERE id = $1', [req.userId]);
+  // Forgot to revoke Redis sessions / API keys!
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+1. **HTTP timeouts & OOM:** Streaming gigabytes of user data or cascading deletes across 20 tables inside an HTTP request causes `504` timeouts and holds long DB locks.
+2. **Account takeover blast radius:** Allowing account deletion without step-up re-authentication (password/WebAuthn/TOTP) lets an opportunistic attacker destroy the account from an unattended browser.
+3. **Zombie access:** If Redis sessions, refresh tokens, or API keys aren't revoked immediately, a deleted user's tokens remain valid until expiry.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Export UX:** `POST /me/export` must return `202 Accepted` + `jobId` in `< 30 ms`; the client polls `GET /me/export/:jobId` with backoff until a short-lived **presigned S3 URL** is ready.
+- **Deletion security:** Require fresh **step-up authentication** (e.g., `stepUpVerifiedAt` within the last 5 minutes).
+- **Immediate lockout + async purge:** Synchronously mark the user `pending_deletion`, revoke all sessions/tokens/API keys, and enqueue an **Outbox** job to scrub PII across tables and object storage asynchronously.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Split both workflows into a **fast, secure synchronous boundary** and an **idempotent Outbox worker**:
+1. **Data Export (`POST /me/export`):** Inserts an `export_jobs` row (`PENDING`) + `outbox` event in 1 TX and returns `202 Accepted { jobId }`. The worker streams user data to a private S3 object, updates `export_jobs.status = 'READY'`, and the polling endpoint returns a short-lived presigned download URL.
+2. **Account Deletion (`POST /me/delete`):** Verifies recent step-up auth (`<= 5 min`), then in **1 transaction** marks `users.status = 'pending_deletion'`, revokes refresh tokens/API keys, and inserts `user.purge` into `outbox`. Immediately after commit, deletes active Redis sessions. The Outbox worker idempotently scrubs PII across domain tables and S3, then marks the user `deleted`.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Export["POST /me/export"] -->|"1 TX: job + outbox"| DB[("PostgreSQL")]
+    Export -->|"202 Accepted (jobId)"| Client["Client (Poll w/ Backoff)"]
+    DB -->|"Worker streams ZIP"| S3[("Object Storage")]
+    Client -->|"GET /me/export/:id"| S3
+
+    Delete["POST /me/delete (Step-Up Auth)"] -->|"1 TX: pending_deletion + revoke keys + outbox"| DB
+    Delete -->|"Immediate DEL sessions"| Redis[("Redis Sessions")]
+    DB -->|"Outbox Purge Worker"| Purge["Scrub PII + S3 Objects"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
+FUNCTION requestDataExport(db, userId)
+    BEGIN TRANSACTION
+        job = db.insertExportJob(userId, status = "PENDING")
+        db.insertOutbox("user.export", { jobId: job.id, userId: userId })
     COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+    RETURN { status: 202, jobId: job.id }
+END FUNCTION
+
+FUNCTION requestAccountDeletion(db, sessionStore, userId, session)
+    IF now() - session.stepUpVerifiedAt > 5 MINUTES THEN
+        RETURN Error(403, "Step-up authentication required")
+    END IF
+
+    BEGIN TRANSACTION
+        updated = db.markUserPendingDeletion(userId)
+        IF NOT updated THEN RETURN Error(409, "Deletion already in progress")
+        db.revokeAllRefreshTokensAndApiKeys(userId)
+        db.insertOutbox("user.purge", { userId: userId })
+    COMMIT
+
+    sessionStore.revokeAllUserSessions(userId)
+    RETURN { status: 202, statusText: "Account scheduled for deletion" }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters implementation (ES2024+)
+const STEP_UP_MAX_AGE_MS = 5 * 60 * 1000;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+export async function requestDataExport(txStore, { userId }) {
+  const job = await txStore.runInTransaction(async (tx) => {
+    const created = await tx.createExportJob({ userId, status: 'PENDING' });
+    await tx.insertOutbox({
+      eventType: 'user.export.requested',
+      payload: { jobId: created.id, userId },
+    });
+    return created;
   });
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  return { status: 202, jobId: job.id };
+}
+
+export async function getExportJobStatus(exportStore, storage, { userId, jobId }) {
+  const job = await exportStore.findByIdAndUser(jobId, userId);
+  if (!job) return { status: 404, error: 'Export job not found' };
+
+  if (job.status !== 'READY') {
+    return { status: 200, jobStatus: job.status };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // Generate short-lived presigned URL (e.g., 15 min) on demand
+  const downloadUrl = await storage.createPresignedGetUrl(job.objectKey, { expiresInSeconds: 900 });
+  return { status: 200, jobStatus: 'READY', downloadUrl };
+}
+
+export async function requestAccountDeletion(txStore, sessionStore, { userId, session, nowMs = Date.now() }) {
+  if (!session?.stepUpVerifiedAt || nowMs - session.stepUpVerifiedAt > STEP_UP_MAX_AGE_MS) {
+    return { status: 403, error: 'Fresh step-up authentication is required to delete account' };
+  }
+
+  const marked = await txStore.runInTransaction(async (tx) => {
+    // Guarded transition: ACTIVE -> PENDING_DELETION
+    const user = await tx.markPendingDeletion(userId);
+    if (!user) return false;
+
+    await tx.revokeRefreshTokens(userId);
+    await tx.revokeApiKeys(userId);
+    await tx.insertOutbox({
+      eventType: 'user.pii.purge',
+      payload: { userId },
+    });
+    return true;
+  });
+
+  if (!marked) {
+    return { status: 409, error: 'Account is already pending deletion' };
+  }
+
+  // Immediately invalidate all active Redis sessions so attacker/user is logged out everywhere
+  await sessionStore.revokeAllForUser(userId);
+  return { status: 202, statusText: 'Account deletion initiated' };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Async export (`requestDataExport`):** Commits `export_jobs` and `outbox` in 1 transaction and returns `202 Accepted` with `jobId`.
+2. **On-demand presigned URL (`getExportJobStatus`):** Only the owning `userId` can poll `jobId`; once `READY`, the API mints a 15-minute presigned S3 URL rather than storing a long-lived public link.
+3. **Step-up gate (`requestAccountDeletion`):** Verifies `stepUpVerifiedAt` is within 5 minutes before allowing destructive action.
+4. **Immediate revocation + Outbox purge:** Revokes refresh tokens and API keys inside the SQL transaction, invalidates all Redis sessions immediately after commit, and delegates heavy multi-table/S3 PII scrubbing to the idempotent Outbox worker.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant U as User Client
+    participant API as Account API
+    participant DB as PostgreSQL
+    participant R as Redis Sessions
+    participant W as Outbox Worker
+    participant S3 as Object Storage
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over U,API: Data Export Flow
+    U->>API: POST /me/export
+    API->>DB: BEGIN; INSERT export_jobs; INSERT outbox; COMMIT
+    API-->>U: 202 Accepted { jobId }
+    W->>DB: Stream user rows -> build ZIP
+    W->>S3: Upload private archive
+    W->>DB: UPDATE export_jobs SET status='READY'
+    U->>API: GET /me/export/:jobId (poll w/ backoff)
+    API-->>U: 200 OK { jobStatus: 'READY', downloadUrl }
+
+    Note over U,API: Account Deletion Flow
+    U->>API: POST /me/delete (with fresh step-up auth)
+    API->>DB: BEGIN; status='pending_deletion'; revoke tokens/keys; INSERT outbox; COMMIT
+    API->>R: DEL all user sessions
+    API-->>U: 202 Accepted
+    W->>DB: Anonymize / purge PII across tables
+    W->>S3: Delete user media objects
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE users (
+    id                 UUID PRIMARY KEY,
+    email              TEXT UNIQUE,
+    status             TEXT NOT NULL DEFAULT 'ACTIVE'
+                       CHECK (status IN ('ACTIVE', 'PENDING_DELETION', 'DELETED')),
+    deleted_at         TIMESTAMPTZ
 );
+
+CREATE TABLE export_jobs (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    UUID NOT NULL REFERENCES users(id),
+    status     TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'READY', 'FAILED', 'EXPIRED')),
+    object_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Guarded transition for deletion
+UPDATE users
+SET status = 'PENDING_DELETION'
+WHERE id = $1 AND status = 'ACTIVE'
+RETURNING id;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (No Step-Up, Sync Delete, No Session Revocation):**
+| Step | Action | DB `users` | Redis Sessions | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Hijacked cookie calls `POST /me/delete` | Deleting 20 tables... | Still active | **No re-auth check** |
+| 2 | DB times out at table #12 | Partial delete / `504` | Still active | **Corrupted state & active sessions** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Step-Up + Immediate Revoke + Outbox Purge):**
+| Step | Action | DB `users` | Redis Sessions | Outbox | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `POST /me/delete` (step-up < 5 min) | `PENDING_DELETION` | Revoked (`DEL`) | `user.pii.purge` | `202 Accepted` in `< 20 ms` |
+| 2 | Any API call with old cookie/token | Blocked | Rejected | Pending | **Immediate global lockout** |
+| 3 | Outbox worker runs | `DELETED` (PII scrubbed) | Revoked | Done | **Complete, resumable purge** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** Unbounded cascading locks and S3 calls inside HTTP request.
+- **Fixed round trips:** 1 SQL transaction + 1 Redis session revocation on `POST /me/delete`; 1 SQL transaction on `POST /me/export`.
+- **Locking / Isolation:** `READ COMMITTED`; `WHERE id = $1 AND status = 'ACTIVE'` prevents concurrent duplicate deletion jobs.
+- **Consistency:** Immediate consistency for authentication lockout; eventual consistency (seconds to minutes) for full PII purge and ZIP export generation.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Purge worker crashes mid-table** | Some tables scrubbed, others not | Make every purge step idempotent (`UPDATE ... SET email = NULL`, `DELETE WHERE user_id = $1`) so retry finishes cleanly |
+| **Export archive never downloaded** | S3 storage accumulates | Set S3 lifecycle rule to auto-expire export objects after 24–72 hours |
+| **User has active paid subscription** | Billing continues after deletion | Cancel external Stripe/billing subscription in the purge worker before scrubbing customer ID |
+| **Compliance audit logs** | Cannot delete immutable financial/audit records | Anonymize PII fields or retain pseudonymous `user_id` per legal retention rules |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Step-up authentication:** Always require recent password/passkey/MFA verification (`<= 5 min`) before `POST /me/delete`.
+- **Private export buckets:** Store export ZIPs in a non-public bucket with server-side encryption and short-lived presigned URLs (`<= 15 min`), never predictable URLs.
+- **Ownership check:** `GET /me/export/:jobId` must verify `job.user_id === authenticatedUserId` to prevent IDOR access to another user's export.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Guarded `UPDATE users ... WHERE status = 'ACTIVE'` + `outbox` | Avoid `ON DELETE CASCADE` on huge tables; batch-delete in worker |
+| **MySQL** | Same guarded `UPDATE` + `DELETE ... LIMIT 1000` loops in purge worker | Batched deletes avoid blowing undo/redo logs |
+| **SQLite** | Same guarded `UPDATE` + `outbox` | Run `VACUUM` or `auto_vacuum = INCREMENTAL` if reclaiming space matters |
+| **MongoDB** | `findOneAndUpdate({ _id, status: 'ACTIVE' }, ...)` + outbox | Purge worker uses `deleteMany` / `$unset` PII fields |
+| **DynamoDB** | `TransactWriteItems` status update + outbox item | Purge worker queries GSIs and `BatchWriteItem` deletes |
+| **Redis** | `DEL` / `UNLINK` user session keys immediately on deletion | Also maintain a short-lived `revoked_user:<id>` blocklist for stateless JWTs |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Export happy path | `POST /me/export`, run worker, poll | `202` -> `PENDING` -> `READY` with working presigned URL |
+| Export IDOR check | User B polls User A's `jobId` | `404 Not Found` |
+| Delete without step-up | `stepUpVerifiedAt` older than 5 min | `403 Forbidden`, user remains `ACTIVE` |
+| Delete happy path | Fresh step-up, `POST /me/delete` | `202`, Redis sessions deleted, tokens revoked, worker scrubs PII |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Tiny single-table user profiles with no S3 files:** If a user only has 1 row and no legal/billing retention constraints, a simple step-up-guarded soft delete suffices without an export ZIP pipeline.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Step-Up Auth](../auth/05-mfa/05-step-up-auth.md)
+- [Deactivation and Deletion](../auth/09-account-lifecycle/02-deactivation-and-deletion.md)
+- [Long-Running Operations with 202 and Polling](../api-patterns/01-resources/05-long-running-operations-with-202-and-polling.md)
+- [Logout and Revocation](../auth/04-sessions/04-logout-and-revocation.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why return `202 Accepted` with a presigned URL for data exports instead of streaming the ZIP in `POST /me/export`?</summary>
+Building a full export archive can take 10–120 seconds, exceeding API gateway timeouts and tying up app server workers. `202 Accepted` + async worker + presigned S3 URL offloads the heavy I/O and lets the browser download directly from Object Storage.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why mark a user `PENDING_DELETION` and purge via Outbox instead of `DELETE FROM users` with `ON DELETE CASCADE`?</summary>
+`ON DELETE CASCADE` across dozens of large tables holds long locks, can trigger deadlocks or timeouts, and cannot delete external S3 objects or cancel Stripe subscriptions. `PENDING_DELETION` + immediate session revocation locks the user out in milliseconds while the Outbox worker purges data safely in batches.
+</details>
+
+<details>
+<summary>3. If you use stateless JWTs, how do you enforce immediate lockout when an account is deleted?</summary>
+Keep access token TTLs short (5–15 min) AND check a fast Redis revocation set (`SISMEMBER revoked_users <userId>` or `GET user_revoked_after:<userId>`) in auth middleware for sensitive/authenticated routes, while revoking all refresh tokens in SQL.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for End-to-End Flow 18: Account Deletion and Data Export</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for End-to-End Flow 18: Account Deletion and Data Export
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Design an idempotent PII anonymization query for `users`</summary>
+
+```sql
+UPDATE users
+SET email = 'deleted-' || id || '@anonymized.invalid',
+    status = 'DELETED',
+    deleted_at = COALESCE(deleted_at, now())
+WHERE id = $1 AND status = 'PENDING_DELETION';
 ```
 </details>
 
 ## 18. Summary
-- **End-to-End Flow 18: Account Deletion and Data Export:** 1. User triggers **Export Data** → `POST /me/export` returns `202 Accepted` + `jobId`; client polls with backoff until download link (presigned URL) is ready.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Use `202 Accepted` + backoff polling + short-lived presigned URLs for data exports.
+- Gate account deletion behind **step-up re-authentication** (`<= 5 min`).
+- Immediately revoke sessions, refresh tokens, and API keys, mark `PENDING_DELETION`, and run idempotent PII/S3 purges via the **Outbox**.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [GDPR Article 17 — Right to Erasure](https://gdpr-info.eu/art-17-gdpr/)
+- [AWS S3 Presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [17-audit-trail-and-activity-feed](./17-audit-trail-and-activity-feed.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: 17-audit-trail-and-activity-feed](./17-audit-trail-and-activity-feed.md) | [Section Index](./README.md) | —
