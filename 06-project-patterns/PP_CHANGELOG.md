@@ -11,3 +11,7 @@ All conversions, verified corrections, and newly authored pattern families are l
 - Added `auth/README.md` and module `README.md`s for `05-mfa` through `10-advanced-flows`.
 - Fixed broken relative links in `07-authorization/02` and `08-hardening/05`.
 - Added `06-oauth/07-get-or-create-user-and-link-identity-in-one-statement.md`, `06-oauth/08-account-linking-takeover-defences.md`, `09-account-lifecycle/` (5 notes), and `10-advanced-flows/` (6 notes).
+
+## Batch 4 — `data-access/` (Modules `00`–`06`)
+- Authored all 7 modules of `data-access/` (42 notes + 8 `README.md`s) covering one-database-hit creates, expression updates, guarded counters, `SKIP LOCKED`, leases, keyset pagination, soft-delete partial indexes, transactions, and 6 datastore variant guides.
+- Verified core SQL patterns and reproduced check-then-act & lost-update races locally on **SQLite 3.50.4** (`validate_data_access.py`).
