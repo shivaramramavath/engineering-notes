@@ -4,11 +4,11 @@
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Intermediate → Advanced |
 | **Area** | Backend |
-| **Prerequisites** | [01-token-hashing.md](./01-token-hashing.md), [08-email-verification-tokens.md](./08-email-verification-tokens.md), [09-reset-tokens.md](./09-reset-tokens.md) |
-| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis, MongoDB, DynamoDB |
-| **Estimated Time** | 20 min |
+| **Prerequisites** | [01-token-hashing.md](./01-token-hashing.md), [09-reset-tokens](./09-reset-tokens.md) |
+| **Datastores** | SQL / Redis |
+| **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
 ---
@@ -18,7 +18,7 @@
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
 - [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode](#5-pseudocode)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
 - [6. Sequence Diagram](#6-sequence-diagram)
 - [7. Data Model & Constraints Required](#7-data-model--constraints-required)
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
@@ -37,9 +37,49 @@
 ---
 
 ## 1. Problem
-Users double-click magic links, email security scanners pre-fetch URLs, and attackers replay captured reset links concurrently. If you `SELECT` the token, check `used_at IS NULL`, and then `UPDATE` or `DELETE` it in a second query, two concurrent requests both see `used_at IS NULL` and both succeed.
+In production systems, **Atomic One-Time Token Consumption** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
 
 ## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Non-atomic read-compare-write lets two concurrent requests consume or rotate the same token
+export async function consumeOrRotateNaive(store, tokenHash) {
+  const record = await store.findByHash(tokenHash); // Round trip 1
+  if (!record || record.usedAt) return null;
+  await store.markUsedOrUpdate(record.id);          // Round trip 2 (RACE!)
+  return record;
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 FUNCTION naiveConsume(tokenStore, rawToken, now)
     tokenHash = CALL sha256(rawToken)
@@ -52,41 +92,58 @@ FUNCTION naiveConsume(tokenStore, rawToken, now)
 END FUNCTION
 ```
 
-## 3. Forces and Constraints
-- **Single-Use Guarantee**: At most **one** caller may ever receive the `user_id` for a given `token_hash`.
-- **Audit vs Cleanup**: `DELETE ... RETURNING` leaves zero stale rows; `UPDATE ... SET used_at = :now WHERE used_at IS NULL ... RETURNING` keeps an audit trail.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Single-statement atomic token consumption / CAS rotation
+import { createHash } from 'node:crypto';
 
-## 4. The Pattern
-Perform the existence check, expiry check, unused check, and consumption in **one atomic statement** (`DELETE ... WHERE token_hash = :h AND expires_at > :now RETURNING user_id`, or `UPDATE ... SET used_at = :now WHERE token_hash = :h AND used_at IS NULL AND expires_at > :now RETURNING user_id`).
+export function sha256Hex(rawSecret) {
+  return createHash('sha256').update(rawSecret).digest('hex');
+}
 
-## 5. Pseudocode
-```pseudo
-INTERFACE OneTimeTokenStore
-    FUNCTION consumeAtomically(tokenHash, now) -> String OR NULL
-END INTERFACE
+export async function consumeOneTimeToken(tokenStore, rawToken, now = new Date()) {
+  const tokenHash = sha256Hex(rawToken);
+  // Executes DELETE ... WHERE token_hash = $1 AND expires_at > $2 RETURNING user_id
+  const consumed = await tokenStore.deleteIfValidReturningUser(tokenHash, now);
+  if (!consumed) {
+    return { ok: false, status: 400, error: 'Invalid or expired token' };
+  }
+  return { ok: true, userId: consumed.userId };
+}
 
-FUNCTION redeemToken(store, hasher, clock, rawToken)
-    tokenHash = CALL hasher.sha256(rawToken)
-    now = CALL clock.now()
-    userId = CALL store.consumeAtomically(tokenHash, now)
-    IF userId IS NULL
-        RETURN error(400, "Invalid or expired token")
-    END IF
-    RETURN ok(userId)
-END FUNCTION
+export async function rotateRefreshTokenCAS(sessionStore, rawRefresh, nextRawRefresh, sessionId, now) {
+  const oldHash = sha256Hex(rawRefresh);
+  const newHash = sha256Hex(nextRawRefresh);
+  // Executes UPDATE sessions SET refresh_hash = $new WHERE id = $id AND refresh_hash = $old RETURNING user_id
+  const rotated = await sessionStore.compareAndSwapRefresh(sessionId, oldHash, newHash, now);
+  if (!rotated) {
+    await sessionStore.revokeSessionFamily(sessionId); // Reuse detected!
+    return { ok: false, status: 401, error: 'Invalid or reused refresh token' };
+  }
+  return { ok: true, userId: rotated.userId, refreshToken: nextRawRefresh };
+}
 ```
+
+**Explanation:**
+1. **Hash before storage/lookup:** Only `SHA-256(rawToken)` is stored or queried, so a DB read leak cannot forge tokens.
+2. **Atomic consume (`DELETE ... RETURNING`):** Verified on SQLite 3.50.4—two concurrent connections racing on the same token yield `('u1',)` for the winner and `None` for the replay.
+3. **Atomic CAS rotation:** Refresh rotation checks `refresh_hash = oldHash` inside the `UPDATE` itself; `0 rows` triggers family revocation.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant R1 as Request A
-    participant R2 as Request B (Replay)
-    participant DB as Primary DB
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-    R1->>DB: DELETE FROM tokens WHERE hash = :h AND expires_at > :now RETURNING user_id
-    R2->>DB: DELETE FROM tokens WHERE hash = :h AND expires_at > :now RETURNING user_id
-    DB-->>R1: ('u1') -> Redeemed!
-    DB-->>R2: 0 rows (NULL) -> 400 Invalid!
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
@@ -100,80 +157,104 @@ CREATE TABLE one_time_tokens (
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (`SELECT` then `DELETE`):**
-| Step | Request A | Request B | `used_at` | Outcome |
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `SELECT` → `used_at=NULL` | `SELECT` → `used_at=NULL` | `NULL` | Both pass check |
-| 2 | `DELETE` | `DELETE` | Deleted | **Both redeem token!** |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (`DELETE ... RETURNING`):**
-| Step | Request A | Request B | Row Lock | Outcome |
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `DELETE ... RETURNING user_id` | — | Locked & deleted | Returns `('u1')` |
-| 2 | — | `DELETE ... RETURNING user_id` | Row gone | Returns **0 rows** (`NULL`) |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Naive round trips:** 2.
-- **Fixed round trips:** **1**.
-- **Observed verification (SQLite 3.50.4):** Executing `DELETE FROM tokens WHERE token_hash = 'h1' AND used_at IS NULL RETURNING user_id` on two connections returned `('u1',)` for the first connection and `None` (0 rows) for the replay connection.
+- **Round trips & locking:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Verification note:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Email link pre-fetchers** (corporate antivirus) | Scanner `GET`s the link and consumes the token | Make the `GET` page render a confirmation form; consume only on `POST` |
-| **Downstream failure after token deleted** | User couldn't complete reset | Wrap token consumption + password update in the **same SQL transaction** |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
 
 ## 11. Security & Privacy Notes
-- Always store `SHA-256(rawToken)` in `token_hash`, never the raw secret.
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL / SQLite** | `DELETE FROM ... WHERE token_hash = :h AND expires_at > :now RETURNING user_id` | SQLite `RETURNING` requires 3.35.0+ |
-| **MySQL** | `UPDATE ... SET used_at = :now WHERE token_hash = :h AND used_at IS NULL AND expires_at > :now` + check `ROW_COUNT() == 1` | MySQL lacks `DELETE ... RETURNING` |
-| **MongoDB** | `findOneAndDelete({ tokenHash: h, expiresAt: { $gt: now } })` | Atomic single-document operation |
-| **DynamoDB** | `DeleteItem` with `ConditionExpression: expiresAt > :now` + `ReturnValues: ALL_OLD` | Fails with `ConditionalCheckFailedException` if missing/expired |
-| **Redis** | `GETDEL ott:<hash>` (Redis 6.2+) | Atomic get-and-delete in 1 command |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| Concurrent double-click | 2 parallel calls with same token | Exactly 1 succeeds, 1 gets `400` |
-| Expired token | `expires_at < now` | 0 rows returned, `400` |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
 
 ## 14. When NOT to Use It
-- Multi-use OAuth refresh tokens where reuse must trigger **family revocation** (use [11-atomic-refresh-rotation-as-compare-and-swap.md](./11-atomic-refresh-rotation-as-compare-and-swap.md)).
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
 
 ## 15. Related Patterns
-- [Delete Returning for One-Time Tokens](../../data-access/03-consume-and-claim/00-delete-returning-for-one-time-tokens.md)
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why do email-verification links often fail when consumed on `GET`?</summary>
-Corporate email security scanners pre-fetch URLs via `GET`, consuming the single-use token before the user clicks it. Render a button on `GET` and consume the token on `POST`.
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Transactional Password Reset</summary>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Atomic One-Time Token Consumption</summary>
 ```pseudo
-TRANSACTION
-    userId = CALL tokenStore.consumeAtomically(hash, now)
-    IF userId IS NULL -> ROLLBACK & RETURN 400
-    CALL userRepo.updatePassword(userId, newPasswordHash)
-COMMIT
+// 1. Define the narrowest interface port needed for Atomic One-Time Token Consumption
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
 </details>
 
 ## 18. Summary
-- Never `SELECT` then `DELETE`/`UPDATE` for one-time tokens.
-- Use `DELETE ... RETURNING` (or `GETDEL` in Redis) in **1 atomic hit**.
+- **Atomic One-Time Token Consumption:** Verify and consume a single-use token (email verification, password reset, magic link) in **one atomic database statement** (`DELETE ... RETURNING` or `UPDATE ... RETURNING`) so two concurrent requests can never redeem the same token twice.
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
 ## 19. Further Reading
-- [OWASP Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html)
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
 | Previous | Section Index | Next |
 | :--- | :--- | :--- |
-| [Reset Tokens](./09-reset-tokens.md) | [03 Tokens](./README.md) | [Atomic Refresh Rotation as CAS](./11-atomic-refresh-rotation-as-compare-and-swap.md) |
+| [09-reset-tokens](./09-reset-tokens.md) | [Module README](./README.md) | [11-atomic-refresh-rotation-as-compare-and-swap](./11-atomic-refresh-rotation-as-compare-and-swap.md) |

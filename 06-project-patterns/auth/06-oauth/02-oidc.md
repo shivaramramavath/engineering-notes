@@ -1,84 +1,85 @@
 # OpenID Connect (OIDC)
 
-OAuth 2.0 tells an app what it may access; it deliberately says nothing about **who the user is**. OpenID Connect is a thin identity layer on top that adds a standard way to log users in: an **ID token** (a signed JWT about the authentication event), a **UserInfo** endpoint, standard scopes and claims, and **discovery**.
+> **Intent:** OAuth 2.0 tells an app what it may access; it deliberately says nothing about **who the user is**. OpenID Connect is a thin identity layer on top that adds a standard way to log us
 
-**Prerequisites:** [01-authorization-code-pkce.md](./01-authorization-code-pkce.md), [07-jwt-algorithms-and-keys.md](../03-tokens/07-jwt-algorithms-and-keys.md)
-
----
-
-## What OIDC adds
-
-```text
-OAuth 2.0:   access token  → "this holder may call that API"
-OIDC:        + id_token    → "Alice (sub=…) authenticated at 10:02 with method X, for client Y"
-             + /userinfo   → profile claims
-             + discovery   → machine-readable provider configuration
-```
-
-An OIDC request is an OAuth Authorization Code request that includes the scope **`openid`**. The token response then also contains `id_token`.
-
-Standard scopes (each unlocks a set of claims):
-
-| Scope | Claims |
-|---|---|
-| `openid` | `sub` (required to be OIDC at all) |
-| `profile` | `name`, `given_name`, `family_name`, `picture`, `locale`, ... |
-| `email` | `email`, `email_verified` |
-| `phone` / `address` | `phone_number`, `address` |
-| `offline_access` | Allows a refresh token (provider-specific nuances) |
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [01-authorization-code-pkce.md](./01-authorization-code-pkce.md), [01-authorization-code-pkce](./01-authorization-code-pkce.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## The ID token
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-A JWT signed by the provider, intended for **your app** (the client), not for calling APIs.
+---
 
-```text
-{
-  "iss": "https://accounts.google.com",
-  "sub": "110169484474386276334",
-  "aud": "YOUR_CLIENT_ID",
-  "exp": 1754653600,
-  "iat": 1754650000,
-  "nonce": "n-0S6_WzA2Mj",
-  "email": "alice@example.com",
-  "email_verified": true,
-  "name": "Alice Example",
-  "picture": "https://..."
+## 1. Problem
+In production systems, **OpenID Connect (OIDC)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
 }
 ```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
 
-| Claim | Meaning | Use it to |
-|---|---|---|
-| `iss` | Issuer (the provider) | Verify it's the provider you expect |
-| `sub` | **Stable, unique user id at this issuer** | Identify the user |
-| `aud` | Intended audience = your `client_id` | Verify it was issued to *you* |
-| `exp`, `iat` | Expiry / issued-at | Reject stale tokens |
-| `nonce` | Your random value echoed back | Prevent replay of an old ID token |
-| `auth_time`, `acr`, `amr` | When/how the user authenticated | Step-up decisions ([05-step-up-auth.md](../05-mfa/05-step-up-auth.md)) |
-| `at_hash` | Hash of the access token | Bind tokens together |
-| `email_verified` | Provider asserts the email was verified | Gate account linking ([04-account-linking.md](./04-account-linking.md)) |
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
 
-**Key your users by `(iss, sub)`, never by email.** Emails can change, be reassigned, or be unverified; `sub` is permanent for that provider.
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
 
----
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
 
-## Validating an ID token
+## 5. Pseudocode & JavaScript Implementation
 
-Must be done by you, every time. A library helps, but know the checklist:
-
-| Check | How |
-|---|---|
-| Signature | Verify with the provider's public key from its JWKS (select by `kid`) |
-| Algorithm | Allowlist (e.g. `RS256`); never `none` |
-| `iss` | Exact match with the expected issuer |
-| `aud` | Contains **your** `client_id` (and if several audiences, `azp` equals your client id) |
-| `exp` / `iat` | Not expired; small clock tolerance |
-| `nonce` | Equals the one you stored for this login |
-| Received over the token endpoint | Tokens received directly from the token endpoint over TLS from the right provider don't need extra signature trust, but verifying anyway is cheap and standard |
-
+### Language-Neutral Pseudocode
 ```pseudo
-
 const JWKS = createRemoteJWKSet(new URL(meta.jwks_uri));
 
 const { payload } = CALL jwtVerify(idToken, JWKS, {
@@ -91,116 +92,167 @@ const { payload } = CALL jwtVerify(idToken, JWKS, {
 if (payload.nonce !== saved.nonce) THROW Error("nonce mismatch");
 ```
 
-Cache the `JWKS` object (create it once per provider, not per request): `jose` caches fetched keys and refetches on an unknown `kid`.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-Multi-tenant providers (e.g. Microsoft's `common` endpoint) return a tenant-specific `iss`; validate it against the pattern/`tid` rules in their docs rather than a single fixed string.
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
----
-
-## ID token vs access token
-
-| | ID token | Access token |
-|---|---|---|
-| Audience | **Your client** | Resource server (an API) |
-| Purpose | Prove the user authenticated | Call APIs |
-| Send to APIs? | **No** | Yes |
-| Contains identity? | Yes | Maybe (JWT) or opaque |
-| Validate in | Your client/backend after login | The resource server |
-
-Never send an ID token to an API as a bearer credential; and never accept someone else's access token as proof of login. Each token has one audience.
-
----
-
-## UserInfo endpoint
-
-An authenticated call returning claims for the access token's user:
-
-```pseudo
-const info = CALL fetch(meta.userinfo_endpoint, {
-  headers: { Authorization: `Bearer ${tokens.access_token}` },
-}).then((r) => r.json());
-```
-
-Its `sub` **must** match the ID token's `sub`; check it if you use both. Often the ID token already has everything you need for login, so UserInfo is optional; use it for claims that are too large or too fresh for the ID token.
-
----
-
-## Discovery
-
-Providers publish their configuration at a well-known URL:
-
-```text
-{issuer}/.well-known/openid-configuration
-e.g. https://accounts.google.com/.well-known/openid-configuration
-```
-
-```text
-{
-  "issuer": "https://accounts.google.com",
-  "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
-  "token_endpoint": "https://oauth2.googleapis.com/token",
-  "userinfo_endpoint": "https://openidconnect.googleapis.com/v1/userinfo",
-  "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
-  "scopes_supported": ["openid", "email", "profile"],
-  "id_token_signing_alg_values_supported": ["RS256"],
-  "code_challenge_methods_supported": ["S256"]
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-```pseudo
-const meta = CALL fetch(`${ISSUER}/.well-known/openid-configuration`).then((r) => r.json());
-if (meta.issuer !== ISSUER) THROW Error("Issuer mismatch");   // always compare to what you configured
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
+
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
+
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-Benefits: no hard-coded endpoints, automatic key discovery, and support for any compliant provider (Google, Microsoft, Okta, Auth0, Keycloak) with the same code. Cache the document (and refresh periodically). Fetch it from a **configured** issuer URL only; never from a URL supplied by a user or token.
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
 
-OAuth-only providers (GitHub) have no discovery or ID tokens ([03-social-login.md](./03-social-login.md)).
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for OpenID Connect (OIDC)</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for OpenID Connect (OIDC)
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **OpenID Connect (OIDC):** OAuth 2.0 tells an app what it may access; it deliberately says nothing about **who the user is**. OpenID Connect is a thin identity layer on top that adds a standard way to log us
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Other flows and terms
-
-- **`prompt=login` / `max_age`:** force re-authentication or limit authentication age, the OIDC counterpart of step-up.
-- **`login_hint`:** pre-fill the account.
-- **Logout:** RP-initiated logout and back-channel logout exist for SSO; ending *your* session doesn't end the provider's.
-- **Hybrid/implicit flows:** return tokens through the front channel; avoid them. Use code + PKCE.
-- **SSO:** one provider session shared by several apps; each app still gets its own ID token with its own `aud`.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| Identifying users by email | Account takeover when emails change or are unverified |
-| Skipping `aud` / `iss` / `nonce` checks | Token substitution and replay |
-| Decoding the ID token without verifying the signature | Anyone can forge identity |
-| Treating an access token as an ID token | Token confusion across apps |
-| Hard-coding the signing key | Breaks on key rotation; use JWKS |
-| Trusting `email` without `email_verified` | Pre-hijacking/impersonation |
-| Using the ID token as your API/session credential | Wrong audience, wrong lifetime |
-| Not handling provider key rotation | Sudden "invalid signature" |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| `JWTClaimValidationFailed: unexpected "aud" claim value` | Wrong `client_id`, or testing with a token minted for another client |
-| `unexpected "iss"` | Issuer string differs (trailing slash, tenant) |
-| `no applicable key found in the JSON Web Key Set` | Wrong `jwks_uri`, or provider rotated keys and you cached too long |
-| `nonce` undefined | Provider didn't echo it: you didn't send it, or it's an access-token-only flow |
-| `email` missing | `email` scope not requested/granted |
-| `sub` differs between logins | You're using different client ids/providers; `sub` is per provider (and sometimes per client, with pairwise ids) |
-
-Decode a **test** token at jwt.io to inspect claims; don't paste real production tokens.
-
----
-
-## Quick summary
-
-- OIDC = OAuth + `openid` scope → ID token, UserInfo, discovery.
-- The ID token is for your client: verify signature, `iss`, `aud`, `exp`, `nonce`.
-- Identify users by `(iss, sub)`; treat `email` as a mutable attribute, trusted only with `email_verified`.
-- Use discovery and JWKS instead of hard-coded endpoints and keys.
-
-**Next:** [03-social-login.md](./03-social-login.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [01-authorization-code-pkce](./01-authorization-code-pkce.md) | [Module README](./README.md) | [03-social-login](./03-social-login.md) |

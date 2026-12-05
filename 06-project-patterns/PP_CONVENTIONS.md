@@ -1,14 +1,13 @@
 # `06-project-patterns/` Conventions (`PP_CONVENTIONS.md`)
 
-## 1. Concept + Pseudocode Only Rule
-- **Zero runnable or language-specific code** anywhere in `06-project-patterns/`.
-- **Allowed code-fence tags ONLY**:
+## 1. Concept, Pseudocode & JavaScript Reference Rule
+- **Allowed code-fence tags:**
   - `pseudo` — language-neutral pseudocode
+  - `js` — clean, dependency-free JavaScript (ES2024+) reference implementation with step-by-step explanation
   - `sql` — portable SQL sketches (with dialect notes)
   - `redis` — Redis command sequences
   - `mermaid` — sequence, state, and architecture diagrams
   - `text` — ASCII diagrams, payload/HTTP wire sketches, observed scratch outputs
-- **Forbidden**: `js`, `ts`, `tsx`, `jsx`, `python`, `java`, `bash`, `sh`, `lua`, `json`, `yaml`, `http`, `import`, `require`, framework names, or library package names inside code blocks.
 
 ## 2. Pseudocode Style
 - Keywords: `FUNCTION`, `INTERFACE`, `IF` / `ELSE`, `FOR EACH`, `RETURN`, `TRANSACTION`, `TRY` / `CATCH`, `RETRY(n, backoff)`, `CALL` / `ASYNC CALL` / `ENQUEUE` (no `await`).

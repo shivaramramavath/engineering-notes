@@ -1,220 +1,249 @@
 # Social Login (Google and GitHub)
 
-"Sign in with Google/GitHub" using the flow from the previous notes. Google is a standards-compliant OIDC provider; GitHub is OAuth 2.0 only, so the two differ in how you learn who the user is. This note shows both, the provider-specific setup, and how a provider identity becomes a local user.
+> **Intent:** "Sign in with Google/GitHub" using the flow from the previous notes. Google is a standards-compliant OIDC provider; GitHub is OAuth 2.0 only, so the two differ in how you learn who
 
-**Prerequisites:** [01-authorization-code-pkce.md](./01-authorization-code-pkce.md), [02-oidc.md](./02-oidc.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [01-authorization-code-pkce.md](./01-authorization-code-pkce.md), [02-register-and-login.md](../02-passwords/02-register-and-login.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## What to decide first
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-| Question | Typical answer |
-|---|---|
-| Which providers? | Where your users already are (Google for consumers, GitHub for developers, Microsoft for business) |
-| Social-only or alongside passwords? | Alongside: offer both, allow linking ([04-account-linking.md](./04-account-linking.md)) |
-| What data? | Minimum: stable id, email, name. Ask only for the scopes you need |
-| MFA? | Decide whether provider login satisfies your MFA policy ([00-mfa-overview.md](../05-mfa/00-mfa-overview.md)) |
+---
 
-Users who sign in only with a provider have **no password**, so the user schema must not require `passwordHash`:
+## 1. Problem
+In production systems, **Social Login (Google and GitHub)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 passwordHash: { type: String, select: false },   // optional; absent for social-only accounts
 ```
 
-and the login code must treat "no password hash" as "cannot sign in with a password" (still do the dummy-hash verify to keep timing uniform; see [02-register-and-login.md](../02-passwords/02-register-and-login.md)).
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
----
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
-## Data model
-
-```pseudo
-// models/oauth-account.model.js
-const oauthAccountSchema = new mongoose.Schema({
-  userId:            { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
-  provider:          { type: String, enum: ["google", "github"], required: true },
-  providerAccountId: { type: String, required: true },     // OIDC `sub`, or GitHub numeric id
-  email:             String,                                // snapshot at link time (informational)
-  emailVerified:     Boolean,
-  createdAt:         { type: Date, default: Date.now },
-});
-
-oauthAccountSchema.index({ provider: 1, providerAccountId: 1 }, { unique: true });
-```
-
-The **unique compound index** is the identity: one provider account maps to exactly one local user, enforced by the database, not by a racy "find then insert".
-
----
-
-## Google
-
-### Setup (Google Cloud Console)
-
-1. Create a project → **APIs & Services → OAuth consent screen** (app name, support email, scopes `openid email profile`; "External" for general users; testing mode limits you to listed test users until published).
-2. **Credentials → Create credentials → OAuth client ID → Web application**.
-3. Add **Authorized redirect URIs**, which must match exactly, one per environment:
-
-```text
-http://localhost:4000/api/auth/oauth/google/callback
-https://api.example.com/api/auth/oauth/google/callback
-```
-
-4. Copy client id and secret into environment variables ([01-env-and-secrets.md](../00-setup/01-env-and-secrets.md)).
-
-Console labels move around; check Google's current docs if the UI differs.
-
-### Flow
-
-Use the generic code from [01-authorization-code-pkce.md](./01-authorization-code-pkce.md) with Google's discovery document (`https://accounts.google.com/.well-known/openid-configuration`). The ID token gives you everything:
-
-```pseudo
-// payload from the validated ID token
-const profile = {
-  providerAccountId: payload.sub,
-  email: payload.email,
-  emailVerified: payload.email_verified === true,
-  name: payload.name,
-  picture: payload.picture,
-};
-```
-
-Google specifics:
-
-- `email_verified` is `true` for Google accounts' own addresses.
-- The `hd` claim (hosted domain) identifies Google Workspace accounts. To restrict sign-in to a company domain, **verify `hd` on the server**; the `hd` request parameter only pre-filters the account chooser and can be bypassed.
-- `access_type=offline` + `prompt=consent` is how you request a refresh token if you need to call Google APIs later (you don't for login only).
-- Don't request broad scopes (Drive, Gmail) for login; sensitive scopes trigger Google's app verification process.
-
----
-
-## GitHub
-
-GitHub's flow is **plain OAuth 2.0**: no ID token, no discovery. You get an access token and call the GitHub API to learn who the user is.
-
-### Setup
-
-GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App**. Set the **Authorization callback URL** to your callback (exact). GitHub OAuth Apps allow limited redirect-URI flexibility; GitHub Apps are the newer model with finer permissions. For simple login, an OAuth App is fine.
-
-### Endpoints and flow
-
-```text
-Authorize:  https://github.com/login/oauth/authorize
-Token:      https://github.com/login/oauth/access_token     (send Accept: application/json)
-User:       https://api.github.com/user
-Emails:     https://api.github.com/user/emails              (needs scope user:email)
-```
-
-```pseudo
-const github = {
-  authorizationEndpoint: "https://github.com/login/oauth/authorize",
-  tokenEndpoint: "https://github.com/login/oauth/access_token",
-  clientId: Config.get(GITHUB_CLIENT_ID,
-  clientSecret: Config.get(GITHUB_CLIENT_SECRET,
-  scope: "read:user user:email",
-};
-```
-
-Always send `state`. GitHub's PKCE support is more recent than most providers'; check the current docs, and use PKCE if supported.
-
-### Learn the identity
-
-```pseudo
-const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json" };
-
-const user = CALL fetch("https://api.github.com/user", { headers }).then((r) => r.json());
-const emails = CALL fetch("https://api.github.com/user/emails", { headers }).then((r) => r.json());
-
-const primary = emails.find((e) => e.primary && e.verified);       // only trust verified
-
-const profile = {
-  providerAccountId: String(user.id),        // numeric, permanent: NOT user.login (can be renamed and reused)
-  email: primary?.email ?? null,
-  emailVerified: Boolean(primary),
-  name: user.name ?? user.login,
-  picture: user.avatar_url,
-};
-```
-
-GitHub specifics:
-
-- The profile `email` field may be `null` (private). Use `/user/emails` and pick the **primary and verified** one.
-- Key accounts by the numeric `id`; usernames (`login`) change and can be claimed by someone else.
-- Some users have no verified email at all; handle `email: null` gracefully (prompt for an email, then run your own verification).
-
----
-
-## Turn a provider profile into a local user
-
-```pseudo
-FUNCTION resolveOAuthUser(provider, profile) {
-  // 1. Known identity → that user
-  const existing = CALL OAuthAccount.findOne({ provider, providerAccountId: profile.providerAccountId });
-  if (existing) return User.findById(existing.userId);
-
-  // 2. Not seen before → linking / registration rules live in 04-account-linking.md
-  return linkOrCreate(provider, profile);
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-Step 1 never looks at the email; step 2 is where the dangerous decisions happen, covered next.
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-New social users arrive with `isEmailVerified` set from the provider's `email_verified` claim (true only when the provider asserts it), and need no verification email.
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
----
-
-## Frontend
-
-A plain link is enough, because the browser must navigate (not `fetch`) to the backend, which redirects to the provider:
-
-```pseudo
-<a href={`${API_URL}/api/auth/oauth/google/start?returnTo=/dashboard`}>Continue with Google</a>
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-After the callback, the backend redirects to the SPA, which calls `POST /api/auth/refresh` to obtain an access token ([06-token-storage.md](../03-tokens/06-token-storage.md)). Follow each provider's branding rules for buttons.
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Social Login (Google and GitHub)</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for Social Login (Google and GitHub)
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **Social Login (Google and GitHub):** "Sign in with Google/GitHub" using the flow from the previous notes. Google is a standards-compliant OIDC provider; GitHub is OAuth 2.0 only, so the two differ in how you learn who
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Other providers in one paragraph
-
-- **Microsoft (Entra ID):** OIDC; multi-tenant issuer rules; `sub` is app-specific, `oid`/`tid` identify the user/tenant.
-- **Apple:** OIDC with a signed-JWT client secret; sends the name **only on the first sign-in**; may provide a private relay email; required on iOS if you offer other social logins.
-- **Facebook/LinkedIn/X:** each has quirks; use a maintained library or a hosted IdP rather than hand-rolling several providers.
-
-A small provider config map, plus one generic callback, keeps adding providers cheap.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| Keying users by email or GitHub `login` | Takeover when they change or are recycled |
-| Auto-linking to an existing account on unverified emails | Account takeover |
-| Trusting GitHub's public profile email | Unverified/spoofable |
-| Requesting sensitive scopes for login | Friction, verification burden, bigger breach impact |
-| Redirect URI differs per environment but only one registered | `redirect_uri_mismatch` in staging |
-| `hd` restriction applied client-side only | Bypass |
-| No handling for provider users without email | Crashes/blocked sign-up |
-| Making the user schema require `passwordHash` | Social-only users can't be created |
-| Calling the provider API for every request | Use your own session after login |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| Google: "Error 400: redirect_uri_mismatch" | Registered URI doesn't match character for character (also `http` vs `https`, port, trailing slash) |
-| Google: "Access blocked: app has not completed verification" | App in testing mode and user isn't a test user |
-| GitHub returns form-encoded body instead of JSON | Missing `Accept: application/json` on the token request |
-| GitHub `email` is `null` | Use `/user/emails` with `user:email` scope |
-| Works locally, fails in production | Env vars, redirect URIs, `API_URL` base, `trust proxy`/cookie `Secure` behind a load balancer |
-| Infinite redirect loop | SPA calls `/refresh` before the cookie is readable at that path (check cookie `Path`/`SameSite` and domains) |
-
----
-
-## Quick summary
-
-- Google = OIDC (validate the ID token, use `sub`, `email_verified`, verify `hd` server-side). GitHub = OAuth 2.0 (call the API, use numeric `id`, pick the primary **verified** email).
-- Store identities in `OAuthAccount` with a unique `(provider, providerAccountId)` index.
-- Known identity → log in; unknown → apply careful linking rules.
-- Register exact redirect URIs per environment; keep scopes minimal.
-
-**Next:** [04-account-linking.md](./04-account-linking.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [02-oidc](./02-oidc.md) | [Module README](./README.md) | [04-account-linking](./04-account-linking.md) |

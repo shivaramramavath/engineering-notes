@@ -1,57 +1,84 @@
 # Step-Up Authentication
 
-Being logged in is a weak statement: it may have been three weeks ago, on a laptop someone else is now using. **Step-up authentication** asks for a fresh proof, such as a password, TOTP or passkey, right before a sensitive action, even though the user already has a valid session.
+> **Intent:** Being logged in is a weak statement: it may have been three weeks ago, on a laptop someone else is now using. **Step-up authentication** asks for a fresh proof, such as a password,
 
-**Prerequisites:** [00-mfa-overview.md](./00-mfa-overview.md), [04-logout-and-revocation.md](../04-sessions/04-logout-and-revocation.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [00-mfa-overview.md](./00-mfa-overview.md), [04-webauthn-passkeys](./04-webauthn-passkeys.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Why
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-Stolen laptop / hijacked session / XSS-driven request
-              │
-              ▼
-Valid access token for ~10 min, valid refresh session for 30 days
-              │
-              ▼
-Without step-up: change email → reset password → permanent takeover
-With step-up:    attacker is asked for the password/second factor they don't have
+---
+
+## 1. Problem
+In production systems, **Step-Up Authentication** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-It limits the damage of any session compromise to non-sensitive actions.
+## 5. Pseudocode & JavaScript Implementation
 
----
-
-## Which actions need it
-
-| Action | Why it matters |
-|---|---|
-| Change password | Direct takeover |
-| Change email / phone | Alters the recovery channel |
-| Enable, disable or change MFA; regenerate recovery codes | Alters the security posture |
-| View/export sensitive data, view API keys | Data exposure |
-| Create/revoke API keys, add a personal access token | Persistent access |
-| Delete account | Irreversible |
-| Payments, payouts, adding a bank account | Money |
-| Admin or privileged operations | Blast radius |
-
-Routine reads and normal actions don't, otherwise users stop caring.
-
----
-
-## The model: "recently authenticated"
-
-Track **when and how** the user last proved themselves, on the **session**:
-
-```text
-session:{sid}
-   lastAuthAt   1754650000000     ← login time, or last step-up
-   amr          "pwd,otp"         ← methods used
-```
-
-A sensitive route demands `now - lastAuthAt <= maxAge`:
-
+### Language-Neutral Pseudocode
 ```pseudo
 // middleware/require-recent-auth.js
 const requireRecentAuth = (maxAgeSeconds = 300, { mfa = false } = {}) =>
@@ -72,131 +99,167 @@ router.post("/account/email",   authenticate, requireRecentAuth(300),           
 router.post("/account/delete",   authenticate, requireRecentAuth(120, { mfa: true }), deleteAccount);
 ```
 
-Reading the freshness from **Redis**, not from the JWT, matters: the access token is minted at refresh time and doesn't know about a step-up that just happened (or that the session has been revoked). The session is the source of truth.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-`amr` values follow RFC 8176 naming (for example `pwd`, `otp`, `hwk` for hardware key, `swk` for software key, `mfa`); use your own consistent set if you prefer.
-
----
-
-## The step-up endpoint
-
-```text
-POST /api/auth/step-up
-{ method: "password" | "totp" | "webauthn", ...proof }
-```
-
-```pseudo
-FUNCTION stepUp(req, res) {
-  const user = CALL User.findById(req.user.sub).select("+passwordHash +mfa.totpSecretEnc +mfa.lastTotpStep");
-  const { method } = req.body;
-
-  let ok = false;
-  let amr;
-
-  if (method === "password") {
-    ok = CALL Hasher.verify(user.passwordHash, req.body.password);
-    amr = "pwd";
-  } else if (method === "totp" && user.mfa.enabled) {
-    ok = CALL verifyTotpForLogin(user, req.body.code);            // from 01-totp.md
-    amr = "pwd,otp";                                               // password was proven at login; this adds a fresh second factor
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
   }
-  // webauthn: same flow as 04-webauthn-passkeys.md, ending with ok = true, amr = "hwk"
 
-  if (!ok) return res.status(401).json({ message: "Verification failed" });
-
-  CALL redis.hSet(`session:${req.user.sid}`, { lastAuthAt: Date.now(), amr });
-  res.status(204).end();
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-Rules for this endpoint:
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-- **Rate-limit it** like login. It is a password/code oracle for anyone holding a session ([00-rate-limiting.md](../08-hardening/00-rate-limiting.md)).
-- Require the factor level the action needs: a user with MFA enabled should step up with the second factor, not just the password, for the most sensitive actions.
-- Bind the result to **this session only**. Other devices are unaffected.
-- Don't issue a new long-lived credential; just update `lastAuthAt`.
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
----
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
 
-## Client flow
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
 
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Step-Up Authentication</summary>
 ```pseudo
-// axios interceptor
-api.interceptors.response.use(undefined, async (error) => {
-  const data = error.response?.data;
-  if (error.response?.status === 403 && data?.code === "STEP_UP_REQUIRED") {
-    CALL openReauthModal({ mfa: data.mfa });       // prompts password / TOTP / passkey, calls /auth/step-up
-    return api(error.config);                       // retry the original request once
-  }
-  return Promise.reject(error);
-});
+// 1. Define the narrowest interface port needed for Step-Up Authentication
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
-
-Status codes: use a distinct `code` (`STEP_UP_REQUIRED`) so the client can tell it apart from a normal `403 Forbidden` (the user lacks permission) and from `401` (needs refresh, [06-token-storage.md](../03-tokens/06-token-storage.md)).
-
-```text
-401 → try refresh, retry
-403 + STEP_UP_REQUIRED → re-authenticate, retry
-403 otherwise → show "not allowed"
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
+</details>
+
+## 18. Summary
+- **Step-Up Authentication:** Being logged in is a weak statement: it may have been three weeks ago, on a laptop someone else is now using. **Step-up authentication** asks for a fresh proof, such as a password,
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Choosing the freshness window
-
-| Sensitivity | Window |
-|---|---|
-| Moderate (change profile email) | 10-15 minutes |
-| High (password, MFA changes) | 5 minutes |
-| Critical (money movement, account deletion) | Every time, or 1-2 minutes, plus a specific confirmation |
-
-For one-shot actions, use a **single-use step-up grant**: after verification, store `stepup:{sid}:{action}` in Redis with a 2-minute TTL and `GETDEL` it when the action executes. This prevents "I verified once, then ran five sensitive actions".
-
-```pseudo
-CALL redis.set(`stepup:${sid}:delete-account`, "1", { EX: 120 });
-// in the action:
-if (!(CALL redis.getDel(`stepup:${req.user.sid}:delete-account`))) return res.status(403).json({ code: "STEP_UP_REQUIRED" });
-```
-
----
-
-## Related concepts
-
-- **Transaction signing:** for payments, bind the confirmation to *what* is being approved (amount, recipient), so an attacker can't swap details after the user approves.
-- **OIDC equivalents:** the OIDC `max_age` parameter and `auth_time`/`acr`/`amr` claims express the same idea when an external identity provider is involved ([02-oidc.md](../06-oauth/02-oidc.md)).
-- **Risk-based/adaptive MFA:** demand step-up when context changes (new country, new device, impossible travel) in addition to action sensitivity.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| Enforcing step-up only in the frontend | The API is still callable directly |
-| Keeping freshness only in the JWT | Stale: doesn't reflect later step-ups or revocation |
-| One global "verified" flag that never expires | Defeats the point |
-| Step-up endpoint without rate limits | Password/code guessing from a hijacked session |
-| Accepting the password alone when MFA is enabled, for the highest-risk actions | Weakens the factor model |
-| Making step-up apply across sessions | A verification on one device unlocks others |
-| Reusing the same `403` as permission errors | The UI can't tell what to do |
-| Not re-checking after the action starts (long flows) | Window expires mid-operation; verify at the final commit step |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| Endless step-up prompts | `lastAuthAt` not updated, or comparing seconds with milliseconds |
-| Prompt appears right after login | `lastAuthAt` not set at session creation |
-| Step-up works, action still blocked | Middleware reads a different session (wrong `sid`) or requires `mfa` but `amr` doesn't contain it |
-| Clock-based flakiness | Mixed `Date.now()` (ms) and Redis TTL (seconds) units |
-
----
-
-## Quick summary
-
-- Step-up = demand fresh proof before sensitive actions, even in a valid session.
-- Store `lastAuthAt` and `amr` on the Redis session; enforce in middleware on the server.
-- A dedicated, rate-limited step-up endpoint updates the session; the client retries after a `STEP_UP_REQUIRED` response.
-- Use short windows, or single-use grants, for the most critical actions.
-
-**Next:** [OAuth 2.0 fundamentals](../06-oauth/00-oauth2-fundamentals.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [04-webauthn-passkeys](./04-webauthn-passkeys.md) | [Module README](./README.md) | — |

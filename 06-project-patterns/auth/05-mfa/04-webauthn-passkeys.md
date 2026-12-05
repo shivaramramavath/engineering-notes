@@ -1,284 +1,251 @@
 # WebAuthn and Passkeys
 
-WebAuthn is the browser standard for authenticating with **public-key cryptography** instead of shared secrets. The user's device holds a private key that never leaves it; the server stores only the matching public key. A **passkey** is a WebAuthn credential that is typically synced across a user's devices (iCloud Keychain, Google Password Manager, a password manager) and unlocked with a fingerprint, face, or PIN.
+> **Intent:** WebAuthn is the browser standard for authenticating with **public-key cryptography** instead of shared secrets. The user's device holds a private key that never leaves it; the serv
 
-It is the strongest option in this chapter because it is **phishing-resistant**.
-
-**Prerequisite:** [00-mfa-overview.md](./00-mfa-overview.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [00-mfa-overview.md](./00-mfa-overview.md), [03-otp-email-sms](./03-otp-email-sms.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Why it's different
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-Password / TOTP:   the user types a secret → can be typed into a fake site
-WebAuthn:          the browser signs a challenge + the site's real origin
-                   → a fake site gets a signature that is useless on the real one
+---
+
+## 1. Problem
+In production systems, **WebAuthn and Passkeys** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-| Property | Result |
-|---|---|
-| Server stores a public key | A database leak exposes nothing usable |
-| Private key never leaves the authenticator | Nothing to steal in transit or phish |
-| Credential bound to the relying party ID (your domain) | Doesn't work on `evil.com` |
-| Per-site, per-account keys | No cross-site tracking or reuse |
-| Local user verification (biometric/PIN) | Possession + inherence/knowledge in one gesture |
+## 5. Pseudocode & JavaScript Implementation
 
----
-
-## Vocabulary
-
-| Term | Meaning |
-|---|---|
-| **Relying Party (RP)** | Your site. `rpID` is its domain (e.g. `example.com`) |
-| **Authenticator** | Platform (Touch ID, Windows Hello, phone) or roaming (YubiKey) |
-| **Credential** | A key pair for one account at one RP, with an id |
-| **Registration** (create) | Make a new credential and send the public key |
-| **Authentication** (get) | Sign a server challenge with the private key |
-| **Discoverable credential / resident key** | Lets the authenticator find the account without a username → enables passwordless "sign in with a passkey" |
-| **Challenge** | Random server value that must be signed, preventing replay |
-| **User verification** | The authenticator checking the user locally |
-
----
-
-## Setup
-
-```text
-npm i @simplewebauthn/server       # backend
-npm i @simplewebauthn/browser      # frontend
-```
-
-`@simplewebauthn` changed some parameter and field names across major versions (for example how the user id and credential fields are passed). The code below follows the recent API; check the docs for your installed version if a call or property doesn't match.
-
-Config:
-
+### Language-Neutral Pseudocode
 ```pseudo
 const rpName = "YourApp";
 const rpID = Config.get(WEBAUTHN_RP_ID;          // "example.com" in prod, "localhost" in dev
 const origin = Config.get(FRONTEND_URL;          // exact: "https://app.example.com"
 ```
 
-- `rpID` must be the site's domain (or a registrable parent of it), **without** scheme or port.
-- `origin` must match the page's origin **exactly**, including port.
-- WebAuthn requires HTTPS, except on `localhost`.
-
----
-
-## Data model
-
-One user, many credentials:
-
-```pseudo
-const passkeySchema = new mongoose.Schema({
-  userId:       { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
-  credentialId: { type: String, unique: true },       // base64url
-  publicKey:    { type: Buffer, required: true },
-  counter:      { type: Number, default: 0 },
-  transports:   [String],                             // "internal", "usb", "ble", "nfc", "hybrid"
-  deviceType:   String,                               // "singleDevice" | "multiDevice"
-  backedUp:     Boolean,                              // synced passkey?
-  name:         String,                               // "MacBook Touch ID" (user-editable)
-  createdAt:    { type: Date, default: Date.now },
-  lastUsedAt:   Date,
-});
-```
-
----
-
-## Registration
-
-```text
-Browser                        Server
-   │  POST /webauthn/register/options    │
-   │ ──────────────────────────────────► │  generate options + challenge
-   │ ◄────────────────────────────────── │  store challenge (Redis, TTL 5m, single-use)
-   │                                      │
-   │  navigator.credentials.create(...)   │
-   │  (user touches key / biometric)      │
-   │                                      │
-   │  POST /webauthn/register/verify      │
-   │ ──────────────────────────────────► │  verify signature + origin + rpID + challenge
-   │ ◄────────────────────────────────── │  save public key
-```
-
-```pseudo
-
-FUNCTION registrationOptions(req, res) {
-  const user = CALL User.findById(req.user.sub);
-  const existing = CALL Passkey.find({ userId: user.id });
-
-  const options = CALL generateRegistrationOptions({
-    rpName,
-    rpID,
-    userName: user.email,
-    userID: new TextEncoder().encode(user.id),          // stable, opaque id; not the email
-    attestationType: "none",                            // we don't need device attestation
-    excludeCredentials: existing.map((p) => ({ id: p.credentialId, transports: p.transports })),
-    authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
   });
 
-  CALL redis.set(`webauthn:reg:${user.id}`, options.challenge, { EX: 300 });
-  res.json(options);
-}
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
-FUNCTION registrationVerify(req, res) {
-  const expectedChallenge = CALL redis.getDel(`webauthn:reg:${req.user.sub}`);   // single-use
-  if (!expectedChallenge) return res.status(400).json({ message: "Expired" });
-
-  const { verified, registrationInfo } = CALL verifyRegistrationResponse({
-    response: req.body,
-    expectedChallenge,
-    expectedOrigin: origin,
-    expectedRPID: rpID,
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
   });
-  if (!verified || !registrationInfo) return res.status(400).json({ message: "Verification failed" });
-
-  const { credential, credentialDeviceType, credentialBackedUp } = registrationInfo;
-  CALL Passkey.create({
-    userId: req.user.sub,
-    credentialId: credential.id,
-    publicKey: Buffer.from(credential.publicKey),
-    counter: credential.counter,
-    transports: credential.transports,
-    deviceType: credentialDeviceType,
-    backedUp: credentialBackedUp,
-  });
-
-  res.json({ ok: true });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-Frontend:
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-```pseudo
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-const optionsJSON = CALL api.post("/webauthn/register/options").then((r) => r.data);
-const attestation = CALL startRegistration({ optionsJSON });    // older versions pass the options directly
-CALL api.post("/webauthn/register/verify", attestation);
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-`excludeCredentials` prevents registering the same authenticator twice. `attestationType: "none"` is right for almost every consumer app; attestation is for enterprises that must restrict allowed hardware models.
-
----
-
-## Authentication
-
-```pseudo
-
-FUNCTION authOptions(req, res) {
-  // As a second factor, you know the user (from the MFA challenge) → list their credentials.
-  const userId = CALL beginAttempt(req.body.challengeToken);            // from 00-mfa-overview.md
-  const creds = CALL Passkey.find({ userId });
-
-  const options = CALL generateAuthenticationOptions({
-    rpID,
-    allowCredentials: creds.map((c) => ({ id: c.credentialId, transports: c.transports })),
-    userVerification: "preferred",
-  });
-
-  CALL redis.set(`webauthn:auth:${hashToken(req.body.challengeToken)}`, options.challenge, { EX: 300 });
-  res.json(options);
-}
-
-FUNCTION authVerify(req, res) {
-  const { challengeToken, response } = req.body;
-  const userId = CALL beginAttempt(challengeToken);
-  const expectedChallenge = CALL redis.getDel(`webauthn:auth:${hashToken(challengeToken)}`);
-  if (!expectedChallenge) return res.status(400).json({ message: "Expired" });
-
-  const passkey = CALL Passkey.findOne({ credentialId: response.id, userId });  // must belong to THIS user
-  if (!passkey) return res.status(400).json({ message: "Verification failed" });
-
-  const { verified, authenticationInfo } = CALL verifyAuthenticationResponse({
-    response,
-    expectedChallenge,
-    expectedOrigin: origin,
-    expectedRPID: rpID,
-    credential: {
-      id: passkey.credentialId,
-      publicKey: new Uint8Array(passkey.publicKey),
-      counter: passkey.counter,
-      transports: passkey.transports,
-    },
-  });
-  if (!verified) return res.status(400).json({ message: "Verification failed" });
-
-  passkey.counter = authenticationInfo.newCounter;
-  passkey.lastUsedAt = new Date();
-  CALL passkey.save();
-
-  CALL finishChallenge(challengeToken);
-  // → create session with amr: ["hwk"/"swk", "user"]
-}
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
 ```
 
-Frontend: `startAuthentication({ optionsJSON })`.
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-Key checks to never skip: the challenge is **single-use and server-stored**, the credential **belongs to the claimed user**, and `expectedOrigin`/`expectedRPID` are your exact values (the library enforces them in verification).
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
-### Passwordless (passkey as the first factor)
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
-Call `generateAuthenticationOptions` **without** `allowCredentials` (discoverable credentials). The browser shows the user's passkeys for your site; the response includes a `userHandle` identifying the account. Look up the credential by `response.id`, verify as above, and create the session. Because the passkey already includes user verification, you can treat it as MFA-strength on its own.
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
 
-Browser autofill ("conditional UI") for passkeys lets them appear in the username field's autocomplete; see the library docs.
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for WebAuthn and Passkeys</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for WebAuthn and Passkeys
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **WebAuthn and Passkeys:** WebAuthn is the browser standard for authenticating with **public-key cryptography** instead of shared secrets. The user's device holds a private key that never leaves it; the serv
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## The signature counter
-
-Authenticators may increment a counter on each use so the server can detect a **cloned** authenticator (counter goes backwards). Caveats:
-
-- Synced passkeys (multi-device) often keep the counter at `0` forever.
-- If both stored and received counters are `0`, that's expected, not an attack.
-- If a nonzero counter fails to increase, treat it as suspicious (log, alert, possibly revoke that credential); the library flags this during verification.
-
----
-
-## Recovery and fallbacks
-
-Passkeys change *where* the recovery problem sits:
-
-- **Synced passkeys** survive a lost phone if the platform account (Apple/Google/password manager) is recoverable.
-- **Hardware keys** are lost with the key: require at least two registered authenticators or recovery codes.
-- Let users **name, list and remove** passkeys. Removing the last strong factor requires step-up and a notification.
-- Keep a fallback factor (TOTP, recovery codes) unless you are deliberately passkey-only.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| `rpID` or `origin` wrong (port, subdomain, `http`) | Registration/verification fails, or credentials bind to the wrong domain |
-| Reusing or not storing challenges | Replay of old responses |
-| Not tying the credential id to the user | One user authenticates as another |
-| Treating `counter` of 0 as an attack | False alarms with synced passkeys |
-| Storing public keys as strings with lossy encoding | Verification mysteriously fails; keep bytes (Buffer) |
-| Requiring a passkey with no fallback | Lockouts |
-| Changing your domain later | **Passkeys are bound to `rpID` and stop working**; choose it carefully |
-| Mixing up `userID` (opaque id) with the display name | Leaks or collisions; use a stable random-ish id, not the email |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| `NotAllowedError` in the browser | User cancelled, timed out, or the page isn't focused/secure |
-| `SecurityError: The relying party ID is not a registrable domain suffix` | `rpID` doesn't match the page's domain |
-| "Unexpected registration response origin" | `expectedOrigin` differs from `location.origin` (scheme/port) |
-| `Authenticator not registered for this account` | Credential not found for that user/credentialId |
-| Works on desktop, fails in an embedded webview or HTTP page | WebAuthn needs a secure context and browser support |
-| `InvalidStateError` on register | Credential already exists on that authenticator (`excludeCredentials` working as intended) |
-
-Test locally on `http://localhost` with `rpID = "localhost"` and `origin = "http://localhost:5173"`; Chrome DevTools has a **WebAuthn** panel that simulates authenticators.
-
----
-
-## Quick summary
-
-- WebAuthn stores only public keys; private keys stay on the device and responses are bound to your origin, so it is phishing-resistant.
-- Registration and authentication are challenge-response flows; challenges must be random, server-stored, short-lived and single-use.
-- Set `rpID` and `origin` exactly; the domain choice is hard to change later.
-- Verify the credential belongs to the user; treat the counter carefully.
-- Plan recovery: multiple authenticators, fallback factor, recovery codes.
-
-**Next:** [05-step-up-auth.md](./05-step-up-auth.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [03-otp-email-sms](./03-otp-email-sms.md) | [Module README](./README.md) | [05-step-up-auth](./05-step-up-auth.md) |

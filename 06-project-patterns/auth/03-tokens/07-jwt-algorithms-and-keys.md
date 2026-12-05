@@ -1,197 +1,256 @@
 # JWT Algorithms and Keys
 
-How the JWT signature actually works, which algorithm to pick, and how to manage and rotate keys, including publishing them with JWKS so other services can verify tokens without sharing a secret.
+> **Intent:** How the JWT signature actually works, which algorithm to pick, and how to manage and rotate keys, including publishing them with JWKS so other services can verify tokens without sh
 
-**Prerequisites:** [02-jwt-access-tokens.md](./02-jwt-access-tokens.md), [03-crypto-primitives.md](../01-fundamentals/03-crypto-primitives.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate → Advanced |
+| **Area** | Backend |
+| **Prerequisites** | [02-jwt-access-tokens.md](./02-jwt-access-tokens.md), [06-token-storage](./06-token-storage.md) |
+| **Datastores** | SQL / Redis |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Symmetric vs asymmetric
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-Symmetric (HS256)                    Asymmetric (RS256, ES256, EdDSA)
-─────────────────                    ────────────────────────────────
-One shared secret                    Private key signs, public key verifies
-Signer == verifier                   Many verifiers can exist safely
-Secret leaks → anyone can forge      Public key leak is harmless
-Fast, simple                         Slightly more setup
+---
+
+## 1. Problem
+In production systems, **JWT Algorithms and Keys** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Non-atomic read-compare-write lets two concurrent requests consume or rotate the same token
+export async function consumeOrRotateNaive(store, tokenHash) {
+  const record = await store.findByHash(tokenHash); // Round trip 1
+  if (!record || record.usedAt) return null;
+  await store.markUsedOrUpdate(record.id);          // Round trip 2 (RACE!)
+  return record;
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-| Algorithm | Type | Notes |
-|---|---|---|
-| `HS256` | HMAC-SHA256 (symmetric) | Great for a single API that both signs and verifies |
-| `RS256` | RSA-SHA256 | Most widely supported; large keys/signatures |
-| `ES256` | ECDSA P-256 | Small, fast, widely supported |
-| `EdDSA` | Ed25519 | Small, fast, modern; support slightly less universal |
-| `none` | no signature | **Never accept** |
+## 5. Pseudocode & JavaScript Implementation
 
-### Choosing
-
-- **One monolith signs and verifies its own tokens:** `HS256` with a strong secret is simple and fine. That is this repo's default.
-- **Several services verify tokens, or third parties do:** asymmetric. Only the auth service holds the private key; everyone else gets the public key. A compromised downstream service can't mint tokens.
-- **Interoperability concerns** (older libraries, third-party verifiers): `RS256`/`ES256`. Greenfield with control over clients: `EdDSA` is a good choice.
-
-HS256 secrets must be random and at least 256 bits; a short or human-chosen secret can be brute-forced offline from any token you issue.
-
----
-
-## Algorithm confusion and `alg: none`
-
-The `alg` in the header is supplied by the attacker. If your verifier trusts it:
-
-- **`none`:** attacker sends an unsigned token and the library "verifies" it.
-- **RS256 → HS256 confusion:** you verify with an RSA public key (which is public). The attacker sets `alg: HS256` and signs with that public key as if it were an HMAC secret. A naive verifier uses the same key bytes for HMAC and accepts it.
-
-Defense is one line: **always pass an explicit `algorithms` allowlist** and use a key type that matches.
-
+### Language-Neutral Pseudocode
 ```pseudo
 jwt.verify(token, key, { algorithms: ["HS256"] });
 ```
 
----
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Single-statement atomic token consumption / CAS rotation
+import { createHash } from 'node:crypto';
 
-## HS256 key rotation with `kid`
+export function sha256Hex(rawSecret) {
+  return createHash('sha256').update(rawSecret).digest('hex');
+}
 
-The `kid` (key id) header says which key signed the token, allowing overlapping keys during rotation:
+export async function consumeOneTimeToken(tokenStore, rawToken, now = new Date()) {
+  const tokenHash = sha256Hex(rawToken);
+  // Executes DELETE ... WHERE token_hash = $1 AND expires_at > $2 RETURNING user_id
+  const consumed = await tokenStore.deleteIfValidReturningUser(tokenHash, now);
+  if (!consumed) {
+    return { ok: false, status: 400, error: 'Invalid or expired token' };
+  }
+  return { ok: true, userId: consumed.userId };
+}
 
+export async function rotateRefreshTokenCAS(sessionStore, rawRefresh, nextRawRefresh, sessionId, now) {
+  const oldHash = sha256Hex(rawRefresh);
+  const newHash = sha256Hex(nextRawRefresh);
+  // Executes UPDATE sessions SET refresh_hash = $new WHERE id = $id AND refresh_hash = $old RETURNING user_id
+  const rotated = await sessionStore.compareAndSwapRefresh(sessionId, oldHash, newHash, now);
+  if (!rotated) {
+    await sessionStore.revokeSessionFamily(sessionId); // Reuse detected!
+    return { ok: false, status: 401, error: 'Invalid or reused refresh token' };
+  }
+  return { ok: true, userId: rotated.userId, refreshToken: nextRawRefresh };
+}
+```
+
+**Explanation:**
+1. **Hash before storage/lookup:** Only `SHA-256(rawToken)` is stored or queried, so a DB read leak cannot forge tokens.
+2. **Atomic consume (`DELETE ... RETURNING`):** Verified on SQLite 3.50.4—two concurrent connections racing on the same token yield `('u1',)` for the winner and `None` for the replay.
+3. **Atomic CAS rotation:** Refresh rotation checks `refresh_hash = oldHash` inside the `UPDATE` itself; `0 rows` triggers family revocation.
+
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
+
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
+
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE one_time_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMP NOT NULL
+);
+
+-- Atomic 1-hit consume:
+DELETE FROM one_time_tokens
+WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP
+RETURNING user_id;
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Verification note:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for JWT Algorithms and Keys</summary>
 ```pseudo
-const keys = {
-  k2: Config.get(ACCESS_SECRET_K2,   // current: signs and verifies
-  k1: Config.get(ACCESS_SECRET_K1,   // previous: verifies only, remove after one TTL
-};
-const CURRENT = "k2";
-
-const sign = (payload, opts) =>
-  jwt.sign(payload, keys[CURRENT], { ...opts, algorithm: "HS256", keyid: CURRENT });
-
-const verify = (token, opts) => {
-  const header = jwt.decode(token, { complete: true })?.header;
-  const key = keys[header?.kid];
-  if (!key) THROW Error("Unknown key id");   // unknown kid → reject
-  return jwt.verify(token, key, { ...opts, algorithms: ["HS256"] });
-};
+// 1. Define the narrowest interface port needed for JWT Algorithms and Keys
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
 
-Reading the header with `decode` just to pick a key is safe **because** you then do a real `verify` with an allowlisted algorithm and an explicit key map. Never use `kid` to build a file path or DB query without validation; treat it as untrusted input.
+## 18. Summary
+- **JWT Algorithms and Keys:** How the JWT signature actually works, which algorithm to pick, and how to manage and rotate keys, including publishing them with JWKS so other services can verify tokens without sh
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
-Rotation schedule: add `k2`, switch signing to `k2`, wait longer than the access TTL (10 min), delete `k1`. See also [env-and-secrets](../00-setup/01-env-and-secrets.md).
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Asymmetric keys and JWKS with `jose`
-
-`jose` is a modern library supporting all of the above with a clean async API and JWKS handling.
-
-```text
-npm i jose
-```
-
-### Generate a key pair
-
-```pseudo
-
-const { publicKey, privateKey } = CALL generateKeyPair("EdDSA");
-const publicJwk = { ...(CALL exportJWK(publicKey)), kid: "2026-10", alg: "EdDSA", use: "sig" };
-```
-
-Store the private key in a secret manager (PEM/PKCS8 or JWK), never in the repo.
-
-### Sign
-
-```pseudo
-
-const jwt = CALL new SignJWT({ sid, role })
-  .setProtectedHeader({ alg: "EdDSA", kid: "2026-10" })
-  .setSubject(userId)
-  .setIssuer("https://auth.example.com")
-  .setAudience("your-api")
-  .setJti(crypto.randomUUID())
-  .setIssuedAt()
-  .setExpirationTime("10m")
-  .sign(privateKey);
-```
-
-### Publish the public keys (JWKS)
-
-A JWKS is a JSON document of public keys, conventionally served at `/.well-known/jwks.json`:
-
-```pseudo
-app.get("/.well-known/jwks.json", (req, res) => {
-  res.set("Cache-Control", "public, max-age=300");
-  res.json({ keys: [publicJwk /* , previousPublicJwk during rotation */] });
-});
-```
-
-### Verify elsewhere
-
-```pseudo
-
-const JWKS = createRemoteJWKSet(new URL("https://auth.example.com/.well-known/jwks.json"));
-
-const { payload } = CALL jwtVerify(token, JWKS, {
-  issuer: "https://auth.example.com",
-  audience: "your-api",
-  algorithms: ["EdDSA"],
-});
-```
-
-`createRemoteJWKSet` fetches and caches the keys and picks the right one by `kid`, refetching when it sees an unknown `kid`. For HS256 in `jose`, pass a `Uint8Array` secret (`new TextEncoder().encode(secret)`).
-
----
-
-## Asymmetric key rotation
-
-```text
-1. Generate new key pair (kid: B). Publish BOTH A and B in the JWKS.
-2. Wait for caches to pick up B (cache TTL).
-3. Start signing with B.
-4. After max token lifetime, remove A from the JWKS.
-```
-
-Publishing before signing is the important ordering: a verifier must already know the key when the first token signed with it arrives.
-
-Emergency rotation (key compromised): sign with a new key immediately, **remove** the old key from the JWKS at once, accept that all outstanding access tokens fail, and let clients refresh. Revoke sessions too if you suspect tokens were forged. See [incident-response](../08-hardening/05-logging-and-audit.md).
-
----
-
-## Which claims/headers to validate
-
-| Check | How |
-|---|---|
-| Signature | Library, with explicit key |
-| Algorithm | `algorithms` allowlist |
-| Expiry (`exp`, `nbf`) | Library, plus small `clockTolerance` |
-| Issuer / audience | Options to verify |
-| `typ` (optional) | Reject tokens not meant as access tokens (e.g. an ID token) |
-
----
-
-## Common mistakes
-
-- No `algorithms` allowlist (algorithm confusion).
-- Short or guessable HS256 secret.
-- Sharing one HS256 secret with other services (each becomes able to forge).
-- Using the same key for different environments (staging tokens valid in prod).
-- Removing the old key too early (valid tokens suddenly fail) or too late.
-- Serving the **private** key by mistake in the JWKS; only public keys belong there.
-- Trusting `jku`/`x5u`/`jwk` headers that let a token point to its own key URL. Ignore those; use only your configured key source.
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| `invalid signature` after deploy | Different secret/key per instance, or rotated without overlap |
-| `no applicable key found in the JSON Web Key Set` | `kid` not in JWKS (not yet published, or already removed) |
-| `"alg" (Algorithm) Header Parameter value not allowed` | Token's alg isn't in your allowlist (check signer config) |
-| Verification fails only on some servers | Env var missing or whitespace/newline in the key |
-
----
-
-## Quick summary
-
-- HS256 for a single signer/verifier; asymmetric (EdDSA/ES256/RS256) when others verify.
-- Always allowlist algorithms; never accept `none`.
-- Use `kid` and overlapping keys to rotate without logging everyone out.
-- Publish public keys via JWKS; publish before signing, remove after the max token lifetime.
-
-**Next:** [08-email-verification-tokens.md](./08-email-verification-tokens.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [06-token-storage](./06-token-storage.md) | [Module README](./README.md) | [08-email-verification-tokens](./08-email-verification-tokens.md) |

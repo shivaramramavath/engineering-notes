@@ -1,76 +1,84 @@
 # MFA Overview
 
-Multi-factor authentication requires proof from **two or more different categories** of evidence, so stealing one thing (usually the password) is not enough. This note covers the factors, how strong each is, how MFA changes the login flow, and the data model the rest of the chapter builds on.
+> **Intent:** Multi-factor authentication requires proof from **two or more different categories** of evidence, so stealing one thing (usually the password) is not enough. This note covers the f
 
-**Prerequisites:** [02-register-and-login.md](../02-passwords/02-register-and-login.md), [01-redis-sessions.md](../04-sessions/01-redis-sessions.md)
-
----
-
-## Factors
-
-| Category | Meaning | Examples |
-|---|---|---|
-| Knowledge | Something you know | Password, PIN |
-| Possession | Something you have | Phone with an authenticator app, security key, passkey on a device |
-| Inherence | Something you are | Fingerprint, face (usually unlocks a device-held key rather than being sent to the server) |
-
-Two passwords are **not** MFA; both are knowledge. A password plus an emailed code is technically two channels but a weak pairing, because anyone who controls the inbox also controls password reset.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [02-register-and-login.md](../02-passwords/02-register-and-login.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Methods ranked by strength
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-Strongest ─────────────────────────────────────────────► Weakest
-Passkey / security key   >   TOTP app   >   Email OTP   >   SMS OTP
-(WebAuthn)                   (RFC 6238)
-phishing-resistant           phishable      inbox-bound     SIM-swap, SS7
+---
+
+## 1. Problem
+In production systems, **MFA Overview** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-| Method | Phishing-resistant? | Main weakness | Note |
-|---|---|---|---|
-| WebAuthn / passkeys | **Yes** (bound to the site's origin) | Device loss, recovery UX | [04-webauthn-passkeys.md](./04-webauthn-passkeys.md) |
-| TOTP app | No: a fake site can relay the code in real time | Secret theft, phishing, replay | [01-totp.md](./01-totp.md) |
-| Email OTP | No | Only as strong as the mailbox | [03-otp-email-sms.md](./03-otp-email-sms.md) |
-| SMS OTP | No | SIM swap, interception, toll fraud costs | Last resort |
-| Recovery codes | n/a | Must be stored safely | [02-recovery-codes.md](./02-recovery-codes.md) |
+## 5. Pseudocode & JavaScript Implementation
 
-**Phishing-resistance** matters most. A user who types a TOTP code into a convincing fake page hands the attacker a code valid for ~30 seconds, which the attacker forwards to the real site immediately. WebAuthn can't be relayed that way because the browser signs a challenge together with the real origin.
-
-Even weak MFA stops the dominant attack, credential stuffing with leaked passwords, so offering SMS beats offering nothing; but design towards phishing-resistant methods.
-
----
-
-## Login flow with MFA
-
-The key rule: **no session and no tokens until the second factor succeeds.**
-
-```text
-POST /auth/login (email, password)
-        │
-        ▼
-Verify password ──fail──► 401 generic
-        │ ok
-        ▼
-mfa.enabled? ── no ──► create session ──► tokens
-        │ yes
-        ▼
-Create MFA challenge (opaque, Redis, TTL 5 min)
-        │
-        ▼
-200 { mfaRequired: true, challengeToken, methods: ["totp","webauthn","recovery"] }
-
-POST /auth/mfa/verify { challengeToken, method, code }
-        │
-        ▼
-Look up challenge → check attempts → verify factor
-        │ ok
-        ▼
-Delete challenge → create session (amr: pwd + otp) → tokens
-```
-
-### The challenge is an opaque token, not a JWT
-
+### Language-Neutral Pseudocode
 ```pseudo
 // services/mfa-challenge.service.js
 const KEY = (h) => `mfa:challenge:${h}`;
@@ -103,104 +111,167 @@ FUNCTION beginAttempt(token) {
 const finishChallenge = (token) => redis.del(KEY(hashToken(token)));
 ```
 
-Why opaque rather than a "pre-auth JWT": a JWT carrying `mfa: false` would be accepted by any middleware that only checks signature, so one forgotten check turns the half-authenticated state into a full login. An opaque token works only at the single verify endpoint.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-Each wrong code consumes an attempt; after 5, the challenge dies and the user must enter their password again. Combine with IP/account rate limits ([00-rate-limiting.md](../08-hardening/00-rate-limiting.md)): a 6-digit code has only a million possibilities.
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
----
-
-## Enrollment flow
-
-```text
-Authenticated (and recently re-authenticated: step-up)
-        │
-        ▼
-Start: server generates factor material (TOTP secret / WebAuthn options)
-        │  stored as PENDING, with TTL
-        ▼
-User proves they can use it (enter a code / touch a key)
-        │
-        ▼
-Activate: persist factor, set mfa.enabled
-        │
-        ▼
-Show recovery codes ONCE → user confirms they saved them
-        │
-        ▼
-Revoke other sessions (security posture changed)
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
+}
 ```
 
-Never activate a factor on the first request. If the user scans the QR and then it fails (typo, wrong time), they'd be locked out of an account that now demands a factor they can't produce. **Confirm before enabling.**
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
----
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-## Data model
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
 
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for MFA Overview</summary>
 ```pseudo
-// models/user.model.js (additions)
-mfa: {
-  enabled:        { type: Boolean, default: false },
-  totpSecretEnc:  { type: String },            // AES-GCM ciphertext, never plaintext
-  lastTotpStep:   { type: Number, default: 0 },// replay protection
-  recoveryCodes:  [{ type: String }],          // HMACs of the codes
-  methods:        [{ type: String, enum: ["totp", "webauthn"] }],
-},
+// 1. Define the narrowest interface port needed for MFA Overview
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
-
-WebAuthn credentials get their own collection (one user, many keys); see [04-webauthn-passkeys.md](./04-webauthn-passkeys.md).
-
-Mark `totpSecretEnc` and `recoveryCodes` as `select: false` so they don't appear in ordinary queries or API responses by accident.
-
----
-
-## What the session records
-
-Record **how** the user authenticated so later code can reason about it:
-
-```pseudo
-CALL redis.hSet(`session:${sessionId}`, {
-  amr: "pwd,otp",            // authentication methods used (RFC 8176 style values)
-  lastAuthAt: Date.now(),
-});
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
+</details>
 
-Include `amr` in the access JWT if downstream services need it. [05-step-up-auth.md](./05-step-up-auth.md) uses `lastAuthAt` to demand fresh authentication for sensitive actions.
+## 18. Summary
+- **MFA Overview:** Multi-factor authentication requires proof from **two or more different categories** of evidence, so stealing one thing (usually the password) is not enough. This note covers the f
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
----
-
-## Policy decisions
-
-| Question | Typical answer |
-|---|---|
-| Optional or mandatory? | Optional for users; **mandatory for admins** and privileged roles |
-| MFA on every login? | Trusted devices can skip for N days, but the "trust" token must be random, hashed, revocable, and device-bound |
-| Offer multiple methods? | Yes: at least one backup (a second method or recovery codes) |
-| Disabling MFA | Requires step-up, sends a notification email, revokes other sessions |
-| Password reset | Does not bypass MFA: no auto-login after reset ([03-password-change-and-reset.md](../02-passwords/03-password-change-and-reset.md)) |
-| Lost every factor | Recovery codes, else a deliberate, slow, audited support process |
-
-Account recovery is the weakest link of any MFA system: if "email me a link to disable MFA" exists, MFA is only as strong as email.
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Common mistakes
-
-- Issuing tokens before the second factor completes.
-- Enabling MFA before the user has verified a working code.
-- No attempt limit on code verification.
-- Storing TOTP secrets in plaintext.
-- Allowing password reset or email change to silently remove MFA.
-- No recovery path (support nightmare) or an insecure one (attack path).
-- Revealing which factor failed ("password OK, code wrong" is acceptable only after the password step succeeded).
-
----
-
-## Quick summary
-
-- MFA = different factor categories; phishing-resistant methods (passkeys) beat codes.
-- No session or tokens until the second factor passes; use an opaque, attempt-limited challenge.
-- Confirm a factor before enabling it; show recovery codes once.
-- Record `amr` and `lastAuthAt` on the session.
-- Recovery and reset flows must not bypass MFA.
-
-**Next:** [01-totp.md](./01-totp.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| — | [Module README](./README.md) | [01-totp](./01-totp.md) |

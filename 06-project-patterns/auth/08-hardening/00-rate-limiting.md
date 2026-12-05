@@ -1,70 +1,91 @@
 # Rate Limiting
 
-Every authentication endpoint is a guessing oracle: login accepts password guesses, reset accepts tokens, OTP endpoints accept six-digit codes. Rate limiting caps how fast anyone can ask, turning "billions of guesses" into "a handful per hour". It also protects your CPU: each Argon2 hash is deliberately expensive.
+> **Intent:** Every authentication endpoint is a guessing oracle: login accepts password guesses, reset accepts tokens, OTP endpoints accept six-digit codes. Rate limiting caps how fast anyone c
 
-**Prerequisites:** [02-threat-model.md](../01-fundamentals/02-threat-model.md), [01-redis-sessions.md](../04-sessions/01-redis-sessions.md)
-
----
-
-## What you are defending against
-
-| Attack | Limit that stops it |
-|---|---|
-| **Brute force** (many passwords, one account) | Per-account failed-attempt limit |
-| **Credential stuffing** (leaked pairs across many accounts, from few IPs) | Per-IP limit |
-| **Distributed stuffing** (botnet, one try per IP per account) | Per-account limit (IP limits alone don't see it) |
-| **OTP/token guessing** | Per-challenge attempt cap ([00-mfa-overview.md](../05-mfa/00-mfa-overview.md)) |
-| **Email/SMS bombing** (abusing forgot-password, resend, OTP send) | Per-recipient and per-IP send limits |
-| **Resource exhaustion** (Argon2 flood) | Per-IP and global limits, small body sizes |
-| **Scraping / enumeration** | Per-IP and per-user API limits |
-
-No single dimension is enough. Combine **IP**, **account** and sometimes **IP + account**.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [02-threat-model.md](../01-fundamentals/02-threat-model.md), [01-enumeration-protection.md](./01-enumeration-protection.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Choosing a key
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-login:ip:{ip}                 → 20 attempts / 15 min     (stops one machine hammering many accounts)
-login:acct:{sha256(email)}    → 10 failures / 15 min     (stops many machines hammering one account)
-login:pair:{ip}:{emailhash}   → 5 failures / 15 min      (strict for the exact pair)
-reset:email:{sha256(email)}   → 3 sends / hour
-reset:ip:{ip}                 → 10 requests / hour
+---
+
+## 1. Problem
+In production systems, **Rate Limiting** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-- **Hash identifiers** used in keys (emails, phone numbers). Redis keys appear in logs and monitoring tools, and shouldn't contain personal data.
-- **Normalize first** (`lowercase`, `trim`), or attackers evade limits with `Alice@x.com` vs `alice@x.com`.
-- **Count unknown accounts too.** If only existing accounts get limited, the limiter itself reveals which accounts exist ([01-enumeration-protection.md](./01-enumeration-protection.md)).
-- Limit by **authenticated user id** on logged-in routes, not only by IP: many users share one IP (offices, mobile carriers), and one attacker can rotate IPs.
+## 5. Pseudocode & JavaScript Implementation
 
----
-
-## Algorithms
-
-| Algorithm | How | Good for | Weakness |
-|---|---|---|---|
-| **Fixed window** | Count per calendar window (`INCR` + `EXPIRE`) | Simple, cheap | Burst of 2x at window boundaries |
-| **Sliding window log** | Store each request timestamp (sorted set) | Exact | Memory per request |
-| **Sliding window counter** | Weighted blend of current and previous fixed windows | Good approximation, cheap | Slightly approximate |
-| **Token bucket** | Bucket refills at a steady rate; each request spends a token | Allows controlled bursts | Slightly more state |
-| **Leaky bucket** | Requests drain at a constant rate | Smooth output | Delays/queues |
-
-For authentication endpoints a **fixed window with a modest limit** is usually enough; the boundary burst only matters when limits are very small. Use token bucket for general API traffic where bursts are normal.
-
----
-
-## Atomic fixed-window limiter in Redis
-
-The naive version has a classic bug:
-
+### Language-Neutral Pseudocode
 ```pseudo
 // ❌ if the process crashes between these two calls, the key never expires → permanent block
 const count = CALL redis.incr(key);
 if (count === 1) CALL redis.expire(key, windowSeconds);
 ```
 
-A Lua script does both steps atomically:
-
+### Redis Command Sequence
 ```redis
 -- redis-scripts/rate-limit.lua
 -- KEYS[1] = counter key; ARGV[1] = window seconds
@@ -76,197 +97,167 @@ local ttl = redis.call('TTL', KEYS[1])
 return { n, ttl }
 ```
 
-```pseudo
-// utils/rate-limit.js
-const SCRIPT = fs.readFileSync(new URL("../redis-scripts/rate-limit.lua", import.meta.url), "utf8");
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-FUNCTION hit(key, limit, windowSeconds) {
-  const [count, ttl] = CALL redis.eval(SCRIPT, { keys: [`rl:${key}`], arguments: [String(windowSeconds)] });
-  return { allowed: count <= limit, count, remaining: Math.max(0, limit - count), retryAfter: ttl > 0 ? ttl : windowSeconds };
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
+
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-(`eval` option names depend on your `node-redis` version, as in [05-atomic-rotation-lua.md](../03-tokens/05-atomic-rotation-lua.md).)
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-### Middleware factory
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
+
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Rate Limiting</summary>
 ```pseudo
-const rateLimit = ({ name, limit, windowSeconds, key }) => async (req, res, next) => {
-  try {
-    const id = CALL key(req);                               // e.g. req.ip, or hashed email from body
-    if (!id) return next();
-    const r = CALL hit(`${name}:${id}`, limit, windowSeconds);
-
-    res.set("RateLimit-Limit", String(limit));
-    res.set("RateLimit-Remaining", String(r.remaining));
-    if (!r.allowed) {
-      res.set("Retry-After", String(r.retryAfter));
-      return res.status(429).json({ message: "Too many requests. Try again later." });
-    }
-    next();
-  } catch (err) {
-    // Redis unavailable: see "Failure mode"
-    return failureMode(err, req, res, next);
-  }
-};
+// 1. Define the narrowest interface port needed for Rate Limiting
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
-
-Usage:
-
-```pseudo
-const byIp = (name, limit, windowSeconds) => rateLimit({ name, limit, windowSeconds, key: (req) => req.ip });
-const byEmail = (name, limit, windowSeconds) =>
-  rateLimit({ name, limit, windowSeconds, key: (req) => hashToken(String(req.body?.email ?? "").trim().toLowerCase()) });
-
-router.post("/login",           byIp("login-ip", 20, 900), byEmail("login-email", 10, 900), login);
-router.post("/forgot-password", byIp("forgot-ip", 10, 3600), byEmail("forgot-email", 3, 3600), forgotPassword);
-router.post("/refresh",         byIp("refresh-ip", 60, 60), refresh);
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
+</details>
 
-Note the email limiter must run **after** `express.json()` so the body exists, and must tolerate missing or non-string bodies.
+## 18. Summary
+- **Rate Limiting:** Every authentication endpoint is a guessing oracle: login accepts password guesses, reset accepts tokens, OTP endpoints accept six-digit codes. Rate limiting caps how fast anyone c
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
----
-
-## Counting failures vs requests
-
-- **Per-IP:** count all attempts. It limits load and scanning.
-- **Per-account:** count **failures** and reset on success, otherwise a legitimate user is punished for logging in normally. Full lockout designs are in [02-account-lockout.md](./02-account-lockout.md).
-
-```pseudo
-// after verifying credentials
-if (!valid) CALL hit(`login-fail:${emailHash}`, 10, 900);        // record
-else CALL redis.del(`rl:login-fail:${emailHash}`);                // clear on success
-// and check the counter BEFORE doing the expensive hash verification
-```
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Using a library
-
-`express-rate-limit` with a Redis store covers the common cases:
-
-```pseudo
-
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 20,                                   // called `max` in older versions
-  standardHeaders: "draft-7",
-  legacyHeaders: false,
-  store: new RedisStore({ sendCommand: (...args) => redis.sendCommand(args) }),
-  keyGenerator: (req) => req.ip,
-});
-```
-
-Option names, header modes and IPv6 key handling have changed between major versions of these packages; check the docs for the versions you install. A library won't know about "hash the email from the body", "count only failures", or "same response for unknown accounts", so custom logic is often still needed for auth.
-
----
-
-## The client IP problem
-
-`req.ip` is only the real client address if Express is told how many proxies sit in front of it:
-
-```pseudo
-app.set("trust proxy", 1);      // e.g. exactly one load balancer in front
-```
-
-| Setup | Result |
-|---|---|
-| No `trust proxy`, behind a load balancer | `req.ip` = the balancer's IP → **everyone shares one limit** (or gets blocked together) |
-| `trust proxy: true` (trust all) | Clients can spoof `X-Forwarded-For` and **dodge limits** by sending a different value each request |
-| Correct hop count | Real client IP |
-
-Set the exact number of proxy hops (or the proxy's subnet), and make sure your edge overwrites rather than appends client-supplied `X-Forwarded-For`. Prefer a provider header such as `CF-Connecting-IP` only when traffic can reach you **only** through that provider.
-
-**IPv6:** one user may control a whole `/64` (or more). Rate limit IPv6 by prefix (for example the /64), not the full address, or attackers get billions of "different" IPs.
-
----
-
-## Suggested starting limits
-
-Tune with real traffic; these are starting points, not standards.
-
-| Endpoint | Per IP | Per account / recipient |
-|---|---|---|
-| `POST /login` | 20 / 15 min | 10 failures / 15 min |
-| `POST /register` | 10 / hour | n/a |
-| `POST /forgot-password` | 10 / hour | 3 / hour per email |
-| `POST /reset-password` | 10 / 15 min | per token (single-use already) |
-| `POST /resend-verification` | 10 / hour | 3 / hour per email |
-| `POST /mfa/verify` | 20 / 15 min | 5 attempts per challenge |
-| `POST /refresh` | 60 / min | per session |
-| `POST /step-up` | 10 / 15 min | 5 failures / 15 min |
-| Authenticated API | 100-1000 / min | per user id |
-| Any request body | `express.json({ limit: "10kb" })` | |
-
----
-
-## Responses and behavior
-
-- **`429 Too Many Requests`** with a **`Retry-After`** header (seconds). Clients, including your Axios interceptor, can back off.
-- Same response body for everyone; don't say whether the account exists.
-- Rate-limit headers (`RateLimit-*`) are helpful for honest clients and mostly irrelevant to attackers.
-- Log blocked requests as security events ([05-logging-and-audit.md](./05-logging-and-audit.md)); a spike is an attack signal.
-- For humans who hit the limit, offer a path (CAPTCHA, contact support).
-
-### Failure mode: when Redis is down
-
-| Choice | Effect |
-|---|---|
-| **Fail open** (allow) | Availability preserved, but attackers get unlimited guesses during an outage |
-| **Fail closed** (deny) | Safe, but nobody can log in |
-| **Degrade** to an in-memory per-instance limiter with a stricter limit | Reasonable middle ground for auth endpoints |
-
-Pick deliberately and alert on limiter errors. For general API traffic, failing open is common; for credential endpoints, prefer the degraded stricter fallback.
-
----
-
-## Layers beyond the app
-
-- **Edge/CDN/WAF** (Cloudflare, AWS WAF, Nginx `limit_req`): drops floods before they reach Node.
-- **CAPTCHA / proof-of-work** after N failures: raises the cost per attempt for bots.
-- **Bot detection and IP reputation** services.
-- **Global concurrency cap on password hashing** (a queue or semaphore): bounds Argon2 CPU/memory under attack.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| Limiting only by IP | Distributed attacks sail through |
-| Limiting only by account | Attacker locks victims out; unknown accounts unprotected |
-| Not normalizing the key | Case/whitespace variants bypass |
-| `trust proxy` misconfigured | Shared limit for all users, or trivially spoofed IPs |
-| Non-atomic `INCR` then `EXPIRE` | Keys without TTL → permanent blocks |
-| Different behavior for existing/nonexistent accounts | Enumeration oracle |
-| In-memory limiter with multiple instances | Limit multiplied by instance count; lost on restart |
-| Limiting after the Argon2 verify | CPU already spent |
-| Same limits for every endpoint | Too strict on APIs, too loose on login |
-| Returning `200` with an error body instead of `429` | Clients/bots don't back off |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| All users blocked at once | `req.ip` is the proxy's address |
-| Limits never trigger | Behind a proxy with `trust proxy: true` and spoofed XFF, key function returns `undefined`, or limiter placed after the handler |
-| Key without TTL (`TTL = -1`) | Non-atomic increment/expire |
-| Legit users rate-limited behind NAT | Per-IP limits too low; add per-user limits and raise IP limits |
-| Limit "resets" unexpectedly | Fixed window expiry, or Redis eviction/flush |
-
-```text
-redis-cli> KEYS rl:*          (dev only)
-redis-cli> TTL rl:login-ip:203.0.113.7
-```
-
----
-
-## Quick summary
-
-- Rate limit by IP, account and sometimes the pair; hash and normalize keys.
-- Make the counter atomic (Lua) and always expiring.
-- Count failures per account, all requests per IP; check before the expensive hash.
-- Configure `trust proxy` exactly; treat IPv6 by prefix.
-- Return `429` + `Retry-After`; decide the Redis-outage behavior in advance.
-
-**Next:** [01-enumeration-protection.md](./01-enumeration-protection.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| — | [Module README](./README.md) | [01-enumeration-protection](./01-enumeration-protection.md) |

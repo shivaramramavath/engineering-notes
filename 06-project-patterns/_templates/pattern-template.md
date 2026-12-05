@@ -18,7 +18,7 @@
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
 - [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode](#5-pseudocode)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
 - [6. Sequence Diagram](#6-sequence-diagram)
 - [7. Data Model & Constraints Required](#7-data-model--constraints-required)
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
@@ -56,7 +56,9 @@ flowchart LR
     Client --> API --> Store
 ```
 
-## 5. Pseudocode
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 INTERFACE ExampleStore
     // Port definition
@@ -66,6 +68,17 @@ FUNCTION handleRequest(store, input)
     // Fixed one-hit or atomic logic
 END FUNCTION
 ```
+
+### JavaScript Implementation & Explanation
+```js
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
+export async function handleRequest(store, input) {
+  return store.executeAtomically(input);
+}
+```
+**How it works:**
+- Injects `store` as a port interface so storage can be swapped without changing business logic.
+- Performs validation and persistence in a single atomic round trip.
 
 ## 6. Sequence Diagram
 ```mermaid

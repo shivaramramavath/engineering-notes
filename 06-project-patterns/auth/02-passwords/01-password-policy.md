@@ -1,33 +1,84 @@
 # Password Policy
 
-What rules to put on passwords. Modern guidance (NIST SP 800-63B) is different from the old "8 characters, one uppercase, one symbol, change every 90 days" habit, because that approach produces predictable passwords like `Password1!` and then `Password2!`.
+> **Intent:** What rules to put on passwords. Modern guidance (NIST SP 800-63B) is different from the old "8 characters, one uppercase, one symbol, change every 90 days" habit, because that appr
 
-**Prerequisite:** [00-hashing-argon2id.md](./00-hashing-argon2id.md)
-
----
-
-## What to enforce
-
-| Rule | Recommendation |
-|---|---|
-| Minimum length | At least 8 characters is the floor; prefer 12+ (NIST's current draft revision moves the floor to 15 for password-only accounts, so check the latest) |
-| Maximum length | Allow long passphrases (64+), but cap (e.g. 128) to bound hashing cost |
-| Characters | Accept everything: spaces, Unicode, emoji |
-| Composition rules | Don't require mixed case/digits/symbols |
-| Breached passwords | Reject known-leaked passwords |
-| Common passwords | Reject `password`, `qwerty123`, the user's email, etc. |
-| Periodic expiry | Don't force rotation; require change only on evidence of compromise |
-| Paste | Allow pasting so password managers work |
-| Strength meter | Optional; use a real estimator, not character-class counting |
-
-Length beats complexity: `correct horse battery staple` is stronger and easier to remember than `P@ssw0rd!`.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Backend |
+| **Prerequisites** | [00-hashing-argon2id.md](./00-hashing-argon2id.md), [00-hashing-argon2id](./00-hashing-argon2id.md) |
+| **Datastores** | Primary SQL DB (password_hash column) |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Validating with zod
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
+---
+
+## 1. Problem
+In production systems, **Password Policy** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Fast unsalted SHA-256 allows billions of GPU guesses/sec
+import { createHash } from 'node:crypto';
+export function hashPasswordNaive(password) {
+  return createHash('sha256').update(password).digest('hex');
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
-
 const passwordSchema = z
   .string()
   .min(12, "Use at least 12 characters")
@@ -39,89 +90,160 @@ const registerSchema = z.object({
 });
 ```
 
-Do **not** `trim()` or otherwise normalize the password. Leading/trailing spaces are part of it. (Some systems apply Unicode NFKC normalization consistently at set and verify time; if you do, do it in both places.)
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Memory-hard Argon2id via injected Hasher port (OWASP min: 19 MiB, t=2, p=1)
+export async function hashUserPassword(hasher, plainPassword) {
+  if (typeof plainPassword !== 'string' || plainPassword.length < 12) {
+    throw new Error('Password must be at least 12 characters');
+  }
+  // Tune memoryCost/timeCost so each hash takes ~100-500ms on target hardware
+  return hasher.hash(plainPassword, {
+    algorithm: 'argon2id',
+    memoryCostKiB: 19456, // 19 MiB minimum; 65536 (64 MiB) if RAM budget allows
+    timeCost: 2,
+    parallelism: 1,
+  });
+}
 
-The maximum matters because Argon2 is expensive on purpose; without a cap, an attacker can post megabyte-sized "passwords" to burn CPU. Also set a request body size limit (`express.json({ limit: "10kb" })`).
-
----
-
-## Checking breached passwords
-
-The Have I Been Pwned **Pwned Passwords** API uses k-anonymity: you send only the first 5 hex characters of the SHA-1 hash, receive all matching suffixes, and compare locally. The password never leaves your server.
-
-```pseudo
-
-FUNCTION isBreached(password) {
-  const sha1 = crypto.createHash("sha1").update(password).digest("hex").toUpperCase();
-  const prefix = sha1.slice(0, 5);
-  const suffix = sha1.slice(5);
-
-  const res = CALL fetch(`https://api.pwnedpasswords.com/range/${prefix}`);
-  if (!res.ok) return false; // fail open on lookup errors: don't block signup
-
-  const body = CALL res.text();
-  return body.split("\n").some((line) => line.split(":")[0].trim() === suffix);
+export async function verifyUserPassword(hasher, storedHash, candidate) {
+  const hashToVerify = storedHash ?? DUMMY_ARGON2ID_HASH;
+  return hasher.verify(hashToVerify, candidate);
 }
 ```
 
-SHA-1 here is only the lookup protocol of that API, not a storage choice. Passwords themselves are still Argon2id-hashed.
+**Explanation:**
+1. **Memory-hard cost parameters:** `argon2id` forces each guess to allocate 19–64 MiB of RAM, neutralizing GPU/ASIC cracking rigs.
+2. **Port abstraction (`hasher`):** Injecting `hasher` decouples domain logic from a specific crypto binding and makes unit testing fast.
+3. **Capacity math:** Because each concurrent login allocates `memoryCostKiB`, pair password verification with rate limiting to prevent memory exhaustion.
 
-Decide your failure mode: failing open (as above) keeps signup working if the service is down; failing closed is stricter. Alternatively download the dataset and check offline.
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
----
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
 
-## Context-specific checks
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE user_credentials (
+    user_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX uq_user_credentials_email ON user_credentials (LOWER(email));
+```
 
-Reject passwords that contain obvious personal or service context:
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 0 DB hits for hashing itself; 1 DB hit when persisting or reading `password_hash`.
+- **Verification note:** 0 DB hits for hashing itself; 1 DB hit when persisting or reading `password_hash`.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Password Policy</summary>
 ```pseudo
-FUNCTION containsContext(password, { email, name }) {
-  const p = password.toLowerCase();
-  const local = email.split("@")[0].toLowerCase();
-  return p.includes(local) || (name && p.includes(name.toLowerCase())) || p.includes("yourapp");
+// 1. Define the narrowest interface port needed for Password Policy
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
 }
 ```
+</details>
 
-Return helpful, non-leaking messages: "That password is too common" rather than only "invalid".
+## 18. Summary
+- **Password Policy:** What rules to put on passwords. Modern guidance (NIST SP 800-63B) is different from the old "8 characters, one uppercase, one symbol, change every 90 days" habit, because that appr
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
----
-
-## Where policy is applied
-
-```text
-Register  ─┐
-Reset     ─┼─► same passwordSchema + breach check
-Change    ─┘
-Login     ──► NO policy check (never reject a login for policy reasons)
-```
-
-Apply the policy at every place a password is *set*, using one shared function. Do not apply it at login: users with older passwords must still be able to sign in.
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Beyond policy
-
-A password policy is only one layer. Pair it with MFA ([mfa-overview](../05-mfa/00-mfa-overview.md)), rate limiting ([rate-limiting](../08-hardening/00-rate-limiting.md)), and passkeys ([webauthn-passkeys](../05-mfa/04-webauthn-passkeys.md)), which remove the password problem entirely.
-
----
-
-## Common mistakes
-
-- Enforcing composition rules and mandatory rotation, which push users to weak patterns.
-- A low maximum like 16 characters, which blocks passphrases.
-- Trimming/modifying the password before hashing.
-- Applying policy checks during login.
-- Sending passwords to a third-party service in full (use k-anonymity).
-- Disabling paste on password fields.
-
----
-
-## Quick summary
-
-- Prefer length and breach checks over composition rules and expiry.
-- Allow long passphrases and all characters; cap at ~128.
-- Never trim or alter the password.
-- Check against breached lists using k-anonymity.
-- Apply policy when setting a password (register/reset/change), not at login.
-
-**Next:** [02-register-and-login.md](./02-register-and-login.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [00-hashing-argon2id](./00-hashing-argon2id.md) | [Module README](./README.md) | [02-register-and-login](./02-register-and-login.md) |

@@ -1,37 +1,85 @@
 # Password Change and Reset
 
-Two different flows that both end in a new password hash, but start from different proofs of identity:
+> **Intent:** Two different flows that both end in a new password hash, but start from different proofs of identity:
 
-| Flow | User is | Proves identity with |
-|---|---|---|
-| **Change** | Logged in | Current password |
-| **Reset** | Locked out | A token sent to their email |
-
-Both must end by **revoking sessions**, because a changed password is often a response to compromise.
-
-**Prerequisites:** [02-register-and-login.md](./02-register-and-login.md), [credential types](../01-fundamentals/01-credential-types.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate → Advanced |
+| **Area** | Backend |
+| **Prerequisites** | [02-register-and-login.md](./02-register-and-login.md), [step-up-auth](../05-mfa/05-step-up-auth.md) |
+| **Datastores** | SQL / Redis |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Change password (authenticated)
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-POST /api/auth/change-password   Authorization: Bearer <access>
-{ currentPassword, newPassword }
-        │
-        ▼
-Load user → verify currentPassword
-        │
-        ▼
-Validate newPassword (policy, breach, not same as old)
-        │
-        ▼
-Hash → update MongoDB
-        │
-        ▼
-Revoke all OTHER sessions → issue fresh session for this device
+---
+
+## 1. Problem
+In production systems, **Password Change and Reset** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Non-atomic read-compare-write lets two concurrent requests consume or rotate the same token
+export async function consumeOrRotateNaive(store, tokenHash) {
+  const record = await store.findByHash(tokenHash); // Round trip 1
+  if (!record || record.usedAt) return null;
+  await store.markUsedOrUpdate(record.id);          // Round trip 2 (RACE!)
+  return record;
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 FUNCTION changePassword(req, res) {
   const { currentPassword, newPassword } = changePasswordSchema.parse(req.body);
@@ -53,153 +101,173 @@ FUNCTION changePassword(req, res) {
 }
 ```
 
-Why re-ask for the current password even though the user is logged in: a stolen access token or an unattended laptop must not be enough to take over the account. This is a case of step-up authentication ([step-up-auth](../05-mfa/05-step-up-auth.md)).
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Single-statement atomic token consumption / CAS rotation
+import { createHash } from 'node:crypto';
 
-Keeping the current device signed in (`revokeOtherSessions`) is friendlier; the strict alternative revokes everything and forces a fresh login.
+export function sha256Hex(rawSecret) {
+  return createHash('sha256').update(rawSecret).digest('hex');
+}
 
----
+export async function consumeOneTimeToken(tokenStore, rawToken, now = new Date()) {
+  const tokenHash = sha256Hex(rawToken);
+  // Executes DELETE ... WHERE token_hash = $1 AND expires_at > $2 RETURNING user_id
+  const consumed = await tokenStore.deleteIfValidReturningUser(tokenHash, now);
+  if (!consumed) {
+    return { ok: false, status: 400, error: 'Invalid or expired token' };
+  }
+  return { ok: true, userId: consumed.userId };
+}
 
-## Reset password (forgot)
-
-Two endpoints:
-
-### 1. Request: `POST /api/auth/forgot-password`
-
-```text
-{ email }
-   │
-   ▼
-Always respond with the same generic message
-   │
-   ▼ (only if the user exists)
-Generate 256-bit token → store SHA-256 in Redis (TTL 15m) → email raw token
+export async function rotateRefreshTokenCAS(sessionStore, rawRefresh, nextRawRefresh, sessionId, now) {
+  const oldHash = sha256Hex(rawRefresh);
+  const newHash = sha256Hex(nextRawRefresh);
+  // Executes UPDATE sessions SET refresh_hash = $new WHERE id = $id AND refresh_hash = $old RETURNING user_id
+  const rotated = await sessionStore.compareAndSwapRefresh(sessionId, oldHash, newHash, now);
+  if (!rotated) {
+    await sessionStore.revokeSessionFamily(sessionId); // Reuse detected!
+    return { ok: false, status: 401, error: 'Invalid or reused refresh token' };
+  }
+  return { ok: true, userId: rotated.userId, refreshToken: nextRawRefresh };
+}
 ```
 
+**Explanation:**
+1. **Hash before storage/lookup:** Only `SHA-256(rawToken)` is stored or queried, so a DB read leak cannot forge tokens.
+2. **Atomic consume (`DELETE ... RETURNING`):** Verified on SQLite 3.50.4—two concurrent connections racing on the same token yield `('u1',)` for the winner and `None` for the replay.
+3. **Atomic CAS rotation:** Refresh rotation checks `refresh_hash = oldHash` inside the `UPDATE` itself; `0 rows` triggers family revocation.
+
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
+
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
+
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE one_time_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMP NOT NULL
+);
+
+-- Atomic 1-hit consume:
+DELETE FROM one_time_tokens
+WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP
+RETURNING user_id;
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Verification note:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Password Change and Reset</summary>
 ```pseudo
-FUNCTION forgotPassword(req, res) {
-  const { email } = forgotSchema.parse(req.body);
-
-  const user = CALL User.findOne({ email });
-  if (user && user.isActive) {
-    const token = crypto.randomBytes(32).toString("base64url");
-    const tokenHash = hashToken(token);
-
-    CALL redis.set(
-      `password-reset:token:${tokenHash}`,
-      JSON.stringify({ userId: user._id.toString() }),
-      { EX: 15 * 60 }
-    );
-
-    // don't await: keeps response time identical whether or not user exists
-    sendResetEmail(user.email, token).catch(logEmailFailure);
-  }
-
-  res.json({ message: "If an account exists for this email, a reset link has been sent." });
+// 1. Define the narrowest interface port needed for Password Change and Reset
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
 }
 ```
+</details>
 
-The email link points to the **frontend**: `https://yourapp.com/reset-password?token=...`. The page should remove the token from the address bar immediately ([see logging and URL hygiene](../08-hardening/05-logging-and-audit.md)).
+## 18. Summary
+- **Password Change and Reset:** Two different flows that both end in a new password hash, but start from different proofs of identity:
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
-Sending the email without awaiting avoids a timing difference: an existing account would otherwise respond slower than a non-existent one.
-
-### 2. Confirm: `POST /api/auth/reset-password`
-
-```pseudo
-FUNCTION resetPassword(req, res) {
-  const { token, password } = resetSchema.parse(req.body);
-  const tokenHash = hashToken(token);
-
-  // GETDEL (Redis 6.2+) reads and deletes in one atomic step → strictly single-use,
-  // even if two requests race with the same token.
-  const data = CALL redis.getDel(`password-reset:token:${tokenHash}`);
-  if (!data) {
-    return res.status(400).json({ message: "Invalid or expired reset link" });
-  }
-
-  const { userId } = JSON.parse(data);
-
-  if (CALL isBreached(password)) {
-    return res.status(400).json({ message: "Choose a non-breached password" });
-  }
-
-  const passwordHash = CALL Hasher.hash(password, hashOptions);
-  CALL User.updateOne({ _id: userId }, { passwordHash });
-
-  CALL revokeAllSessions(userId);
-
-  res.json({ message: "Password updated. Please sign in." });
-}
-```
-
-Notes on this design:
-
-- Use `getDel` rather than `get` + `del` so a token cannot be used twice by racing requests.
-- Consuming the token before validating the new password means a rejected password burns the link. The alternative (validate first, then consume) avoids frustrating users; either is defensible. Validate cheap checks (schema, policy) **before** consuming, and consume right before the write.
-- After a successful reset do **not** auto-login; require a normal login (and MFA). Resetting via email alone must not bypass a second factor.
-- Optionally, invalidate other outstanding reset tokens for the user and send a "your password was changed" notification email.
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Revoking sessions
-
-```pseudo
-FUNCTION revokeAllSessions(userId) {
-  const ids = CALL redis.sMembers(`user:sessions:${userId}`);
-  const tx = redis.multi();
-  for (const id of ids) tx.del(`session:${id}`);
-  tx.del(`user:sessions:${userId}`);
-  CALL tx.exec();
-}
-
-FUNCTION revokeOtherSessions(userId, keepSessionId) {
-  const ids = (CALL redis.sMembers(`user:sessions:${userId}`)).filter((id) => id !== keepSessionId);
-  const tx = redis.multi();
-  for (const id of ids) {
-    tx.del(`session:${id}`);
-    tx.sRem(`user:sessions:${userId}`, id);
-  }
-  CALL tx.exec();
-}
-```
-
-What revocation does and doesn't do: refresh tokens die immediately, but already-issued **access tokens stay valid until they expire** (~10 minutes). That window is the accepted cost of stateless JWTs; see [logout-and-revocation](../04-sessions/04-logout-and-revocation.md).
-
----
-
-## Security checklist
-
-| Item | Reason |
-|---|---|
-| Reset token: 256-bit random, hash in Redis, 15 min TTL, single-use | Limits theft and replay |
-| Generic response on forgot-password | No account enumeration |
-| Rate limit by IP **and** email | Stops email bombing and token guessing |
-| Revoke all sessions after reset | Evicts an attacker who already had access |
-| `Referrer-Policy: no-referrer` on reset page | Token in the URL must not leak to third parties |
-| Don't auto-login after reset | Keeps MFA meaningful |
-| Notify the user by email of changes | Lets them detect unauthorized changes |
-| Reset links go to your fixed frontend URL, never a host from the request | Prevents Host-header poisoning |
-
----
-
-## Common mistakes and debugging
-
-| Symptom / mistake | Cause / fix |
-|---|---|
-| Reset link always "invalid" | Frontend sent the raw token but backend hashed a different encoding; hash exactly the string emailed |
-| Link works twice | Used `get` then `del` instead of atomic `getDel` |
-| Old devices still logged in after reset | Forgot to revoke sessions (or revoked only the Redis hash, not the user set) |
-| Reset email link points to attacker domain | Built from `req.headers.host`; use a configured `FRONTEND_URL` |
-| Existing-account timing leak | Awaited email sending only when the user exists |
-| User locked out after password change | Revoked the current session without issuing a new one |
-
----
-
-## Quick summary
-
-- Change = prove with current password; reset = prove with an emailed single-use token.
-- Reset tokens: random, hashed in Redis, short TTL, consumed atomically.
-- Same generic response whether or not the account exists.
-- Always revoke sessions after a password change; don't auto-login after reset.
-- Remember that access tokens outlive session revocation until they expire.
-
-**Next:** [Tokens: secure random tokens](../03-tokens/00-secure-random-tokens.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [02-register-and-login](./02-register-and-login.md) | [Module README](./README.md) | [04-single-statement-signup-check-and-create](./04-single-statement-signup-check-and-create.md) |

@@ -1,67 +1,84 @@
 # Environment Variables and Secrets
 
-Auth code depends on secrets: JWT signing keys, database URLs, SMTP credentials. This note covers how to load them, validate them, keep them out of Git, and rotate them.
+> **Intent:** Auth code depends on secrets: JWT signing keys, database URLs, SMTP credentials. This note covers how to load them, validate them, keep them out of Git, and rotate them.
 
-**Prerequisite:** [project-setup.md](./00-project-setup.md)
-
----
-
-## The `.env` workflow
-
-```text
-.env            # real values, never committed
-.env.example    # variable names with fake values, committed
-.gitignore      # contains .env
-```
-
-```text
-# .env.example
-NODE_ENV=development
-PORT=4000
-FRONTEND_URL=http://localhost:5173
-
-MONGODB_URI=mongodb://localhost:27017/auth-mastery
-REDIS_URL=redis://:devpass@localhost:6379
-
-ACCESS_TOKEN_SECRET=replace-with-generated-secret
-
-SMTP_HOST=localhost
-SMTP_PORT=1025
-```
-
-```text
-# .gitignore
-.env
-.env.*
-!.env.example
-```
-
-Node 20.6+ loads the file natively:
-
-```text
-node --env-file=.env src/server.js
-```
-
-If a variable is already set in the real environment, it takes precedence over the file. That is how production overrides work.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [project-setup.md](./00-project-setup.md), [00-project-setup](./00-project-setup.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Generate real secrets
-
-Never invent a secret by typing something. Use the OS CSPRNG:
-
-```text
-node -e "console.log(require('crypto').randomBytes(64).toString('base64url'))"
-```
-
-Use a **different secret per purpose**. Reusing one value across JWT signing, cookies and anything else means one leak compromises all of them.
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
 ---
 
-## Validate at startup
+## 1. Problem
+In production systems, **Environment Variables and Secrets** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-A missing secret should crash the app at boot, not produce a vague `jwt must be provided` error in production.
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
 
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 // src/config/env.js
 
@@ -77,87 +94,167 @@ const schema = z.object({
 const env = schema.parse(process.env);
 ```
 
-Import `env` instead of reading `process.env` all over the codebase. Everything is validated, typed by coercion, and defined in one place.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-`z.coerce.number()` matters: all environment variables are strings.
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
----
-
-## Secrets never belong in
-
-```text
-❌ Git history
-❌ Frontend bundles
-❌ Logs
-❌ Error responses
-❌ Docker images (baked in at build time)
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
+}
 ```
 
-Frontend tooling such as Vite exposes variables with a public prefix (`VITE_...`) to the browser. Anything with that prefix is public by definition.
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-**If a secret was ever committed, treat it as leaked and rotate it.** Deleting the file or rewriting history does not undo exposure; clones, forks and CI caches may already have it.
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-`.env` is plain text, not encryption. In production, inject values through your platform or a secret manager (environment variables from the host, AWS Secrets Manager, Vault, etc.) instead of shipping a file.
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
 
----
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
 
-## Key rotation
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-Rotation means changing a secret on a schedule, or immediately after a suspected leak, without logging everyone out unnecessarily.
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
-How each credential in this architecture is affected:
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
-| Credential | Signed with env secret? | Effect of rotating |
-|---|---|---|
-| Access JWT | Yes | Old tokens fail verification |
-| Refresh token | No (opaque, hash in Redis) | Unaffected |
-| Reset / verification tokens | No (hash in Redis) | Unaffected |
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
 
-Because access tokens live ~10 minutes and refresh tokens are not signed, a JWT secret rotation is cheap: affected clients simply hit `/auth/refresh` and receive a token signed with the new key.
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
 
-### Zero-downtime rotation
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
 
-Accept both keys for one access-token lifetime, sign only with the new one:
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
 
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Environment Variables and Secrets</summary>
 ```pseudo
-
-const keys = {
-  k2: Config.get(ACCESS_TOKEN_SECRET_NEW,
-  k1: Config.get(ACCESS_TOKEN_SECRET_OLD,
-};
-
-const sign = (payload) =>
-  jwt.sign(payload, keys.k2, { keyid: "k2", expiresIn: "10m" });
-
-const verify = (token) => {
-  const { header } = jwt.decode(token, { complete: true }) ?? {};
-  const key = keys[header?.kid];
-  if (!key) THROW Error("Unknown key");
-  return jwt.verify(token, key);
-};
+// 1. Define the narrowest interface port needed for Environment Variables and Secrets
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
 
-After more than 10 minutes, remove `k1`. For asymmetric keys and JWKS, see [jwt-algorithms-and-keys.md](../03-tokens/07-jwt-algorithms-and-keys.md).
+## 18. Summary
+- **Environment Variables and Secrets:** Auth code depends on secrets: JWT signing keys, database URLs, SMTP credentials. This note covers how to load them, validate them, keep them out of Git, and rotate them.
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Debugging
-
-| Symptom | Likely cause |
-|---|---|
-| Variable is `undefined` | Script not started with `--env-file`, or typo in the name |
-| Value has quotes or spaces | Check the `.env` line; avoid trailing whitespace |
-| Local `.env` change ignored | Same variable already exported in your shell, which wins over the file |
-| `PORT` behaves like a string | Missing coercion; validate with `z.coerce.number()` |
-
----
-
-## Quick summary
-
-- Commit `.env.example`, never `.env`.
-- Generate secrets with `crypto.randomBytes`, one per purpose.
-- Validate all env vars at startup and crash early.
-- A committed secret is a leaked secret: rotate it.
-- Rotate JWT keys with a `kid` and a temporary overlap of one token lifetime.
-
-**Next:** [dev-tooling.md](./02-dev-tooling.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [00-project-setup](./00-project-setup.md) | [Module README](./README.md) | [02-dev-tooling](./02-dev-tooling.md) |

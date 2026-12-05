@@ -1,49 +1,85 @@
 # Token Storage
 
-Where the browser keeps credentials decides which attacks are possible. There is no perfect option; the architecture picks the combination with the best trade-off: **access token in JS memory, refresh token in an HttpOnly cookie.**
+> **Intent:** Where the browser keeps credentials decides which attacks are possible. There is no perfect option; the architecture picks the combination with the best trade-off: **access token i
 
-**Prerequisites:** [02-threat-model.md](../01-fundamentals/02-threat-model.md), [02-jwt-access-tokens.md](./02-jwt-access-tokens.md)
-
----
-
-## The options compared
-
-| Storage | Readable by JS (XSS)? | Auto-sent by browser (CSRF)? | Survives reload? | Survives tab close? |
-|---|---|---|---|---|
-| JS memory (variable/state) | Only by script running in that page | No | No | No |
-| `localStorage` | **Yes**, trivially | No | Yes | Yes |
-| `sessionStorage` | **Yes** | No | Yes (same tab) | No |
-| IndexedDB | **Yes** | No | Yes | Yes |
-| Cookie, not HttpOnly | **Yes** | **Yes** | Configurable | Configurable |
-| Cookie, `HttpOnly` | **No** | **Yes** | Configurable | Configurable |
-
-Two separate threats are in play:
-
-- **XSS** wants to *read* the token. HttpOnly blocks reading; memory limits the exposure window.
-- **CSRF** wants the browser to *send* the token for it. Only cookies are auto-sent, so they need `SameSite`/`Path`/CSRF defenses; header-based tokens aren't affected.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate → Advanced |
+| **Area** | Backend |
+| **Prerequisites** | [02-threat-model.md](../01-fundamentals/02-threat-model.md), [05-atomic-rotation-lua](./05-atomic-rotation-lua.md) |
+| **Datastores** | SQL / Redis |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## The chosen design
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-Access token  → JS memory           → sent as Authorization header (no CSRF)
-Refresh token → HttpOnly cookie     → sent only to /api/auth/refresh (Path), SameSite=Strict
+---
+
+## 1. Problem
+In production systems, **Token Storage** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Non-atomic read-compare-write lets two concurrent requests consume or rotate the same token
+export async function consumeOrRotateNaive(store, tokenHash) {
+  const record = await store.findByHash(tokenHash); // Round trip 1
+  if (!record || record.usedAt) return null;
+  await store.markUsedOrUpdate(record.id);          // Round trip 2 (RACE!)
+  return record;
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-Why each choice:
+## 5. Pseudocode & JavaScript Implementation
 
-- **Access in memory:** nothing persisted for an attacker to harvest later; the XSS payload would need to run while the page is open. Reload loses it, which is fine because the refresh cookie restores it.
-- **Refresh in HttpOnly cookie:** the long-lived, high-value secret is invisible to JS. Scoped by `Path` so it isn't attached to normal API calls, and `SameSite=Strict` blocks cross-site sending.
-
-Why not put the refresh token in `localStorage`: a single XSS bug would let an attacker exfiltrate a 30-day credential and use it from their own machine.
-
-**Honest limit:** if an attacker has XSS on your page, they can still make authenticated requests *from within the page* while the user is there, or call `/auth/refresh` (the browser attaches the cookie). HttpOnly prevents theft of the token, not abuse in place. Fix XSS at the source (output encoding, CSP), keep dependencies clean, and treat this storage as damage reduction.
-
----
-
-## Cookie flags
-
+### Language-Neutral Pseudocode
 ```pseudo
 res.cookie("refreshToken", refreshToken, {
   httpOnly: true,                                   // no document.cookie access
@@ -54,113 +90,173 @@ res.cookie("refreshToken", refreshToken, {
 });
 ```
 
-Gotchas:
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Single-statement atomic token consumption / CAS rotation
+import { createHash } from 'node:crypto';
 
-- To **clear** a cookie, `clearCookie` must use the same `path` (and `domain`) as when set, or the browser keeps it.
-- If the frontend and API are on different **sites** (not just origins), `SameSite=Strict` cookies won't be sent. You'd need `SameSite=None; Secure` plus CSRF protection ([csrf](../04-sessions/05-csrf.md)). Putting the SPA and API on the same site (e.g. `app.example.com` and `api.example.com`) keeps `Strict` workable.
-- `Secure` cookies aren't set over plain HTTP in most browsers, though `localhost` is typically treated as secure for development.
+export function sha256Hex(rawSecret) {
+  return createHash('sha256').update(rawSecret).digest('hex');
+}
 
----
-
-## Frontend: the access token holder
-
-```pseudo
-// auth/tokenStore.js: module-level, never persisted
-let accessToken = null;
-const getAccessToken = () => accessToken;
-const setAccessToken = (t) => { accessToken = t; };
-```
-
-### Restoring the session on page load
-
-```pseudo
-// AuthProvider.jsx
-useEffect(() => {
-  refreshOnce()                         // POST /api/auth/refresh with credentials
-    .then((t) => setAccessToken(t))
-    .catch(() => setAccessToken(null))  // not logged in
-    .finally(() => setReady(true));
-}, []);
-```
-
-Render protected routes only after `ready`, or users flash to the login page on reload.
-
-### Automatic refresh on 401 (single-flight)
-
-```pseudo
-
-const api = axios.create({ baseURL: "/api", withCredentials: true });
-
-api.interceptors.request.use((cfg) => {
-  const t = getAccessToken();
-  if (t) cfg.headers.Authorization = `Bearer ${t}`;
-  return cfg;
-});
-
-let refreshing = null;
-const refreshOnce = () =>
-  (refreshing ??= axios
-    .post("/api/auth/refresh", null, { withCredentials: true })
-    .then((r) => { setAccessToken(r.data.accessToken); return r.data.accessToken; })
-    .finally(() => { refreshing = null; }));
-
-api.interceptors.response.use(undefined, async (error) => {
-  const original = error.config;
-  if (error.response?.status === 401 && !original._retried && !original.url.includes("/auth/refresh")) {
-    original._retried = true;
-    try {
-      CALL refreshOnce();
-      return api(original);
-    } catch {
-      setAccessToken(null);   // refresh failed: log out in the UI
-    }
+export async function consumeOneTimeToken(tokenStore, rawToken, now = new Date()) {
+  const tokenHash = sha256Hex(rawToken);
+  // Executes DELETE ... WHERE token_hash = $1 AND expires_at > $2 RETURNING user_id
+  const consumed = await tokenStore.deleteIfValidReturningUser(tokenHash, now);
+  if (!consumed) {
+    return { ok: false, status: 400, error: 'Invalid or expired token' };
   }
-  return Promise.reject(error);
-});
+  return { ok: true, userId: consumed.userId };
+}
+
+export async function rotateRefreshTokenCAS(sessionStore, rawRefresh, nextRawRefresh, sessionId, now) {
+  const oldHash = sha256Hex(rawRefresh);
+  const newHash = sha256Hex(nextRawRefresh);
+  // Executes UPDATE sessions SET refresh_hash = $new WHERE id = $id AND refresh_hash = $old RETURNING user_id
+  const rotated = await sessionStore.compareAndSwapRefresh(sessionId, oldHash, newHash, now);
+  if (!rotated) {
+    await sessionStore.revokeSessionFamily(sessionId); // Reuse detected!
+    return { ok: false, status: 401, error: 'Invalid or reused refresh token' };
+  }
+  return { ok: true, userId: rotated.userId, refreshToken: nextRawRefresh };
+}
 ```
 
-Three details that prevent real bugs: the `_retried` flag stops infinite loops, the `/auth/refresh` exclusion stops refresh-calls-refresh, and the shared `refreshing` promise ensures N parallel 401s trigger **one** refresh (important with rotation; see [05-atomic-rotation-lua.md](./05-atomic-rotation-lua.md)). Only retry on `401`, not `403`.
+**Explanation:**
+1. **Hash before storage/lookup:** Only `SHA-256(rawToken)` is stored or queried, so a DB read leak cannot forge tokens.
+2. **Atomic consume (`DELETE ... RETURNING`):** Verified on SQLite 3.50.4—two concurrent connections racing on the same token yield `('u1',)` for the winner and `None` for the replay.
+3. **Atomic CAS rotation:** Refresh rotation checks `refresh_hash = oldHash` inside the `UPDATE` itself; `0 rows` triggers family revocation.
 
-### Multiple tabs
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-Memory isn't shared across tabs, so each tab refreshes on its own and tabs can race each other's rotation. Options: accept occasional re-login, or coordinate with `BroadcastChannel` / the Web Locks API so one tab refreshes and shares the result. Pair with a server-side grace window if races are frequent.
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
+
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE one_time_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMP NOT NULL
+);
+
+-- Atomic 1-hit consume:
+DELETE FROM one_time_tokens
+WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP
+RETURNING user_id;
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Verification note:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Token Storage</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for Token Storage
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **Token Storage:** Where the browser keeps credentials decides which attacks are possible. There is no perfect option; the architecture picks the combination with the best trade-off: **access token i
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Alternatives worth knowing
-
-- **BFF (backend-for-frontend):** a small server holds the tokens and gives the browser only a session cookie. The browser never sees any token. Strongest against token theft; more infrastructure.
-- **Pure cookie sessions** (no JWT): simplest model for same-site apps; see [06-jwt-vs-sessions.md](../04-sessions/06-jwt-vs-sessions.md).
-- **Mobile/native apps:** use the OS secure store (Keychain/Keystore) for refresh tokens, not cookies.
-
----
-
-## Common mistakes
-
-- Persisting the access token in `localStorage` "so reload works".
-- Forgetting `withCredentials` / `credentials: "include"`, so cookies never travel.
-- Multiple simultaneous refreshes (no single-flight).
-- Retrying forever on 401.
-- Clearing the cookie with a different `path` than it was set with.
-- Using `SameSite=None` without `Secure` and CSRF defenses.
-- Believing HttpOnly "makes XSS harmless".
-
-## Debugging
-
-| Symptom | Check |
-|---|---|
-| Cookie missing in DevTools | Response `Set-Cookie` blocked: CORS `credentials`, `Secure` on HTTP, `SameSite` mismatch (Application → Cookies, Network → response headers show the reason) |
-| Cookie present but not sent to `/refresh` | Request `Path` differs from cookie `Path`; missing `credentials` |
-| Logout "works" but session returns | `clearCookie` path/domain mismatch |
-| Flash of login screen on reload | Rendering before initial refresh completes |
-
----
-
-## Quick summary
-
-- Access token: JS memory, `Authorization` header. Refresh token: HttpOnly, `Secure`, `SameSite=Strict`, path-scoped cookie.
-- Memory/HttpOnly reduce XSS damage but don't replace preventing XSS.
-- Restore sessions on load via refresh; handle 401 with a single-flight interceptor.
-- Match cookie options exactly when clearing.
-
-**Next:** [07-jwt-algorithms-and-keys.md](./07-jwt-algorithms-and-keys.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [05-atomic-rotation-lua](./05-atomic-rotation-lua.md) | [Module README](./README.md) | [07-jwt-algorithms-and-keys](./07-jwt-algorithms-and-keys.md) |

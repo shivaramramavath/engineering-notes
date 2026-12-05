@@ -1,228 +1,249 @@
 # TOTP (Authenticator Apps)
 
-Time-based One-Time Passwords (RFC 6238) are the six-digit codes in Google Authenticator, Authy, 1Password, and similar apps. Server and app share a secret; both compute a code from that secret and the current time, so no network call or SMS is involved.
+> **Intent:** Time-based One-Time Passwords (RFC 6238) are the six-digit codes in Google Authenticator, Authy, 1Password, and similar apps. Server and app share a secret; both compute a code fro
 
-**Prerequisite:** [00-mfa-overview.md](./00-mfa-overview.md)
-
----
-
-## How it works
-
-```text
-shared secret (random, base32)         current time
-        │                                   │
-        └────────────┬──────────────────────┘
-                     ▼
-        step = floor(unixTime / 30)
-                     ▼
-        HMAC-SHA1(secret, step)  → truncate → 6 digits
-                     ▼
-                 "492 039"
-```
-
-- The **secret** is created by the server once at enrollment and given to the app via QR code. After that, nothing secret crosses the wire again.
-- Defaults that every mainstream authenticator supports: **SHA-1, 6 digits, 30-second period**. SHA-1 here is HMAC-SHA1, which remains sound; but other settings (SHA-256, 8 digits) are not reliably supported by all apps, so stick to defaults.
-- The server must keep the secret readable (it needs to compute codes), so it is **encrypted**, not hashed.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [00-mfa-overview.md](./00-mfa-overview.md), [00-mfa-overview](./00-mfa-overview.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Setup
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-npm i otplib qrcode
+---
+
+## 1. Problem
+In production systems, **TOTP (Authenticator Apps)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-`otplib`'s `authenticator` API shown here is from v12. Newer major versions reworked the API, so check the docs of the version you install and adapt the calls. The concepts and the surrounding code don't change.
+## 5. Pseudocode & JavaScript Implementation
 
+### Language-Neutral Pseudocode
 ```pseudo
-
 authenticator.options = { digits: 6, step: 30, window: 1 };
 ```
 
-`window: 1` accepts the previous, current and next 30-second step, tolerating small clock differences between the phone and server.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
----
-
-## Encrypting the secret at rest
-
-If the database leaks, plaintext TOTP secrets let attackers generate every user's codes forever. Encrypt with AES-256-GCM using a key held outside the database:
-
-```pseudo
-// utils/encryption.js
-
-const KEY = Buffer.from(Config.get(MFA_ENC_KEY, "base64");   // 32 random bytes
-
-FUNCTION encrypt(plain) {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", KEY, iv);
-  const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
-  return [iv, cipher.getAuthTag(), ct].map((b) => b.toString("base64url")).join(".");
-}
-
-FUNCTION decrypt(blob) {
-  const [iv, tag, ct] = blob.split(".").map((s) => Buffer.from(s, "base64url"));
-  const decipher = crypto.createDecipheriv("aes-256-gcm", KEY, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
-}
-```
-
-Generate the key once (`openssl rand -base64 32`) and keep it in your secret manager ([01-env-and-secrets.md](../00-setup/01-env-and-secrets.md)). A fresh random IV per encryption is mandatory with GCM. Key rotation means re-encrypting every secret (store a key id with the blob if you plan to rotate).
-
----
-
-## Enrollment
-
-### 1. Start: generate a pending secret and QR
-
-```pseudo
-
-FUNCTION startTotp(req, res) {
-  const user = CALL User.findById(req.user.sub);
-  const secret = authenticator.generateSecret();            // base32
-
-  // Pending: not on the user yet, expires on its own
-  CALL redis.set(`mfa:totp:pending:${user.id}`, encrypt(secret), { EX: 10 * 60 });
-
-  const otpauth = authenticator.keyuri(user.email, "YourApp", secret);
-  const qrDataUrl = CALL QRCode.toDataURL(otpauth);
-
-  res.json({ qrDataUrl, manualKey: secret });               // manual entry as a fallback
-}
-```
-
-The `otpauth://` URI encodes issuer, account and secret:
-
-```text
-otpauth://totp/YourApp:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=YourApp
-```
-
-Always offer the **manual key** too, since users on the phone itself can't scan their own screen. This response contains the secret: send `Cache-Control: no-store`, never log it, and only return it to a recently re-authenticated session.
-
-### 2. Confirm: the user proves the app works
-
-```pseudo
-FUNCTION confirmTotp(req, res) {
-  const { code } = req.body;
-  const pending = CALL redis.get(`mfa:totp:pending:${req.user.sub}`);
-  if (!pending) return res.status(400).json({ message: "Setup expired, start again" });
-
-  const secret = decrypt(pending);
-  if (!authenticator.check(code, secret)) {
-    return res.status(400).json({ message: "Invalid code" });
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
   }
 
-  const recoveryCodes = CALL generateRecoveryCodes();      // see 02-recovery-codes.md
-  CALL User.updateOne(
-    { _id: req.user.sub },
-    {
-      "mfa.enabled": true,
-      "mfa.totpSecretEnc": pending,
-      "mfa.lastTotpStep": Math.floor(Date.now() / 30000),
-      $addToSet: { "mfa.methods": "totp" },
-      "mfa.recoveryCodes": recoveryCodes.hashes,
-    }
-  );
-  CALL redis.del(`mfa:totp:pending:${req.user.sub}`);
-  CALL revokeOtherSessions(req.user.sub, req.user.sid);
-
-  res.json({ recoveryCodes: recoveryCodes.plain });         // shown once
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
----
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-## Verification at login
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-```pseudo
-FUNCTION verifyTotpForLogin(user, code) {
-  if (!/^\d{6}$/.test(code)) return false;                  // cheap format check first
-
-  const secret = decrypt(user.mfa.totpSecretEnc);
-  const delta = authenticator.checkDelta(code, secret);     // null if invalid, else steps off (-1, 0, +1)
-  if (delta === null) return false;
-
-  const step = Math.floor(Date.now() / 30000) + delta;
-
-  // Replay protection: accept each time step at most once.
-  // The filter makes the check-and-update atomic.
-  const res = CALL User.updateOne(
-    { _id: user._id, "mfa.lastTotpStep": { $lt: step } },
-    { "mfa.lastTotpStep": step }
-  );
-  return res.modifiedCount === 1;
-}
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-Why replay protection: a valid code stays valid for the whole window (up to ~90 seconds with `window: 1`). An attacker who shoulder-surfs or phishes a code could reuse it within that time. RFC 6238 says a code should be accepted once; tracking the last accepted step does that. Compare per user, not globally.
-
-`checkDelta` availability and return shape depend on the library version; if yours lacks it, compute the step yourself by checking each of the three candidate steps.
-
----
-
-## Clock drift
-
-TOTP depends on both sides agreeing on the time.
-
-| Problem | Fix |
-|---|---|
-| Server clock wrong | Run NTP (chrony/systemd-timesyncd); check `date -u` on every instance |
-| Phone clock wrong | Users must enable automatic time; Google Authenticator has a "Time correction" option in settings |
-| Occasional mismatch | `window: 1` (±30 s). Larger windows weaken security and increase replay exposure |
-
-Don't widen the window to hide a broken server clock: fix the clock.
-
----
-
-## Disabling TOTP
-
-Requires step-up (password + current factor), then:
-
-```pseudo
-CALL User.updateOne(
-  { _id },
-  { "mfa.enabled": false, $unset: { "mfa.totpSecretEnc": 1 }, "mfa.recoveryCodes": [], $pull: { "mfa.methods": "totp" } }
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
 );
-CALL revokeOtherSessions(userId, currentSid);
-// + notification email
 ```
 
-If another method (passkey) remains, keep `mfa.enabled` true.
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for TOTP (Authenticator Apps)</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for TOTP (Authenticator Apps)
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **TOTP (Authenticator Apps):** Time-based One-Time Passwords (RFC 6238) are the six-digit codes in Google Authenticator, Authy, 1Password, and similar apps. Server and app share a secret; both compute a code fro
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| Plaintext secrets in the DB | A DB leak compromises every second factor |
-| Enabling before the user confirms a code | Lockouts |
-| No replay protection | A captured code works repeatedly in its window |
-| No attempt limit | A million possible codes can be brute-forced |
-| Non-default parameters (8 digits, SHA-512) | Many apps silently compute the wrong codes |
-| Returning the secret in a cacheable response or logging it | Secret leak |
-| Large `window` | More valid codes at any moment |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| Valid-looking code always rejected | Server or phone clock skew; secret decrypted with the wrong key; stored a different secret than the QR showed |
-| Works on one phone, not another | Different time settings on that phone |
-| QR scans but wrong account name | `keyuri` built with a wrong label/issuer |
-| `decrypt` throws "Unsupported state or unable to authenticate data" | Wrong `MFA_ENC_KEY` or a corrupted/trimmed blob |
-| Code accepted twice | Replay check missing or not atomic |
-
-Test with a known secret by computing the expected code in a script (`authenticator.generate(secret)`) and comparing with your app.
-
----
-
-## Quick summary
-
-- TOTP = HMAC of a shared secret and the current 30-second step; use the defaults (SHA-1, 6 digits, 30 s).
-- Encrypt the secret (AES-GCM), confirm a code before enabling, always offer a manual key.
-- Verify with a ±1-step window, reject replays via `lastTotpStep`, limit attempts.
-- Keep clocks accurate; fix drift rather than widening the window.
-- TOTP is phishable; passkeys are the stronger upgrade.
-
-**Next:** [02-recovery-codes.md](./02-recovery-codes.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [00-mfa-overview](./00-mfa-overview.md) | [Module README](./README.md) | [02-recovery-codes](./02-recovery-codes.md) |

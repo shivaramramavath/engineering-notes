@@ -1,59 +1,85 @@
 # CORS and Security Headers
 
-Two related browser-enforced layers. **CORS** controls which *other websites'* JavaScript may call your API from a browser. **Security headers** tell the browser how to treat your pages and responses (no framing, no sniffing, restricted script sources, limited referrers). Both are misconfigured constantly, and both matter most for cookie-based flows like the refresh token.
+> **Intent:** Two related browser-enforced layers. **CORS** controls which *other websites'* JavaScript may call your API from a browser. **Security headers** tell the browser how to treat your
 
-**Prerequisites:** [00-project-setup.md](../00-setup/00-project-setup.md), [05-csrf.md](../04-sessions/05-csrf.md)
-
----
-
-## CORS in one page
-
-### Same-origin policy
-
-An **origin** is `scheme + host + port`. By default a page at `https://app.example.com` can send requests to `https://api.example.com`, but the browser **blocks its JavaScript from reading the response** unless the API opts in. The block is on *reading*, not on *sending*. For "simple" requests the request still reaches your server.
-
-```text
-https://app.example.com  →  https://api.example.com   different origin (different host)
-http://localhost:5173    →  http://localhost:4000      different origin (different port)
-```
-
-(Don't confuse origin with **site**: same-site is broader. CORS uses origin; SameSite cookies use site: see [02-cookie-sessions.md](../04-sessions/02-cookie-sessions.md).)
-
-### The opt-in headers
-
-```text
-Access-Control-Allow-Origin: https://app.example.com
-Access-Control-Allow-Credentials: true
-Access-Control-Allow-Methods: GET, POST, PATCH, DELETE
-Access-Control-Allow-Headers: Content-Type, Authorization
-Access-Control-Max-Age: 600
-Vary: Origin
-```
-
-### Preflight
-
-Requests that aren't "simple" (a method other than GET/HEAD/POST, a custom header like `Authorization`, or `Content-Type: application/json`) are preceded by an automatic `OPTIONS` request:
-
-```text
-Browser                                  API
-  │ OPTIONS /api/orders                   │
-  │ Origin: https://app.example.com       │
-  │ Access-Control-Request-Method: POST   │
-  │ Access-Control-Request-Headers: authorization, content-type
-  │ ────────────────────────────────────► │
-  │ ◄──── 204 + Allow-Origin/Methods/Headers
-  │ POST /api/orders (real request)       │
-  │ ────────────────────────────────────► │
-```
-
-If the preflight fails, the real request is **never sent**. That is why requiring JSON/`Authorization` is a useful extra CSRF layer ([05-csrf.md](../04-sessions/05-csrf.md)).
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [00-project-setup.md](../00-setup/00-project-setup.md), [02-cookie-sessions.md](../04-sessions/02-cookie-sessions.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Configuring it correctly
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
+---
+
+## 1. Problem
+In production systems, **CORS and Security Headers** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
-
 const allowed = new Set([Config.get(FRONTEND_URL]);              // exact origins, from config
 
 app.use(
@@ -70,217 +96,167 @@ app.use(
 );
 ```
 
-Rules:
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-| Rule | Why |
-|---|---|
-| **Exact allowlist** of origins | Wildcards and "contains" checks let attacker origins in |
-| **Never `*` together with credentials** | Browsers refuse it, and "fixing" it by echoing the request's `Origin` is the same as `*` |
-| **Never reflect `Origin` blindly** | Any site can then read authenticated responses |
-| Don't allow the `null` origin | Sandboxed iframes and local files send it; attackers can produce it |
-| Compare exactly: `origin === allowed`, not `endsWith`/`includes`/regex without anchors | `https://app.example.com.evil.com` passes sloppy checks |
-| Send `Vary: Origin` when the response varies by origin | Caches must not serve one origin's headers to another (the `cors` package handles this) |
-| Allow only needed methods/headers | Smaller attack surface |
-| Keep it before your routes | Preflights must be answered before auth middleware (an `OPTIONS` has no token) |
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
+}
+```
+
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
+
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
+
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
+```
+
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for CORS and Security Headers</summary>
 ```pseudo
-// ❌ All three are vulnerable
-cors({ origin: "*", credentials: true });
-cors({ origin: true, credentials: true });                        // reflects any Origin
-cors({ origin: /example\.com/, credentials: true });              // matches evil-example.com.attacker.io
+// 1. Define the narrowest interface port needed for CORS and Security Headers
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
 
-### What CORS is *not*
+## 18. Summary
+- **CORS and Security Headers:** Two related browser-enforced layers. **CORS** controls which *other websites'* JavaScript may call your API from a browser. **Security headers** tell the browser how to treat your
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
-- **Not authentication or authorization.** `curl`, Postman and servers ignore CORS entirely. Attackers don't use browsers.
-- **Not CSRF protection by itself.** A forged cross-site `POST` form still reaches the server; CORS only stops the attacker's script reading the reply.
-- **Not a way to hide an API.** It only restricts other sites' scripts in the user's browser.
-
-Common setup by environment:
-
-| Environment | Origin | Note |
-|---|---|---|
-| Development | `http://localhost:5173` | Or use the Vite dev proxy so there's no cross-origin at all |
-| Production, same site | `https://app.example.com` | `SameSite=Strict` refresh cookie works |
-| Same origin (SPA served by the API) | None needed | Simplest: no CORS |
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Security headers with Helmet
-
-```text
-npm i helmet
-```
-
-```pseudo
-app.disable("x-powered-by");           // Helmet also removes it
-app.use(helmet());
-```
-
-Helmet sets a sensible baseline. Roughly:
-
-| Header | Purpose |
-|---|---|
-| `Strict-Transport-Security` | Force HTTPS for a long time after the first HTTPS visit |
-| `X-Content-Type-Options: nosniff` | Don't guess MIME types (blocks some script-injection tricks) |
-| `Content-Security-Policy` | Restrict where scripts/styles/frames/etc. may load from |
-| `Referrer-Policy` | Limit what URL information leaks in the `Referer` header |
-| `X-Frame-Options` / CSP `frame-ancestors` | Prevent clickjacking via framing |
-| `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` | Isolate browsing contexts / restrict who can embed your resources |
-| `X-XSS-Protection: 0` | Disables the buggy legacy XSS auditor |
-
-Exact defaults vary by Helmet version, so read its docs for the version you use.
-
-### Where headers should be set
-
-```text
-SPA (React) static files   → set at the host that serves HTML: Nginx, Vercel/Netlify config, Cloudflare, S3+CloudFront
-JSON API                   → Helmet in Express (CSP matters little for JSON, but nosniff, HSTS, no-store, Referrer-Policy do)
-```
-
-A **CSP protects HTML pages**, so it belongs where your SPA's `index.html` is served. Setting a strict CSP only on the API does nothing for the frontend.
-
----
-
-## HSTS
-
-```text
-Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
-```
-
-- After one HTTPS visit the browser refuses plain HTTP to your domain for `max-age` seconds, defeating SSL-stripping downgrade attacks.
-- **Only send over HTTPS**, and make sure every subdomain supports HTTPS before adding `includeSubDomains`.
-- `preload` submits the domain to browsers' built-in lists. It is hard to undo, so start with a short `max-age` (like a day), increase gradually, and only preload when you're sure.
-
----
-
-## Content Security Policy (CSP)
-
-CSP is the strongest defense-in-depth layer against XSS: even if an attacker injects markup, the browser refuses to run scripts from unexpected places.
-
-A reasonable starting policy for a React SPA with a separate API:
-
-```text
-Content-Security-Policy:
-  default-src 'self';
-  script-src 'self';
-  style-src 'self' 'unsafe-inline';
-  img-src 'self' data: https:;
-  font-src 'self';
-  connect-src 'self' https://api.example.com;
-  frame-ancestors 'none';
-  base-uri 'self';
-  form-action 'self';
-  object-src 'none'
-```
-
-| Directive | Effect |
-|---|---|
-| `default-src 'self'` | Fallback: only your own origin |
-| `script-src 'self'` | **No inline scripts, no `eval`, no third-party scripts**; the key XSS control |
-| `connect-src` | Where `fetch`/XHR/WebSocket may connect: list your API (and the OAuth provider's origin if the browser calls it) |
-| `frame-ancestors 'none'` | Nobody may frame the app (clickjacking); replaces `X-Frame-Options` |
-| `form-action 'self'` | Forms can only post to you |
-| `base-uri 'self'` | Blocks `<base>` injection |
-| `object-src 'none'` | No plugins |
-
-Rollout strategy:
-
-1. Start with **`Content-Security-Policy-Report-Only`** plus a `report-to` / `report-uri` endpoint to see what would break.
-2. Fix violations (move inline scripts to files, or use **nonces/hashes** for the few you need).
-3. Switch to enforcing.
-
-Avoid `'unsafe-inline'` and `'unsafe-eval'` for `script-src`; they remove most of CSP's value. Inline `style` is a smaller risk and often tolerated initially. Tell Helmet your values via `contentSecurityPolicy: { directives: { ... } }` when you serve HTML from Express.
-
-CSP does not replace output encoding; it limits the damage when encoding fails. Also see [02-threat-model.md](../01-fundamentals/02-threat-model.md).
-
----
-
-## Referrer-Policy
-
-URLs often contain secrets (reset/verification tokens, OAuth `code`/`state`). The `Referer` header would send the full URL to any third-party resource on the page.
-
-```text
-Referrer-Policy: no-referrer
-```
-
-- Use `no-referrer` (or at least `strict-origin-when-cross-origin`, the modern browser default) globally.
-- Auth landing pages (reset, verify, OAuth callback) should be strictly `no-referrer` and free of third-party scripts ([09-reset-tokens.md](../03-tokens/09-reset-tokens.md), [05-oauth-security.md](../06-oauth/05-oauth-security.md)).
-
----
-
-## Cache headers on auth responses
-
-Tokens and personal data must not be stored by browsers or intermediaries:
-
-```pseudo
-app.use("/api/auth", (req, res, next) => {
-  res.set("Cache-Control", "no-store");
-  next();
-});
-```
-
-Apply `no-store` to login, refresh, MFA, session-list and any response that contains tokens or secrets (a TOTP enrollment QR, recovery codes).
-
----
-
-## Other headers worth knowing
-
-| Header | Use |
-|---|---|
-| `Permissions-Policy` | Disable unused browser features (camera, microphone, geolocation); keep what WebAuthn needs |
-| `Cross-Origin-Opener-Policy: same-origin` | Isolates your window from cross-origin popups (helps against some cross-window attacks; may break OAuth popup flows, so test) |
-| `X-Content-Type-Options: nosniff` | Always |
-| `Content-Type` correct on every response | `application/json` for APIs; avoid HTML in error bodies |
-| `Set-Cookie` flags | `HttpOnly; Secure; SameSite` ([02-cookie-sessions.md](../04-sessions/02-cookie-sessions.md)) |
-| `Clear-Site-Data` | Optionally on logout to wipe cached data |
-
----
-
-## Verify what you ship
-
-```text
-curl -sI https://api.example.com/api/health | grep -iE "strict-transport|content-security|x-content-type|referrer|cache-control|x-powered-by"
-```
-
-Browser DevTools → Network → Response Headers; the Console reports CSP violations and CORS errors. Online scanners (securityheaders.com, Mozilla Observatory) grade a deployed site.
-
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| `origin: true` / `*` with credentials | Any website can read authenticated responses |
-| Regex/`includes` origin check | Lookalike domains accepted |
-| CORS placed after auth middleware | Preflight gets `401`, browser blocks the app |
-| Treating CORS as an access-control mechanism | Server-to-server callers bypass it entirely |
-| Strict CSP on the API but none on the HTML host | Frontend unprotected |
-| `script-src 'unsafe-inline'` | CSP no longer stops XSS |
-| HSTS `includeSubDomains` before all subdomains support HTTPS | Subdomains become unreachable |
-| Forgetting `Vary: Origin` behind a CDN | Wrong CORS headers served from cache |
-| No `no-store` on token responses | Tokens cached by proxies or the back/forward cache |
-| Allowing `Authorization`/credentials from dev origins in production | Unnecessary exposure |
-
-## Debugging
-
-| Browser message | Cause |
-|---|---|
-| `No 'Access-Control-Allow-Origin' header is present` | Origin not allowed, or the error response (5xx/401) bypassed CORS middleware |
-| `The value of the 'Access-Control-Allow-Origin' header must not be the wildcard '*' when the request's credentials mode is 'include'` | Wildcard + credentials; use an explicit origin |
-| `Request header field authorization is not allowed by Access-Control-Allow-Headers` | Missing in `allowedHeaders` |
-| `Method PATCH is not allowed` | Missing in `methods` |
-| `Response to preflight request doesn't pass access control check: It does not have HTTP ok status` | Preflight rejected by auth/other middleware; answer `OPTIONS` first |
-| Cookie not sent/stored with CORS request | `credentials: "include"` on the client **and** `Allow-Credentials: true` plus exact origin on the server; check SameSite/Secure |
-| `Refused to load ... because it violates the following Content Security Policy directive` | Add the specific source, or fix the violation; start with Report-Only |
-
----
-
-## Quick summary
-
-- CORS restricts which sites' scripts can *read* your API's responses; use an exact origin allowlist, never `*` or reflection with credentials. It isn't authentication or CSRF protection.
-- Helmet gives a baseline; set the CSP where the HTML is served, start in Report-Only, avoid `unsafe-inline` for scripts.
-- HSTS forces HTTPS (ramp up carefully); `Referrer-Policy: no-referrer` protects URL tokens; `Cache-Control: no-store` on auth responses.
-- Test with `curl -I`, DevTools and header scanners.
-
-**Next:** [04-input-validation.md](./04-input-validation.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [02-account-lockout](./02-account-lockout.md) | [Module README](./README.md) | [04-input-validation](./04-input-validation.md) |

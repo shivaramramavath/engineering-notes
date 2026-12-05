@@ -6,9 +6,9 @@
 | :--- | :--- |
 | **Level** | Beginner → Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [02-register-and-login.md](./02-register-and-login.md), [Constraints as the Source of Truth](../../data-access/00-foundations/02-constraints-as-the-source-of-truth.md) |
-| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), MongoDB, DynamoDB |
-| **Estimated Time** | 25 min |
+| **Prerequisites** | [02-register-and-login.md](./02-register-and-login.md), [03-password-change-and-reset](./03-password-change-and-reset.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite) |
+| **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
 ---
@@ -18,7 +18,7 @@
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
 - [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode](#5-pseudocode)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
 - [6. Sequence Diagram](#6-sequence-diagram)
 - [7. Data Model & Constraints Required](#7-data-model--constraints-required)
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
@@ -37,9 +37,51 @@
 ---
 
 ## 1. Problem
-During user signup, two concurrent requests with the same email (a user double-clicking **Sign Up**, or a mobile retry) hit the API simultaneously. If the server runs `SELECT` to check whether the email exists and then `INSERT`s, both requests can pass the `SELECT` check before either inserts—producing either duplicate accounts or an unhandled unique-constraint crash (`500`).
+In production systems, **Single-Statement Signup: Check and Create in One Database Hit** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
 
 ## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Check-then-insert races under concurrent requests (2 round trips)
+export async function signupNaive(db, hasher, email, password) {
+  const norm = email.trim().toLowerCase();
+  const existing = await db.query('SELECT id FROM users WHERE LOWER(email) = $1', [norm]);
+  if (existing.rows.length > 0) return { status: 409 };
+  const hash = await hasher.hash(password);
+  const created = await db.query('INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id', [norm, hash]);
+  return { status: 201, id: created.rows[0].id };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 FUNCTION naiveSignup(userRepo, hasher, email, password)
     normalized = LOWERCASE(TRIM(email))
@@ -51,72 +93,53 @@ FUNCTION naiveSignup(userRepo, hasher, email, password)
     RETURN CALL userRepo.insert(normalized, hash)        // Round trip 2 (RACE!)
 END FUNCTION
 ```
-Between `findByEmail` and `insert`, a concurrent request inserts the same email. Even inside a `READ COMMITTED` transaction (PostgreSQL's default), each statement sees a fresh snapshot and does **not** prevent a phantom insert unless a `UNIQUE` constraint or `SERIALIZABLE` isolation is used.
 
-## 3. Forces and Constraints
-- **Atomicity**: Uniqueness check and row creation must be indivisible.
-- **Latency**: Hashing Argon2id already takes 100–500 ms; minimize DB round trips to **1**.
-- **Anti-Enumeration**: Public signup endpoints may return a uniform `"Check your email"` response instead of leaking `409 Conflict` (see [06-constant-time-and-uniform-responses.md](./06-constant-time-and-uniform-responses.md)).
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: One-database-hit signup with Argon2id before TX + uniform anti-enumeration response
+export async function signup(userRepo, hasher, outbox, idGen, email, password) {
+  const normalizedEmail = email.trim().toLowerCase();
+  // Hash BEFORE opening any DB transaction (keeps TX < 5ms and equalizes timing)
+  const passwordHash = await hasher.hash(password);
+  const userId = idGen.nextId();
 
-## 4. The Pattern
-Let the database's `UNIQUE` index be the single source of truth. Hash the password first, then execute **one statement**: `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING id, email`. If 1 row is returned, the user was created; if **0 rows** are returned, the email already existed.
+  const created = await userRepo.createIfNotExists({
+    id: userId,
+    email: normalizedEmail,
+    passwordHash,
+  });
 
-```mermaid
-flowchart LR
-    Req["Signup Request"] --> Norm["Normalize email + Hash password"]
-    Norm --> DB["1 SQL Statement:<br/>INSERT ... ON CONFLICT DO NOTHING RETURNING"]
-    DB -->|"1 row returned"| Created["Created -> Send verification"]
-    DB -->|"0 rows returned"| Conflict["Already existed -> Uniform response / 409"]
+  if (!created) {
+    // Conflict: DO NOTHING returned 0 rows. Enqueue notice asynchronously; return uniform 202.
+    await outbox.enqueue('auth.duplicate_signup_notice', { email: normalizedEmail });
+    return { status: 202, message: 'If eligible, check your email for next steps.' };
+  }
+
+  await outbox.enqueue('auth.verify_email', { userId: created.id, email: normalizedEmail });
+  return { status: 202, message: 'If eligible, check your email for next steps.' };
+}
 ```
 
-## 5. Pseudocode
-```pseudo
-INTERFACE UserRepository
-    FUNCTION createIfNotExists(id, normalizedEmail, passwordHash) -> User OR NULL
-END INTERFACE
-
-INTERFACE PasswordHasher
-    FUNCTION hash(plainPassword) -> String
-END INTERFACE
-
-INTERFACE IdGenerator
-    FUNCTION nextId() -> String
-END INTERFACE
-
-FUNCTION signup(userRepo, hasher, idGen, email, password)
-    normalized = LOWERCASE(TRIM(email))
-    passwordHash = CALL hasher.hash(password)
-    id = CALL idGen.nextId()
-
-    createdUser = CALL userRepo.createIfNotExists(id, normalized, passwordHash)
-    IF createdUser IS NULL
-        // Handle silently (send "someone tried to register" email) or return uniform 202
-        RETURN status(202, "If eligible, check your email for next steps.")
-    END IF
-
-    RETURN status(201, createdUser.id)
-END FUNCTION
-```
+**Explanation:**
+1. **Hash outside the DB transaction:** Argon2id takes 100–500 ms; running it before acquiring a DB connection prevents pool starvation.
+2. **Single atomic DB hit:** `userRepo.createIfNotExists` executes `INSERT ... ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`. One row means created; zero rows means conflict.
+3. **Anti-enumeration:** Both paths enqueue mail asynchronously and return `202 Accepted` with identical wording.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API
-    participant H as Hasher
-    participant DB as Primary DB (UNIQUE email)
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-    C->>A: POST /signup (email, password)
-    A->>H: hash(password)
-    H-->>A: passwordHash
-    A->>DB: INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *
-    alt New Email
-        DB-->>A: 1 row (createdUser)
-        A-->>C: 201 / 202 Uniform Response
-    else Duplicate Email
-        DB-->>A: 0 rows
-        A-->>C: 202 Uniform Response (or 409 for private/admin APIs)
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
     end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
@@ -133,91 +156,104 @@ CREATE UNIQUE INDEX uq_users_email_lower ON users (LOWER(email));
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (`SELECT` then `INSERT`, no unique index):**
-| Step | Request A (`a@x.com`) | Request B (`a@x.com`) | `users` Table | Outcome |
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `SELECT` → empty | — | `[]` | A thinks email is free |
-| 2 | — | `SELECT` → empty | `[]` | B thinks email is free |
-| 3 | `INSERT` → OK | — | `[A]` | A creates account |
-| 4 | — | `INSERT` → OK | `[A, B]` | **Duplicate account created!** |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (`INSERT ... ON CONFLICT DO NOTHING RETURNING` with `UNIQUE` index):**
-| Step | Request A (`a@x.com`) | Request B (`a@x.com`) | `users` Table | Outcome |
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `INSERT ... ON CONFLICT DO NOTHING RETURNING` | — | `[A]` (index lock acquired) | Returns `A` (1 row) |
-| 2 | — | `INSERT ... ON CONFLICT DO NOTHING RETURNING` | `[A]` (waits on index, then conflicts) | Returns **0 rows** (`NULL`) |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Naive round trips:** 2 (`SELECT` + `INSERT`).
-- **Fixed round trips:** **1** (`INSERT ... ON CONFLICT DO NOTHING RETURNING`).
-- **Locking & Isolation:** Works safely under default `READ COMMITTED` because the `UNIQUE` index enforces mutual exclusion on the conflicting key.
-- **Observed verification (SQLite 3.50.4):** Reproducing the naive approach across two concurrent Python `sqlite3` connections produced `row_count_in_table = 2` (`ReqA` and `ReqB` both inserted). Running `INSERT INTO users_fixed (email) VALUES ('alice@example.com') ON CONFLICT(email) DO NOTHING RETURNING id, email` returned `(1, 'alice@example.com')` for the first connection and `None` (0 rows) for the conflicting second connection.
+- **Round trips & locking:** Naive: 2 DB round trips + race. Fixed: **1 DB round trip** (observed on SQLite 3.50.4: naive 2-connection race produced 2 duplicate rows; `ON CONFLICT DO NOTHING RETURNING` returned `(1, email)` then `None`).
+- **Verification note:** Naive: 2 DB round trips + race. Fixed: **1 DB round trip** (observed on SQLite 3.50.4: naive 2-connection race produced 2 duplicate rows; `ON CONFLICT DO NOTHING RETURNING` returned `(1, email)` then `None`).
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retries after timeout** | First request succeeded; retry hits conflict and gets 0 rows | Return uniform `202` or handle idempotency key |
-| **Case/whitespace variance** (`Alice@X.com ` vs `alice@x.com`) | Treated as different strings if not normalized | Normalize in app AND enforce `UNIQUE (LOWER(email))` |
-| **Wasted Argon2id CPU on duplicate signup** | Hashing runs before DB conflict check | Acceptable trade-off: keeps timing uniform (defeats timing enumeration) and avoids pre-auth DB probing |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
 
 ## 11. Security & Privacy Notes
-- Never log `password` or `passwordHash`.
-- On public signup, prefer a uniform `202 Accepted` + email notification rather than `409 Conflict` to prevent account enumeration (see [01-enumeration-protection.md](../08-hardening/01-enumeration-protection.md)).
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING id` | Returns 0 rows on conflict; PG 19+ adds `DO SELECT RETURNING` if existing row is needed |
-| **MySQL** | `INSERT IGNORE INTO users ...` | `ROW_COUNT()` is `1` (created) or `0` (skipped); **burns `AUTO_INCREMENT` IDs** on conflict |
-| **SQLite** | `INSERT ... ON CONFLICT(email) DO NOTHING RETURNING id` | `ON CONFLICT` since 3.24.0; `RETURNING` since 3.35.0 |
-| **MongoDB** | `insertOne` or `findOneAndUpdate(..., { upsert: true })` | Catch `E11000` duplicate key error on unique index and handle/retry |
-| **DynamoDB** | `PutItem` with `ConditionExpression: attribute_not_exists(PK)` | Throws `ConditionalCheckFailedException` if email key exists |
-| **Redis** | `SET user:email:<norm> <id> NX` | Only for ephemeral/cache coordination; primary store still needs durable uniqueness |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| Fresh signup | New normalized email | 1 row inserted and returned |
-| Concurrent duplicate | Two parallel requests for same email | Exactly 1 row in DB; second gets 0 rows / conflict signal |
-| Case sensitivity | `Alice@Example.com` then `alice@example.com` | Second conflicts on `LOWER(email)` unique index |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
 
 ## 14. When NOT to Use It
-- When you *always* need the existing user record back on conflict without a second query (use [Get-or-Create Returning the Row](../../data-access/01-create/01-get-or-create-returning-the-row.md) or PostgreSQL 19+ `ON CONFLICT DO SELECT`).
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
 
 ## 15. Related Patterns
-- [Create-If-Not-Exists in One Statement](../../data-access/01-create/00-create-if-not-exists-in-one-statement.md)
-- [Constant-Time & Uniform Responses](./06-constant-time-and-uniform-responses.md)
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does `INSERT ... ON CONFLICT DO NOTHING RETURNING *` return nothing when a row already exists?</summary>
-Because `DO NOTHING` skips writing the conflicting row, and PostgreSQL/SQLite `RETURNING` only emits rows actually modified or inserted by the statement (PostgreSQL 19+ added `ON CONFLICT DO SELECT RETURNING` to return existing rows without a dummy update).
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
 </details>
 
 <details>
-<summary>2. Why hash the password *before* checking the database?</summary>
-Running Argon2id unconditionally keeps response latency nearly identical whether the email exists or not, preventing timing-based user enumeration.
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Add Idempotency-Key Support to Signup</summary>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Single-Statement Signup: Check and Create in One Database Hit</summary>
 ```pseudo
-// Combine Idempotency-Key check or rely on normalized email uniqueness + uniform 202 response
+// 1. Define the narrowest interface port needed for Single-Statement Signup: Check and Create in One Database Hit
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
 </details>
 
 ## 18. Summary
-- Never `SELECT` then `INSERT` for user registration.
-- Enforce `UNIQUE (LOWER(email))` in the database and perform `INSERT ... ON CONFLICT DO NOTHING RETURNING` in **1 DB round trip**.
+- **Single-Statement Signup: Check and Create in One Database Hit:** Atomically enforce email uniqueness and create a user account in **one database round trip** without a check-then-insert race condition.
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
 ## 19. Further Reading
-- [PostgreSQL INSERT Documentation](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT](https://www.sqlite.org/lang_UPSERT.html)
-- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
 | Previous | Section Index | Next |
 | :--- | :--- | :--- |
-| [Password Change & Reset](./03-password-change-and-reset.md) | [02 Passwords](./README.md) | [Login in One Query with Lockout Fields](./05-login-in-one-query-with-lockout-fields.md) |
+| [03-password-change-and-reset](./03-password-change-and-reset.md) | [Module README](./README.md) | [05-login-in-one-query-with-lockout-fields](./05-login-in-one-query-with-lockout-fields.md) |

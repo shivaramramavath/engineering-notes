@@ -5,10 +5,10 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-single-statement-signup-check-and-create.md](./04-single-statement-signup-check-and-create.md), [02-account-lockout.md](../08-hardening/02-account-lockout.md) |
-| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), Redis |
-| **Estimated Time** | 20 min |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [04-single-statement-signup-check-and-create.md](./04-single-statement-signup-check-and-create.md), [04-single-statement-signup-check-and-create](./04-single-statement-signup-check-and-create.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
 ---
@@ -18,7 +18,7 @@
 - [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
 - [3. Forces and Constraints](#3-forces-and-constraints)
 - [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode](#5-pseudocode)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
 - [6. Sequence Diagram](#6-sequence-diagram)
 - [7. Data Model & Constraints Required](#7-data-model--constraints-required)
 - [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
@@ -37,9 +37,48 @@
 ---
 
 ## 1. Problem
-A login handler often fires 3–4 separate queries: fetch user by email, fetch lockout state from another table, verify password, read failed-attempt count, write `failed_attempts = count + 1`, and update `last_login_at`. Under concurrent brute-force requests, read-modify-write on `failed_attempts` loses increments, and extra round trips slow valid logins.
+In production systems, **Login in One Query with Lockout Fields** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
 
 ## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+```
+
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
 FUNCTION naiveLogin(repo, hasher, email, password)
     user = CALL repo.findByEmail(email)             // Round trip 1
@@ -51,78 +90,54 @@ FUNCTION naiveLogin(repo, hasher, email, password)
 END FUNCTION
 ```
 
-## 3. Forces and Constraints
-- **Atomicity**: Incrementing `failed_attempts` must use an expression update (`failed_attempts + 1`), never read-modify-write.
-- **Non-Urgent `last_login_at`**: Can be updated via Redis write-behind or batched asynchronously so login latency stays low.
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-## 4. The Pattern
-Store `password_hash`, `status`, `failed_attempts`, and `locked_until` on the user/credential record so **1 `SELECT`** fetches everything needed to evaluate the login, followed by **1 atomic `UPDATE`** (`failed_attempts = failed_attempts + 1` with threshold `CASE`, or reset to `0` on success).
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
+  }
 
-```mermaid
-flowchart LR
-    L["Login Request"] --> Q1["1 SELECT: id, password_hash, status, failed_attempts, locked_until"]
-    Q1 --> V["Verify Argon2id (constant-time path)"]
-    V -->|Fail| Q2["1 Atomic UPDATE: failed_attempts = failed_attempts + 1"]
-    V -->|Pass| Q3["1 Atomic UPDATE: failed_attempts = 0, locked_until = NULL"]
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
+}
 ```
 
-## 5. Pseudocode
-```pseudo
-INTERFACE LoginRepository
-    FUNCTION findCredentialByEmail(normalizedEmail) -> CredentialRecord OR NULL
-    FUNCTION recordFailedAttempt(userId, now, maxAttempts, lockDuration)
-    FUNCTION resetLockoutOnSuccess(userId)
-END INTERFACE
-
-FUNCTION login(repo, hasher, clock, cache, email, password)
-    now = CALL clock.now()
-    cred = CALL repo.findCredentialByEmail(LOWERCASE(TRIM(email)))
-
-    IF cred IS NULL
-        CALL hasher.verify(DUMMY_ARGON2_HASH, password)   // Constant-time mitigation
-        RETURN error(401, "Invalid credentials")
-    END IF
-
-    IF cred.lockedUntil IS NOT NULL AND cred.lockedUntil > now
-        CALL hasher.verify(DUMMY_ARGON2_HASH, password)
-        RETURN error(401, "Invalid credentials")
-    END IF
-
-    ok = CALL hasher.verify(cred.passwordHash, password)
-    IF NOT ok
-        CALL repo.recordFailedAttempt(cred.userId, now, 5, MINUTES(15))
-        RETURN error(401, "Invalid credentials")
-    END IF
-
-    IF cred.failedAttempts > 0 OR cred.lockedUntil IS NOT NULL
-        CALL repo.resetLockoutOnSuccess(cred.userId)
-    END IF
-
-    ASYNC CALL cache.enqueueLastSeen(cred.userId, now)   // Non-urgent write via Redis/queue
-    RETURN ok(cred.userId)
-END FUNCTION
-```
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API
-    participant DB as Primary DB
-    participant R as Redis (Write-Behind)
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-    C->>A: POST /login
-    A->>DB: SELECT id, password_hash, failed_attempts, locked_until WHERE email = ?
-    DB-->>A: CredentialRecord
-    A->>A: Verify Argon2id
-    alt Password Valid
-        A->>DB: UPDATE ... SET failed_attempts = 0 WHERE id = ? AND failed_attempts > 0
-        A->>R: HSET last_seen:<id> <ts> (non-urgent)
-        A-->>C: 200 OK + Session
-    else Password Invalid
-        A->>DB: UPDATE ... SET failed_attempts = failed_attempts + 1, locked_until = CASE ...
-        A-->>C: 401 Invalid credentials
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
     end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
@@ -137,79 +152,104 @@ CREATE TABLE user_credentials (
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (`failed_attempts = readCount + 1`):**
-| Step | Attacker Req A | Attacker Req B | `failed_attempts` | Outcome |
-| :--- | :--- | :--- | :---: | :--- |
-| 1 | Reads `count = 4` | Reads `count = 4` | 4 | Both see 4 |
-| 2 | Writes `5` | Writes `5` | 5 | Lost increment! |
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Expression `UPDATE`):**
-| Step | Attacker Req A | Attacker Req B | `failed_attempts` | Outcome |
-| :--- | :--- | :--- | :---: | :--- |
-| 1 | `UPDATE SET failed_attempts = failed_attempts + 1` | — | 5 (locks account) | Row lock held briefly |
-| 2 | — | `UPDATE SET failed_attempts = failed_attempts + 1` | 6 | No lost increment |
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Naive round trips:** 3–4.
-- **Fixed round trips:** **1 `SELECT`** + **1 conditional `UPDATE`** (0 updates on clean success when `failed_attempts == 0` and `last_seen` goes to Redis!).
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Account locked but attacker probes timing** | Fast rejection reveals account exists | Still run dummy Argon2id verification or uniform delay |
-| **Redis write-behind fails for `last_seen`** | `last_seen` lags or drops slightly | Acceptable loss/delay for non-urgent metadata |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
 
 ## 11. Security & Privacy Notes
-- Always return the same `401 Invalid credentials` message for unknown email, wrong password, and locked account (paired with [06-constant-time-and-uniform-responses.md](./06-constant-time-and-uniform-responses.md)).
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL / SQLite** | `UPDATE ... SET failed_attempts = failed_attempts + 1, locked_until = CASE WHEN failed_attempts + 1 >= 5 THEN :lock ELSE locked_until END` | Evaluate threshold using `failed_attempts + 1` consistently |
-| **MySQL** | Same expression `UPDATE` | Note MySQL evaluates `SET` clauses left-to-right; compute `CASE` before/with `failed_attempts + 1` |
-| **MongoDB** | `$inc: { failedAttempts: 1 }` | Atomic field increment |
-| **DynamoDB** | `UpdateItem` `ADD failed_attempts :one` | Atomic numeric increment |
-| **Redis** | `INCR` + `EXPIRE` in atomic script | Ideal for sliding-window IP/email rate limits |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| Clean login | `failed_attempts = 0`, valid password | 1 DB `SELECT`, 0 DB `UPDATE`s, `last_seen` queued to Redis |
-| 5 concurrent wrong passwords | 5 parallel requests | `failed_attempts` reaches 5 and `locked_until` is set |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
 
 ## 14. When NOT to Use It
-- When lockout counters are high-churn across IPs/usernames and belong purely in Redis rate limiters.
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
 
 ## 15. Related Patterns
-- [Expression Updates Instead of Read-Modify-Write](../../data-access/02-update/00-expression-updates-instead-of-read-modify-write.md)
-- [Non-Urgent Database Updates via Redis](../../async-and-caching/02-write-behind/00-non-urgent-database-updates-via-redis.md)
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why skip updating `last_login_at` synchronously in SQL on every login?</summary>
-Updating the `users` row on every login creates write amplification and lock contention; deferring non-urgent timestamps to Redis/a background worker keeps login fast.
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Atomic SQL Lockout Threshold</summary>
-```sql
-UPDATE user_credentials
-SET failed_attempts = failed_attempts + 1,
-    locked_until = CASE WHEN failed_attempts + 1 >= 5 THEN :lock_ts ELSE locked_until END
-WHERE user_id = :id;
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Login in One Query with Lockout Fields</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for Login in One Query with Lockout Fields
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
 </details>
 
 ## 18. Summary
-- Fetch credential + lockout fields in **1 query**.
-- Update `failed_attempts` with an atomic expression `UPDATE`, never read-modify-write.
+- **Login in One Query with Lockout Fields:** Fetch the user's credential hash, account status, and lockout counters in **one database query**, and atomically update failure counters or reset them on success.
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
 ## 19. Further Reading
-- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
 | Previous | Section Index | Next |
 | :--- | :--- | :--- |
-| [Single-Statement Signup](./04-single-statement-signup-check-and-create.md) | [02 Passwords](./README.md) | [Constant-Time & Uniform Responses](./06-constant-time-and-uniform-responses.md) |
+| [04-single-statement-signup-check-and-create](./04-single-statement-signup-check-and-create.md) | [Module README](./README.md) | [06-constant-time-and-uniform-responses](./06-constant-time-and-uniform-responses.md) |

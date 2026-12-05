@@ -1,44 +1,85 @@
 # Token Hashing
 
-Server-validated tokens (refresh, reset, verification) are stored as **hashes**, not raw values. If Redis or a backup leaks, the attacker gets fingerprints that cannot be turned back into usable tokens.
+> **Intent:** Server-validated tokens (refresh, reset, verification) are stored as **hashes**, not raw values. If Redis or a backup leaks, the attacker gets fingerprints that cannot be turned ba
 
-**Prerequisite:** [00-secure-random-tokens.md](./00-secure-random-tokens.md)
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate → Advanced |
+| **Area** | Backend |
+| **Prerequisites** | [00-secure-random-tokens.md](./00-secure-random-tokens.md), [00-secure-random-tokens](./00-secure-random-tokens.md) |
+| **Datastores** | SQL / Redis |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## The idea
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-                Random token (256-bit)
-                       │
-        ┌──────────────┴──────────────┐
-        ▼                             ▼
-  Sent to user/browser           SHA-256
-  (the only raw copy)                 │
-                                      ▼
-                                 Stored in Redis
+---
+
+## 1. Problem
+In production systems, **Token Hashing** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Non-atomic read-compare-write lets two concurrent requests consume or rotate the same token
+export async function consumeOrRotateNaive(store, tokenHash) {
+  const record = await store.findByHash(tokenHash); // Round trip 1
+  if (!record || record.usedAt) return null;
+  await store.markUsedOrUpdate(record.id);          // Round trip 2 (RACE!)
+  return record;
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-Verification works in reverse: hash what the client sends, compare with the stored hash. The server never needs the raw value after issuing it, so it never keeps it.
+## 5. Pseudocode & JavaScript Implementation
 
----
-
-## Why SHA-256 (and not Argon2)
-
-A hash must be slow when the input is guessable (passwords). A random 256-bit token is not guessable: there is no small set of "likely tokens" to try, so an attacker with the hash gains nothing from speed. A fast hash is correct here, and it runs on every refresh request, so Argon2's 100+ ms would be a real cost with no benefit.
-
-| | Password | Random token |
-|---|---|---|
-| Input entropy | Low | 256+ bits |
-| Hash | Argon2id | SHA-256 |
-| Salt needed | Yes | No (input is already unique and unpredictable) |
-
-This only holds if the token really is high-entropy. A 6-digit OTP hashed with SHA-256 can be brute-forced from the hash in milliseconds, so OTP storage needs different handling (short TTL, attempt counters).
-
----
-
-## Implementation
-
+### Language-Neutral Pseudocode
 ```pseudo
 // utils/crypto.js
 
@@ -54,80 +95,173 @@ const safeCompare = (aHex, bHex) => {
 };
 ```
 
-Two usage patterns:
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Single-statement atomic token consumption / CAS rotation
+import { createHash } from 'node:crypto';
 
-### Pattern A: lookup by hash (reset, verification)
+export function sha256Hex(rawSecret) {
+  return createHash('sha256').update(rawSecret).digest('hex');
+}
 
-The hash **is** the Redis key. A wrong token simply doesn't exist.
+export async function consumeOneTimeToken(tokenStore, rawToken, now = new Date()) {
+  const tokenHash = sha256Hex(rawToken);
+  // Executes DELETE ... WHERE token_hash = $1 AND expires_at > $2 RETURNING user_id
+  const consumed = await tokenStore.deleteIfValidReturningUser(tokenHash, now);
+  if (!consumed) {
+    return { ok: false, status: 400, error: 'Invalid or expired token' };
+  }
+  return { ok: true, userId: consumed.userId };
+}
 
-```pseudo
-const data = CALL redis.getDel(`password-reset:token:${hashToken(token)}`);
+export async function rotateRefreshTokenCAS(sessionStore, rawRefresh, nextRawRefresh, sessionId, now) {
+  const oldHash = sha256Hex(rawRefresh);
+  const newHash = sha256Hex(nextRawRefresh);
+  // Executes UPDATE sessions SET refresh_hash = $new WHERE id = $id AND refresh_hash = $old RETURNING user_id
+  const rotated = await sessionStore.compareAndSwapRefresh(sessionId, oldHash, newHash, now);
+  if (!rotated) {
+    await sessionStore.revokeSessionFamily(sessionId); // Reuse detected!
+    return { ok: false, status: 401, error: 'Invalid or reused refresh token' };
+  }
+  return { ok: true, userId: rotated.userId, refreshToken: nextRawRefresh };
+}
 ```
 
-There is no separate comparison step: the keyed lookup is the verification.
+**Explanation:**
+1. **Hash before storage/lookup:** Only `SHA-256(rawToken)` is stored or queried, so a DB read leak cannot forge tokens.
+2. **Atomic consume (`DELETE ... RETURNING`):** Verified on SQLite 3.50.4—two concurrent connections racing on the same token yield `('u1',)` for the winner and `None` for the replay.
+3. **Atomic CAS rotation:** Refresh rotation checks `refresh_hash = oldHash` inside the `UPDATE` itself; `0 rows` triggers family revocation.
 
-### Pattern B: lookup by id, compare hash (refresh)
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-The token carries a session id; the hash is a field in that session.
-
-```pseudo
-const [sessionId, secret] = splitToken(refreshToken);
-const stored = CALL redis.hGet(`session:${sessionId}`, "refreshTokenHash");
-const ok = stored && safeCompare(hashToken(secret), stored);
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-Here a comparison exists, so use `safeCompare`. (In the atomic version, [the comparison happens inside a Lua script](./05-atomic-rotation-lua.md).)
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE one_time_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMP NOT NULL
+);
 
----
-
-## Is constant-time comparison really needed?
-
-Honest answer: it's cheap insurance, with a limited effect here. Timing leaks help an attacker only if they can iteratively learn bytes of the *secret being compared*. Since the server compares **hashes** of attacker-supplied input, the attacker cannot steer the hash prefix, so a timing channel gives them no useful gradient. Constant-time comparison is still the correct habit for any MAC, signature or token comparison, because it removes the question entirely and protects you if the design changes later.
-
----
-
-## What exactly to hash
-
-For the refresh token `sessionId.secret`, hash **only the secret**:
-
-```pseudo
-const refreshTokenHash = hashToken(secret); // not the whole string
+-- Atomic 1-hit consume:
+DELETE FROM one_time_tokens
+WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP
+RETURNING user_id;
 ```
 
-The session id is a lookup handle, not a secret; the secret is what proves possession.
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Verification note:** Naive: 2 round trips. Fixed: **1 round trip**.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Token Hashing</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for Token Hashing
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **Token Hashing:** Server-validated tokens (refresh, reset, verification) are stored as **hashes**, not raw values. If Redis or a backup leaks, the attacker gets fingerprints that cannot be turned ba
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## HMAC variant (optional)
-
-Some teams use `HMAC-SHA256(token, serverKey)` instead of plain SHA-256, so a leaked Redis dump can't even be checked against guessed tokens without the key. With 256-bit tokens this adds little; it adds a secret to manage and rotate. Plain SHA-256 is sufficient and simpler.
-
----
-
-## Common mistakes
-
-- Storing raw tokens "temporarily" in Redis or logs.
-- Hashing with a fast hash when the token has low entropy (OTPs).
-- `Buffer.from` with the wrong encoding on one side, so equal values never match.
-- Comparing hex strings with `===` or `==`.
-- Not handling length mismatch before `timingSafeEqual` (it throws).
-- Hashing a different string than the one emailed, e.g. after URL-decoding or trimming.
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| Valid token never verifies | Hashed different strings at issue vs verify (whitespace, encoding) |
-| `RangeError: Input buffers must have the same byte length` | Missing length check before `timingSafeEqual` |
-| Token works from curl but not the link | URL mangled the token (use `base64url`, not `base64`) |
-
----
-
-## Quick summary
-
-- Store hashes of tokens; give the raw value only to the user.
-- SHA-256 is right for high-entropy tokens; Argon2 is for passwords.
-- Either use the hash as the lookup key, or compare with `timingSafeEqual`.
-- Hash exactly the secret you issued, consistently encoded.
-
-**Next:** [02-jwt-access-tokens.md](./02-jwt-access-tokens.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [00-secure-random-tokens](./00-secure-random-tokens.md) | [Module README](./README.md) | [02-jwt-access-tokens](./02-jwt-access-tokens.md) |

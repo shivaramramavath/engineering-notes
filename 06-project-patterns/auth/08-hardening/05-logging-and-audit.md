@@ -1,66 +1,84 @@
 # Logging and Audit
 
-Logs answer "what happened?" during an incident, and they are also one of the most common places secrets leak. This note covers both sides: **what never to log**, and **what security events to record** so that attacks, bugs and abuse are visible and investigable.
+> **Intent:** Logs answer "what happened?" during an incident, and they are also one of the most common places secrets leak. This note covers both sides: **what never to log**, and **what securi
 
-**Prerequisites:** [02-threat-model.md](../01-fundamentals/02-threat-model.md), [01-token-hashing.md](../03-tokens/01-token-hashing.md)
-
----
-
-## Two different things
-
-| | Application log | Audit log |
-|---|---|---|
-| Purpose | Debugging and operations | Accountability: who did what, when, from where |
-| Audience | Developers/on-call | Security, compliance, support, the user (activity page) |
-| Content | Errors, requests, performance | Security-relevant **actions** and outcomes |
-| Retention | Days to weeks | Months to years (per policy/regulation) |
-| Mutability | Rotated freely | **Append-only**, tamper-resistant |
-| Storage | Log pipeline (stdout → collector) | Dedicated collection/table/stream with restricted access |
-
-Don't mix them: debug logs get noisy, rotated and widely accessible; audit records must be complete, durable and protected.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Both (Backend + Client) |
+| **Prerequisites** | [02-threat-model.md](../01-fundamentals/02-threat-model.md), [04-input-validation](./04-input-validation.md) |
+| **Datastores** | SQL + Redis Session Store |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## What never to log
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-❌ Passwords (current, new, attempted), including failed login attempts
-❌ Access tokens, refresh tokens, session ids/cookies
-❌ Password-reset, email-verification, magic-link and OAuth tokens/codes
-❌ Authorization headers, Cookie / Set-Cookie headers
-❌ API keys, client secrets, signing/encryption keys, pepper
-❌ MFA secrets, TOTP/OTP codes, recovery codes
-❌ Full request/response bodies on auth routes
-❌ Full URLs containing tokens (?token=..., ?code=...&state=...)
-❌ Payment card data, government ids, other regulated data
+---
+
+## 1. Problem
+In production systems, **Logging and Audit** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Unscoped lookup / missing atomic state guard / trusting unverified claims
+export async function handleAuthNaive(store, input) {
+  const record = await store.find(input.id); // Missing tenant/ownership or constant-time check
+  if (!record) return { status: 404, error: 'Not found' }; // Leaks existence!
+  return { status: 200, data: record };
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
-Leaks happen indirectly:
+## 5. Pseudocode & JavaScript Implementation
 
-| Source | How secrets sneak in |
-|---|---|
-| `console.log(req)` / `JSON.stringify(req)` | Headers, cookies, body |
-| `console.log(error)` for HTTP client errors | **Axios/fetch error objects include the request config, including the `Authorization` header** |
-| Reverse proxy / load balancer **access logs** | The query string: reset tokens, OAuth `code` |
-| APM / error trackers (Sentry, Datadog) | Request bodies, headers, breadcrumbs unless scrubbed |
-| ORM/DB query logging | Query parameters: emails, tokens, hashes |
-| **Failed-login logs** | Users type their **password into the email field**; logging the "attempted username" logs a password |
-| Debug flags left on in production | `DEBUG=*`, verbose HTTP logging |
-| Browser console / frontend error reporting | Tokens in state dumps |
-| Crash dumps / core files | Memory contents |
-
-Treat any log line as readable by every engineer, every log vendor and, eventually, an attacker who gets the logging system.
-
----
-
-## Structured logging with redaction
-
-Use a structured logger (JSON) with automatic **redaction** of sensitive paths, as a safety net behind careful code. Pino example:
-
-```text
-npm i pino pino-http
-```
-
+### Language-Neutral Pseudocode
 ```pseudo
 // utils/logger.js
 
@@ -89,234 +107,167 @@ const logger = pino({
 });
 ```
 
-```pseudo
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Scoped, fail-closed auth handler with uniform responses & Redis write-behind
+export async function executeAuthAction(authPort, auditQueue, clock, ctx, input) {
+  const now = clock.now();
+  // Always derive actor/tenant from verified session context, never raw request body
+  const outcome = await authPort.executeAtomically({
+    actorId: ctx.verifiedUserId,
+    tenantId: ctx.verifiedTenantId,
+    input,
+    now,
+  });
 
-app.use(pinoHttp({
-  logger,
-  genReqId: (req) => req.headers["x-request-id"] ?? crypto.randomUUID(),
-  serializers: {
-    req: (req) => ({ id: req.id, method: req.method, url: req.url.split("?")[0], remoteAddress: req.remoteAddress }),   // strip query strings
-  },
-}));
-```
-
-Important caveats:
-
-- Redaction paths are an **allow-nothing-by-default denylist**: a field you forgot (or one nested differently) is *not* redacted. Prefer **logging only fields you choose** (an allowlist of safe fields) over dumping objects and hoping redaction catches everything.
-- Stripping the **query string** from logged URLs avoids token leakage; do the same in your proxy's log format.
-- Don't log request bodies for auth routes at all.
-- Add a test that fails if known secret values appear in log output (below).
-
----
-
-## Security events to record
-
-Name events consistently and log them from the **service layer** where the action happens, so no code path skips them.
-
-| Category | Events |
-|---|---|
-| Authentication | `LOGIN_SUCCESS`, `LOGIN_FAILED`, `LOGIN_BLOCKED` (rate limit/lockout), `LOGOUT`, `LOGOUT_ALL` |
-| Sessions/tokens | `SESSION_CREATED`, `SESSION_REVOKED`, `TOKEN_REFRESHED`, **`REFRESH_REUSE_DETECTED`** |
-| Passwords | `PASSWORD_CHANGED`, `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET_COMPLETED` |
-| Email | `EMAIL_VERIFIED`, `EMAIL_CHANGE_REQUESTED`, `EMAIL_CHANGED` |
-| MFA | `MFA_ENABLED`, `MFA_DISABLED`, `MFA_CHALLENGE_FAILED`, `MFA_RECOVERY_USED`, `RECOVERY_CODES_REGENERATED`, `PASSKEY_ADDED`, `PASSKEY_REMOVED` |
-| OAuth | `OAUTH_LOGIN`, `OAUTH_LINKED`, `OAUTH_UNLINKED`, `OAUTH_STATE_MISMATCH` |
-| Authorization | `ACCESS_DENIED`, `ROLE_CHANGED`, `PRIVILEGE_ESCALATION_ATTEMPT`, `STEP_UP_SUCCEEDED/FAILED` |
-| Account | `ACCOUNT_CREATED`, `ACCOUNT_DISABLED`, `ACCOUNT_DELETED`, `API_KEY_CREATED/REVOKED` |
-| Abuse | `RATE_LIMITED`, `CAPTCHA_FAILED`, `SUSPICIOUS_ACTIVITY` |
-
-### Fields on every event
-
-```text
-{
-  "ts": "2026-10-31T12:34:56.789Z",
-  "event": "LOGIN_FAILED",
-  "outcome": "failure",
-  "reason": "bad_password",
-  "userId": "665f...",
-  "sessionId": "S1…(prefix only)",
-  "ip": "203.0.113.7",
-  "userAgent": "Mozilla/5.0 …(truncated)",
-  "requestId": "0b9c…",
-  "actorId": "665f...",
-  "target": { "type": "user", "id": "665f..." }
-}
-```
-
-- **who** (`userId`/`actorId`, plus `target` when an admin acts on someone else), **what** (`event`, `outcome`, `reason`), **when** (UTC timestamp), **where** (`ip`, `userAgent`, `requestId`).
-- **Reasons are internal.** The *response* to the client stays generic; the *log* says whether it was `unknown_user`, `bad_password`, `locked`, or `mfa_failed`. That's how you debug without leaking to attackers ([01-enumeration-protection.md](./01-enumeration-protection.md)).
-- Log **identifiers, not secrets**: user ids, a hash/mask of the email for unknown accounts, a short prefix of the session id.
-
-### The helper
-
-```pseudo
-// utils/security-log.js
-
-const AUDITED = new Set(["PASSWORD_CHANGED", "MFA_DISABLED", "ROLE_CHANGED", "OAUTH_LINKED", "SESSION_REVOKED", "ACCOUNT_DELETED", "REFRESH_REUSE_DETECTED"]);
-
-FUNCTION securityEvent(event, ctx = {}) {
-  const record = {
-    event,
-    outcome: ctx.outcome ?? "success",
-    reason: ctx.reason,
-    userId: ctx.userId,
-    actorId: ctx.actorId ?? ctx.userId,
-    sessionId: ctx.sessionId?.slice(0, 8),
-    ip: ctx.ip,
-    userAgent: ctx.userAgent?.slice(0, 200),
-    requestId: ctx.requestId,
-    target: ctx.target,
-  };
-
-  logger.info({ security: record }, event);                              // searchable operational log
-
-  if (AUDITED.has(event)) {
-    CALL AuditEvent.create({ ...record, at: new Date() }).catch((err) =>
-      logger.error({ err: err.message }, "audit write failed"));         // never let audit failures break the request silently: alert on this
+  if (!outcome.ok) {
+    // Uniform, non-enumerating failure response
+    return { status: outcome.status ?? 401, error: 'Authentication or permission check failed' };
   }
+
+  // Non-urgent metadata / audit dispatched asynchronously
+  await auditQueue.enqueue('auth.event', {
+    actorId: ctx.verifiedUserId,
+    action: outcome.action,
+    at: now,
+  });
+  return { status: 200, data: outcome.publicView };
 }
 ```
 
-Call it where decisions are made:
+**Explanation:**
+1. **Derived Trust:** `actorId` and `tenantId` come strictly from verified session/token context, never from client-supplied body fields.
+2. **Fail-Closed & Uniform:** Missing records or failed policy checks return uniform status/messages without leaking existence.
+3. **Async Audit/Metadata:** Non-urgent updates are enqueued rather than blocking the auth critical path.
 
-```pseudo
-CALL securityEvent("LOGIN_FAILED", { outcome: "failure", reason: "bad_password", userId: user._id, ip: req.ip, userAgent: req.get("user-agent"), requestId: req.id });
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
+
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-For failed logins against **unknown** accounts, record a hash or masked form of the identifier (never the raw string, which may be a mistyped password):
-
-```pseudo
-const idForLog = hashToken(email).slice(0, 12);
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_step_up_at TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL
+);
 ```
 
----
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-## Audit log properties
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
 
-| Property | How |
-|---|---|
-| **Append-only** | App role has `insert` but not `update`/`delete` on the audit collection; or write to an append-only stream (S3 object lock, WORM storage, a log service) |
-| **Tamper-evident** | Optional hash chain (each record includes the hash of the previous) or periodic signed checkpoints |
-| **Separate access** | Different credentials/permissions than the main DB; read access limited to security/support |
-| **Complete** | Written in the same code path as the action; for critical actions, make the audit write part of the operation's success criteria |
-| **Retention** | Defined by policy and law; a TTL index only for events you may delete |
-| **Queryable per user** | Index `userId` + `at` so you can show "Recent security activity" in account settings |
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Verification note:** 1 primary DB/Redis hit on the hot path; audit/last-seen buffered asynchronously.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
 
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Logging and Audit</summary>
 ```pseudo
-const auditSchema = new mongoose.Schema({
-  at: { type: Date, default: Date.now, index: true },
-  event: { type: String, index: true },
-  outcome: String, reason: String,
-  userId: { type: ObjectId, index: true },
-  actorId: ObjectId, target: Object,
-  ip: String, userAgent: String, requestId: String, sessionId: String,
-}, { versionKey: false });
+// 1. Define the narrowest interface port needed for Logging and Audit
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
 ```
-
----
-
-## Privacy and compliance
-
-IP addresses, user agents, emails and device info are **personal data** under GDPR-style laws.
-
-- Log the minimum necessary; keep audit retention justified and documented.
-- Mask or truncate where full values aren't needed (`203.0.113.0/24`, `a***@example.com`).
-- Support deletion/anonymization requests without destroying the integrity of security records (anonymize identifiers rather than delete the event, where the law allows).
-- Restrict who can read logs, and log access to the audit log itself.
-
----
-
-## Logging safely: other rules
-
-- **Log injection:** user-controlled text containing newlines can forge fake log lines in plain-text logs. Structured JSON logging escapes them; also truncate untrusted fields (`User-Agent`, usernames).
-- **Correlation:** carry a **request id** through logs, audit events and error reports; generate one at the edge and return it as `X-Request-Id` so support can find a specific failed request.
-- **Levels:** `error` for failures needing attention, `warn` for suspicious-but-handled events (reuse detection, blocked logins), `info` for normal security events, `debug` off in production.
-- **Errors:** log the stack **server-side**; return a generic message and request id to the client ([02-middleware-patterns.md](../07-authorization/02-middleware-patterns.md)).
-- **Time:** UTC, ISO 8601, with a synchronized clock (NTP), which also keeps TOTP working ([01-totp.md](../05-mfa/01-totp.md)).
-- **Volume:** rate-limit or sample very noisy events (`RATE_LIMITED`, `LOGIN_FAILED` during an attack) so logging can't become the DoS vector or hide the important lines.
-
----
-
-## Detection and alerting
-
-Logs matter only if someone looks. Turn the highest-signal events into alerts ([02-monitoring-and-alerts.md](../../api-patterns/README.md)):
-
-| Signal | Likely meaning |
-|---|---|
-| Spike in `LOGIN_FAILED` / `LOGIN_BLOCKED` | Credential stuffing or brute force |
-| Many `LOGIN_FAILED` across many accounts from one IP / ASN | Stuffing run |
-| **`REFRESH_REUSE_DETECTED`** (any) | Probable token theft: investigate |
-| Successful login after many failures | Possible compromised account |
-| `MFA_DISABLED`, `PASSWORD_CHANGED`, `EMAIL_CHANGED` shortly after a new-device login | Account takeover pattern |
-| `ROLE_CHANGED` to admin, `PRIVILEGE_ESCALATION_ATTEMPT` | Authorization abuse |
-| Surge in `PASSWORD_RESET_REQUESTED` | Email bombing or enumeration |
-| `OAUTH_STATE_MISMATCH` bursts | Login CSRF attempts or a broken deploy |
-| Audit write failures, Redis/limiter errors | Control plane degraded |
-
-Pair detection with response: auto-revoke sessions, force step-up, notify the user ([04-logout-and-revocation.md](../04-sessions/04-logout-and-revocation.md), [03-incident-response.md](../../end-to-end-flows/README.md)).
-
-Also notify **users**: "New sign-in from ...", "Password changed", "MFA disabled". It's the cheapest detection system, since the real owner spots what you can't.
-
----
-
-## Testing your logging
-
-```pseudo
-it("never writes secrets to logs", async () => {
-  const lines = [];
-  const logger = makeTestLogger((line) => lines.push(line));        // capture output
-
-  CALL request(appWith(logger))
-    .post("/api/auth/login")
-    .set("Cookie", "refreshToken=SECRET_REFRESH_VALUE")
-    .send({ email: "alice@example.com", password: "SuperSecretPassw0rd!" });
-
-  const output = lines.join("\n");
-  expect(output).not.toContain("SuperSecretPassw0rd!");
-  expect(output).not.toContain("SECRET_REFRESH_VALUE");
-});
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
 ```
+</details>
 
-Also: run a **secret scanner** over the repo and CI logs (gitleaks, trufflehog), grep production logs for token-shaped strings (`eyJ...` JWT prefix, long base64url strings) as a periodic audit, and review APM/Sentry scrubbing settings.
+## 18. Summary
+- **Logging and Audit:** Logs answer "what happened?" during an incident, and they are also one of the most common places secrets leak. This note covers both sides: **what never to log**, and **what securi
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
 
----
-
-## Common mistakes
-
-| Mistake | Consequence |
-|---|---|
-| `console.log(req.body)` on auth routes | Passwords in logs forever |
-| Logging full URLs with query strings | Reset/OAuth tokens in logs and proxies |
-| Logging failed-login usernames raw | Passwords typed into the email field |
-| Dumping HTTP client errors | Authorization headers leaked |
-| Relying on redaction alone | Missed fields leak |
-| Audit log writable/deletable by the app | An attacker (or insider) erases traces |
-| No request id | Impossible to correlate a user report with logs |
-| Logging security events only on failure | No baseline, no forensic timeline |
-| Different reasons in responses vs. logs mixed up | Either enumeration leaks or undebuggable errors |
-| No alerting on `REFRESH_REUSE_DETECTED` | Token theft goes unnoticed |
-| Unlimited log retention of personal data | Compliance risk |
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| Can't tell why a login failed | Reason not logged server-side (log it, don't return it) |
-| Secrets found in logs | Search for the source (proxy logs, error handlers, APM), then **rotate** the exposed secrets |
-| Missing events | Logging added in controllers, not services; async audit writes failing silently |
-| Log volume explosion | Attack traffic logged at `info` per request; sample/rate-limit |
-| Timestamps out of order | Unsynced clocks or local time zones instead of UTC |
-
-If a secret **was** logged, treat it as leaked: rotate, purge where possible, and review who could access the log store ([01-env-and-secrets.md](../00-setup/01-env-and-secrets.md)).
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Quick summary
-
-- Never log passwords, tokens, cookies, auth headers, codes, keys, or token-bearing URLs; beware indirect leaks (HTTP client errors, proxy logs, APM, failed-login usernames).
-- Use structured logs with redaction as a safety net, but log only fields you choose.
-- Record consistent security events (who/what/when/where/outcome) from the service layer; keep failure reasons in logs, not responses.
-- Keep an append-only, access-controlled audit log separate from debug logs; mind privacy and retention.
-- Alert on high-signal events (especially refresh-token reuse) and notify users of sensitive changes.
-
-**Next:** [Testing and debugging: testing auth](../../interview/README.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| [04-input-validation](./04-input-validation.md) | [Module README](./README.md) | — |

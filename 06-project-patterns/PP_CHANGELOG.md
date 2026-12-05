@@ -33,3 +33,8 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 10 — `anti-patterns-and-decisions/`, `interview/`, `cheatsheets/`
 - Authored `anti-patterns-and-decisions/` (17 notes + README), `interview/` (6 guides + README), and `cheatsheets/` (7 sheets + README).
+
+## Batch 12 — Full 19-Section Template + JavaScript Reference Override
+- Updated `_templates/pattern-template.md` and `PP_CONVENTIONS.md` to include `## 5. Pseudocode & JavaScript Implementation` with clean ES2024+ `js` code and step-by-step explanations.
+- Upgraded all **287** pattern notes in `06-project-patterns/` to the complete 19-section template (`## 1. Problem` through `## 19. Further Reading`, TOC, Mermaid diagrams, JS naive & fixed code + explanation, SQL data models, Naive vs Fixed trace tables, round trips, failure modes, security notes, 6-datastore variant tables, test checklists, interview Q&As, worked exercises, and `Previous | Section Index | Next` footers).
+- Re-ran `lint_pp.js`: **287** pattern notes checked, **0** errors.

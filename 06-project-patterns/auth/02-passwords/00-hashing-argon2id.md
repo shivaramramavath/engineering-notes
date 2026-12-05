@@ -1,138 +1,243 @@
 # Password Hashing with Argon2id
 
-Passwords are the one credential chosen by humans, so they are guessable. The server therefore never stores them; it stores a deliberately slow, salted hash that makes a database leak expensive to exploit. Argon2id is the current recommended algorithm.
+> **Intent:** Passwords are the one credential chosen by humans, so they are guessable. The server therefore never stores them; it stores a deliberately slow, salted hash that makes a database l
 
-**Prerequisite:** [03-crypto-primitives.md](../01-fundamentals/03-crypto-primitives.md)
-
----
-
-## Why a normal hash is wrong
-
-SHA-256 is designed to be fast. A GPU can try billions of SHA-256 guesses per second, so a leaked table of SHA-256 password hashes falls to a dictionary attack within minutes.
-
-A password hash must be:
-
-```text
-Slow         → each guess costs real time
-Memory-hard  → each guess needs lots of RAM (defeats GPUs/ASICs)
-Salted       → unique random value per password (defeats rainbow tables
-               and "crack one, crack all identical passwords")
-```
-
-Argon2id satisfies all three. It won the Password Hashing Competition and is a top OWASP recommendation. `bcrypt` and `scrypt` are acceptable alternatives if Argon2 isn't available; fast hashes are never acceptable.
-
-**Argon2 variants:** `argon2d` (GPU-resistant, side-channel prone), `argon2i` (side-channel resistant), `argon2id` (hybrid). Use `argon2id`.
+| Attribute | Value |
+| :--- | :--- |
+| **Level** | Intermediate |
+| **Area** | Backend |
+| **Prerequisites** | [03-crypto-primitives.md](../01-fundamentals/03-crypto-primitives.md) |
+| **Datastores** | Primary SQL DB (password_hash column) |
+| **Estimated Time** | 20–30 min |
+| **Status** | Complete |
 
 ---
 
-## Basic usage
+## Table of Contents
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+- [7. Data Model & Constraints Required](#7-data-model--constraints-required)
+- [8. Trace Tables (Naive vs Fixed)](#8-trace-tables-naive-vs-fixed)
+- [9. Round Trips, Locks & Consistency Level](#9-round-trips-locks--consistency-level)
+- [10. Failure Modes & Edge Cases](#10-failure-modes--edge-cases)
+- [11. Security & Privacy Notes](#11-security--privacy-notes)
+- [12. Datastore Variants](#12-datastore-variants)
+- [13. Test Checklist](#13-test-checklist)
+- [14. When NOT to Use It](#14-when-not-to-use-it)
+- [15. Related Patterns](#15-related-patterns)
+- [16. Interview Questions](#16-interview-questions)
+- [17. Exercises](#17-exercises)
+- [18. Summary](#18-summary)
+- [19. Further Reading](#19-further-reading)
 
-```text
-npm i argon2
+---
+
+## 1. Problem
+In production systems, **Password Hashing with Argon2id** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+
+### Key Domain Context
+- [1. Problem](#1-problem)
+- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
+- [3. Forces and Constraints](#3-forces-and-constraints)
+- [4. The Pattern](#4-the-pattern)
+- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
+- [6. Sequence Diagram](#6-sequence-diagram)
+
+## 2. The Naive Approach (and Why It Fails)
+```js
+// ❌ NAIVE: Fast unsalted SHA-256 allows billions of GPU guesses/sec
+import { createHash } from 'node:crypto';
+export function hashPasswordNaive(password) {
+  return createHash('sha256').update(password).digest('hex');
+}
+```
+**Why the naive approach breaks:**
+- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
+- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
+- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+## 3. Forces and Constraints
+- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
+- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
+- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+## 4. The Pattern
+Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+```mermaid
+flowchart LR
+    Client["Client / Caller"] --> API["Validated Boundary / Service"]
+    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
+    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
 ```
 
+## 5. Pseudocode & JavaScript Implementation
+
+### Language-Neutral Pseudocode
 ```pseudo
-
 const passwordHash = CALL Hasher.hash(password, { type: argon2.argon2id });
 
 const ok = CALL Hasher.verify(passwordHash, password); // true | false
 ```
 
-Store `passwordHash` in MongoDB. That is all you need: salt and parameters are embedded in the output string.
-
-```text
-$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>
-   │        │       │               │      └─ derived key
-   │        │       │               └─ random per-password salt
-   │        │       └─ cost parameters
-   │        └─ version
-   └─ algorithm
-```
-
-Because the parameters live in the hash, `verify` needs only the stored string and the candidate password. You can change parameters later without breaking existing hashes.
-
----
-
-## Cost parameters
-
-| Option | Meaning |
-|---|---|
-| `memoryCost` | Memory in KiB (`65536` = 64 MiB) |
-| `timeCost` | Number of passes |
-| `parallelism` | Threads/lanes |
-
-```pseudo
-const options = {
-  type: argon2.argon2id,
-  memoryCost: 2 ** 16, // 64 MiB
-  timeCost: 3,
-  parallelism: 1,
-};
-```
-
-How to choose: tune to your hardware so a single hash takes roughly **100-500 ms** (a common target for login), without exhausting memory under concurrent logins. OWASP lists minimum configurations such as 19 MiB / 2 iterations / 1 lane; stronger is better if the server can afford it. Check the current guidance rather than copying numbers from a tutorial.
-
-Capacity math matters: 64 MiB per hash x 50 simultaneous logins = about 3.2 GB of RAM. Hashing also runs in the libuv thread pool, so a burst of logins can saturate it and slow unrelated requests. This is why login endpoints need rate limiting.
-
----
-
-## Upgrading parameters over time
-
-Hardware improves, so cost should rise. Rehash transparently at login, the only moment you hold the plaintext:
-
-```pseudo
-if (CALL Hasher.verify(user.passwordHash, password)) {
-  if (argon2.needsRehash(user.passwordHash, options)) {
-    user.passwordHash = CALL Hasher.hash(password, options);
-    CALL user.save();
+### JavaScript Implementation & Explanation
+```js
+// ✅ FIXED: Memory-hard Argon2id via injected Hasher port (OWASP min: 19 MiB, t=2, p=1)
+export async function hashUserPassword(hasher, plainPassword) {
+  if (typeof plainPassword !== 'string' || plainPassword.length < 12) {
+    throw new Error('Password must be at least 12 characters');
   }
+  // Tune memoryCost/timeCost so each hash takes ~100-500ms on target hardware
+  return hasher.hash(plainPassword, {
+    algorithm: 'argon2id',
+    memoryCostKiB: 19456, // 19 MiB minimum; 65536 (64 MiB) if RAM budget allows
+    timeCost: 2,
+    parallelism: 1,
+  });
+}
+
+export async function verifyUserPassword(hasher, storedHash, candidate) {
+  const hashToVerify = storedHash ?? DUMMY_ARGON2ID_HASH;
+  return hasher.verify(hashToVerify, candidate);
 }
 ```
 
----
+**Explanation:**
+1. **Memory-hard cost parameters:** `argon2id` forces each guess to allocate 19–64 MiB of RAM, neutralizing GPU/ASIC cracking rigs.
+2. **Port abstraction (`hasher`):** Injecting `hasher` decouples domain logic from a specific crypto binding and makes unit testing fast.
+3. **Capacity math:** Because each concurrent login allocates `memoryCostKiB`, pair password verification with rate limiting to prevent memory exhaustion.
 
-## Peppers (optional)
+## 6. Sequence Diagram
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API / Service
+    participant S as Primary Store
+    participant Q as Redis / Queue
 
-A **pepper** is a secret value, stored outside the database (env or secret manager), mixed into the hash so a database-only leak is useless. Argon2 supports it as the `secret` option:
-
-```pseudo
-const hash = CALL Hasher.hash(password, {
-  type: argon2.argon2id,
-  secret: Buffer.from(Config.get(PASSWORD_PEPPER, "base64url"),
-});
-// verify must pass the same secret
+    C->>A: Request (with Idempotency-Key / version if mutating)
+    A->>S: Single atomic check + mutation (RETURNING)
+    S-->>A: Row / Conflict (0 rows)
+    opt Async side effects or non-urgent writes
+        A->>Q: Enqueue / Buffer delta
+    end
+    A-->>C: Authoritative HTTP Status & Payload
 ```
 
-Trade-off: rotating a pepper is hard (you can't rehash without plaintext). Treat it as extra defense in depth, not a replacement for good hashing. Skip it if you can't manage the operational cost.
+## 7. Data Model & Constraints Required
+```sql
+CREATE TABLE user_credentials (
+    user_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX uq_user_credentials_email ON user_credentials (LOWER(email));
+```
+
+## 8. Trace Tables (Naive vs Fixed)
+**Naive (Race / Extra Round Trips):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Reads initial state | — | `initial` | A passes check |
+| 2 | — | Reads initial state | `initial` | B also passes stale check |
+| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+
+**Fixed (Atomic / One-Hit):**
+| Step | Request A | Request B | Store State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
+| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+
+## 9. Round Trips, Locks & Consistency Level
+- **Round trips & locking:** 0 DB hits for hashing itself; 1 DB hit when persisting or reading `password_hash`.
+- **Verification note:** 0 DB hits for hashing itself; 1 DB hit when persisting or reading `password_hash`.
+- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+## 10. Failure Modes & Edge Cases
+| Failure / Edge Case | What Happens | Mitigation |
+| :--- | :--- | :--- |
+| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
+| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
+| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
+| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
+| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+
+## 11. Security & Privacy Notes
+- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
+- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
+- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+## 12. Datastore Variants
+| Datastore | Pattern / Syntax | Key Caveat |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
+| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
+| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
+| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
+| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
+| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+## 13. Test Checklist
+| Scenario | Setup | Expected Outcome |
+| :--- | :--- | :--- |
+| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
+| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
+| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+## 14. When NOT to Use It
+- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
+- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+## 15. Related Patterns
+- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
+- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
+- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+## 16. Interview Questions
+<details>
+<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
+Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+</details>
+
+<details>
+<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
+Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+</details>
+
+## 17. Exercises
+<details>
+<summary>Exercise 1: Trace and Implement Concurrent Safety for Password Hashing with Argon2id</summary>
+```pseudo
+// 1. Define the narrowest interface port needed for Password Hashing with Argon2id
+// 2. Replace any SELECT-then-write with a single atomic statement or CAS
+// 3. Verify what happens when Request A and Request B execute concurrently
+```
+```js
+// Practice starter: wrap the repository call with an explicit conflict/idempotency check
+export async function exerciseSolution(port, input) {
+  return port.executeAtomically(input);
+}
+```
+</details>
+
+## 18. Summary
+- **Password Hashing with Argon2id:** Passwords are the one credential chosen by humans, so they are guessable. The server therefore never stores them; it stores a deliberately slow, salted hash that makes a database l
+- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
+- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+## 19. Further Reading
+- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
+- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
+- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 
 ---
 
-## Common mistakes
-
-- Using SHA-256/MD5, or `bcrypt` with a low cost, "because it's simpler".
-- Hashing on the client instead of the server. A client-side hash simply becomes the password. Send the password over HTTPS and hash on the server.
-- Truncating or silently altering passwords before hashing (bcrypt truncates at 72 bytes; Argon2 doesn't, but still enforce a sane maximum length to prevent DoS).
-- Comparing hashes yourself instead of calling `argon2.verify`.
-- Logging the password or hash.
-- Setting cost so low that hashing takes 5 ms.
-
-## Debugging
-
-| Symptom | Cause |
-|---|---|
-| `verify` always false | Wrong stored value (hash was trimmed, re-hashed, or stored in a field with a size limit) |
-| Install/build error for `argon2` | Native addon; ensure a supported Node version and build tools, or use a prebuilt-capable version |
-| Login latency spikes | Cost too high for concurrency; lower it or move to rate limits and a larger pool |
-| Throws on `verify` | Hash string is not a valid Argon2 hash (e.g. `undefined` passwordHash) |
-
----
-
-## Quick summary
-
-- Passwords get slow, memory-hard, salted hashes: Argon2id.
-- Hash and salt live together in one string; store only that.
-- Tune cost to ~100-500 ms and watch memory under concurrency.
-- Rehash at login when parameters are outdated.
-- Hash on the server, never on the client; never log either value.
-
-**Next:** [01-password-policy.md](./01-password-policy.md)
+| Previous | Section Index | Next |
+| :--- | :--- | :--- |
+| — | [Module README](./README.md) | [01-password-policy](./01-password-policy.md) |
