@@ -1,13 +1,13 @@
 # Queue & Cache Decision Table
 
-> **Intent:** Production-ready pattern for Queue & Cache Decision Table with atomic state guarantees and clean port interfaces.
+> **Intent:** Choose the right persistence and delivery mechanism—ACID SQL, Transactional Outbox, Redis Write-Behind, Redis TTL, or Cache-Aside—based on the exact acceptable data-loss budget of each workload.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [05-http-status-for-conflicts](./05-http-status-for-conflicts.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Prerequisites** | [Module Index](./README.md), [Queue vs Cache vs Database Decision](../async-and-caching/00-foundations/02-queue-vs-cache-vs-database-decision.md) |
+| **Datastores** | Primary SQL DB, Redis, Message Queue / Outbox |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,293 @@
 ---
 
 ## 1. Problem
-In production systems, **Queue & Cache Decision Table** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Teams routinely put the wrong workload in the wrong datastore: they send emails synchronously inside HTTP handlers (slowing responses and failing on SMTP blips), write view-count increments directly to PostgreSQL on every page load (causing row-lock contention), or store financial orders in Redis without ACID guarantees (losing orders on eviction or failover).
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Synchronous email + direct SQL counter update + unjittered cache
+export async function viewAndPurchaseNaive(db, redis, mailer, order) {
+  await db.insertOrder(order);
+  await mailer.sendReceipt(order.email);           // Blocks HTTP response; crash loses email!
+  await db.execute('UPDATE posts SET views = views + 1 WHERE id = $1', [order.postId]); // Hot row lock!
+  await redis.set(`post:${order.postId}`, JSON.stringify(order), 'EX', 300); // Stampede when 300s expires!
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Dual-write / slow response:** Calling `mailer.sendReceipt` inline adds `500ms+` to checkout and drops the receipt if the process crashes between `db.insertOrder` and `mailer.sendReceipt`.
+- **Primary DB write amplification:** Updating `views = views + 1` or `last_seen` in SQL on every request saturates WAL and row locks.
+- **Cache stampede:** Fixed TTL (`EX 300`) without jitter or single-flight causes thousands of concurrent requests to miss at `t = 300s` and hammer the DB simultaneously.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Zero-loss durability:** Orders, payments, and auth state must commit synchronously to ACID SQL (with Outbox events in the same transaction).
+- **At-least-once side effects:** Emails, webhooks, and media processing belong in an Outbox -> Queue Worker + Dead-Letter Queue (DLQ).
+- **High-throughput non-urgent writes:** View counts, `last_seen`, and analytics tolerate seconds of delta loss and belong in Redis Write-Behind (`HINCRBY` / `HSET`) + periodic batch flush.
+- **Ephemeral vs Bounded staleness:** Presence/typing/rate limits are ephemeral Redis TTL/scripts; hot read projections use Cache-Aside (`DEL` on write + TTL jitter + single-flight).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Route every workload using the **Queue & Cache Decision Table**:
+
+| Workload | Mechanism | Acceptable Loss? |
+| :--- | :--- | :--- |
+| **Order / Payment / Auth** | Synchronous ACID SQL + Outbox | **None** |
+| **Emails / Webhooks / Media** | Outbox -> Queue Worker + DLQ | **None** (at-least-once) |
+| **View counts / `last_seen` / Analytics** | Redis Write-Behind (`HINCRBY` / `HSET`) + batch flush | **Seconds of delta** |
+| **Presence / Typing / Rate Limits** | Redis TTL / Atomic Script | **Ephemeral** |
+| **Hot Read Projections** | Cache-Aside (`DEL` on write + TTL jitter + single-flight) | **Bounded TTL staleness** |
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["Incoming Request"] -->|"Zero Loss (Order/Pay/Auth)"| SQL["ACID SQL + Outbox"]
+    SQL -.->|"Async Side Effects (Email/Webhook)"| Worker["Queue Worker + DLQ"]
+    Req -->|"Seconds of Delta (Views/Analytics)"| WB["Redis Write-Behind (HINCRBY) -> Batch Flush"]
+    Req -->|"Ephemeral (Presence/Rate Limit)"| TTL["Redis TTL / Lua Script"]
+    Req -->|"Hot Read Projection"| CA["Cache-Aside (DEL + Jitter + Single-Flight)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
+// 1. Zero-loss Order + Outbox
+FUNCTION placeOrder(txRunner, order)
+    TRANSACTION txRunner
+        saved = CALL tx.insertOrder(order)
+        CALL tx.insertOutbox("order.created", saved) // Handled by Queue Worker + DLQ
     COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+    RETURN saved
+END FUNCTION
+
+// 2. Write-Behind View Counter (Seconds of delta acceptable)
+FUNCTION recordPostView(redis, postId)
+    CALL redis.hincrby("wb:post_views", postId, 1)
+END FUNCTION
+
+// 3. Cache-Aside with TTL Jitter + Single-Flight
+FUNCTION getHotProjection(redis, db, key, baseTtlSec)
+    cached = CALL redis.get(key)
+    IF cached IS NOT NULL THEN RETURN PARSE(cached)
+    RETURN SINGLE_FLIGHT(key, () =>
+        fresh = CALL db.loadProjection(key)
+        jitter = RANDOM_INT(0, baseTtlSec * 0.2)
+        CALL redis.setEx(key, baseTtlSec + jitter, SERIALIZE(fresh))
+        RETURN fresh
+    )
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
-
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
+// 1. Synchronous ACID SQL + Outbox (Zero loss for Orders / Payments / Auth)
+export async function createOrderWithOutbox(txRunner, order) {
+  return txRunner.inTransaction(async (tx) => {
+    const saved = await tx.queryOne(
+      'INSERT INTO orders (id, user_id, total_cents) VALUES ($1, $2, $3) RETURNING *',
+      [order.id, order.userId, order.totalCents],
+    );
+    await tx.execute(
+      'INSERT INTO outbox (id, topic, payload) VALUES ($1, $2, $3)',
+      [crypto.randomUUID(), 'order.created', JSON.stringify({ orderId: saved.id, email: order.email })],
+    );
+    return saved;
   });
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+// 2. Redis Write-Behind for non-urgent counters (View counts / last_seen / analytics)
+export async function bufferViewCount(redis, postId) {
+  await redis.hincrby('wb:post_views', String(postId), 1);
+}
+
+export async function flushViewCountsBatch(redis, db) {
+  // Atomically rename so concurrent HINCRBY writes go to a fresh hash
+  const batchKey = `wb:post_views:flushing:${Date.now()}`;
+  const renamed = await redis.renamenx('wb:post_views', batchKey).catch(() => 0);
+  if (!renamed) return 0;
+
+  const entries = await redis.hgetall(batchKey);
+  const ids = Object.keys(entries);
+  if (ids.length > 0) {
+    const deltas = ids.map((id) => Number(entries[id]));
+    await db.execute(
+      `UPDATE posts AS p SET views = p.views + v.delta
+       FROM UNNEST($1::uuid[], $2::bigint[]) AS v(id, delta)
+       WHERE p.id = v.id`,
+      [ids, deltas],
+    );
   }
+  await redis.del(batchKey);
+  return ids.length;
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+// 3. Cache-Aside with single-flight & TTL jitter (Hot read projections)
+export function createCacheAsideLoader({ redis, loadFromDb, baseTtlSec = 300 }) {
+  const inflight = new Map();
+
+  return async function get(key) {
+    const hit = await redis.get(key);
+    if (hit !== null) return JSON.parse(hit);
+
+    if (inflight.has(key)) return inflight.get(key);
+
+    const promise = (async () => {
+      const data = await loadFromDb(key);
+      if (data !== null) {
+        const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(baseTtlSec * 0.2)));
+        await redis.set(key, JSON.stringify(data), 'EX', baseTtlSec + jitter);
+      }
+      return data;
+    })().finally(() => inflight.delete(key));
+
+    inflight.set(key, promise);
+    return promise;
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`createOrderWithOutbox`**: Commits the order and its `"order.created"` outbox event in one ACID transaction. A background worker relays outbox rows to the queue (and moves poison messages to a DLQ after max retries).
+2. **`bufferViewCount` + `flushViewCountsBatch`**: Absorbs thousands of `HINCRBY` increments per second in Redis, then atomically `RENAMENX`es the hash and performs a single bulk `UNNEST` `UPDATE` to PostgreSQL every few seconds.
+3. **`createCacheAsideLoader`**: Coalesces concurrent cache misses for the same `key` onto one `inflight` promise (single-flight) and adds `0–20%` TTL jitter so keys do not expire in lockstep. On writes, the mutating service calls `redis.del(key)` after committing SQL.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as App Server
+    participant SQL as Primary SQL
+    participant R as Redis
+    participant W as Outbox Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /orders (View post + Checkout)
+    API->>SQL: TX: INSERT order + INSERT outbox ('order.created')
+    SQL-->>API: Committed
+    API-)R: HINCRBY wb:post_views post_1 1 (Write-Behind)
+    API->>R: DEL cache:user_orders:u1 (Cache-Aside Invalidation)
+    API-->>C: 201 Created
+    W->>SQL: Poll outbox -> Publish -> Send Email / Webhook (DLQ on fail)
+    W->>R: RENAMENX wb:post_views -> Bulk UPDATE posts in SQL
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
 CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
+    id UUID PRIMARY KEY,
     topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMPTZ
 );
+CREATE INDEX idx_outbox_unpublished ON outbox (created_at) WHERE published_at IS NULL;
+```
+```redis
+# Write-behind hash for view counts (flushed every 5-10s)
+HINCRBY wb:post_views 42 1
+
+# Ephemeral presence key (auto-expires in 30s)
+SET presence:user:42 "online" EX 30
+
+# Cache-aside hot projection (DEL on write, jittered EX on read)
+SET cache:post:42 "{\"title\":\"...\"}" EX 337
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (Inline email + direct SQL view counter):**
+| Step | Action | SQL Writes | Latency | On Crash / Spike |
+| :--- | :--- | :---: | :---: | :--- |
+| 1 | Checkout + Email + `views+1` | 2 (plus hot lock) | `650ms` | Email lost on crash; DB locked on viral post |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (Decision Table Routing):**
+| Step | Action | SQL Writes | Latency | On Crash / Spike |
+| :--- | :--- | :---: | :---: | :--- |
+| 1 | Checkout (`SQL + Outbox`) | 1 TX | `12ms` | Outbox guarantees email delivery |
+| 2 | View count (`HINCRBY`) | 0 (batched) | `<1ms` | Viral spike absorbed in Redis |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Order / Auth:** 1 ACID transaction (`READ COMMITTED`), zero loss.
+- **Email / Webhook:** At-least-once via Outbox + idempotent consumer (`inbox_messages`).
+- **Write-Behind:** 1 Redis `HINCRBY` per event; 1 bulk SQL `UPDATE` per flush interval (`5–10s` delta loss window on Redis crash).
+- **Cache-Aside:** `DEL` on write + `TTL` jitter + single-flight; bounded staleness.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Redis crashes before flush** | Unflushed `wb:post_views` deltas (last 5–10s) are lost | Acceptable only for analytics/view counts/`last_seen`; never use write-behind for money or inventory. |
+| **Cache-Aside `DEL` before TX commit** | Concurrent reader repopulates cache with pre-commit stale data | Always call `redis.del(key)` *after* the SQL transaction commits, plus keep a bounded TTL. |
+| **Poison outbox message** | Worker crashes repeatedly on malformed payload | Cap retries with exponential backoff and move to a Dead-Letter Queue (DLQ) for inspection. |
+| **`RENAMENX` fails if prior flush crashed** | `wb:post_views:flushing:...` lingers | Use a fixed `wb:post_views:flushing` key and drain it first if it already exists before renaming. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never cache authz decisions indefinitely:** If a user is banned or a token is revoked, either keep cache TTL very short or publish an explicit `DEL` invalidation.
+- **PII in Outbox / Redis:** Encrypt or minimize PII in `outbox.payload` and Redis keys; never put emails or tokens inside Redis key names (they appear in `MONITOR` and slowlogs).
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Workload | Primary Implementation | Alternative |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Order / Payment / Auth** | PostgreSQL / MySQL ACID TX + `outbox` | DynamoDB `TransactWriteItems` + DynamoDB Streams |
+| **Emails / Webhooks / Media** | Outbox poller -> SQS / RabbitMQ / Kafka + DLQ | PostgreSQL `SKIP LOCKED` job table for modest scale |
+| **View counts / `last_seen`** | Redis `HINCRBY` / `HSET` + batch SQL `UNNEST` flush | ClickHouse / Kafka for high-volume analytics |
+| **Presence / Rate Limits** | Redis `SET EX` / Lua sliding-window script | In-memory token bucket (single-node only) |
+| **Hot Read Projections** | Redis Cache-Aside (`DEL` + jitter + single-flight) | CDN / HTTP `Cache-Control` for public projections |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Crash after order commit | Kill process after TX commits, before worker runs | Outbox row persists; worker delivers email on restart |
+| Viral view spike | Send 1,000 concurrent `bufferViewCount` calls | 0 SQL writes during burst; 1 bulk `UPDATE` adds `+1000` on flush |
+| Cache stampede | Expire hot key and fire 50 parallel `get(key)` calls | `loadFromDb` executes **once** (single-flight) |
+| Poison job | Enqueue invalid payload | Retries N times with backoff, then moves to DLQ without blocking healthy jobs |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Low-traffic apps (< 10 req/s):** If a single PostgreSQL instance handles all reads and counters with `< 5%` CPU, skip Redis Cache-Aside and Write-Behind until metrics prove contention.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Queue vs Cache vs Database Decision](../async-and-caching/00-foundations/02-queue-vs-cache-vs-database-decision.md)
+- [Enqueue via Outbox](../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Non-Urgent Database Updates via Redis](../async-and-caching/02-write-behind/00-non-urgent-database-updates-via-redis.md)
+- [Cache-Aside, Write-Through, and Invalidation](../async-and-caching/03-caching/00-cache-aside-write-through-and-invalidation.md)
+- [Stampede Protection with Single-Flight and Jitter](../async-and-caching/03-caching/01-stampede-protection-with-single-flight-and-jitter.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should you never use Redis Write-Behind for payment balances or inventory, even with Redis persistence enabled?</summary>
+Even with AOF `everysec`, Redis can lose up to 1 second of acknowledged writes on a crash or failover, and it cannot participate in an ACID transaction with your SQL orders table. Write-Behind is only appropriate when losing a few seconds of deltas (like view counts or `last_seen`) is acceptable.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why do we `DEL` a cache key on write instead of `SET`ting the new value directly?</summary>
+Two concurrent writers (`W1` then `W2`) can commit to SQL in order `W1 -> W2` but write to Redis out of order (`W2 -> W1`), leaving stale `W1` data cached until TTL expiry. Deleting the key after SQL commit forces the next reader to load the latest state.
+</details>
+
+<details>
+<summary>3. How do TTL jitter and single-flight work together to prevent cache stampedes?</summary>
+TTL jitter spreads out key expirations over time so thousands of keys don't expire at once. Single-flight ensures that when a single hot key *does* expire, only one concurrent request queries the database while peer requests await that same promise.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Queue & Cache Decision Table</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Queue & Cache Decision Table
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
+<summary>Exercise 1: Classify 4 new product features</summary>
+Classify each feature using the Queue & Cache Decision Table:
+1. Sending a Slack notification when a deployment finishes.
+2. Tracking a user's `last_active_at` timestamp on every API call.
+3. Recording a subscription invoice payment.
+4. Serving a public user profile bio read 5,000 times/sec.
+
+- **1. Slack notification:** Outbox -> Queue Worker + DLQ (at-least-once, zero loss).
+- **2. `last_active_at`:** Redis Write-Behind (`HSET`) + batch flush (seconds of delta acceptable).
+- **3. Invoice payment:** Synchronous ACID SQL + Outbox (zero loss).
+- **4. Public profile bio:** Cache-Aside (`DEL` on write + TTL jitter + single-flight).
 </details>
 
 ## 18. Summary
-- **Queue & Cache Decision Table:** Production-ready pattern for Queue & Cache Decision Table with atomic state guarantees and clean port interfaces.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Orders / Payments / Auth:** Synchronous ACID SQL + Outbox (zero loss).
+- **Emails / Webhooks / Media:** Outbox -> Queue Worker + DLQ (at-least-once).
+- **View counts / `last_seen` / Analytics:** Redis Write-Behind (`HINCRBY`/`HSET`) + batch flush (seconds of delta).
+- **Presence / Rate Limits:** Redis TTL / Atomic Script (ephemeral).
+- **Hot Read Projections:** Cache-Aside (`DEL` on write + TTL jitter + single-flight, bounded TTL staleness).
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Microservices.io: Transactional Outbox Pattern](https://microservices.io/patterns/data/transactional-outbox.html)
+- [Redis Documentation: Caching & Write-Behind Patterns](https://redis.io/docs/latest/develop/use-cases/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [05-http-status-for-conflicts](./05-http-status-for-conflicts.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: HTTP Status Codes for Conflicts](./05-http-status-for-conflicts.md) | [Section Index](./README.md) | [Next: —](./README.md)

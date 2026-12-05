@@ -1,14 +1,14 @@
 # Anti-Pattern: Giant Transactions
 
-> **Intent:** - **Symptom:** Wrapping 100k bulk rows or Argon2id hashing + email sending inside one long `BEGIN ... COMMIT`.
+> **Intent:** Prevent connection pool exhaustion, lock contention, WAL bloat, and deadlocks by preparing CPU-heavy work before `BEGIN`, chunking bulk writes into bounded batches (e.g., 500 rows), and deferring external side effects via an outbox.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [10-polling-storms](./10-polling-storms.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [08-locks-held-across-network-calls](./08-locks-held-across-network-calls.md), [Enqueue via Outbox](../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md) |
+| **Datastores** | Primary SQL DB (PostgreSQL / MySQL / SQLite), Outbox / Queue |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,284 @@
 ---
 
 ## 1. Problem
-In production systems, **Anti-Pattern: Giant Transactions** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Developers frequently wrap an entire business workflow—such as importing 100,000 CSV users, running Argon2id password hashing, generating PDFs, and sending welcome emails—inside a single `BEGIN ... COMMIT` transaction.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A transaction that stays open for seconds or minutes holds a dedicated database connection out of the pool, accumulates row-level locks across thousands of rows, prevents PostgreSQL `VACUUM` from reclaiming dead tuples (bloat), and risks hitting `lock_timeout` or `statement_timeout`. Worse, if row #99,999 fails or an email SMTP call times out, the database spends minutes rolling back 99,999 rows—while other endpoints stall waiting for connections.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: 100k rows + Argon2id CPU hashing + SMTP email inside ONE giant transaction
+export async function importUsersNaive(db, hasher, mailer, rawUsers) {
+  return db.transaction(async (tx) => {
+    for (const user of rawUsers) {
+      // 1. CPU-heavy Argon2id (~80ms each -> 8,000 seconds for 100k rows!) while holding a DB connection
+      const passwordHash = await hasher.hash(user.tempPassword);
+      // 2. Row-by-row round trip inside the same long-lived transaction
+      await tx.query(
+        'INSERT INTO users (email, password_hash) VALUES ($1, $2)',
+        [user.email, passwordHash]
+      );
+      // 3. External network call while holding DB locks & connection
+      await mailer.sendWelcome(user.email);
+    }
+  });
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Connection pool starvation:** One import ties up a precious DB connection for minutes or hours, starving all unrelated API traffic.
+- **CPU + I/O inside `BEGIN ... COMMIT`:** Argon2id hashing and SMTP calls keep the transaction idle-in-transaction or actively holding locks far longer than needed.
+- **Massive rollback & WAL spikes:** A single constraint violation at row 85,000 rolls back 85,000 inserts, generating huge undo/WAL volume.
+- **Deadlocks & vacuum freeze:** Long-running transactions pin `xmin` in MVCC databases (PostgreSQL), blocking `VACUUM` across the entire cluster.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Short Lock & Transaction Windows:** Keep every `BEGIN ... COMMIT` strictly under ~50–200 ms, containing only fast SQL statements.
+- **CPU Preparation Before `BEGIN`:** Perform validation, normalization, and Argon2id hashing *before* acquiring a database connection/transaction.
+- **Bounded Batching:** Split 100k bulk imports into idempotent chunks of ~500 rows, each in its own short transaction with `ON CONFLICT DO NOTHING` (or `DO UPDATE`).
+- **Deferred Side Effects:** Write an `outbox_events` row inside each batch transaction so emails/webhooks run asynchronously after commit.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Restructure long workflows into three phases:
+1. **Prepare (outside TX):** Validate input, compute Argon2id hashes, and build deterministic payloads in memory (or in a streaming batch).
+2. **Commit in Chunks (short TXs of ~500 rows):** For each chunk, open a short transaction, bulk-insert users (`UNNEST` / multi-row `VALUES` + `ON CONFLICT`), and insert corresponding `outbox_events` rows, then `COMMIT` immediately.
+3. **Dispatch Async (worker):** A background worker reads `outbox_events` and sends welcome emails independently.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Input["100k Rows"] --> Chunk["Split into Chunks of 500"]
+    Chunk --> Prep["1. CPU Prep Outside TX\n(Validate + Argon2id Hash)"]
+    Prep --> TX["2. Short TX (< 50ms)\nBulk INSERT + Outbox INSERT -> COMMIT"]
+    TX -.->|"More Chunks"| Chunk
+    TX -->|"After Commit"| Worker["3. Outbox Worker\nSend Welcome Emails"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE UserBatchRepository
+    FUNCTION upsertChunkWithOutbox(preparedUsers, outboxEvents) -> InsertedCount
+END INTERFACE
+
+FUNCTION importUsersInBatches(repo, hasher, rawUsers, batchSize = 500)
+    totalInserted = 0
+
+    FOR chunk IN splitIntoChunks(rawUsers, batchSize)
+        // Phase 1: Do all CPU-intensive work BEFORE opening any DB transaction
+        prepared = []
+        FOR user IN chunk
+            hash = hasher.hash(user.tempPassword)
+            prepared.APPEND({ email: normalizeEmail(user.email), passwordHash: hash })
+        END FOR
+
+        // Phase 2: Short atomic transaction for this 500-row chunk + outbox events
+        events = MAP(prepared, u => { type: "user.welcome_email", payload: { email: u.email } })
+        inserted = repo.upsertChunkWithOutbox(prepared, events)
+        totalInserted = totalInserted + inserted
+    END FOR
+
+    RETURN totalInserted
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+function* chunkArray(items, size) {
+  for (let i = 0; i < items.length; i += size) {
+    yield items.slice(i, i + size);
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Imports a large user list without giant transactions:
+ * 1) Hashes passwords in bounded concurrency BEFORE opening a DB transaction.
+ * 2) Commits each 500-row batch + outbox events in its own short transaction.
+ * 3) Relies on idempotent ON CONFLICT so failed batches can be safely retried.
+ */
+export async function importUsersSafely(
+  { userBatchRepo, passwordHasher, logger },
+  rawUsers,
+  { batchSize = 500, hashConcurrency = 4 } = {}
+) {
+  let totalProcessed = 0;
+  let totalInserted = 0;
+  let batchIndex = 0;
+
+  for (const chunk of chunkArray(rawUsers, batchSize)) {
+    batchIndex += 1;
+
+    // Phase 1: CPU-heavy Argon2id hashing happens OUTSIDE any DB transaction
+    const preparedUsers = [];
+    for (let i = 0; i < chunk.length; i += hashConcurrency) {
+      const slice = chunk.slice(i, i + hashConcurrency);
+      const hashedSlice = await Promise.all(
+        slice.map(async (u) => ({
+          email: u.email.trim().toLowerCase(),
+          passwordHash: await passwordHasher.hash(u.tempPassword),
+        }))
+      );
+      preparedUsers.push(...hashedSlice);
+    }
+
+    // Build outbox events for welcome emails (sent asynchronously by worker)
+    const outboxEvents = preparedUsers.map((u) => ({
+      eventType: 'user.imported',
+      dedupeKey: `welcome:${u.email}`,
+      payload: { email: u.email },
+    }));
+
+    // Phase 2: Short, single-round-trip bulk transaction (typically < 30ms)
+    const { insertedCount } = await userBatchRepo.upsertBatchWithOutbox(
+      preparedUsers,
+      outboxEvents
+    );
+
+    totalProcessed += preparedUsers.length;
+    totalInserted += insertedCount;
+    logger?.info('batch_committed', { batchIndex, insertedCount, totalProcessed });
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return { totalProcessed, totalInserted, batches: batchIndex };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Chunking (`batchSize = 500`):** Splits arbitrarily large inputs (e.g., 100,000 rows) into small, predictable batches so each transaction touches at most 500 rows.
+2. **CPU work before `BEGIN`:** `passwordHasher.hash` (Argon2id) runs in bounded `hashConcurrency` groups *before* `userBatchRepo.upsertBatchWithOutbox` is called, so zero DB locks or connections are held during CPU hashing.
+3. **Outbox instead of inline SMTP:** `outboxEvents` are inserted in the same short transaction as the 500 users. If a batch rolls back, no phantom emails are sent; once committed, a worker sends emails asynchronously.
+4. **Idempotent retries:** Because the repository uses `ON CONFLICT (email) DO NOTHING` (and `dedupeKey` on outbox), resuming an interrupted 100k import from batch 140 is completely safe.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant J as Import Job
+    participant H as Argon2id Hasher
+    participant DB as Primary SQL DB
+    participant Q as Outbox Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    loop For each chunk of 500 users
+        J->>H: Hash 500 passwords (no DB connection held)
+        H-->>J: 500 passwordHashes
+        J->>DB: BEGIN; Bulk INSERT 500 users ON CONFLICT DO NOTHING; Bulk INSERT outbox_events; COMMIT
+        DB-->>J: Committed (~25ms)
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    Q->>DB: Poll/claim outbox_events (SKIP LOCKED)
+    Q->>Q: Send welcome emails asynchronously
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE users (
+    id            BIGSERIAL PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE outbox_events (
+    id          BIGSERIAL PRIMARY KEY,
+    event_type  TEXT NOT NULL,
+    dedupe_key  TEXT NOT NULL UNIQUE,
+    payload     JSONB NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+```sql
+-- Inside each 500-row batch transaction (PostgreSQL UNNEST bulk insert):
+INSERT INTO users (email, password_hash)
+SELECT * FROM UNNEST($1::text[], $2::text[])
+ON CONFLICT (email) DO NOTHING
+RETURNING email;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (100k Rows in 1 Giant Transaction):**
+| Time | Action | DB Connection | Locks Held | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| `0s` | `BEGIN` | Held by import | 0 | Pool loses 1 connection |
+| `600s` | Hashing + inserting row 7,500 | Still held | 7,500 row locks | `VACUUM` blocked; API pool under pressure |
+| `1200s` | SMTP timeout at row 15,000 | Rollback triggered | 15,000 locks until rollback finishes | **All 15,000 rows lost; 20 min wasted** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Prepare Outside TX + 500-Row Chunks + Outbox):**
+| Time | Action | DB Connection | Locks Held | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| `0–40s` | Hash 500 passwords | **Not held** | **0** | API traffic completely unaffected |
+| `40.03s` | `BEGIN` -> Bulk `INSERT` 500 + Outbox -> `COMMIT` | Held **30 ms** | 500 rows for **30 ms** | Batch 1 durable; connection released |
+| `40.04s` | Outbox worker sends emails | Separate worker | 1 outbox row | **Fault-isolated; resumable per chunk** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 100,000+ sequential SQL round trips + 100,000 SMTP round trips inside **1** giant transaction.
+- **Fixed round trips:** 1 bulk `INSERT` + 1 bulk outbox `INSERT` per 500-row batch (~200 short transactions total for 100k rows).
+- **Locking / Isolation:** Each batch holds row locks for `< 50 ms` under `READ COMMITTED`.
+- **Consistency:** Per-batch atomicity (users + their outbox events commit together), with eventual consistency for email delivery.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Crash after 40 of 200 batches** | First 20,000 users are committed; remaining 80,000 are not | Track batch cursor/checkpoint and resume; `ON CONFLICT DO NOTHING` skips already-imported rows |
+| **Duplicate emails inside the same chunk** | `ON CONFLICT` in bulk `INSERT` can fail if same key appears twice in one statement | Deduplicate `chunk` by normalized `email` in memory before SQL `INSERT` |
+| **Batch size too large (e.g., 50,000)** | Exceeds parameter limit (`65535` in PG) or spikes WAL | Keep `batchSize` between `200` and `1000` (500 is a sweet spot) |
+| **Outbox table grows unboundedly** | Polling slows down | Archive/delete `sent` outbox rows older than 7 days in small batches |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never log `tempPassword` or `passwordHash`:** Keep batch progress logs strictly to counts and `batchIndex`.
+- **Argon2id memory limits:** When running `hashConcurrency = 4` in parallel, ensure `4 * argon2MemoryCost` fits comfortably inside container RAM to avoid OOM kills.
+- **Statement timeouts:** Set `SET LOCAL statement_timeout = '5000ms'` inside batch transactions so a runaway query fails fast rather than wedging the pool.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL:** Use `UNNEST($1::text[], $2::text[])` for single-statement 500-row bulk inserts, or `COPY` for staging tables followed by `INSERT ... SELECT ... ON CONFLICT`.
+- **MySQL:** Use multi-row `INSERT INTO users (email, password_hash) VALUES (...), (...) ON DUPLICATE KEY UPDATE id = id` (or `INSERT IGNORE`), keeping `innodb_lock_wait_timeout` low.
+- **SQLite:** SQLite serializes all writers; wrapping 500 rows in a single `BEGIN IMMEDIATE ... COMMIT` is **dramatically faster** than 500 autocommit transactions while still keeping write-lock duration under ~20 ms.
+- **MongoDB / DynamoDB:** Use `bulkWrite` (MongoDB, `ordered: false`, chunks of 500) or `BatchWriteItem` (DynamoDB, max 25 items per call with `UnprocessedItems` retry).
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Verify `passwordHasher.hash` completes *before* `userBatchRepo.upsertBatchWithOutbox` is invoked.
+- [ ] Test a 1,250-row import with `batchSize = 500` and verify 3 separate batch commits (`500`, `500`, `250`).
+- [ ] Simulate failure on batch 2 and verify batch 1 remains committed and re-running skips batch 1 via `ON CONFLICT`.
+- [ ] Verify duplicate emails within the input do not crash the batch.
+- [ ] Verify outbox events are created atomically with the users in the same batch transaction.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Strict all-or-nothing 100k rollback requirement:** If business rules forbid partial import visibility (e.g., an atomic accounting ledger swap), stage the 100k rows into a temporary/staging table in batches first, then perform **one** fast metadata pointer swap or validated merge.
+- **Single small write (1–10 rows):** No chunking needed; just ensure CPU hashing and network calls stay outside `BEGIN ... COMMIT`.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [08-locks-held-across-network-calls](./08-locks-held-across-network-calls.md)
+- [12-one-statement-vs-transaction](./12-one-statement-vs-transaction.md)
+- [14-queue-vs-inline](./14-queue-vs-inline.md)
+- [Enqueue via Outbox](../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Partial Failure in Bulk Endpoints](../api-patterns/01-resources/03-partial-failure-in-bulk-endpoints.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
+1. **Why does a single 10-minute transaction hurt unrelated queries in PostgreSQL even if it only touches one table?**
+   <details><summary>Answer</summary>
+   First, it holds a connection from the pool for 10 minutes. Second, PostgreSQL MVCC cannot vacuum dead tuples created after that transaction's snapshot `xmin`, causing table and index bloat across the database.
+   </details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+2. **How do you make a 100k-row import resumable if batch #120 fails halfway through?**
+   <details><summary>Answer</summary>
+   Use idempotent bulk inserts (`ON CONFLICT DO NOTHING` or `DO UPDATE`) paired with a progress checkpoint (e.g., job offset or cursor). On retry, already-committed batches are safely skipped.
+   </details>
+
+3. **Why shouldn't you send welcome emails inside the batch transaction?**
+   <details><summary>Answer</summary>
+   SMTP/HTTP calls are slow and unreliable, holding DB locks across network I/O, and if the transaction later rolls back, you cannot "unsend" the email. Writing to an `outbox_events` table inside the batch transaction guarantees at-least-once delivery only after commit.
+   </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Anti-Pattern: Giant Transactions</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Anti-Pattern: Giant Transactions
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. **Staging table swap:** Design a two-phase bulk import where 100k rows are loaded into `users_staging` in 500-row batches, validated with a single SQL query, and promoted into `users` atomically.
+2. **Deadlock-safe ordering:** Explain why sorting each 500-row chunk by `email` (or primary key) before `INSERT ... ON CONFLICT DO UPDATE` prevents deadlocks when two concurrent bulk imports overlap.
 
 ## 18. Summary
-- **Anti-Pattern: Giant Transactions:** - **Symptom:** Wrapping 100k bulk rows or Argon2id hashing + email sending inside one long `BEGIN ... COMMIT`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Never** run Argon2id hashing, PDF generation, or SMTP/HTTP calls inside `BEGIN ... COMMIT`.
+- **Chunk bulk operations** into ~500-row idempotent transactions (`ON CONFLICT`).
+- **Defer side effects** via an `outbox_events` table committed in the same short transaction.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [PostgreSQL Documentation: Populating a Database](https://www.postgresql.org/docs/current/populate.html)
+- [Brandur Leach: Transactionally Staged Job Drains (Outbox Pattern)](https://brandur.org/job-drain)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [10-polling-storms](./10-polling-storms.md) | [Module README](./README.md) | [12-one-statement-vs-transaction](./12-one-statement-vs-transaction.md) |
+**Navigation:** [Previous: Polling Storms](./10-polling-storms.md) | [Section Index](./README.md) | [Next: One Statement vs Explicit Transaction](./12-one-statement-vs-transaction.md)

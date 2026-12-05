@@ -1,14 +1,14 @@
 # Anti-Pattern: Check-Then-Insert
 
-> **Intent:** - **Symptom:** `SELECT` to check if email/slug exists, then `INSERT`.
+> **Intent:** Eliminate TOCTOU duplicate-creation races by enforcing uniqueness in the datastore via a `UNIQUE` constraint and single-statement `INSERT ... ON CONFLICT DO NOTHING RETURNING *`.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Check-Then-Act Race Explained](../data-access/00-foundations/01-check-then-act-race-explained.md), [Constraints as the Source of Truth](../data-access/00-foundations/02-constraints-as-the-source-of-truth.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), MongoDB, DynamoDB, Redis |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,309 @@
 ---
 
 ## 1. Problem
-In production systems, **Anti-Pattern: Check-Then-Insert** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A user signs up with `alice@example.com`, claims a workspace slug `acme-corp`, or redeems a one-time promo code `WELCOME20`. Under normal single-threaded testing, checking whether the record exists before inserting works every time. In production, two requests arrive within milliseconds of each other—because a user double-clicked **Submit**, a mobile client retried after a flaky network timeout, or two separate users raced for the same slug.
+
+Without database-level enforcement, both requests succeed, creating two accounts with the same email, two workspaces with the same slug, or two promo redemptions for a single-use code. Downstream queries that assume uniqueness (`SELECT ... WHERE email = ?` expecting at most one row) begin throwing unexpected-multiple-row errors or silently reading the wrong record.
 
 ## 2. The Naive Approach (and Why It Fails)
-```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+
+```sql
+-- Round trip 1: Application checks if the email is already taken
+SELECT id FROM users WHERE email = 'alice@example.com';
+
+-- Application sees 0 rows and proceeds...
+-- Round trip 2: Application inserts the new user
+INSERT INTO users (id, email, name)
+VALUES ('usr_01', 'alice@example.com', 'Alice');
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+This is a classic **Time-of-Check to Time-of-Use (TOCTOU)** race condition:
+
+1. **Gap between read and write:** Under `READ COMMITTED` (the default in PostgreSQL) or even in SQLite when two connections read before either writes, Request A and Request B both execute `SELECT` and both observe `0 rows`.
+2. **Missing `UNIQUE` constraint:** If the table lacks a `UNIQUE` index on `email`, both `INSERT` statements succeed. Verified on **SQLite 3.50.4**: two concurrent check-then-insert flows resulted in **2 duplicate rows inserted** for the same key.
+3. **Unhandled constraint crash:** Even if a `UNIQUE` index exists, naive code that checks first and does not handle conflict errors will crash with an unhandled `500 Internal Server Error` (`23505 unique_violation` in PostgreSQL, `1062 ER_DUP_ENTRY` in MySQL, `SQLITE_CONSTRAINT_UNIQUE` in SQLite) instead of returning a clean `409 Conflict` or idempotent result.
+4. **Wasted round trip:** Every happy-path insert pays for an extra `SELECT` network round trip that provides zero safety guarantee.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Concurrency:** Multiple API workers and browser tabs can submit identical payloads simultaneously.
+- **Latency budget:** Eliminating the pre-flight `SELECT` cuts write-path database round trips in half (from 2 to 1).
+- **Correctness under `READ COMMITTED`:** The solution must be safe at default isolation levels without requiring `SERIALIZABLE` retries for every signup.
+- **Canonicalization:** Email addresses (`Alice@Example.com` vs `alice@example.com`) and slugs (`Acme-Corp` vs `acme-corp`) must be normalized before uniqueness is evaluated.
+- **Caller semantics:** The caller needs to know unambiguously whether the row was newly created (`201 Created`) or already existed (`409 Conflict` or idempotent `200 OK`).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Move uniqueness enforcement entirely into the datastore using a `UNIQUE` index, and perform the conditional creation in **one atomic statement** (`INSERT ... ON CONFLICT DO NOTHING RETURNING *`).
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    C["Client Request"] --> N["Normalize Key (lowercase, trim)"]
+    N --> DB["Single Atomic INSERT ... ON CONFLICT DO NOTHING RETURNING *"]
+    DB -->|"Row returned"| Created["201 Created (New Row)"]
+    DB -->|"0 rows returned"| Conflict["409 Conflict (Already Exists)"]
 ```
+
+Instead of asking the database *"Does this exist?"* and then saying *"Insert it"*, you tell the database: *"Insert this if and only if the unique key is unoccupied, and tell me whether you inserted it."* The database acquires an index lock on the unique key during the `INSERT`, serializing concurrent attempts for the exact same key while allowing different keys to proceed in parallel.
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE UserStore
+    FUNCTION insertUserIfAbsent(id, normalizedEmail, displayName) -> Row OR NULL
+END INTERFACE
+
+FUNCTION registerUser(store, rawEmail, displayName, idGenerator)
+    normalizedEmail = TRIM(LOWERCASE(rawEmail))
+    IF normalizedEmail IS EMPTY THEN
+        RETURN Error(400, "Email is required")
+    END IF
+
+    newId = idGenerator.nextId()
+    insertedRow = store.insertUserIfAbsent(newId, normalizedEmail, displayName)
+
+    IF insertedRow IS NULL THEN
+        RETURN Error(409, "An account with this email already exists")
+    END IF
+
+    RETURN Created(201, insertedRow)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class ConflictError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ConflictError';
+    this.statusCode = 409;
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValidationError';
+    this.statusCode = 400;
+  }
+}
+
+/**
+ * Registers a user without a pre-flight SELECT.
+ * @param {{ insertUserIfAbsent: (user: { id: string, email: string, name: string }) => Promise<object|null> }} userStore
+ * @param {{ nextId: () => string }} idGenerator
+ * @param {{ email: string, name: string }} input
+ */
+export async function registerUser(userStore, idGenerator, input) {
+  const email = String(input.email ?? '').trim().toLowerCase();
+  const name = String(input.name ?? '').trim();
+
+  if (!email || !email.includes('@')) {
+    throw new ValidationError('A valid email address is required.');
+  }
+  if (!name) {
+    throw new ValidationError('Display name is required.');
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  const created = await userStore.insertUserIfAbsent({
+    id: idGenerator.nextId(),
+    email,
+    name,
+  });
+
+  if (!created) {
+    throw new ConflictError('An account with this email already exists.');
+  }
+
+  return created;
+}
+
+/**
+ * Example PostgreSQL / SQLite adapter implementing the UserStore port.
+ */
+export function createSqlUserStore(db) {
+  return {
+    async insertUserIfAbsent({ id, email, name }) {
+      const sql = `
+        INSERT INTO users (id, email, name)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (email) DO NOTHING
+        RETURNING id, email, name, created_at
+      `;
+      const result = await db.query(sql, [id, email, name]);
+      return result.rows[0] ?? null;
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **Canonicalize at the boundary:** `email` is trimmed and lowercased before touching the database so `Alice@example.com` and `alice@example.com` collide on the same unique key.
+2. **Generate IDs before the insert:** A UUID/ULID is generated in-app (or via `DEFAULT gen_random_uuid()` in SQL) so the single `INSERT` carries everything needed.
+3. **Single atomic statement:** `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *` attempts the insert. If the `UNIQUE` index on `email` is free, the row is inserted and returned.
+4. **Zero-row conflict signal:** If another transaction already committed (or is holding an uncommitted lock on) that `email`, `ON CONFLICT DO NOTHING` suppresses the error and returns `0` rows (`null` from the adapter).
+5. **Explicit domain error:** `registerUser` translates `null` into a `409 ConflictError` without leaking database driver error codes into business logic.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C1 as Client A
+    participant C2 as Client B
+    participant API as API Server
+    participant DB as SQL Database (UNIQUE email)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    par Concurrent Requests for alice@example.com
+        C1->>API: POST /users (alice@example.com)
+        C2->>API: POST /users (alice@example.com)
     end
-    A-->>C: Authoritative HTTP Status & Payload
+
+    API->>DB: Tx A: INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *
+    Note over DB: Tx A acquires unique index lock on 'alice@example.com'
+    API->>DB: Tx B: INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *
+    Note over DB: Tx B blocks briefly waiting for Tx A's index lock
+
+    DB-->>API: Tx A commits & returns { id: 'usr_01', email: 'alice@example.com' }
+    API-->>C1: 201 Created
+
+    Note over DB: Tx B wakes up, sees committed key, triggers ON CONFLICT DO NOTHING
+    DB-->>API: Tx B returns 0 rows
+    API-->>C2: 409 Conflict
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE users (
+    id          TEXT PRIMARY KEY,
+    email       TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Case-insensitive unique index ensures 'Alice@x.com' and 'alice@x.com'
+-- can never coexist even if a caller forgets to lowercase in app code.
+CREATE UNIQUE INDEX users_email_lower_uq
+    ON users (LOWER(email));
+
+-- For soft-deleted tables, use a partial unique index so deleted emails
+-- can be re-registered later:
+-- CREATE UNIQUE INDEX users_active_email_uq
+--     ON users (LOWER(email)) WHERE deleted_at IS NULL;
 ```
+
+Note: If you use `ON CONFLICT (LOWER(email)) DO NOTHING`, the `ON CONFLICT` target must match the expression index definition (`ON CONFLICT ((LOWER(email))) DO NOTHING` in PostgreSQL, or `ON CONFLICT (email)` if `email` is stored normalized with a plain `UNIQUE (email)` constraint).
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Check-Then-Insert without `UNIQUE` constraint, `READ COMMITTED`):**
+
+| Step | Request A (`alice@example.com`) | Request B (`alice@example.com`) | `users` Table State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `SELECT id FROM users WHERE email = 'alice@example.com'` | — | `[]` | Req A sees 0 rows |
+| 2 | — | `SELECT id FROM users WHERE email = 'alice@example.com'` | `[]` | Req B sees 0 rows |
+| 3 | `INSERT INTO users VALUES ('usr_01', 'alice@example.com')` | — | `[usr_01]` | Req A succeeds |
+| 4 | — | `INSERT INTO users VALUES ('usr_02', 'alice@example.com')` | `[usr_01, usr_02]` | **BUG: 2 duplicate rows!** |
+
+**Fixed (`UNIQUE (email)` + `INSERT ... ON CONFLICT DO NOTHING RETURNING *`):**
+
+| Step | Request A (`alice@example.com`) | Request B (`alice@example.com`) | `users` Table State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *` | — | `[usr_01 (uncommitted)]` | Req A locks key `'alice@example.com'` |
+| 2 | — | `INSERT ... ON CONFLICT (email) DO NOTHING RETURNING *` | `[usr_01 (uncommitted)]` | Req B waits on index lock |
+| 3 | Commits Tx A | — | `[usr_01]` | Req A returns `usr_01` (`201 Created`) |
+| 4 | — | Sees conflict, `DO NOTHING` | `[usr_01]` | Req B returns 0 rows (`409 Conflict`) |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 2 (`SELECT`, then `INSERT`).
+- **Fixed round trips:** 1 (`INSERT ... ON CONFLICT DO NOTHING RETURNING *`).
+- **Locking / Isolation:** Works safely under `READ COMMITTED`. The datastore briefly holds an index-value lock on the specific unique key while the `INSERT` executes, without locking the whole table.
+- **Observed verification:** On **SQLite 3.50.4**, running two concurrent check-then-insert sequences without a `UNIQUE` constraint inserted 2 duplicate rows; adding `UNIQUE` + `ON CONFLICT DO NOTHING RETURNING *` guaranteed 1 row inserted and 0 rows returned to the loser.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client retry / double-click** | Second request arrives after first succeeded and receives `409 Conflict` (or idempotent `200` if using an idempotency key). | Pair with an idempotency key if the client expects `200`/`201` replay on retry. |
+| **Network timeout after DB commit** | DB inserted the row, but the response dropped before reaching the client. | Client retry hits `ON CONFLICT` cleanly; never creates a duplicate row. |
+| **Multiple `UNIQUE` constraints on one table** | e.g., both `email` and `username` are unique. `ON CONFLICT DO NOTHING` suppresses *any* unique conflict, hiding which field collided. | Omit the target (`ON CONFLICT DO NOTHING`) only if generic 409 is okay, or catch `23505` / `constraint_name` to report `"email taken"` vs `"username taken"`. |
+| **PostgreSQL `SERIAL` / `IDENTITY` gap** | On conflict, the sequence still increments even though no row is inserted. | Expected behavior in Postgres; never rely on gapless auto-increment IDs. |
+| **Read-replica lag** | Checking a read replica before inserting to primary amplifies the race window. | Never read-before-write on a replica; let the primary's `UNIQUE` index decide. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Account enumeration:** Returning `409 Conflict` with `"An account with this email already exists"` on a public signup endpoint lets attackers probe whether an email is registered. For public auth signup, consider sending a generic `"Check your email"` response and emailing either a verification link or a `"Someone tried to sign up with your email"` notice.
+- **Log hygiene:** Never log raw emails, promo codes, or PII in conflict error logs; log a hashed identifier or request correlation ID instead.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `INSERT INTO users (...) VALUES (...) ON CONFLICT (email) DO NOTHING RETURNING *` | Sequence values advance on conflict; `ON CONFLICT` requires an exact matching `UNIQUE` index. |
+| **MySQL** | `INSERT IGNORE INTO users (...) VALUES (...)` or `ON DUPLICATE KEY UPDATE id = id` | `INSERT IGNORE` also downgrades `NOT NULL` / type errors to warnings; prefer catching `ER_DUP_ENTRY` (`1062`) or checking `affectedRows`. |
+| **SQLite** | `INSERT INTO users (...) VALUES (...) ON CONFLICT (email) DO NOTHING RETURNING *` | Supported since SQLite 3.35.0 (`RETURNING`) and 3.24.0 (`ON CONFLICT`). |
+| **MongoDB** | Unique index + `insertOne()` catching error code `11000` (`DuplicateKey`), or `findOneAndUpdate` with `$setOnInsert` + `upsert: true` | `findOneAndUpdate` with `upsert: true` still requires a `UNIQUE` index to prevent duplicate inserts under race. |
+| **DynamoDB** | `PutItem` with `ConditionExpression: "attribute_not_exists(pk)"` | Throws `ConditionalCheckFailedException` if the item exists; 1 WCU, zero pre-read. |
+| **Redis** | `SET key value NX EX ttl` | `NX` means "set only if not exists" in a single atomic command. |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path | Empty `users` table; valid email & name | 1 row inserted; `201 Created` returned with user object. |
+| Concurrent duplicate | `Promise.all` firing 10 identical `registerUser` calls simultaneously | Exactly 1 succeeds (`201`); 9 fail with `ConflictError` (`409`); `COUNT(*)` in DB is `1`. |
+| Case sensitivity | Insert `Alice@Example.com`, then `alice@example.com` | Second call fails with `409`; only 1 row in DB. |
+| Different keys in parallel | Concurrent inserts for `alice@example.com` and `bob@example.com` | Both succeed (`201`); no unnecessary blocking. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **When you need to return the existing row (Get-or-Create):** Use `ON CONFLICT DO NOTHING` followed by a fallback `SELECT` (or `ON CONFLICT DO UPDATE SET ... RETURNING *` when touching `updated_at` is acceptable).
+- **When you need to distinguish *which* unique column collided:** If a table has both `UNIQUE(email)` and `UNIQUE(username)`, catching the driver's unique-violation error and inspecting `err.constraint` lets you return a field-specific validation error (`"username is taken"` vs `"email is taken"`).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+
+- [Check-Then-Act Race Explained](../data-access/00-foundations/01-check-then-act-race-explained.md)
+- [Constraints as the Source of Truth](../data-access/00-foundations/02-constraints-as-the-source-of-truth.md)
+- [Create If Not Exists in One Statement](../data-access/01-create/00-create-if-not-exists-in-one-statement.md)
+- [Get or Create Returning the Row](../data-access/01-create/01-get-or-create-returning-the-row.md)
+- [Soft Delete with Partial Unique Index](../data-access/04-read/07-soft-delete-with-partial-unique-index.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why isn't wrapping `SELECT` + `INSERT` in a `BEGIN ... COMMIT` transaction enough to prevent duplicates?**
+   <details><summary>Answer</summary>Under default `READ COMMITTED` isolation (and `REPEATABLE READ` in PostgreSQL/MySQL), each statement or transaction sees a snapshot without uncommitted rows from other transactions. Two concurrent transactions both run `SELECT`, both see 0 rows, and both proceed to `INSERT`. Without a `UNIQUE` constraint, both succeed. Only a `UNIQUE` index (or `SERIALIZABLE` isolation, which aborts one transaction) prevents the duplicate.</details>
+
+2. **What is the difference between `ON CONFLICT DO NOTHING` and catching a `23505` unique violation error?**
+   <details><summary>Answer</summary>Inside a PostgreSQL transaction, an uncaught `23505` error aborts the entire transaction block (`current transaction is aborted, commands ignored until end of transaction block`), requiring a `SAVEPOINT` to recover. `ON CONFLICT DO NOTHING` handles the conflict cleanly at the statement level without aborting the surrounding transaction, though it does not tell you *which* unique constraint triggered if the table has multiple.</details>
+
+3. **How do you handle `Check-Then-Insert` when records can be soft-deleted (`deleted_at IS NOT NULL`)?**
+   <details><summary>Answer</summary>Create a partial unique index: `CREATE UNIQUE INDEX users_active_email_uq ON users (LOWER(email)) WHERE deleted_at IS NULL;` and specify the matching predicate in `ON CONFLICT (LOWER(email)) WHERE deleted_at IS NULL DO NOTHING`. This allows a previously deleted email to be registered again while still preventing active duplicates.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Anti-Pattern: Check-Then-Insert</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Anti-Pattern: Check-Then-Insert
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Refactor a promo-code redemption endpoint:** Take a naive handler that runs `SELECT * FROM redemptions WHERE user_id = $1 AND promo_id = $2` followed by `INSERT`, and rewrite it to use a composite `UNIQUE (user_id, promo_id)` constraint and `ON CONFLICT DO NOTHING RETURNING *`.
+2. **Multi-constraint error mapping:** Extend `createSqlUserStore` for a table with `UNIQUE (email)` and `UNIQUE (username)` so it returns `{ field: 'email' }` or `{ field: 'username' }` on conflict.
 
 ## 18. Summary
-- **Anti-Pattern: Check-Then-Insert:** - **Symptom:** `SELECT` to check if email/slug exists, then `INSERT`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Never rely on an application-level `SELECT` to guard an `INSERT`; the gap between check and insert is an inherent race condition.
+- Enforce uniqueness in the datastore with a `UNIQUE` index (including expression/partial indexes for case-insensitivity and soft deletes).
+- Use `INSERT ... ON CONFLICT DO NOTHING RETURNING *` to both attempt creation and detect conflicts in **1 atomic round trip**.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- PostgreSQL Documentation: [`INSERT ... ON CONFLICT`](https://www.postgresql.org/docs/current/sql-insert.html)
+- SQLite Documentation: [`UPSERT` and `RETURNING`](https://www.sqlite.org/lang_upsert.html)
+- Martin Kleppmann, *Designing Data-Intensive Applications*, Chapter 7 (Transactions & Write Skew)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-select-then-update](./01-select-then-update.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Anti-Pattern: Select-Then-Update](./01-select-then-update.md)

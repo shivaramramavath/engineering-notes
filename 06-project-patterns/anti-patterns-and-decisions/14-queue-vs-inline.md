@@ -1,14 +1,14 @@
 # Decision Guide: Queue vs Inline
 
-> **Intent:** - **Inline (Synchronous):** User needs the result immediately to proceed (login, payment authorization, stock reservation).
+> **Intent:** Decide which work must run synchronously inline because the user needs the result to proceed, versus work that belongs in a durable queue or Redis write-behind buffer for latency isolation and retryability.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [13-optimistic-vs-pessimistic](./13-optimistic-vs-pessimistic.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [02-dual-writes](./02-dual-writes.md), [When to Do Work Later](../async-and-caching/00-foundations/00-when-to-do-work-later.md) |
+| **Datastores** | Primary SQL DB (Outbox), Queue / Worker, Redis (Write-Behind) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,284 @@
 ---
 
 ## 1. Problem
-In production systems, **Decision Guide: Queue vs Inline** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+When a user clicks **Place Order** or **Publish Post**, the backend often needs to:
+1. Validate stock and reserve inventory.
+2. Authorize payment.
+3. Send a confirmation email and SMS.
+4. Update the search index, generate thumbnails, deliver customer webhooks, and increment analytics/view counters.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Running everything **inline** makes the HTTP request take 3–10 seconds and fail completely if the email provider is down. Conversely, pushing *everything* onto an async **queue** (even stock reservation or login verification) leaves the user staring at a spinner or lets them check out an out-of-stock item.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Running slow/unreliable non-critical side effects inline in the request path
+export async function checkoutNaive(db, paymentGateway, mailer, searchIndex, webhookClient, req) {
+  const reservation = await db.reserveStock(req.sku, req.qty);
+  const charge = await paymentGateway.charge(req.userId, reservation.totalCents);
+  await db.markOrderPaid(reservation.orderId, charge.id);
+
+  // If SendGrid or Elasticsearch is slow/down, the user's paid checkout fails with 504!
+  await mailer.sendOrderConfirmation(req.email, reservation.orderId);
+  await searchIndex.reindexProduct(req.sku);
+  await webhookClient.deliver(req.merchantWebhookUrl, { orderId: reservation.orderId });
+
+  return { orderId: reservation.orderId, status: 'paid' };
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Coupled availability:** A 30-second SendGrid or Elasticsearch outage breaks checkout for paying customers—even after their card was already charged!
+- **Tail-latency amplification:** P99 latency of the endpoint becomes the sum of all downstream P99s.
+- **No independent retry:** If `webhookClient.deliver` fails, you cannot safely retry the whole checkout endpoint without risking duplicate charges or emails.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **User Dependency:** Does the caller *need* this step's output to proceed immediately? If yes (login, payment auth, stock reservation), it **must** be inline.
+- **Fault Isolation:** External emails/SMS, webhooks, search indexing, and media transcoding must never fail or block the primary HTTP response.
+- **Write-Behind Candidates:** High-frequency, non-critical updates (`last_seen`, `view_count`, analytics) can be coalesced in Redis write-behind instead of hitting SQL inline on every request.
+- **Atomic Enqueue:** Durable background jobs must be enqueued via an **Outbox** inside the same DB transaction so events are never lost on crash.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Split every workflow along a clear boundary:
+- **Inline (Synchronous):** Authentication/login, payment authorization, stock reservation, and committing the core business record + outbox rows.
+- **Durable Queue (Outbox -> Worker):** External emails/SMS, webhooks, search indexing, media processing.
+- **Redis Write-Behind (Coalesced Async):** High-volume non-urgent updates like `last_seen`, `view_count`, and analytics.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["HTTP Request"] --> Inline["Inline (Sync)\n1. Auth / Stock Reserve\n2. Payment Auth\n3. Commit Order + Outbox"]
+    Inline -->|"201 Created (< 150ms)"| Resp["Immediate Response"]
+    Inline -.->|"Outbox (Durable Queue)"| Q["Background Workers\n- Emails / SMS\n- Webhooks\n- Search Indexing\n- Media Processing"]
+    Req -.->|"Fire-and-Forget\nWrite-Behind"| Redis["Redis Buffer\n- view_count\n- last_seen\n- analytics"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION checkoutOrder(db, paymentGateway, input)
+    // 1. INLINE: User cannot proceed without stock reservation + payment auth
+    reservation = db.reserveStock(input.orderId, input.sku, input.qty)
+    IF reservation IS NULL THEN THROW OutOfStockError()
+
+    charge = paymentGateway.authorize(input.paymentToken, reservation.totalCents, idempotencyKey = input.orderId)
+
+    // 2. INLINE ATOMIC COMMIT + OUTBOX ENQUEUE: Durable handoff to async workers
+    order = db.transaction(FUNCTION (tx)
+        o = tx.confirmOrder(reservation.orderId, charge.id)
+        tx.insertOutbox("email.order_confirmation", { orderId: o.id, email: input.email })
+        tx.insertOutbox("search.reindex_sku", { sku: input.sku })
+        tx.insertOutbox("webhook.order_paid", { orderId: o.id })
+        RETURN o
+    END FUNCTION)
+
+    RETURN { orderId: order.id, status: "paid" }
+END FUNCTION
+
+FUNCTION recordArticleView(articleRepo, redisWriteBehind, articleId, userId)
+    // 1. INLINE: Return the article immediately
+    article = articleRepo.getById(articleId)
+    // 2. REDIS WRITE-BEHIND: Defer non-urgent view_count & last_seen
+    redisWriteBehind.incr("views:" + articleId)
+    redisWriteBehind.set("last_seen:" + userId, nowTimestamp())
+    RETURN article
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Checkout handler demonstrating the Queue vs Inline split:
+ * - Inline: stock reservation + payment authorization + atomic DB/outbox commit.
+ * - Queued (via Outbox): email, search reindexing, and merchant webhooks.
+ */
+export async function handleCheckout(
+  { orderRepo, paymentGateway },
+  { orderId, userId, email, sku, qty, paymentToken }
+) {
+  // 1. INLINE: Reserve stock first (fail fast before charging card)
+  const reservation = await orderRepo.reserveStock({ orderId, userId, sku, qty });
+  if (!reservation) {
+    const err = new Error(`Insufficient stock for ${sku}`);
+    err.statusCode = 409;
+    throw err;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // 2. INLINE: Authorize payment (user needs confirmation to proceed)
+  const charge = await paymentGateway.authorize({
+    amountCents: reservation.totalCents,
+    token: paymentToken,
+    idempotencyKey: `charge:${orderId}`,
+  });
+
+  // 3. INLINE COMMIT + OUTBOX: Persist paid state & enqueue async side effects atomically
+  const outboxEvents = [
+    { eventType: 'email.order_confirmation', payload: { orderId, email } },
+    { eventType: 'search.reindex_sku', payload: { sku } },
+    { eventType: 'webhook.order_paid', payload: { orderId, totalCents: reservation.totalCents } },
+  ];
+
+  const order = await orderRepo.confirmWithOutbox({
+    orderId,
+    chargeId: charge.id,
+    outboxEvents,
+  });
+
+  return { orderId: order.id, status: order.status };
+}
+
+/**
+ * Read endpoint with Redis write-behind for non-urgent telemetry.
+ * Avoids synchronous SQL UPDATEs on every page view or API call.
+ */
+export async function viewProduct(
+  { productRepo, telemetryBuffer, logger },
+  { productId, userId, nowMs = Date.now() }
+) {
+  const product = await productRepo.findById(productId);
+  if (!product) {
+    const err = new Error(`Product ${productId} not found`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  // Best-effort non-blocking write-behind; never fail the read if Redis blips
+  Promise.all([
+    telemetryBuffer.incrementCounter(`product:views:${productId}`, 1),
+    userId ? telemetryBuffer.recordTimestamp(`user:last_seen:${userId}`, nowMs) : null,
+  ]).catch((err) => {
+    logger?.warn('telemetry_write_behind_failed', { productId, error: err.message });
+  });
+
+  return product;
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **Inline critical path (`handleCheckout`):** Stock reservation and payment authorization execute synchronously because the user cannot proceed to the confirmation screen without knowing if stock exists and the card succeeded.
+2. **Transactional Outbox handoff:** `orderRepo.confirmWithOutbox` commits the paid order and inserts 3 `outboxEvents` (`email`, `search`, `webhook`) in one atomic transaction—returning `200`/`201` immediately without waiting for SMTP or webhook HTTP calls.
+3. **Redis write-behind (`viewProduct`):** Updating `view_count` and `last_seen` on every GET would cause massive SQL row-lock contention. Buffering them in Redis and flushing in batches every 30s keeps reads fast and lock-free.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant U as User
+    participant API as Checkout API
+    participant DB as Primary SQL DB
+    participant PG as Payment Gateway
+    participant W as Queue Worker
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    U->>API: POST /checkout
+    API->>DB: Reserve stock (inline)
+    DB-->>API: Reserved ($50)
+    API->>PG: Authorize $50 (inline)
+    PG-->>API: Authorized (ch_123)
+    API->>DB: BEGIN; Confirm order + INSERT outbox (email, search, webhook); COMMIT
+    DB-->>API: Committed
+    API-->>U: 201 Created { orderId, status: "paid" }
+
+    Note over W: Asynchronous after response
+    W->>DB: Claim outbox events
+    W->>W: Send email, update search index, deliver webhook (with retries)
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE outbox_events (
+    id           BIGSERIAL PRIMARY KEY,
+    event_type   TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    next_run_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_outbox_pending ON outbox_events (next_run_at, id) WHERE status = 'pending';
+```
+```redis
+# Redis Write-Behind keys flushed periodically to SQL in batches
+HINCRBY product:views:pending "sku_42" 1
+HSET user:last_seen:pending "user_99" "1733412000000"
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Scenario: Checkout succeeds, but SendGrid SMTP is timing out (10s):**
+| Step | Naive (All Inline) | Fixed (Inline Core + Outbox Queue) |
+| :--- | :--- | :--- |
+| 1 | Stock reserved + card charged `$50` | Stock reserved + card charged `$50` |
+| 2 | Calls SendGrid inline -> hangs 10s -> `504` | Commits order + outbox row -> **`201 Created` in 120 ms** |
+| 3 | User sees error & retries checkout! | Worker retries SendGrid with backoff until recovered |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Inline critical path:** Only essential DB + payment round trips; zero locks held during external email/webhook calls.
+- **Queue (Outbox):** At-least-once delivery; workers must be idempotent (e.g., dedupe key on email/webhook).
+- **Redis Write-Behind:** Eventual consistency with explicit acceptable loss (e.g., 30-second flush window for `view_count` / `last_seen`).
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Payment succeeds, DB confirm crashes** | Card charged, order still `reserved` | Use `idempotencyKey` on checkout + reconciliation / webhook from payment gateway |
+| **Outbox worker fails 5 times on bad webhook URL** | Blocks or loops forever | Move to Dead-Letter Queue (`status = 'dead'`) after `maxAttempts` with exponential backoff |
+| **Redis restarts before write-behind flush** | Up to 30s of `view_count` / `last_seen` lost | Acceptable for non-financial telemetry; never use write-behind for orders or balances |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never put raw credit card numbers or passwords in outbox/queue payloads:** Store only tokenized `chargeId` or `userId` references.
+- **PII retention in queues:** Purge or redact `email` payloads from `outbox_events` once processed (or store `userId` and look up email in the worker).
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / MySQL / SQLite:** Use an `outbox_events` table inside the same DB as your domain tables for atomic enqueueing.
+- **Redis:** Ideal for write-behind counters (`HINCRBY` / `HSET` + periodic batch flush) or ephemeral queues (`Streams` / BullMQ) when paired with an outbox.
+- **Managed Queues (SQS / RabbitMQ / Kafka):** Relay `outbox_events` to SQS/Kafka for high-throughput fan-out across microservices.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Verify `handleCheckout` returns `201` without waiting for email/search/webhook execution.
+- [ ] Verify `outboxEvents` are only persisted if `confirmWithOutbox` commits (no phantom emails on rollback).
+- [ ] Simulate `telemetryBuffer` failure in `viewProduct` and verify the endpoint still returns the product with `200 OK`.
+- [ ] Verify worker retries failed webhook deliveries with exponential backoff.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Do NOT queue** login authentication, password checks, payment authorization, or stock reservation—the user needs the result immediately.
+- **Do NOT use Redis write-behind** for financial balances, order state, or audit logs where losing 10 seconds of data is unacceptable.
+- **Do NOT add a queue** if the side effect is a single fast local DB write in the same transaction (`< 5 ms`).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [02-dual-writes](./02-dual-writes.md)
+- [08-locks-held-across-network-calls](./08-locks-held-across-network-calls.md)
+- [11-giant-transactions](./11-giant-transactions.md)
+- [When to Do Work Later](../async-and-caching/00-foundations/00-when-to-do-work-later.md)
+- [Queue vs Cache vs Database Decision](../async-and-caching/00-foundations/02-queue-vs-cache-vs-database-decision.md)
+- [Enqueue via Outbox](../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
+- [Non-Urgent Database Updates via Redis](../async-and-caching/02-write-behind/00-non-urgent-database-updates-via-redis.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
+1. **How do you decide whether a step in an API request should run inline or in a background queue?**
+   <details><summary>Answer</summary>
+   Ask: "Does the user need the result of this step right now to proceed, or can they continue while it finishes in the background?" Login, payment authorization, and stock reservation are inline; emails/SMS, webhooks, search indexing, media processing, and analytics belong in a queue or write-behind buffer.
+   </details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+2. **Why shouldn't you call `sqs.sendMessage()` directly after `INSERT INTO orders` without an outbox?**
+   <details><summary>Answer</summary>
+   That is a dual-write bug: if the process crashes or SQS times out right after SQL commits, the order exists but the email/webhook job is never enqueued. Inserting into `outbox_events` inside the same SQL transaction guarantees atomicity.
+   </details>
+
+3. **Why use Redis write-behind for `last_seen` and `view_count` instead of a SQL `UPDATE` per request?**
+   <details><summary>Answer</summary>
+   Updating `last_seen` or `view_count` in SQL on every page load creates heavy write amplification and row-lock contention on hot rows. Coalescing in Redis and flushing in batches every 30 seconds reduces SQL writes by orders of magnitude, with acceptable loss if Redis restarts.
+   </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Decision Guide: Queue vs Inline</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Decision Guide: Queue vs Inline
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. **Classify 8 tasks:** Categorize each as *Inline*, *Durable Queue (Outbox)*, or *Redis Write-Behind*: (a) 2FA TOTP check, (b) invoice PDF generation, (c) video transcoding, (d) `last_seen_at` update, (e) seat reservation, (f) Slack notification, (g) password reset email, (h) article view counter.
+2. **Idempotent worker:** Write a consumer for `email.order_confirmation` that checks/records `sent_emails(dedupe_key)` so at-least-once outbox retries never send duplicate confirmation emails.
 
 ## 18. Summary
-- **Decision Guide: Queue vs Inline:** - **Inline (Synchronous):** User needs the result immediately to proceed (login, payment authorization, stock reservation).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Inline:** Auth, payment authorization, stock reservation—anything the user needs immediately.
+- **Durable Queue (Outbox):** Emails/SMS, webhooks, search indexing, media processing.
+- **Redis Write-Behind:** High-frequency non-urgent counters (`last_seen`, `view_count`, analytics).
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Martin Kleppmann: Designing Data-Intensive Applications (Async & Derived Data)](https://dataintensive.net/)
+- [Microservices.io: Transactional Outbox Pattern](https://microservices.io/patterns/data/transactional-outbox.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [13-optimistic-vs-pessimistic](./13-optimistic-vs-pessimistic.md) | [Module README](./README.md) | [15-cache-vs-no-cache](./15-cache-vs-no-cache.md) |
+**Navigation:** [Previous: Optimistic vs Pessimistic Locking](./13-optimistic-vs-pessimistic.md) | [Section Index](./README.md) | [Next: Cache vs No Cache](./15-cache-vs-no-cache.md)

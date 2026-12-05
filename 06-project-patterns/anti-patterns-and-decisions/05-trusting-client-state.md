@@ -1,13 +1,13 @@
 # Anti-Pattern: Trusting Client State
 
-> **Intent:** - **Symptom:** Accepting `price`, `role`, `tenantId`, or `userId` from request body without server verification.
+> **Intent:** Prevent privilege escalation, price tampering, and cross-tenant data access (IDOR) by recomputing prices/totals from authoritative server data and deriving `userId`, `role`, and `tenantId` exclusively from verified session/token claims.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-chatty-apis](./04-chatty-apis.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Level** | Beginner |
+| **Area** | Both |
+| **Prerequisites** | [The Client Is Never Authoritative](../frontend/00-foundations/03-the-client-is-never-authoritative.md), [Request Validation Boundary](../api-patterns/00-foundations/01-request-validation-boundary.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), JWT / Session Store, Client State |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,321 @@
 ---
 
 ## 1. Problem
-In production systems, **Anti-Pattern: Trusting Client State** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A checkout form sends `{ items: [{ sku: "PRO-ANNUAL", qty: 1, priceCents: 19900 }], totalCents: 19900, userId: "usr_42", tenantId: "org_9" }` to `POST /orders`. An attacker opens browser DevTools or `curl` and changes `priceCents` to `1`, `qty` to `-5`, `userId` to `"usr_victim"`, or `role` to `"admin"`.
+
+If the server trusts any of those client-supplied values—even partially, such as spreading `...req.body` into an ORM `.create()` call—attackers can buy products for $0.01, steal another tenant's records (Broken Object Level Authorization / IDOR), or escalate their own privileges.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+// Naive: accepts price, total, userId, and tenantId directly from req.body
+app.post('/orders', async (req, res) => {
+  const { userId, tenantId, items, totalCents } = req.body; // Attacker controls all 4!
+  const order = await db.orders.create({
+    data: { userId, tenantId, items, totalCents },
+  });
+  res.status(201).json(order);
+});
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails:
+
+1. **Price and quantity tampering:** Any user can intercept the HTTP request and set `totalCents: 1` or `priceCents: 0`. Client-side JavaScript validation (`if (price <= 0) return`) is trivially bypassed with `curl`.
+2. **Identity & tenant spoofing (IDOR):** Reading `userId` or `tenantId` from the request body lets an authenticated user create orders, read invoices, or delete resources belonging to another user or organization.
+3. **Mass assignment:** Spreading `...req.body` into an update (`UPDATE users SET ...`) allows an attacker who adds `"role": "admin"` or `"emailVerified": true` to the JSON payload to overwrite protected columns.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Zero-trust client boundary:** Everything in `req.body`, `req.query`, `req.params`, and unverified headers is untrusted input.
+- **UX vs Authority:** The frontend *should* compute and display estimated prices and hide admin buttons for good UX, while the backend independently recomputes prices and enforces authorization on every request.
+- **Price drift:** Catalog prices can change while a user has items in their cart. The server must use the current authoritative catalog price (and optionally reject if the user's `expectedTotalCents` no longer matches).
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Treat client payloads as **intent only** (e.g., `[{ sku, qty }]`), never as authoritative facts. Derive `userId`, `tenantId`, and `role` exclusively from the **verified server-side session or signed JWT** (`authContext`), and recompute all prices, discounts, and permissions from the **database**.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["HTTP Request (Body: sku, qty + Auth Token)"] --> Auth["Verify Token / Session -> auth.userId, auth.tenantId, auth.role"]
+    Req --> Val["Whitelist & Validate Input (sku, qty > 0)"]
+    Auth & Val --> DB["Lookup Catalog Prices & Tenant Ownership in DB"]
+    DB --> Calc["Server Recomputes Subtotal, Tax & Total"]
+    Calc --> Persist["Persist Order Scoped to auth.tenantId & auth.userId"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE CatalogAndOrderStore
+    FUNCTION getProductsBySkus(tenantId, skus) -> Map<sku, Product>
+    FUNCTION createOrder(order) -> Order
+END INTERFACE
+
+FUNCTION checkoutOrder(store, authContext, rawBody)
+    // 1. Derive identity strictly from verified authContext
+    IF authContext IS NULL THEN
+        RETURN Error(401, "Unauthorized")
+    END IF
+
+    // 2. Whitelist only intent fields (sku, qty); ignore price/role/userId
+    items = validateLineItems(rawBody.items) // ensures qty is positive integer
+
+    // 3. Load authoritative prices from DB
+    skus = UNIQUE(MAP(items, i -> i.sku))
+    catalog = store.getProductsBySkus(authContext.tenantId, skus)
+
+    totalCents = 0
+    pricedItems = []
+    FOR EACH item IN items
+        product = catalog.get(item.sku)
+        IF product IS NULL THEN
+            RETURN Error(400, "Unknown or unavailable SKU")
+        END IF
+        lineTotal = product.priceCents * item.qty
+        totalCents = totalCents + lineTotal
+        pricedItems.append({ sku: product.sku, qty: item.qty, unitPriceCents: product.priceCents })
+    END FOR
+
+    // Optional UX guard: detect if catalog price changed since user viewed cart
+    IF rawBody.expectedTotalCents IS NOT NULL AND rawBody.expectedTotalCents != totalCents THEN
+        RETURN Error(409, "Price changed; please review your cart")
+    END IF
+
+    RETURN store.createOrder({
+        userId: authContext.userId,
+        tenantId: authContext.tenantId,
+        items: pricedItems,
+        totalCents: totalCents
+    })
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class BadRequestError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'BadRequestError';
+    this.statusCode = 400;
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export class PriceChangedError extends Error {
+  constructor(expectedCents, actualCents) {
+    super(`Cart total changed from ${expectedCents} to ${actualCents}.`);
+    this.name = 'PriceChangedError';
+    this.statusCode = 409;
+    this.actualCents = actualCents;
+  }
+}
+
+/**
+ * Creates an order using only verified authContext and DB catalog prices.
+ * Any client-supplied price, total, userId, role, or tenantId is ignored.
+ * @param {{
+ *   getProductsBySkus: (tenantId: string, skus: string[]) => Promise<Array<{ sku: string, priceCents: number }>>,
+ *   createOrder: (order: object) => Promise<object>
+ * }} store
+ * @param {{ userId: string, tenantId: string }} authContext
+ * @param {{ items: Array<{ sku: string, qty: number }>, expectedTotalCents?: number }} rawBody
+ */
+export async function createAuthoritativeOrder(store, authContext, rawBody) {
+  if (!authContext?.userId || !authContext?.tenantId) {
+    throw new Error('Verified authContext with userId and tenantId is required.');
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  if (!Array.isArray(rawBody?.items) || rawBody.items.length === 0) {
+    throw new BadRequestError('Order must contain at least one item.');
+  }
+
+  // Whitelist & validate only intent fields
+  const requestedItems = rawBody.items.map((item) => {
+    const sku = String(item?.sku ?? '').trim();
+    const qty = Number(item?.qty);
+    if (!sku || !Number.isInteger(qty) || qty < 1 || qty > 100) {
+      throw new BadRequestError('Each item requires a valid sku and integer qty (1..100).');
+    }
+    return { sku, qty };
+  });
+
+  const uniqueSkus = [...new Set(requestedItems.map((i) => i.sku))];
+  const products = await store.getProductsBySkus(authContext.tenantId, uniqueSkus);
+  const catalogBySku = new Map(products.map((p) => [p.sku, p]));
+
+  let totalCents = 0;
+  const authoritativeItems = requestedItems.map(({ sku, qty }) => {
+    const product = catalogBySku.get(sku);
+    if (!product) {
+      throw new BadRequestError(`Product ${sku} is not available.`);
+    }
+    totalCents += product.priceCents * qty;
+    return { sku, qty, unitPriceCents: product.priceCents };
+  });
+
+  if (
+    rawBody.expectedTotalCents !== undefined &&
+    rawBody.expectedTotalCents !== totalCents
+  ) {
+    throw new PriceChangedError(rawBody.expectedTotalCents, totalCents);
+  }
+
+  return store.createOrder({
+    userId: authContext.userId,
+    tenantId: authContext.tenantId,
+    items: authoritativeItems,
+    totalCents,
+  });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **Identity from `authContext` only:** `userId` and `tenantId` come exclusively from the server-verified session/JWT middleware, never from `rawBody`.
+2. **Explicit field whitelisting:** Only `sku` and `qty` are read from `rawBody.items`. Even if an attacker sends `priceCents: 1`, `role: 'admin'`, or `discount: 100`, those properties are never accessed.
+3. **Bounded positive integers:** `qty` is validated as an integer between `1` and `100`, blocking negative-quantity credit exploits (`qty: -5`).
+4. **Authoritative catalog lookup:** `getProductsBySkus` fetches current prices from the database scoped to `authContext.tenantId`.
+5. **Price-drift check (`expectedTotalCents`):** Instead of trusting the client's price, the server can optionally compare its computed `totalCents` against `expectedTotalCents` and return `409 Conflict` if the catalog price changed while the user was checking out.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Attacker as Client (Tampered Body: priceCents=1, userId=victim)
+    participant Auth as Auth Middleware
+    participant Svc as Order Service
+    participant DB as Catalog & Orders DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Attacker->>Auth: POST /orders (Cookie: session_attacker)
+    Auth-->>Svc: authContext = { userId: "usr_attacker", tenantId: "org_a" }
+    Note over Svc: Ignores body.priceCents & body.userId; reads only { sku, qty }
+    Svc->>DB: SELECT sku, price_cents FROM products WHERE tenant_id = 'org_a' AND sku = ANY($1)
+    DB-->>Svc: [{ sku: "PRO-ANNUAL", priceCents: 19900 }]
+    Note over Svc: Computes totalCents = 19900
+    Svc->>DB: INSERT INTO orders (user_id='usr_attacker', tenant_id='org_a', total_cents=19900)
+    DB-->>Svc: Order created
+    Svc-->>Attacker: 201 Created (totalCents: 19900)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE products (
+    tenant_id   TEXT NOT NULL,
+    sku         TEXT NOT NULL,
+    price_cents BIGINT NOT NULL CHECK (price_cents >= 0),
+    PRIMARY KEY (tenant_id, sku)
 );
+
+CREATE TABLE orders (
+    id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL,
+    user_id     TEXT NOT NULL,
+    total_cents BIGINT NOT NULL CHECK (total_cents >= 0),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Every tenant-scoped read/write must filter by tenant_id
+CREATE INDEX orders_tenant_user_idx ON orders (tenant_id, user_id);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Trusting `req.body`):**
+
+| Step | Attacker Payload | Server Action | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `{ userId: "victim", priceCents: 1, totalCents: 1 }` | Inserts `req.body` directly | `orders: [userId="victim", totalCents=1]` | **BREACH: $199 item bought for $0.01 under victim's account** |
+
+**Fixed (Server-Authoritative Derivation):**
+
+| Step | Attacker Payload | Server Action | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `{ userId: "victim", priceCents: 1, items: [{ sku: "PRO", qty: 1 }] }` | Derives `userId="attacker"` from session; queries DB price `19900` | `orders: [userId="attacker", totalCents=19900]` | **SAFE: Charged full $199 to attacker's own account** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 1 batched catalog `SELECT` + 1 `INSERT` (or 1 transaction if also reserving inventory).
+- **Isolation:** Standard `READ COMMITTED` is sufficient for reading catalog prices; use `expectedTotalCents` check if the user must confirm price changes.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Negative `qty` or `discount`** | `price * (-2)` reduces order total or adds credit. | Validate `Number.isInteger(qty) && qty >= 1` and add SQL `CHECK (total_cents >= 0)`. |
+| **Floating-point rounding (`19.99 * 3`)** | IEEE-754 float math produces `59.97000000000001`. | Store and compute all money in integer minor units (`price_cents`). |
+| **Duplicate SKUs in `items` array** | `[{ sku: 'A', qty: 1 }, { sku: 'A', qty: 1 }]` bypasses per-line `qty <= 100` cap. | Merge duplicate SKUs before validating max quantity. |
+| **Client-side feature flag / role UI** | User edits React state or localStorage `isAdmin = true`. | UI flags are for UX only; enforce RBAC/permissions on every API endpoint. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **OWASP API1 (BOLA / IDOR) & API3 (Mass Assignment):** Never trust object IDs or ownership fields from the client without verifying `WHERE id = $1 AND tenant_id = $2` (or `user_id = $2`) using the verified `authContext`.
+- **Signed state tokens (when stateless):** If the server intentionally delegates state to the client (e.g., an OAuth `state` parameter or multi-step quote token), sign it with HMAC-SHA256 or store it server-side—never pass raw unsigned JSON.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Layer / Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Row-Level Security (`SET LOCAL app.tenant_id = $1`) + explicit column `INSERT` | RLS requires setting session variables per transaction when using connection pooling. |
+| **MySQL / SQLite** | Explicit `WHERE tenant_id = ?` on all queries; never spread `req.body` into ORM `.update()` | Always use a DTO/schema validator (e.g., Zod/Ajv) that strips unknown keys. |
+| **MongoDB** | `findOne({ _id: orderId, tenantId: auth.tenantId })` | Never pass raw `req.body` into `$set: req.body` (allows `$where` or field injection). |
+| **DynamoDB** | Include `tenantId` in Partition Key (`PK = TENANT#<auth.tenantId>`) | Key structure makes cross-tenant reads structurally impossible when `auth.tenantId` is used. |
+| **Client State** | Store UI state & optimistic display only; treat server responses as truth | Never gate security or pricing solely in React/Vue state. |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Tampered price | Send `{ items: [{ sku: 'PRO', qty: 1, priceCents: 1 }] }` | Order created with DB price `19900`, ignoring `1`. |
+| Tampered identity | Authenticated as `usr_A`, send `{ userId: 'usr_B', tenantId: 'org_B' }` | Order created with `userId: 'usr_A', tenantId: 'org_A'`. |
+| Negative quantity | Send `{ items: [{ sku: 'PRO', qty: -1 }] }` | Rejected with `400 Bad Request`. |
+| Price drift | Catalog price rises to `25000`; client sends `expectedTotalCents: 19900` | Rejected with `409 Conflict` (`PriceChangedError`). |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely cosmetic client preferences** (e.g., dark mode, collapsed sidebar): storing and trusting those in `localStorage` is fine because they carry no security or financial impact.
+- **HMAC-signed server quotes:** If you issue a time-limited, server-signed price quote (`HMAC(payload, secret)`), the client can carry the quote back without a catalog re-lookup—because the server verifies the cryptographic signature.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+
+- [The Client Is Never Authoritative](../frontend/00-foundations/03-the-client-is-never-authoritative.md)
+- [Where Validation Lives](../frontend/00-foundations/02-where-validation-lives.md)
+- [Request Validation Boundary](../api-patterns/00-foundations/01-request-validation-boundary.md)
+- [Multi-Tenancy Scoping](../api-patterns/03-cross-cutting/01-multi-tenancy-scoping.md)
+- [Authorisation Enforcement Points](../api-patterns/03-cross-cutting/02-authorisation-enforcement-points.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **If the frontend already validates prices and hides admin buttons, why must the backend repeat all of it?**
+   <details><summary>Answer</summary>Frontend code runs on the user's machine and can be bypassed in seconds with `curl`, browser DevTools, or a proxy like Burp Suite. Frontend validation is purely for UX; the backend is the sole security and data-integrity boundary.</details>
+
+2. **How do you handle a legitimate UX where the user saw $199 in the cart, but the price changed to $249 before they clicked Pay?**
+   <details><summary>Answer</summary>Never trust the client's $199 as the charge amount, and never silently charge $249 without telling them. Have the client send `expectedTotalCents: 19900`, recompute `totalCents` from the DB (`24900`), and if they differ, return `409 Conflict` with the new price so the UI can ask the user to confirm.</details>
+
+3. **What is Mass Assignment, and how does it relate to trusting client state?**
+   <details><summary>Answer</summary>Mass Assignment occurs when an endpoint passes `req.body` directly into an ORM `.create(req.body)` or `.update(req.body)`. An attacker can add undocumented fields like `role: "admin"` or `is_verified: true` to the JSON body and overwrite sensitive columns. The fix is strict schema whitelisting (DTOs) that only extract explicitly allowed fields.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Anti-Pattern: Trusting Client State</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Anti-Pattern: Trusting Client State
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Mass-assignment audit:** Refactor a `PATCH /users/me` handler that does `await db.users.update(req.user.id, req.body)` so it only allows `{ displayName, timezone }` and rejects or strips `role`, `tenantId`, and `balance`.
+2. **Coupon tampering:** Design a `POST /checkout` flow that accepts `couponCode` (string) from the client, validates expiration and minimum spend in the DB, and computes the discount server-side.
 
 ## 18. Summary
-- **Anti-Pattern: Trusting Client State:** - **Symptom:** Accepting `price`, `role`, `tenantId`, or `userId` from request body without server verification.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Never accept `price`, `total`, `role`, `userId`, or `tenantId` from the request body as authoritative.
+- Derive identity and tenancy exclusively from the verified server session or token.
+- Whitelist client intent (`sku`, `qty`), validate bounds, and recompute all totals and permissions from the datastore.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- OWASP API Security Top 10: [API1:2023 Broken Object Level Authorization](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/)
+- OWASP Cheat Sheet: [Mass Assignment Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-chatty-apis](./04-chatty-apis.md) | [Module README](./README.md) | [06-unbounded-queries](./06-unbounded-queries.md) |
+**Navigation:** [Previous: Anti-Pattern: Chatty APIs](./04-chatty-apis.md) | [Section Index](./README.md) | [Next: Anti-Pattern: Unbounded Queries](./06-unbounded-queries.md)

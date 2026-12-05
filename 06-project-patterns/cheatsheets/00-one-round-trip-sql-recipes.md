@@ -1,13 +1,13 @@
 # One-Round-Trip SQL Recipes (Portable + Dialect Notes)
 
-> **Intent:** ```sql
+> **Intent:** Eliminate check-then-act race conditions and cut database latency by collapsing multi-statement read-modify-write flows into single atomic SQL statements.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Prerequisites** | [Module Index](./README.md), [PostgreSQL Patterns](../data-access/06-datastore-variants/00-postgresql-patterns.md) |
+| **Datastores** | PostgreSQL, MySQL 8.0+, SQLite 3.35+ |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,234 +37,330 @@
 ---
 
 ## 1. Problem
-In production systems, **One-Round-Trip SQL Recipes (Portable + Dialect Notes)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Application code routinely needs to perform conditional mutations: create a user only if the email is unclaimed, debit a wallet only if the balance is sufficient, update a document only if its `version` has not changed, consume a one-time token only if it has not expired, or claim the next pending background job without colliding with other workers.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When developers express these as `SELECT` followed by `INSERT`, `UPDATE`, or `DELETE` in application code, two things go wrong at scale:
+1. **Correctness breaks under concurrency:** Under default `READ COMMITTED` isolation, two concurrent requests see the same pre-condition and both proceed, causing duplicate rows, negative balances, lost updates, double-spent tokens, or duplicate job execution.
+2. **Latency and connection-pool pressure multiply:** Every extra round trip holds a database connection open across network hops while the application parses rows and issues the follow-up statement.
 
 ## 2. The Naive Approach (and Why It Fails)
+```sql
+-- ❌ NAIVE: 2+ round trips, wide race window between SELECT and UPDATE
+SELECT balance FROM wallets WHERE id = :id;
+-- App checks: if (balance >= amt) ...
+UPDATE wallets SET balance = balance - :amt WHERE id = :id;
+```
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Check-then-act in JavaScript across two SQL round trips
+export async function debitWalletNaive(db, walletId, amount) {
+  const row = await db.queryOne('SELECT balance FROM wallets WHERE id = $1', [walletId]);
+  if (!row || row.balance < amount) {
+    throw new Error('INSUFFICIENT_FUNDS');
+  }
+  await db.execute('UPDATE wallets SET balance = $1 WHERE id = $2', [row.balance - amount, walletId]);
+  return { balance: row.balance - amount };
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Lost-update / negative-balance race:** If two concurrent `$80` debits read `balance = 100`, both pass `row.balance >= 80`, and both write `balance = 20` (or overdraft if using `balance - amount` without a `WHERE` guard).
+- **Double-consumption of one-time tokens:** `SELECT` followed by `DELETE` allows two simultaneous requests with the same reset token to both read the token before either deletes it.
+- **Connection pool starvation:** Two network round trips plus application think-time double the duration a pool connection is checked out.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Single-statement atomicity:** The predicate check and state mutation must execute inside a single SQL statement so the database engine's row/index locks serialize conflicting writers.
+- **Zero-row distinction:** When a single-statement `UPDATE` or `DELETE` affects `0` rows, the caller must distinguish "record does not exist" from "record exists, but guard failed" (or treat both uniformly when security requires it, as with tokens).
+- **Dialect portability:** PostgreSQL, MySQL 8.0+, and SQLite 3.35+ differ on `RETURNING`, `ON CONFLICT`, `INSERT IGNORE`, and `SKIP LOCKED`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Push the pre-condition into the `WHERE` clause, `UNIQUE` index (`ON CONFLICT`), or `FOR UPDATE SKIP LOCKED` CTE, and project the resulting state back with `RETURNING` in **one database round trip**.
+
+The 5 core recipes:
+1. **Create-if-not-exists:** `INSERT ... ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`
+2. **Guarded counter floor:** `UPDATE wallets SET balance = balance - :amt WHERE id = :id AND balance >= :amt RETURNING balance`
+3. **Optimistic lock CAS:** `UPDATE docs SET body = :body, version = version + 1 WHERE id = :id AND version = :v RETURNING version`
+4. **Atomic one-time token consume:** `DELETE FROM tokens WHERE token_hash = :h AND expires_at > CURRENT_TIMESTAMP RETURNING user_id`
+5. **Claim next job:** `WITH next_job AS (SELECT id FROM jobs WHERE status = 'PENDING' ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE jobs SET status = 'RUNNING' FROM next_job WHERE jobs.id = next_job.id RETURNING jobs.*`
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    App["Application Service"] -->|"1. Single Atomic SQL Statement"| DB["Primary SQL Engine"]
+    DB -->|"2a. Row Matched & Mutated"| Hit["RETURNING row (Committed)"]
+    DB -->|"2b. Guard Failed / Conflict"| Miss["0 Rows Returned (Safe No-Op)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE SqlRecipesPort
+    FUNCTION createUserIfNotExists(id, email) -> { created: BOOLEAN, id: UUID | NULL }
+    FUNCTION debitWallet(walletId, amount) -> { ok: BOOLEAN, balance: INT | NULL }
+    FUNCTION updateDocCas(docId, expectedVersion, body) -> { ok: BOOLEAN, version: INT | NULL }
+    FUNCTION consumeToken(tokenHash) -> { userId: UUID | NULL }
+    FUNCTION claimNextJob() -> Job | NULL
+END INTERFACE
+
+FUNCTION executeDebitsAndClaims(recipes, walletId, amount)
+    res = CALL recipes.debitWallet(walletId, amount)
+    IF NOT res.ok THEN
+        RETURN { status: 409, error: "INSUFFICIENT_FUNDS_OR_NOT_FOUND" }
+    END IF
+    RETURN { status: 200, balance: res.balance }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters implementation of the 5 one-round-trip SQL recipes
+export function createPgSqlRecipes(db) {
+  return {
+    // 1. Create-if-not-exists (1 hit)
+    async createUserIfNotExists(id, email) {
+      const sql = `
+        INSERT INTO users (id, email)
+        VALUES ($1, LOWER($2))
+        ON CONFLICT (LOWER(email)) DO NOTHING
+        RETURNING id
+      `;
+      const row = await db.queryOne(sql, [id, email]);
+      return row ? { created: true, id: row.id } : { created: false, id: null };
+    },
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+    // 2. Guarded counter floor (1 hit)
+    async debitWallet(walletId, amount) {
+      if (!Number.isInteger(amount) || amount <= 0) {
+        throw new RangeError('amount must be a positive integer');
+      }
+      const sql = `
+        UPDATE wallets
+        SET balance = balance - $2
+        WHERE id = $1 AND balance >= $2
+        RETURNING balance
+      `;
+      const row = await db.queryOne(sql, [walletId, amount]);
+      return row ? { ok: true, balance: row.balance } : { ok: false, balance: null };
+    },
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
-  }
+    // 3. Optimistic lock CAS (1 hit)
+    async updateDocCas(docId, expectedVersion, body) {
+      const sql = `
+        UPDATE docs
+        SET body = $3, version = version + 1
+        WHERE id = $1 AND version = $2
+        RETURNING version
+      `;
+      const row = await db.queryOne(sql, [docId, expectedVersion, body]);
+      return row ? { ok: true, version: row.version } : { ok: false, version: null };
+    },
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+    // 4. Atomic one-time token consume (1 hit)
+    async consumeToken(tokenHash) {
+      const sql = `
+        DELETE FROM tokens
+        WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP
+        RETURNING user_id
+      `;
+      const row = await db.queryOne(sql, [tokenHash]);
+      return row ? { userId: row.user_id } : { userId: null };
+    },
+
+    // 5. Claim next job (PostgreSQL / MySQL 8.0+ style; Postgres RETURNING shown)
+    async claimNextJob() {
+      const sql = `
+        WITH next_job AS (
+          SELECT id
+          FROM jobs
+          WHERE status = 'PENDING' AND run_at <= CURRENT_TIMESTAMP
+          ORDER BY run_at ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE jobs
+        SET status = 'RUNNING', started_at = CURRENT_TIMESTAMP
+        FROM next_job
+        WHERE jobs.id = next_job.id
+        RETURNING jobs.*
+      `;
+      return db.queryOne(sql, []);
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`createUserIfNotExists`**: Uses a functional unique index on `LOWER(email)` and `ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`. If a concurrent signup already inserted that email, `RETURNING id` yields `null` without raising an unhandled unique-violation error or burning a transaction rollback.
+2. **`debitWallet`**: Validates `amount > 0` in JS, then pushes `balance >= $2` directly into the `UPDATE ... WHERE` predicate. PostgreSQL acquires a row-level exclusive lock on the matching wallet row; if a concurrent transaction already reduced `balance`, Postgres re-evaluates the `WHERE` predicate against the newly committed row version and returns `0` rows if funds are now insufficient.
+3. **`updateDocCas`**: Increments `version` atomically only when `version = $2` matches. A `null` return means either the document was deleted or another writer bumped `version` first, which maps cleanly to HTTP `409 Conflict`.
+4. **`consumeToken`**: Combines verification (`expires_at > CURRENT_TIMESTAMP`) and invalidation (`DELETE`) in one statement. Only the winning request receives `user_id`; any concurrent replay receives `null`.
+5. **`claimNextJob`**: `FOR UPDATE SKIP LOCKED` instructs workers to skip rows already locked by peer workers instead of blocking on a lock queue, enabling horizontal worker scaling in one round trip.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C1 as Client A
+    participant C2 as Client B
+    participant API as App Server
+    participant DB as PostgreSQL (wallets)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    par Concurrent $80 Debits on $100 Wallet
+        C1->>API: POST /debit ($80)
+        C2->>API: POST /debit ($80)
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    API->>DB: Tx A: UPDATE wallets SET balance = balance - 80 WHERE id=1 AND balance >= 80 RETURNING balance
+    API->>DB: Tx B: UPDATE wallets SET balance = balance - 80 WHERE id=1 AND balance >= 80 RETURNING balance
+    Note over DB: Row lock serializes Tx B behind Tx A
+    DB-->>API: Tx A returns { balance: 20 }
+    Note over DB: Tx B re-evaluates WHERE against balance=20 (20 >= 80 is FALSE)
+    DB-->>API: Tx B returns 0 rows (null)
+    API-->>C1: 200 OK { balance: 20 }
+    API-->>C2: 409 Conflict (Insufficient funds)
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
--- 1. Create-if-not-exists (1 hit)
-INSERT INTO users (id, email) VALUES (:id, LOWER(:email))
-ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id;
+-- 1. Case-insensitive unique email index
+CREATE TABLE users (
+    id UUID PRIMARY KEY,
+    email TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_users_email_lower ON users (LOWER(email));
 
--- 2. Guarded counter floor (1 hit)
-UPDATE wallets SET balance = balance - :amt
-WHERE id = :id AND balance >= :amt RETURNING balance;
+-- 2. Wallet with non-negative invariant as defense-in-depth
+CREATE TABLE wallets (
+    id UUID PRIMARY KEY,
+    balance BIGINT NOT NULL CHECK (balance >= 0)
+);
 
--- 3. Optimistic lock CAS (1 hit)
-UPDATE docs SET body = :body, version = version + 1
-WHERE id = :id AND version = :v RETURNING version;
+-- 3. Optimistic-locked document
+CREATE TABLE docs (
+    id UUID PRIMARY KEY,
+    body TEXT NOT NULL,
+    version BIGINT NOT NULL DEFAULT 1
+);
 
--- 4. Atomic one-time token consume (1 hit)
-DELETE FROM tokens WHERE token_hash = :h AND expires_at > CURRENT_TIMESTAMP
-RETURNING user_id;
+-- 4. One-time hashed tokens
+CREATE TABLE tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
 
--- 5. Claim next job (PostgreSQL / MySQL 8.0+)
-WITH next_job AS (
-    SELECT id FROM jobs WHERE status = 'PENDING' ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED
-)
-UPDATE jobs SET status = 'RUNNING' FROM next_job WHERE jobs.id = next_job.id RETURNING jobs.*;
+-- 5. Job queue table with partial index for fast SKIP LOCKED scans
+CREATE TABLE jobs (
+    id UUID PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
+    run_at TIMESTAMPTZ NOT NULL,
+    started_at TIMESTAMPTZ
+);
+CREATE INDEX idx_jobs_pending_run_at ON jobs (run_at) WHERE status = 'PENDING';
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`SELECT` then `UPDATE` on `balance = 100`):**
+| Step | Request A (`-$80`) | Request B (`-$80`) | DB `balance` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `SELECT balance` -> `100` | — | `100` | A sees `100 >= 80` |
+| 2 | — | `SELECT balance` -> `100` | `100` | B sees `100 >= 80` |
+| 3 | `UPDATE SET balance = 20` | — | `20` | A succeeds |
+| 4 | — | `UPDATE SET balance = 20` | `20` | **Lost update! $80 vanished** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (One-Round-Trip `UPDATE ... WHERE balance >= :amt RETURNING balance`):**
+| Step | Request A (`-$80`) | Request B (`-$80`) | DB `balance` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Acquires row lock, `100 >= 80` | Waits on row lock | `100` | A updates `balance = 20` |
+| 2 | Commits, returns `20` | Lock released, re-reads `20` | `20` | A returns `200 OK` |
+| 3 | — | `20 >= 80` is `FALSE` | `20` | B gets `0` rows -> `409` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 2+ (plus `BEGIN`/`COMMIT` = 4 round trips if wrapped in an explicit transaction).
+- **Fixed round trips:** **1** (single auto-commit statement with `RETURNING`).
+- **Locking / Isolation:** Row-level exclusive lock (`UPDATE`/`DELETE`) or unique index lock (`INSERT ... ON CONFLICT`). Safe under default `READ COMMITTED` in PostgreSQL/MySQL because `UPDATE`/`DELETE` re-evaluate the `WHERE` clause against the latest committed tuple after lock acquisition.
+- **Observed verification:** SQLite `ON CONFLICT` supported since `3.24.0`; `RETURNING` supported since `3.35.0`; `SKIP LOCKED` is not supported in SQLite.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **0 rows returned ambiguity** | `UPDATE ... WHERE id = $1 AND version = $2` returns `0` rows for both "not found" and "version mismatch" | Follow up with a lightweight `SELECT version FROM docs WHERE id = $1` *only* on the `0`-row error path to return `404` vs `409`. |
+| **Auto-increment ID burn in MySQL** | `INSERT IGNORE` or `ON DUPLICATE KEY UPDATE` allocates and discards an `AUTO_INCREMENT` value on conflict | Use `UUIDv7` generated in-app or monitor `BIGINT` headroom. |
+| **Expired token never consumed** | `DELETE ... WHERE expires_at > CURRENT_TIMESTAMP` leaves expired rows in `tokens` | Schedule a periodic cleanup (`DELETE FROM tokens WHERE expires_at <= CURRENT_TIMESTAMP LIMIT 5000`). |
+| **Stuck `RUNNING` job on worker crash** | Worker claims job via `SKIP LOCKED` and crashes before finishing | Add a `lease_expires_at` timestamp and a sweeper that resets expired `RUNNING` jobs to `PENDING`. |
+| **Replica read lag** | Reading from a replica immediately after a one-hit write sees stale state | Use `RETURNING` from the primary write so the caller never needs a follow-up `SELECT`. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Token hashing:** Recipe 4 queries `token_hash = :h` (a `SHA-256` digest), never a raw secret token, so a DB dump or SQL log cannot be used to hijack sessions.
+- **Uniform token failure:** Returning `null` for both "unknown token" and "expired token" prevents attackers from probing token existence.
+- **Parameterized bindings:** Always bind `:amt`, `:email`, `:body`, and `:h` as prepared-statement parameters; never interpolate user input into SQL strings.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | Full support for all 5 recipes including `ON CONFLICT ... DO NOTHING RETURNING` and `FOR UPDATE SKIP LOCKED` | Functional index `ON CONFLICT (LOWER(email))` requires matching the exact expression in the index definition. |
+| **MySQL 8.0+** | `INSERT IGNORE` (or `ON DUPLICATE KEY UPDATE id = id`); `FOR UPDATE SKIP LOCKED` supported in 8.0+ | **No `RETURNING` on `UPDATE`/`DELETE`**; use `ROW_COUNT()` or `LAST_INSERT_ID()` / session variables, or `SELECT` after `UPDATE` inside a short transaction. `INSERT IGNORE` burns `AUTO_INCREMENT` IDs. |
+| **SQLite** | `ON CONFLICT` since `3.24.0`; `RETURNING` since `3.35.0` | **No `SKIP LOCKED`**; single-writer lock (`BEGIN IMMEDIATE`) serializes concurrent writers, so worker polling should use a single dispatcher or `UPDATE ... WHERE id = (SELECT id ... LIMIT 1)`. |
+| **MongoDB** | `findOneAndUpdate` / `findOneAndDelete` with filter predicate (`{ _id, balance: { $gte: amt } }`) | Single-document atomicity only; multi-document invariants require a multi-document transaction. |
+| **DynamoDB** | `UpdateItem` / `DeleteItem` with `ConditionExpression` (`balance >= :amt`, `attribute_not_exists(pk)`) and `ReturnValues: 'ALL_NEW'` | Throws `ConditionalCheckFailedException` on guard failure instead of returning `0` rows. |
+| **Redis** | Lua script (`EVALSHA`) combining `GET` + check + `DECRBY` / `DEL` | Single-threaded execution guarantees atomicity, but Redis is not a durable ACID source of truth for financial balances. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Concurrent signup | Fire 10 parallel `createUserIfNotExists` calls with `'Alice@example.com'` and `'alice@example.com'` | Exactly 1 returns `{ created: true }`; 9 return `{ created: false }` |
+| Concurrent wallet debit | Wallet has `balance = 100`; fire 2 parallel `$80` debits | Exactly 1 succeeds (`balance = 20`); 1 fails (`ok: false`); DB `balance = 20` |
+| CAS version conflict | Doc at `version = 3`; two writers submit `expectedVersion = 3` | First returns `version = 4`; second returns `{ ok: false }` |
+| Token replay | Valid token; fire 2 parallel `consumeToken` calls | Exactly 1 returns `{ userId }`; second returns `{ userId: null }` |
+| Worker contention | 5 workers call `claimNextJob` with 3 `PENDING` jobs | 3 workers each claim a distinct job; 2 receive `null` without blocking |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Multi-table invariants:** When a single operation must debit a wallet *and* insert an order *and* write an outbox event, wrap those statements in one short explicit `BEGIN ... COMMIT` transaction.
+- **Complex business-rule diagnostics:** If the UI needs 5 distinct validation messages (e.g., "account frozen", "daily limit exceeded", "insufficient balance"), a single `0`-row return requires either a `CASE` projection or a fallback `SELECT` on failure.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Check-Then-Insert Anti-Pattern](../anti-patterns-and-decisions/00-check-then-insert.md)
+- [Select-Then-Update Anti-Pattern](../anti-patterns-and-decisions/01-select-then-update.md)
+- [PostgreSQL Patterns](../data-access/06-datastore-variants/00-postgresql-patterns.md)
+- [MySQL Patterns](../data-access/06-datastore-variants/01-mysql-patterns.md)
+- [SQLite Notes](../data-access/06-datastore-variants/02-sqlite-notes.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is `UPDATE wallets SET balance = balance - $2 WHERE id = $1 AND balance >= $2` safe under PostgreSQL `READ COMMITTED` without `SELECT FOR UPDATE`?</summary>
+Under PostgreSQL `READ COMMITTED`, if Transaction B tries to update a row currently locked by Transaction A, Transaction B blocks until A commits or rolls back. Once A commits, B re-fetches the latest committed row version and re-evaluates the `WHERE` predicate (`balance >= $2`). If A reduced the balance below `$2`, B's predicate evaluates to false and B updates `0` rows.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you emulate `DELETE ... RETURNING` or `UPDATE ... RETURNING` in MySQL 8.0?</summary>
+MySQL does not support `RETURNING` on `UPDATE` or `DELETE` (only `INSERT ... RETURNING` in MariaDB, not MySQL 8.0). In MySQL 8.0, check `ROW_COUNT()` after a guarded `UPDATE`/`DELETE` (e.g., for token consumption, `DELETE FROM tokens WHERE token_hash = ? AND expires_at > NOW()` followed by `ROW_COUNT() = 1` inside a transaction where you `SELECT user_id ... FOR UPDATE` first, or use a session variable trick `UPDATE ... SET balance = (@new_bal := balance - ?) WHERE ...`).
+</details>
+
+<details>
+<summary>3. Why does `FOR UPDATE SKIP LOCKED` outperform `FOR UPDATE` for job queues?</summary>
+Plain `FOR UPDATE` causes all idle workers to block on the head-of-line job row until the winning worker commits, serializing throughput. `SKIP LOCKED` lets each worker immediately skip locked rows and claim the next available `PENDING` job in a single round trip.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for One-Round-Trip SQL Recipes (Portable + Dialect Notes)</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for One-Round-Trip SQL Recipes (Portable + Dialect Notes)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+<summary>Exercise 1: Single-hit rate-limited seat reservation</summary>
+Write a one-round-trip SQL statement to reserve `k` seats on an event (`events(id, capacity, reserved)`) only if `reserved + k <= capacity`, returning the remaining seats.
+
+```sql
+UPDATE events
+SET reserved = reserved + $2
+WHERE id = $1 AND reserved + $2 <= capacity
+RETURNING (capacity - reserved) AS remaining_seats;
 ```
 </details>
 
 ## 18. Summary
-- **One-Round-Trip SQL Recipes (Portable + Dialect Notes):** ```sql
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Collapse `SELECT` + `INSERT`/`UPDATE`/`DELETE` into a single statement whenever the invariant lives in one table.
+- Use `ON CONFLICT ... DO NOTHING RETURNING`, `WHERE balance >= :amt`, `WHERE version = :v`, `DELETE ... RETURNING`, and `FOR UPDATE SKIP LOCKED`.
+- Always verify dialect support (`RETURNING` in SQLite 3.35+, no `RETURNING` on `UPDATE`/`DELETE` in MySQL 8.0, no `SKIP LOCKED` in SQLite).
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [PostgreSQL Documentation: INSERT ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html)
+- [PostgreSQL Documentation: SELECT FOR UPDATE SKIP LOCKED](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- [SQLite Documentation: RETURNING Clause](https://www.sqlite.org/lang_returning.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-idempotency-checklist](./01-idempotency-checklist.md) |
+**Navigation:** [Previous: —](./README.md) | [Section Index](./README.md) | [Next: Idempotency Checklist](./01-idempotency-checklist.md)

@@ -1,14 +1,14 @@
 # Decision Guide: Cache vs No Cache
 
-> **Intent:** - **No Cache:** Low-QPS queries already fast (< 5 ms) on indexed SQL tables, or data requiring strict real-time consistency (balances).
+> **Intent:** Avoid premature caching complexity on fast, low-QPS, or strictly consistent SQL queries while applying Redis/CDN caching with single-flight protection to hot read-heavy (> 10:1) workloads and expensive aggregations.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [14-queue-vs-inline](./14-queue-vs-inline.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [09-cache-as-source-of-truth](./09-cache-as-source-of-truth.md), [Cache-Aside, Write-Through & Invalidation](../async-and-caching/03-caching/00-cache-aside-write-through-and-invalidation.md) |
+| **Datastores** | Primary SQL DB (PostgreSQL / MySQL / SQLite), Redis, CDN |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,261 @@
 ---
 
 ## 1. Problem
-In production systems, **Decision Guide: Cache vs No Cache** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Caching is often treated as a reflex ("put Redis in front of everything"). Yet every cache introduces a second copy of data, invalidation bugs, serialization overhead, TTL tuning, and stampede risks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Putting Redis in front of an indexed primary-key query that runs at 20 QPS in `< 2 ms` adds network hops and stale-read bugs for zero gain. Worse, caching strict real-time state like account balances or live inventory counts causes users to see stale numbers right after a mutation. Conversely, *not* caching a 400 ms analytics aggregation or a 5,000 QPS public catalog page will melt your primary SQL database.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Caching everything indiscriminately (including fast PK lookups & strict balances)
+export async function getAccountSummaryNaive(db, redis, userId) {
+  const key = `account:${userId}`;
+  const cached = await redis.get(key);
+  if (cached) return JSON.parse(cached); // Stale balance right after a transfer!
+
+  // Actually an indexed PK lookup taking 1.5ms in Postgres, now slower on misses + invalidation bugs
+  const row = await db.queryOne('SELECT id, balance, status FROM accounts WHERE id = $1', [userId]);
+  await redis.set(key, JSON.stringify(row), 'EX', 300);
+  return row;
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Stale real-time reads:** After a transfer or refund, the user refreshes and sees their old cached balance for up to 5 minutes.
+- **Unnecessary complexity & latency on low-QPS PKs:** A 1.5 ms indexed SQL query already fits in PostgreSQL's shared buffer cache; adding Redis adds serialization, key management, and invalidation failure modes.
+- **Thundering herd on cold/expired expensive queries:** When a genuinely expensive aggregation expires without single-flight coalescing, 200 concurrent requests all hit SQL simultaneously.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Read/Write Ratio:** Caching shines when reads vastly outnumber writes (`> 10:1`) and brief staleness is acceptable.
+- **Query Cost & QPS:** Optimize with SQL indexes first; cache when indexed queries still exceed latency/CPU budgets (expensive aggregations, joins, or high-QPS hot keys).
+- **Consistency Requirement:** Strict real-time invariants (balances, permissions, stock checks before checkout) should read directly from SQL (or bypass cache on the mutation path).
+- **Ephemeral State:** Rate-limit buckets and session lookups naturally belong in Redis because they are high-frequency, TTL-bound, and latency-sensitive.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Apply a concrete decision matrix before adding a cache:
+- **No Cache:** Low-QPS queries already fast (`< 5 ms`) on indexed SQL tables, or data requiring strict real-time consistency (balances, stock reservation, auth revocation).
+- **Cache (Redis / CDN):** Hot read-heavy data with `> 10:1` read/write ratio (product catalog, public profiles), expensive aggregations (leaderboards, dashboards), or rate-limit/session state—protected by single-flight coalescing and jittered TTLs.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Q1["Query / Endpoint"] --> C1{"Requires strict real-time\nconsistency (e.g. balance)?"}
+    C1 -->|"Yes"| NoCache["No Cache: Read Indexed SQL"]
+    C1 -->|"No"| C2{"Fast (< 5ms) indexed SQL\nAND low QPS?"}
+    C2 -->|"Yes"| NoCache
+    C2 -->|"No (> 10:1 R/W ratio,\nexpensive aggregation, or hot QPS)"| Cache["Use Cache (Redis / CDN)\nwith Single-Flight + Jittered TTL"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+// 1. NO CACHE: Fast indexed PK read or strict real-time balance
+FUNCTION getAccountBalanceDirect(db, userId)
+    RETURN db.queryOne("SELECT id, balance FROM accounts WHERE id = :id", { id: userId })
+END FUNCTION
+
+// 2. CACHE WITH SINGLE-FLIGHT: Expensive aggregation / hot read-heavy (> 10:1)
+IN_FLIGHT_MAP = {}
+
+FUNCTION getCatalogSummaryCached(db, cache, categoryId)
+    key = "catalog:summary:v1:" + categoryId
+    cached = cache.get(key)
+    IF cached IS NOT NULL THEN RETURN parseJSON(cached)
+
+    // Coalesce concurrent cache misses in this process (single-flight)
+    IF IN_FLIGHT_MAP.has(key) THEN
+        RETURN AWAIT IN_FLIGHT_MAP.get(key)
+    END IF
+
+    promise = computeAndStore(db, cache, key, categoryId)
+    IN_FLIGHT_MAP.set(key, promise)
+    TRY
+        RETURN AWAIT promise
+    FINALLY
+        IN_FLIGHT_MAP.delete(key)
+    END TRY
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+/**
+ * No-Cache Path: Use directly for strict real-time consistency (balances)
+ * or fast (< 5ms) indexed primary-key lookups at low/moderate QPS.
+ */
+export async function getAuthoritativeBalance(accountRepo, userId) {
+  return accountRepo.findBalanceByUserId(userId);
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Cache-Aside Path with Single-Flight Coalescing & Jittered TTL:
+ * Use for > 10:1 read/write hot data or expensive SQL aggregations.
+ */
+export function createCachedReader({ cache, loader, baseTtlSeconds = 120, logger }) {
+  const inFlight = new Map();
+
+  function jitteredTtl() {
+    const jitter = Math.floor(Math.random() * Math.max(1, baseTtlSeconds * 0.2));
+    return baseTtlSeconds + jitter;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return async function readThrough(key, ...args) {
+    try {
+      const hit = await cache.get(key);
+      if (hit !== null) {
+        return JSON.parse(hit);
+      }
+    } catch (err) {
+      logger?.warn('cache_read_failed', { key, error: err.message });
+    }
+
+    if (inFlight.has(key)) {
+      return inFlight.get(key);
+    }
+
+    const loadPromise = (async () => {
+      const freshValue = await loader(...args);
+      try {
+        await cache.set(key, JSON.stringify(freshValue), { ttlSeconds: jitteredTtl() });
+      } catch (err) {
+        logger?.warn('cache_write_failed', { key, error: err.message });
+      }
+      return freshValue;
+    })();
+
+    inFlight.set(key, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      inFlight.delete(key);
+    }
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`getAuthoritativeBalance` (No Cache):** Skips Redis completely—1 indexed SQL round trip (`< 3 ms`) with zero staleness and zero invalidation bugs.
+2. **`createCachedReader` (Cache + Single-Flight):** For expensive aggregations or hot `> 10:1` reads, checks Redis first.
+3. **In-process single-flight (`inFlight` Map):** If 100 concurrent requests miss the same cold/expired key in the same Node process, only **1** `loader(...args)` SQL query runs; the other 99 await the same `loadPromise`.
+4. **Jittered TTL:** Adds `0–20%` random TTL jitter so keys warmed together do not expire simultaneously.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant C1 as Client 1
+    participant C2 as Client 2
+    participant API as API (Single-Flight)
+    participant R as Redis Cache
+    participant DB as SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    par Concurrent Misses on Hot Aggregation
+        C1->>API: GET /dashboard/stats
+        C2->>API: GET /dashboard/stats
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    API->>R: GET dashboard:stats:v1
+    R-->>API: nil (miss)
+    Note over API: Client 2 awaits Client 1's inFlight Promise
+    API->>DB: SELECT ... GROUP BY ... (1 expensive query, not 2)
+    DB-->>API: Aggregated stats (350ms)
+    API->>R: SET dashboard:stats:v1 ... EX 134
+    API-->>C1: 200 OK
+    API-->>C2: 200 OK
 ```
 
 ## 7. Data Model & Constraints Required
+Before adding a cache, verify your SQL query actually has the right index!
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+-- Often a covering index eliminates the need for caching altogether:
+CREATE INDEX idx_orders_user_recent ON orders (user_id, created_at DESC)
+INCLUDE (status, total_cents);
+```
+```redis
+# Only cache when > 10:1 R/W ratio or expensive aggregation:
+SET catalog:summary:v1:electronics '{"count":412,"topIds":[1,5,9]}' EX 134
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Scenario A — Strict Real-Time Balance (`balance = 100 -> 20`):**
+| Step | Naive (Cached Balance, TTL 300s) | Fixed (No Cache, Indexed SQL) |
+| :--- | :--- | :--- |
+| 1 | User spends `80` in SQL (`balance = 20`) | User spends `80` in SQL (`balance = 20`) |
+| 2 | User refreshes UI -> Redis returns **`100` (stale)** | User refreshes UI -> SQL returns **`20` (exact)** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Scenario B — Expensive 350 ms Dashboard Query at 200 QPS:**
+| Step | No Cache | Fixed (Redis + Single-Flight + Jittered TTL) |
+| :--- | :--- | :--- |
+| 1 | 200 req/s x 350 ms = **70 active DB connections** | 1 miss runs SQL; 199 coalesce/hit Redis |
+| 2 | DB CPU hits 100%, P99 > 5s | DB sees **1 query per ~120s**; P99 < 5 ms |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **No Cache:** 1 SQL round trip; zero staleness; relies on DB buffer pool + proper indexes.
+- **Cache (Hit):** 1 Redis/CDN round trip (`< 1–2 ms`); eventual consistency bounded by TTL + invalidation.
+- **Cache (Miss with Single-Flight):** 1 Redis `GET` + 1 SQL query (shared across concurrent misses) + 1 Redis `SET`.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Caching `null` / 404 misses not handled** | Repeated requests for non-existent IDs bypass cache and hit SQL | Use short negative caching (`"__NULL__"` for 15–30s) on public endpoints |
+| **Multi-instance stampede** | 10 API pods each run 1 miss simultaneously | Acceptable for most workloads; for ultra-heavy queries use Redis distributed lock or probabilistic early refresh |
+| **Caching personalized data on shared CDN** | User A sees User B's private data | Never set `Cache-Control: public` on authenticated/user-scoped responses; use `private, no-store` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Tenant & user isolation in cache keys:** Always include `tenantId` or `userId` in keys for scoped data (`dash:v1:tenant:${tenantId}`), never just `dash:v1`.
+- **CDN `Vary` headers:** If caching HTTP responses at a CDN, ensure `Authorization` / `Cookie` endpoints are excluded or properly scoped.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / MySQL / SQLite:** Already caches hot pages in RAM (`shared_buffers` / `innodb_buffer_pool_size` / OS page cache). If an indexed query takes `< 5 ms` at low QPS, **do not** add Redis.
+- **Redis:** Best for shared cross-pod read caches (`> 10:1` R/W), rate-limiters, and sessions.
+- **CDN (Cloudflare / CloudFront):** Best for static assets and public/cacheable `GET` responses (`Cache-Control: public, max-age=60, stale-while-revalidate=30`).
+- **Client State (TanStack Query / SWR):** Provides in-browser deduplication and `staleTime` caching so navigating back/forward doesn't re-hit the API.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Benchmark the SQL query with `EXPLAIN ANALYZE` *with indexes* before deciding to add Redis.
+- [ ] Verify `createCachedReader` invokes `loader` only **once** when 20 concurrent calls miss the same key.
+- [ ] Verify cache outages (`cache.get` / `cache.set` throwing) fall back cleanly to `loader`.
+- [ ] Verify strict real-time endpoints (balances, stock check) bypass the cache.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Do NOT cache** low-QPS queries already under `< 5 ms` on indexed SQL tables.
+- **Do NOT cache** data requiring strict real-time consistency (balances, permissions during revocation, seat availability at checkout).
+- **Do NOT cache** write-heavy data (`read/write < 5:1`) where invalidation churn outweighs cache hits.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [09-cache-as-source-of-truth](./09-cache-as-source-of-truth.md)
+- [14-queue-vs-inline](./14-queue-vs-inline.md)
+- [Queue vs Cache vs Database Decision](../async-and-caching/00-foundations/02-queue-vs-cache-vs-database-decision.md)
+- [Cache-Aside, Write-Through & Invalidation](../async-and-caching/03-caching/00-cache-aside-write-through-and-invalidation.md)
+- [Stampede Protection with Single-Flight and Jitter](../async-and-caching/03-caching/01-stampede-protection-with-single-flight-and-jitter.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
+1. **Why might adding Redis in front of a `< 5 ms` indexed PostgreSQL query actually make your system *worse*?**
+   <details><summary>Answer</summary>
+   PostgreSQL already serves hot indexed rows from `shared_buffers` in ~1–2 ms. Adding Redis introduces another network hop, JSON serialization, cache invalidation bugs, and an extra failure mode without meaningful latency savings at low QPS.
+   </details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+2. **What is cache stampede, and how do single-flight + jittered TTL prevent it?**
+   <details><summary>Answer</summary>
+   When a hot cached key expires, hundreds of concurrent requests miss simultaneously and run the expensive SQL query at once. Single-flight coalesces concurrent misses for the same key into 1 DB query, while jittered TTL prevents keys from expiring in lockstep.
+   </details>
+
+3. **Give two examples of data you should *always* cache (or keep in Redis) vs two you should *not* cache.**
+   <details><summary>Answer</summary>
+   Cache/Redis: rate-limit counters, session state, and expensive `> 10:1` read/write aggregations (leaderboards, catalog summaries). Do not cache: authoritative wallet balances and checkout inventory reservations.
+   </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Decision Guide: Cache vs No Cache</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Decision Guide: Cache vs No Cache
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. **Index before cache:** Take a slow `ORDER BY created_at DESC LIMIT 20` query for a user's orders, design a composite/covering index, and compare the cost vs maintaining a Redis list cache.
+2. **Negative caching:** Extend `createCachedReader` to cache `null` results for 15 seconds using a sentinel string (`"__NULL__"`) while still returning `null` to callers.
 
 ## 18. Summary
-- **Decision Guide: Cache vs No Cache:** - **No Cache:** Low-QPS queries already fast (< 5 ms) on indexed SQL tables, or data requiring strict real-time consistency (balances).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **No Cache:** Low-QPS indexed SQL queries (`< 5 ms`) and strict real-time data (balances).
+- **Cache (Redis / CDN):** Hot `> 10:1` read-heavy data, expensive aggregations, rate limits, and sessions.
+- **Always protect hot caches** with single-flight coalescing and jittered TTLs.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [Use The Index, Luke! (SQL Indexing Before Caching)](https://use-the-index-luke.com/)
+- [Martin Fowler: Two Hard Things in Computer Science (Cache Invalidation)](https://martinfowler.com/bliki/TwoHardThings.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [14-queue-vs-inline](./14-queue-vs-inline.md) | [Module README](./README.md) | [16-backend-vs-frontend-responsibility](./16-backend-vs-frontend-responsibility.md) |
+**Navigation:** [Previous: Queue vs Inline](./14-queue-vs-inline.md) | [Section Index](./README.md) | [Next: Backend vs Frontend Responsibility](./16-backend-vs-frontend-responsibility.md)

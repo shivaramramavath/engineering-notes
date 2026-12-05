@@ -1,14 +1,14 @@
 # Frontend Patterns Q&A
 
-> **Intent:** <details><summary>1. Why does rotating refresh tokens on the backend require single-flight refresh on the frontend?</summary>
+> **Intent:** Eliminate client-side async race conditions by coalescing concurrent `401` token refreshes into a single-flight promise and enforcing latest-wins cancellation on search-as-you-type.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [02-idempotency-and-consistency-qa](./02-idempotency-and-consistency-qa.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Area** | Frontend |
+| **Prerequisites** | [Single-Flight Token Refresh](../frontend/03-auth-in-the-client/02-single-flight-token-refresh.md), [Search-as-You-Type Debounce & Cancel](../frontend/01-data-fetching/04-search-as-you-type-debounce-and-cancel.md) |
+| **Datastores** | Client State (In-Memory Promise Cache / `AbortController`), HTTP API |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,341 @@
 ---
 
 ## 1. Problem
-In production systems, **Frontend Patterns Q&A** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Modern SPAs fire multiple parallel HTTP requests on page load and rapid keystrokes in search bars, creating two notorious frontend race conditions:
+1. **Refresh Token Reuse False Positives (Self-Logout):** A dashboard mounts and fires `GET /me`, `GET /notifications`, and `GET /orders` simultaneously. The short-lived access token just expired, so all 3 return `401`. If all 3 independently call `POST /auth/refresh` with refresh token `R1`, the first rotates `R1 -> R2`, while the second sends the already-consumed `R1`—triggering backend reuse detection and revoking the user's entire session!
+2. **Out-of-Order Search Results (Stale Overwrite):** A user types `"re"` (slow 600 ms response) then `"react"` (fast 120 ms response). Without cancellation or sequence guards, `"react"` renders first and then `"re"` arrives late and overwrites the UI with stale results.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// Naive 1: Every 401 triggers its own /refresh call
+async function apiFetchNaive(url) {
+  let res = await fetch(url);
+  if (res.status === 401) {
+    await fetch("/auth/refresh", { method: "POST" }); // 3 concurrent 401s = 3 /refresh calls!
+    res = await fetch(url);
+  }
+  return res.json();
+}
+
+// Naive 2: Firing search on every keystroke without debounce or AbortController
+async function onSearchInputNaive(query, setResults) {
+  const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+  const data = await res.json();
+  setResults(data.items); // Slow earlier response overwrites newer results!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+- **Parallel `/refresh` destroys rotating sessions:** Under refresh token rotation, `R1` is single-use. The second concurrent `/refresh` call looks like a stolen token replay to the backend.
+- **Unbounded search storms & stale UI:** Every keystroke hits the backend, and network jitter reorders responses so the UI shows results for a query the user already deleted.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Single-Flight Coalescing:** Any number of concurrent `401` responses must share one in-flight `refreshPromise` and clear it in `finally`.
+- **No Infinite Retry Loops:** If the retried request *still* returns `401` after a fresh token, or if `/refresh` itself returns `401`, fail immediately and transition to logged-out state.
+- **Responsive Search UX:** Debounce typing (~300 ms), cancel superseded requests via `AbortController`, and track a monotonic `requestSeq` so even an un-aborted late response is ignored.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Single-Flight Refresh Gate:** Store `let refreshInFlight = null` in the HTTP client module. On `401`, if `refreshInFlight` is non-null, `await` it; otherwise assign `refreshInFlight = doRefresh().finally(() => { refreshInFlight = null; })`.
+2. **Debounced + Canceled + Sequenced Search:** Wait 300 ms after the last keystroke, abort the previous `AbortController`, increment `latestSeq`, and only commit state if `seq === latestSeq` and the error is not `AbortError`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    C1["Call 1: 401"] --> Gate{"refreshInFlight != null?"}
+    C2["Call 2: 401"] --> Gate
+    C3["Call 3: 401"] --> Gate
+    Gate -->|"First arrives"| Ref["POST /auth/refresh (R1 -> R2)"]
+    Gate -->|"Others wait"| Ref
+    Ref -->|"Success"| Retry["All 3 retry with new access token"]
+    Ref -->|"401 / Fail"| Logout["Clear session & redirect to /login"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+STATE refreshInFlight = NULL
+
+FUNCTION authFetch(httpClient, url, options)
+    res = httpClient.send(url, options)
+    IF res.status != 401 THEN RETURN res
+
+    IF refreshInFlight == NULL THEN
+        refreshInFlight = httpClient.post("/auth/refresh")
+            .FINALLY(() => refreshInFlight = NULL)
+    END IF
+
+    ok = AWAIT refreshInFlight
+    IF NOT ok THEN THROW SessionExpiredError()
+    RETURN httpClient.send(url, options) // retry once
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// 1. Single-Flight Auth Fetch Client (ES2024+, zero dependencies)
+export function createAuthClient(fetchImpl = fetch, onSessionExpired = () => {}) {
+  let refreshInFlight = null;
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  async function refreshSingleFlight() {
+    if (!refreshInFlight) {
+      refreshInFlight = (async () => {
+        const res = await fetchImpl("/auth/refresh", {
+          method: "POST",
+          credentials: "include",
+        });
+        if (!res.ok) {
+          onSessionExpired();
+          throw new Error("SESSION_EXPIRED");
+        }
+        return true;
+      })().finally(() => {
+        refreshInFlight = null;
+      });
+    }
+    return refreshInFlight;
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return async function authFetch(url, options = {}) {
+    const res = await fetchImpl(url, { ...options, credentials: "include" });
+    if (res.status !== 401) return res;
+
+    await refreshSingleFlight();
+    // Retry original request exactly once (avoid infinite 401 loop)
+    return fetchImpl(url, { ...options, credentials: "include" });
+  };
+}
+
+// 2. Search-as-You-Type Controller (Debounce + AbortController + Latest-Wins)
+export function createSearchController(fetchImpl = fetch, delayMs = 300) {
+  let timerId = null;
+  let activeController = null;
+  let latestSeq = 0;
+
+  return {
+    search(query, { onResults, onError, onLoading }) {
+      clearTimeout(timerId);
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+
+      const trimmed = query.trim();
+      if (!trimmed) {
+        latestSeq += 1;
+        onLoading(false);
+        onResults([]);
+        return;
+      }
+
+      const seq = ++latestSeq;
+      onLoading(true);
+
+      timerId = setTimeout(async () => {
+        const controller = new AbortController();
+        activeController = controller;
+
+        try {
+          const res = await fetchImpl(
+            `/api/search?q=${encodeURIComponent(trimmed)}`,
+            { signal: controller.signal }
+          );
+          if (!res.ok) throw new Error(`HTTP_${res.status}`);
+          const data = await res.json();
+
+          // Latest-wins guard in case response resolved right before abort
+          if (seq === latestSeq) {
+            onResults(data.items);
+          }
+        } catch (err) {
+          if (err.name === "AbortError") return; // Expected cancellation
+          if (seq === latestSeq) onError(err);
+        } finally {
+          if (seq === latestSeq) onLoading(false);
+        }
+      }, delayMs);
+    },
+
+    dispose() {
+      clearTimeout(timerId);
+      activeController?.abort();
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`refreshInFlight` promise sharing:** The first `401` creates the `/auth/refresh` promise and stores it in `refreshInFlight`. Concurrent `401` calls await that exact same promise instead of firing duplicate `/refresh` requests.
+2. **`.finally(() => { refreshInFlight = null; })`:** Guarantees the gate resets whether `/refresh` succeeds or fails, preventing a permanently stuck client.
+3. **Single retry (`authFetch`):** After `refreshSingleFlight()` resolves, the original request is retried once. If it still returns `401` (e.g., revoked permissions), the caller receives `401` instead of looping infinitely.
+4. **Triple-layer search protection:**
+   - `clearTimeout` debounces rapid keystrokes for 300 ms.
+   - `activeController.abort()` cancels any in-flight HTTP request at the browser/network layer.
+   - `seq === latestSeq` discards any response that raced past `abort()`, and `AbortError` is silently ignored so canceled requests never flash an error banner.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant UI as Dashboard Components
+    participant Client as authFetch (Single-Flight)
+    participant API as Backend API (/me, /orders)
+    participant Auth as POST /auth/refresh
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    par 3 Parallel Mount Calls
+        UI->>Client: GET /me
+        UI->>Client: GET /orders
+        UI->>Client: GET /notifications
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    Client->>API: 3 requests with expired AT1
+    API-->>Client: 3x 401 Unauthorized
+    Note over Client: Call 1 sets refreshInFlight.<br/>Calls 2 & 3 await same promise!
+    Client->>Auth: 1x POST /auth/refresh (R1)
+    Auth-->>Client: 200 OK (Sets AT2, rotates R1 -> R2)
+    Client->>API: Retry /me, /orders, /notifications with AT2
+    API-->>Client: 3x 200 OK
+    Client-->>UI: All 3 resolve cleanly
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
-);
+
+```js
+// Client-side state shapes (no SQL required on client)
+const AuthClientState = {
+  refreshInFlight: null, // Promise<boolean> | null
+};
+
+const SearchControllerState = {
+  timerId: null,          // number | null
+  activeController: null, // AbortController | null
+  latestSeq: 0,           // monotonically increasing integer
+};
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (3 concurrent `401`s without single-flight):**
+
+| Step | Request 1 (`/me`) | Request 2 (`/orders`) | Backend Refresh Token | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Gets `401` | Gets `401` | Active = `R1` | Both need refresh |
+| 2 | Calls `/refresh` with `R1` | Calls `/refresh` with `R1` | `R1` rotated to `R2` for Req 1 | Req 1 succeeds |
+| 3 | Retries `/me` | Req 2's `/refresh` hits server with `R1` | **Reuse detected! Session revoked!** | **User logged out!** |
+
+**Fixed (Single-Flight Refresh):**
+
+| Step | Request 1 (`/me`) | Request 2 (`/orders`) | Backend Refresh Token | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Gets `401`, creates `refreshInFlight` | Gets `401`, awaits `refreshInFlight` | Active = `R1` | Only 1 `/refresh` sent |
+| 2 | `/refresh` rotates `R1 -> R2` | Still awaiting | Active = `R2` | `refreshInFlight` resolves |
+| 3 | Retries `/me` with `AT2` | Retries `/orders` with `AT2` | Active = `R2` | **Both succeed cleanly** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** $N$ `/refresh` calls for $N$ concurrent `401`s; $K$ search requests for $K$ keystrokes.
+- **Fixed round trips:** Exactly **1** `/refresh` call per expiry window; **1** search call per pause >= 300 ms.
+- **Locking / Consistency:** JavaScript's single-threaded event loop makes `if (!refreshInFlight)` atomic within a single browser tab. Across *multiple* tabs, coordinate via `navigator.locks.request("auth-refresh", ...)` or `BroadcastChannel` so two tabs don't race on the same `HttpOnly` refresh cookie.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Multi-tab concurrent refresh** | Tab A and Tab B both get `401` and send `R1` | Wrap `refreshSingleFlight` in Web Locks API (`navigator.locks.request`) when available |
+| **User clears search box** | Debounce timer still pending for old query | Clear timer, abort controller, increment `latestSeq`, and immediately set `results = []` |
+| **Component unmounts mid-search** | `onResults` updates unmounted component | Call `controller.dispose()` in cleanup (`useEffect` return) |
+| **Body stream already consumed on retry** | Retrying a `POST` `Request` fails if body was a one-shot stream | Pass plain serializable options or clone `Request` before first send |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Store refresh tokens in `HttpOnly`, `Secure`, `SameSite=Lax` cookies** rather than `localStorage` so XSS cannot exfiltrate them.
+- **Clear sensitive cached UI data on `onSessionExpired()`:** Wipe in-memory query caches (e.g., TanStack Query `queryClient.clear()`) on logout so the next user on a shared machine cannot glimpse previous data.
+- **Never trust client-side route guards for security:** UI permission checks only improve UX; the backend must enforce authorization on every API call.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Datastore / Environment | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Browser Single Tab** | Module-level `refreshInFlight` promise | Resets on page reload (expected) |
+| **Browser Multi-Tab** | `navigator.locks.request("token-refresh", fn)` + `BroadcastChannel` | Prevents two open tabs from tripping backend refresh-token reuse detection |
+| **React / TanStack Query** | `queryKey` + `signal` passed to `fetch` | TanStack Query automatically aborts stale `queryFn` calls via `signal` |
+| **React Native / Mobile** | Single-flight interceptor in `axios` / `fetch` wrapper | App backgrounding can pause timers; handle network-reconnect errors separately from `401` |
+| **Client State (Redux/Zustand)** | Store only `status: 'authenticated' \| 'unauthenticated'`, never raw refresh token | Keep tokens out of Redux DevTools / persisted storage |
+| **URL State (Search)** | Sync `?q=` via `history.replaceState` after debounce | Avoid pushing a history entry per keystroke |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Concurrent `401` burst | Fire 5 parallel `authFetch` calls returning `401` | `/auth/refresh` called **exactly once**; all 5 retry and return `200` |
+| Refresh failure (`401`) | `/auth/refresh` returns `401` | `onSessionExpired` called once; `refreshInFlight` reset to `null` |
+| Rapid typing | Type `"a"`, `"ab"`, `"abc"` within 100 ms | Only `"abc"` triggers a network request after 300 ms |
+| Out-of-order responses | Mock `"re"` taking 500 ms, `"react"` taking 50 ms | UI shows `"react"` results; `"re"` is aborted/ignored |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Client-side-only filtering of <200 already-loaded items:** Debouncing 300 ms feels sluggish when filtering an in-memory array; filter synchronously without network calls.
+- **Non-rotating, stateless bearer tokens (if you don't use refresh tokens):** Single-flight refresh only applies when a refresh flow exists.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+
+- [Single-Flight Token Refresh](../frontend/03-auth-in-the-client/02-single-flight-token-refresh.md)
+- [Multi-Tab Sync and Logout Everywhere](../frontend/03-auth-in-the-client/04-multi-tab-sync-and-logout-everywhere.md)
+- [Search-as-You-Type Debounce & Cancel](../frontend/01-data-fetching/04-search-as-you-type-debounce-and-cancel.md)
+- [Auth Flows Q&A](./04-auth-flows-qa.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why does rotating refresh tokens on the backend require single-flight refresh on the frontend?</summary>
+If 3 concurrent API calls get `401` and all send the same `R1` to `/refresh`, the first rotates `R1 -> R2` and the second triggers server-side reuse detection and revokes the user's session. Single-flight coalesces them into 1 `/refresh` call.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you prevent race conditions in search-as-you-type?</summary>
+Debounce input (~300 ms), cancel previous in-flight requests via `AbortController`, and ignore any stale responses using a monotonic request sequence number (`seq === latestSeq`).
+</details>
+
+<details>
+<summary>3. What happens if two browser tabs both hit `401` at the exact same millisecond?</summary>
+In-memory `refreshInFlight` is per-tab, so both tabs would send `R1`. Use the browser's `navigator.locks.request("auth-refresh", ...)` (Web Locks API) to serialize refresh calls across tabs, or add a short server-side grace window (e.g., 5–10s) for `R1` if single-use strictness permits.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Frontend Patterns Q&A</summary>
+<summary>Exercise 1: Add Web Locks API (`navigator.locks`) to `refreshSingleFlight` for multi-tab safety</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Frontend Patterns Q&A
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION refreshAcrossTabs(doRefresh)
+    IF navigator.locks EXISTS THEN
+        RETURN navigator.locks.request("auth_refresh_lock", ASYNC () => {
+            // Optionally check a timestamp in sessionStorage/BroadcastChannel
+            // to skip refreshing if another tab just refreshed < 5s ago
+            RETURN AWAIT doRefresh()
+        })
+    END IF
+    RETURN AWAIT doRefresh()
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Frontend Patterns Q&A:** <details><summary>1. Why does rotating refresh tokens on the backend require single-flight refresh on the frontend?</summary>
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Single-flight `refreshInFlight`:** Coalesces concurrent `401`s into one `/auth/refresh` call so rotating refresh tokens don't trigger false reuse-detection logouts.
+- **Triple-guard search-as-you-type:** Combine 300 ms debounce + `AbortController` + monotonic `latestSeq` to eliminate both request storms and stale-response overwrites.
+- **Reset state in `finally` and `dispose`:** Prevent stuck promises and unmounted-component memory leaks.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: `AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController)
+- [MDN: Web Locks API (`navigator.locks`)](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)
+- [OAuth 2.0 for Browser-Based Applications (IETF BCP)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-browser-based-apps)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-idempotency-and-consistency-qa](./02-idempotency-and-consistency-qa.md) | [Module README](./README.md) | [04-auth-flows-qa](./04-auth-flows-qa.md) |
+**Navigation:** [Previous: Idempotency & Consistency Q&A](./02-idempotency-and-consistency-qa.md) | [Section Index](./README.md) | [Next: Auth Flows Q&A](./04-auth-flows-qa.md)

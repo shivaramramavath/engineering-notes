@@ -1,14 +1,14 @@
 # Anti-Pattern: Unbounded Queries
 
-> **Intent:** - **Symptom:** `SELECT * FROM orders WHERE tenant_id = :t` without `LIMIT`.
+> **Intent:** Prevent memory exhaustion (OOM), event-loop stalls, and database CPU spikes by enforcing keyset (cursor) pagination, explicit column projection, and a hard server-side `LIMIT` cap (e.g., max `100`) on every list query.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [05-trusting-client-state](./05-trusting-client-state.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Keyset Pagination](../data-access/04-read/03-keyset-pagination.md), [Safe Defaults for Limits](../api-patterns/03-cross-cutting/06-safe-defaults-for-limits.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite), MongoDB, DynamoDB, Redis |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,315 @@
 ---
 
 ## 1. Problem
-In production systems, **Anti-Pattern: Unbounded Queries** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+An endpoint `GET /orders` executes `SELECT * FROM orders WHERE tenant_id = $1 ORDER BY created_at DESC` without a `LIMIT` clause. During the first month, each tenant has 50 orders and the endpoint feels instant. Six months later, an enterprise tenant has 250,000 orders. A single `GET /orders` request now pulls 250,000 rows over the database wire, allocates hundreds of megabytes of Node.js objects, blocks the event loop while running `JSON.stringify`, and crashes the API pod with `OOMKilled`—while the client only wanted to render the first 25 rows.
+
+Even worse, if a query accepts `?limit=9999999` directly from the client without a server-side ceiling, any user can trigger the exact same outage on demand.
 
 ## 2. The Naive Approach (and Why It Fails)
-```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+
+```sql
+-- Naive 1: No LIMIT at all
+SELECT * FROM orders WHERE tenant_id = $1 ORDER BY created_at DESC;
+
+-- Naive 2: Deep OFFSET pagination (still scans & discards N rows)
+SELECT * FROM orders WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 50 OFFSET 100000;
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why both fail at scale:
+
+1. **Unbounded memory & payload size:** Fetching all rows for a large tenant blows up DB I/O, network bandwidth, API heap memory, and browser rendering.
+2. **Unbounded client-supplied `limit`:** Passing `req.query.limit` directly into `LIMIT $2` lets a caller request `limit=1000000` (DoS).
+3. **Deep `OFFSET` degradation:** `OFFSET 100000` forces the database to scan, sort, and discard 100,000 index entries before returning 50 rows, causing latency to grow linearly with page depth—and causing duplicate or skipped rows when new orders arrive between page loads.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Hard upper bound:** The server must clamp `limit` to a safe ceiling (e.g., default `25`, max `100`) regardless of what the client sends.
+- **Stable pagination under writes:** Using `(created_at, id)` as a composite keyset cursor guarantees no rows are skipped or duplicated when new orders are inserted concurrently.
+- **Has-more detection without `COUNT(*)`:** Fetching `limit + 1` rows tells the client whether a `nextCursor` exists without running an expensive `SELECT COUNT(*)`.
+- **Statement timeout:** A per-query timeout acts as a final safety net against runaway scans.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Enforce **keyset (cursor) pagination** with a clamped `limit` (`1..100`) and a `limit + 1` fetch to compute `nextCursor` in a single indexed query.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Req["GET /orders?limit=500&cursor=..."] --> Clamp["Clamp limit = min(max(1, limit), 100)"]
+    Clamp --> Decode["Decode opaque cursor (createdAt, id)"]
+    Decode --> Query["SELECT cols ... WHERE tenant_id = $1 AND (created_at, id) < ($2, $3) ORDER BY created_at DESC, id DESC LIMIT limit + 1"]
+    Query --> Slice["If rows.length > limit: hasMore=true, nextCursor=encode(rows[limit-1])"]
+    Slice --> Res["200 OK { items, nextCursor }"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE OrderPageStore
+    FUNCTION fetchOrderPage(tenantId, cursorCreatedAt, cursorId, limitPlusOne) -> List<Order>
+END INTERFACE
+
+CONST DEFAULT_LIMIT = 25
+CONST MAX_LIMIT = 100
+
+FUNCTION listOrdersPage(store, tenantId, rawLimit, rawCursor)
+    limit = CLAMP(rawLimit OR DEFAULT_LIMIT, 1, MAX_LIMIT)
+    cursor = decodeCursor(rawCursor) // returns { createdAt, id } or NULL
+
+    rows = store.fetchOrderPage(
+        tenantId,
+        cursor?.createdAt,
+        cursor?.id,
+        limit + 1
+    )
+
+    hasMore = rows.length > limit
+    items = hasMore ? rows.slice(0, limit) : rows
+    nextCursor = hasMore ? encodeCursor(items[items.length - 1]) : NULL
+
+    RETURN { items: items, nextCursor: nextCursor }
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+const DEFAULT_LIMIT = 25;
+const MAX_LIMIT = 100;
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+export class InvalidCursorError extends Error {
+  constructor(message = 'Invalid pagination cursor.') {
+    super(message);
+    this.name = 'InvalidCursorError';
+    this.statusCode = 400;
   }
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+export function clampLimit(rawLimit) {
+  if (rawLimit === undefined || rawLimit === null || rawLimit === '') {
+    return DEFAULT_LIMIT;
+  }
+  const parsed = Number(rawLimit);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return DEFAULT_LIMIT;
+  }
+  return Math.min(parsed, MAX_LIMIT);
+}
+
+export function encodeCursor({ createdAt, id }) {
+  const payload = JSON.stringify({ c: createdAt, i: id });
+  return Buffer.from(payload, 'utf8').toString('base64url');
+}
+
+export function decodeCursor(rawCursor) {
+  if (!rawCursor) return null;
+  try {
+    const json = Buffer.from(String(rawCursor), 'base64url').toString('utf8');
+    const parsed = JSON.parse(json);
+    if (typeof parsed?.c !== 'string' || typeof parsed?.i !== 'string') {
+      throw new Error('Malformed cursor fields');
+    }
+    return { createdAt: parsed.c, id: parsed.i };
+  } catch {
+    throw new InvalidCursorError();
+  }
+}
+
+/**
+ * Lists tenant orders with bounded keyset pagination (max 100 rows).
+ * @param {{ fetchOrderPage: (tenantId: string, cursor: { createdAt: string, id: string } | null, fetchLimit: number) => Promise<Array<object>> }} store
+ * @param {string} tenantId
+ * @param {{ limit?: number | string, cursor?: string }} query
+ */
+export async function listOrdersPage(store, tenantId, query = {}) {
+  const limit = clampLimit(query.limit);
+  const cursor = decodeCursor(query.cursor);
+
+  const rows = await store.fetchOrderPage(tenantId, cursor, limit + 1);
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
+  const nextCursor = hasMore
+    ? encodeCursor({
+        createdAt: items[items.length - 1].createdAt,
+        id: items[items.length - 1].id,
+      })
+    : null;
+
+  return { items, nextCursor };
+}
+
+/**
+ * PostgreSQL adapter using row-value tuple comparison for keyset pagination.
+ */
+export function createPgOrderPageStore(db) {
+  return {
+    async fetchOrderPage(tenantId, cursor, fetchLimit) {
+      if (!cursor) {
+        const res = await db.query(
+          `SELECT id, total_cents AS "totalCents", status, created_at AS "createdAt"
+           FROM orders
+           WHERE tenant_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT $2`,
+          [tenantId, fetchLimit],
+        );
+        return res.rows;
+      }
+
+      const res = await db.query(
+        `SELECT id, total_cents AS "totalCents", status, created_at AS "createdAt"
+         FROM orders
+         WHERE tenant_id = $1
+           AND (created_at, id) < ($2::timestamptz, $3::text)
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4`,
+        [tenantId, cursor.createdAt, cursor.id, fetchLimit],
+      );
+      return res.rows;
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **Server-enforced ceiling:** `clampLimit` ensures `limit` is always an integer in `[1, 100]`, even if a client passes `?limit=50000`.
+2. **Tie-breaker keyset (`created_at DESC, id DESC`):** Two orders can share the exact same `created_at` timestamp. Including `id` as a deterministic tie-breaker guarantees total ordering with zero skipped rows.
+3. **Tuple comparison:** `(created_at, id) < ($2, $3)` lets PostgreSQL seek directly into the composite B-tree index in `O(log N)` regardless of whether the user is on page 1 or page 10,000.
+4. **Opaque `base64url` cursor:** Hides internal column names and timestamp formatting from API consumers, and `decodeCursor` rejects tampered cursors with `400 Bad Request`.
+5. **`limit + 1` trick:** Requesting 1 extra row determines `hasMore` and `nextCursor` without a separate `COUNT(*)` query.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Orders API
+    participant DB as PostgreSQL (Composite Index)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: GET /orders?limit=500&cursor=eyJjIjoi...
+    Note over API: Clamp limit 500 -> 100; decode cursor (createdAt, id)
+    API->>DB: SELECT id, total_cents, status, created_at WHERE tenant_id=$1 AND (created_at, id) < ($2, $3) ORDER BY created_at DESC, id DESC LIMIT 101
+    DB-->>API: 101 rows (index seek)
+    Note over API: Slice to 100 items; encode row[99] as nextCursor
+    API-->>C: 200 OK { items: [100], nextCursor: "..." }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE orders (
+    id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL,
+    total_cents BIGINT NOT NULL,
+    status      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Composite index matching exact WHERE + ORDER BY direction
+CREATE INDEX orders_tenant_created_id_desc_idx
+    ON orders (tenant_id, created_at DESC, id DESC);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (`SELECT * ...` without `LIMIT` on a 250,000-row tenant):**
+
+| Step | Action | Rows Scanned / Transferred | Memory / Latency |
+| :--- | :--- | :--- | :--- |
+| 1 | `SELECT * FROM orders WHERE tenant_id = 't1'` | 250,000 rows | ~180 MB wire + > 500 MB JS heap -> **OOM crash** |
+
+**Fixed (Keyset `LIMIT 100 + 1` with composite index):**
+
+| Step | Action | Rows Scanned / Transferred | Memory / Latency |
+| :--- | :--- | :--- | :--- |
+| 1 | `clampLimit(500)` -> `100` | — | < 1 ms |
+| 2 | Index seek `(created_at, id) < cursor LIMIT 101` | 101 index entries | ~30 KB wire, **~2 ms** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 1 query (`SELECT ... LIMIT limit + 1`).
+- **Locking / Isolation:** Read-only `SELECT` acquires no row locks.
+- **Complexity:** `O(log N + limit)` per page, constant regardless of page depth.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Client requests `limit=999999`** | Without clamping, DB returns all rows. | Clamp to `MAX_LIMIT` (`100`) server-side. |
+| **Non-unique sort column (`created_at` ties)** | Cursor `WHERE created_at < $2` skips rows sharing the exact same timestamp. | Always append a unique tie-breaker (`id`) to both `ORDER BY` and the cursor tuple. |
+| **Malformed or tampered cursor** | `JSON.parse` or SQL `timestamptz` cast throws `500`. | Validate decoded cursor shape and types in `decodeCursor`, returning `400 Bad Request`. |
+| **Bulk export legitimately needs > 100 rows** | Sync `GET /orders` cannot return 100k rows in one HTTP response. | Provide an async export job (`POST /orders/exports` -> S3 CSV/JSONL) or stream via DB cursor. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **DoS via `limit` or `OFFSET`:** Both `?limit=1000000` and `?offset=5000000` can exhaust DB CPU/memory. Clamping `limit` and using keyset cursors neutralizes both vectors.
+- **Cursor tampering:** Always keep `WHERE tenant_id = $1` from the verified session—never trust `tenant_id` inside a cursor, and optionally HMAC-sign cursors if they contain sensitive sort keys.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT $3` | Tuple comparison works natively with composite B-tree indexes. |
+| **MySQL** | `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?` | MySQL 8.0+ supports descending index columns (`DESC`) and row-value comparisons. |
+| **SQLite** | `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?` | Supported since SQLite 3.15.0 (row values). |
+| **MongoDB** | `find({ tenantId, $or: [{ createdAt: { $lt: c } }, { createdAt: c, _id: { $lt: id } }] }).sort({ createdAt: -1, _id: -1 }).limit(limit + 1)` | Requires compound index `{ tenantId: 1, createdAt: -1, _id: -1 }`. |
+| **DynamoDB** | `Query` with `Limit: clampedLimit` and `ExclusiveStartKey: decodedCursor` | DynamoDB also enforces a hard 1 MB response cap per `Query` call. |
+| **Redis** | `ZREVRANGEBYSCORE` / `ZRANGE ... BYSCORE LIMIT 0 100` or `SCAN ... COUNT 100` | Never run `KEYS *` or `SMEMBERS` on unbounded sets in production. |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Excessive limit | Request `?limit=9999` on 150 rows | Returns `100` items and a non-null `nextCursor`. |
+| Exact page boundary | Request `?limit=25` on 25 rows | Returns `25` items and `nextCursor: null` (because `limit + 1` returned 25 rows). |
+| Timestamp tie-breaker | 5 orders with identical `created_at` | Paginating with `limit=2` yields all 5 orders across 3 pages with zero duplicates/skips. |
+| Invalid cursor | Request `?cursor=not-base64` | Returns `400 Bad Request` (`InvalidCursorError`). |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Truly bounded tiny lookup tables** (e.g., 12 months of the year or 5 subscription plans): still add a defensive `LIMIT 100`, even if you don't expose pagination UI.
+- **Arbitrary "jump to page 47" admin tables:** Keyset pagination only supports Next/Previous; if an admin UI strictly requires numbered page jumps on moderate datasets (< 50k rows), bounded `OFFSET` with a hard `maxPage` cap may be acceptable.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+
+- [Keyset Pagination](../data-access/04-read/03-keyset-pagination.md)
+- [Safe Defaults for Limits](../api-patterns/03-cross-cutting/06-safe-defaults-for-limits.md)
+- [Pagination Contract](../api-patterns/01-resources/01-pagination-contract.md)
+- [Count Without Counting](../data-access/04-read/04-count-without-counting.md)
+- [Selecting Only Needed Columns](../data-access/04-read/06-selecting-only-needed-columns.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why is `LIMIT 50 OFFSET 100000` still considered an unbounded-cost query?**
+   <details><summary>Answer</summary>The database still has to locate and step over the first 100,000 matching rows in the index (or sort them) before returning rows 100,001–100,050. Latency grows linearly with `OFFSET`, allowing deep-page scrapers to burn DB CPU.</details>
+
+2. **Why must a keyset cursor include a unique tie-breaker column like `id`?**
+   <details><summary>Answer</summary>If two rows have the exact same `created_at` value and the cursor only filters `WHERE created_at < :lastCreatedAt`, any tie rows after the page boundary are permanently skipped. Pairing `(created_at, id)` guarantees a strict total order.</details>
+
+3. **How do you show a "Next Page" button without running `SELECT COUNT(*)`?**
+   <details><summary>Answer</summary>Query `LIMIT pageSize + 1`. If `rows.length === pageSize + 1`, slice to `pageSize` and return `nextCursor` (`hasMore = true`). If `rows.length <= pageSize`, you are on the last page (`nextCursor = null`).</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Anti-Pattern: Unbounded Queries</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Anti-Pattern: Unbounded Queries
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Multi-column sort cursor:** Extend `encodeCursor`/`decodeCursor` and the SQL query to paginate a leaderboard sorted by `(score DESC, id ASC)`.
+2. **Async export endpoint:** Sketch how `POST /orders/exports` avoids unbounded memory by streaming rows in batches of 500 using keyset pagination into a file.
 
 ## 18. Summary
-- **Anti-Pattern: Unbounded Queries:** - **Symptom:** `SELECT * FROM orders WHERE tenant_id = :t` without `LIMIT`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Never run a list `SELECT` without a `LIMIT` clause, and never trust an unclamped client `limit`.
+- Use keyset pagination `(created_at, id) < ($cursorCreatedAt, $cursorId)` backed by a composite index for constant-time paging.
+- Fetch `limit + 1` rows to detect `hasMore` in 1 query without `COUNT(*)`.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- Markus Winand, *Use The Index, Luke*: [We Need Tooling for Keyset Pagination](https://use-the-index-luke.com/no-offset)
+- PostgreSQL Documentation: [Row-wise Comparison](https://www.postgresql.org/docs/current/functions-comparisons.html#ROW-WISE-COMPARISON)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [05-trusting-client-state](./05-trusting-client-state.md) | [Module README](./README.md) | [07-retries-without-idempotency](./07-retries-without-idempotency.md) |
+**Navigation:** [Previous: Anti-Pattern: Trusting Client State](./05-trusting-client-state.md) | [Section Index](./README.md) | [Next: Anti-Pattern: Retries Without Idempotency](./07-retries-without-idempotency.md)

@@ -1,14 +1,14 @@
 # Anti-Pattern: Locks Held Across Network Calls
 
-> **Intent:** - **Symptom:** `BEGIN; SELECT ... FOR UPDATE; CALL stripe.charge(); COMMIT;`.
+> **Intent:** Prevent database connection-pool exhaustion and lock-wait cascading failures by splitting external network calls out of database transactions: record `PENDING` in a short TX, call the external API outside TX, and finalize in a second short TX.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [07-retries-without-idempotency](./07-retries-without-idempotency.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Transaction Scope Minimisation](../data-access/05-transactions/00-transaction-scope-minimisation.md), [Long Transaction Hazards](../data-access/05-transactions/05-long-transaction-hazards.md) |
+| **Datastores** | SQL (PostgreSQL, MySQL, SQLite) + External HTTP / Payment / Email APIs |
+| **Estimated Time** | 25–30 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,324 @@
 ---
 
 ## 1. Problem
-In production systems, **Anti-Pattern: Locks Held Across Network Calls** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A checkout service opens a database transaction, locks the customer's wallet or order row with `SELECT ... FOR UPDATE`, calls `stripe.charges.create()` over HTTPS, and then commits. Under normal conditions Stripe responds in 400 ms—already 100x slower than a 3 ms database query. When Stripe experiences a brownout and takes 8 seconds (or times out at 30 seconds), every active checkout holds a PostgreSQL connection and row lock for 8–30 seconds. Within seconds, all 20 connections in the API's DB pool are pinned waiting on Stripe, and **even unrelated `GET /health` or `GET /products` endpoints fail with connection-pool timeouts**.
 
 ## 2. The Naive Approach (and Why It Fails)
-```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
-}
+
+```sql
+-- Naive: Holding a DB connection and row lock across a slow external HTTP call
+BEGIN;
+SELECT id, status, total_cents FROM orders WHERE id = 'ord_123' FOR UPDATE;
+-- App now calls stripe.charge() over HTTPS (500 ms .. 30,000 ms)!
+-- Connection pool slot and row lock are held the entire time!
+UPDATE orders SET status = 'PAID' WHERE id = 'ord_123';
+COMMIT;
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+Why this fails catastrophically:
+
+1. **Connection pool starvation:** A typical DB pool has 10–50 connections. If external HTTP calls take 2 seconds and traffic is 25 req/s, `25 * 2 = 50` connections are occupied simultaneously—100% pool saturation.
+2. **Row-lock & deadlock amplification:** Any other request touching that row (or adjacent rows in an index) blocks until the HTTP call finishes.
+3. **Database bloat (PostgreSQL MVCC):** Long-running open transactions block `VACUUM` from reclaiming dead tuples across the entire database, degrading query performance everywhere.
+4. **Ghost charges on commit failure:** If `stripe.charge()` succeeds and then `COMMIT` fails (or the DB connection drops due to idle timeout), the customer was charged while the order remains unpaid.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Database transactions must be millisecond-short:** Only local SQL reads/writes belong inside `BEGIN ... COMMIT`.
+- **Mutual exclusion without long locks:** While the external call is in flight, no second worker/request should start charging the same order. Use an atomic state transition (`PENDING -> CHARGING`) instead of holding a SQL row lock.
+- **Crash recovery:** If the process crashes *after* calling Stripe but *before* the second transaction commits `PAID`, a reconciliation job (or webhook) must resolve the `CHARGING` state safely.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Split the workflow into **three phases** (a micro-Saga / state machine):
+1. **Short TX 1 (Reserve/Claim, ~2 ms):** Atomically transition the order from `PENDING` to `CHARGING` (`UPDATE orders SET status = 'CHARGING' WHERE id = $1 AND status = 'PENDING' RETURNING *`) and commit immediately, releasing the DB connection and lock.
+2. **External Call (No DB TX, ~400 ms):** Call `stripe.charge(order, idempotencyKey)` with zero DB connections held.
+3. **Short TX 2 (Finalize, ~2 ms):** Update the order from `CHARGING` to `PAID` (with `provider_charge_id`) or `FAILED` based on Stripe's response.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    T1["Short TX 1: UPDATE status = 'CHARGING' WHERE status = 'PENDING'"] -->|"Commit & release DB conn"| Ext["External HTTP: stripe.charge()"]
+    Ext -->|"Success"| T2["Short TX 2: UPDATE status = 'PAID' WHERE status = 'CHARGING'"]
+    Ext -->|"Declined / Error"| T3["Short TX 2: UPDATE status = 'FAILED' WHERE status = 'CHARGING'"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+INTERFACE OrderPaymentStore
+    FUNCTION claimOrderForCharging(orderId) -> Order OR NULL
+    FUNCTION markOrderPaid(orderId, chargeId) -> Order
+    FUNCTION markOrderFailed(orderId, reason) -> Order
+END INTERFACE
+
+FUNCTION processOrderPayment(store, paymentClient, orderId)
+    // Phase 1: Short atomic claim (no external I/O)
+    order = store.claimOrderForCharging(orderId)
+    IF order IS NULL THEN
+        RETURN Error(409, "Order not found or already being processed")
+    END IF
+
+    // Phase 2: External network call OUTSIDE any DB transaction
+    TRY
+        charge = paymentClient.charge({
+            orderId: order.id,
+            amountCents: order.totalCents,
+            idempotencyKey: "pay:" + order.id
+        })
+    CATCH networkOrDeclineError
+        // Phase 3a: Short finalize as FAILED (or leave CHARGING for timeout reconciliation)
+        IF networkOrDeclineError.isDefinitiveDecline THEN
+            store.markOrderFailed(order.id, networkOrDeclineError.message)
+        END IF
+        THROW networkOrDeclineError
+    END TRY
+
+    // Phase 3b: Short finalize as PAID
+    RETURN store.markOrderPaid(order.id, charge.id)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class OrderNotClaimableError extends Error {
+  constructor(orderId) {
+    super(`Order ${orderId} does not exist or is already being processed.`);
+    this.name = 'OrderNotClaimableError';
+    this.statusCode = 409;
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Charges an order without holding any DB connection or lock across the HTTP call.
+ * @param {{
+ *   claimForCharging: (orderId: string) => Promise<{ id: string, totalCents: number } | null>,
+ *   markPaid: (orderId: string, chargeId: string) => Promise<object>,
+ *   markFailed: (orderId: string, reason: string) => Promise<void>
+ * }} orderStore
+ * @param {{ charge: (req: { amountCents: number, idempotencyKey: string }) => Promise<{ id: string }> }} paymentClient
+ * @param {string} orderId
+ */
+export async function chargeOrderSafely(orderStore, paymentClient, orderId) {
+  // Phase 1: Short atomic state transition (PENDING -> CHARGING)
+  const claimed = await orderStore.claimForCharging(orderId);
+  if (!claimed) {
+    throw new OrderNotClaimableError(orderId);
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // Phase 2: Slow network call with ZERO database locks/connections held
+  let charge;
+  try {
+    charge = await paymentClient.charge({
+      amountCents: claimed.totalCents,
+      idempotencyKey: `order-charge:${claimed.id}`,
+    });
+  } catch (err) {
+    // Only mark FAILED on definitive card declines; leave CHARGING on ambiguous timeouts
+    // so a reconciliation job can query Stripe before deciding.
+    if (err?.isDefinitiveDecline) {
+      await orderStore.markFailed(claimed.id, err.message);
+    }
+    throw err;
+  }
+
+  // Phase 3: Short atomic finalization (CHARGING -> PAID)
+  return orderStore.markPaid(claimed.id, charge.id);
+}
+
+/**
+ * PostgreSQL adapter: every method is a single-statement auto-commit (~1-2 ms).
+ */
+export function createPgOrderPaymentStore(pool) {
+  return {
+    async claimForCharging(orderId) {
+      const res = await pool.query(
+        `UPDATE orders
+         SET status = 'CHARGING',
+             charging_started_at = NOW()
+         WHERE id = $1
+           AND status = 'PENDING'
+         RETURNING id, total_cents AS "totalCents"`,
+        [orderId],
+      );
+      return res.rows[0] ?? null;
+    },
+
+    async markPaid(orderId, chargeId) {
+      const res = await pool.query(
+        `UPDATE orders
+         SET status = 'PAID',
+             provider_charge_id = $2,
+             paid_at = NOW()
+         WHERE id = $1
+           AND status = 'CHARGING'
+         RETURNING id, status, provider_charge_id AS "providerChargeId"`,
+        [orderId, chargeId],
+      );
+      return res.rows[0];
+    },
+
+    async markFailed(orderId, reason) {
+      await pool.query(
+        `UPDATE orders
+         SET status = 'FAILED',
+             failure_reason = $2
+         WHERE id = $1
+           AND status = 'CHARGING'`,
+        [orderId, reason],
+      );
+    },
+  };
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+
+1. **State-machine lock (`PENDING -> CHARGING`):** `claimForCharging` executes a single atomic `UPDATE` (~2 ms) and immediately returns the connection to the pool. Concurrent requests for the same `orderId` get `0` rows and fail fast with `409 Conflict` instead of blocking.
+2. **Network call in the clear:** `paymentClient.charge` runs with zero DB connections or locks held. Even if Stripe takes 10 seconds, the DB pool remains free for other users.
+3. **Distinguishing definitive declines vs. timeouts:** On a definitive decline (`card_declined`), the order moves to `FAILED` so the user can try another card. On an ambiguous network timeout, it stays `CHARGING` so a background reconciler can check Stripe's status before deciding whether to mark `PAID` or `PENDING`.
+4. **Short finalization:** `markPaid` updates the row in ~2 ms with `WHERE status = 'CHARGING'`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant API as Checkout API
+    participant DB as PostgreSQL (Pool = 20)
+    participant Stripe as Stripe API (2s latency)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>API: POST /orders/ord_1/pay
+    API->>DB: UPDATE orders SET status='CHARGING' WHERE id='ord_1' AND status='PENDING'
+    DB-->>API: Claimed (2 ms) — DB connection returned to pool!
+    API->>Stripe: POST /v1/charges (idempotencyKey: order-charge:ord_1)
+    Note over DB: Pool has 20/20 connections free during entire 2s Stripe call
+    Stripe-->>API: 200 OK (ch_999)
+    API->>DB: UPDATE orders SET status='PAID', charge_id='ch_999' WHERE id='ord_1' AND status='CHARGING'
+    DB-->>API: Updated (2 ms)
+    API-->>C: 200 OK (PAID)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE orders (
+    id                  TEXT PRIMARY KEY,
+    total_cents         BIGINT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('PENDING', 'CHARGING', 'PAID', 'FAILED')),
+    provider_charge_id  TEXT NULL,
+    failure_reason      TEXT NULL,
+    charging_started_at TIMESTAMPTZ NULL,
+    paid_at             TIMESTAMPTZ NULL
 );
+
+-- Supports fast reconciliation sweep for stuck CHARGING orders
+CREATE INDEX orders_stuck_charging_idx
+    ON orders (charging_started_at)
+    WHERE status = 'CHARGING';
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`BEGIN; SELECT FOR UPDATE; CALL stripe; COMMIT;` with DB pool size = 2):**
+
+| Time | Req 1 (`ord_1`) | Req 2 (`ord_2`) | Req 3 (`GET /health`) | Free DB Conns |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| `0 ms` | `BEGIN` + `FOR UPDATE` + calls Stripe (slow 5 s) | `BEGIN` + `FOR UPDATE` + calls Stripe (slow 5 s) | — | **0 / 2** |
+| `10 ms` | Waiting on Stripe... | Waiting on Stripe... | `SELECT 1` | **0 / 2 -> TIMEOUT!** |
+
+**Fixed (Short TX -> External Call -> Short TX, DB pool size = 2):**
+
+| Time | Req 1 (`ord_1`) | Req 2 (`ord_2`) | Req 3 (`GET /health`) | Free DB Conns |
+| :--- | :--- | :--- | :--- | :--- |
+| `0 ms` | `UPDATE -> CHARGING` (2 ms) | — | — | `1 / 2` -> `2 / 2` |
+| `2 ms` | Calling Stripe (no DB conn) | `UPDATE -> CHARGING` (2 ms) | `SELECT 1` (1 ms) | **2 / 2 (All healthy!)** |
+| `2000 ms` | `UPDATE -> PAID` (2 ms) | `UPDATE -> PAID` (2 ms) | — | `2 / 2` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive DB lock duration:** `500 ms – 30,000 ms` (entire external HTTP call).
+- **Fixed DB lock duration:** `~2 ms` per short statement (0 ms during HTTP call).
+- **Consistency level:** Eventual/reconciled consistency across DB and Stripe; guaranteed mutual exclusion via `PENDING -> CHARGING` conditional update.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Crash during `CHARGING`** | Order stays in `CHARGING` even if Stripe succeeded or never received the call. | Run a reconciliation job for `status = 'CHARGING' AND charging_started_at < NOW() - INTERVAL '2 minutes'` that queries Stripe by `idempotencyKey` and finalizes `PAID` or resets to `PENDING`. |
+| **Concurrent pay click** | Second request arrives while first is calling Stripe. | `claimForCharging` sees `status = 'CHARGING'`, returns `null`, and fails fast with `409`. |
+| **DB `markPaid` fails after Stripe succeeds** | Order stays `CHARGING` while Stripe has the charge. | Retry `markPaid` briefly, or let the webhook/reconciliation job catch it using `provider_charge_id` / `idempotencyKey`. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Timeout hygiene:** Always set strict HTTP client timeouts (e.g., `AbortSignal.timeout(5000)`) on external calls so worker threads/event-loop handlers don't hang indefinitely.
+- **Webhook verification:** If reconciliation also listens to Stripe webhooks (`charge.succeeded`), verify the webhook HMAC signature before updating `orders`.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE ... SET status = 'CHARGING' WHERE id = $1 AND status = 'PENDING' RETURNING *` + partial index `WHERE status = 'CHARGING'` | Set `idle_in_transaction_session_timeout` and `statement_timeout` to catch accidental long transactions. |
+| **MySQL** | `UPDATE ... SET status = 'CHARGING' WHERE id = ? AND status = 'PENDING'` (check `affectedRows === 1`) | InnoDB row locks held across network calls also block gap/next-key locks. |
+| **SQLite** | Short `UPDATE` statements in `WAL` mode | Crucial in SQLite because SQLite only allows **1 writer at a time**; holding a write lock during HTTP freezes all writes in the entire app! |
+| **MongoDB** | `findOneAndUpdate({ _id: id, status: 'PENDING' }, { $set: { status: 'CHARGING', chargingStartedAt: new Date() } })` | Atomic per-document without multi-document transactions. |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "#s = :pending"` | Zero connection pool to exhaust, but state-machine `CHARGING` still prevents double-charges. |
+| **Redis** | Short-TTL lease `SET lock:order:{id} token NX PX 10000` (only as optimization alongside DB state) | Never rely on Redis alone for financial state; always persist `CHARGING` in the primary DB. |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Slow external API | Mock `paymentClient.charge` with 2-second delay; DB pool size = 1 | Other DB queries (`GET /health`) succeed immediately during the 2-second delay. |
+| Concurrent double-pay | `Promise.all` calling `chargeOrderSafely` twice for `ord_1` | Exactly 1 claims `CHARGING` and calls `paymentClient.charge`; 1 throws `OrderNotClaimableError` (`409`). |
+| Definitive decline | `paymentClient.charge` throws `{ isDefinitiveDecline: true }` | Order transitions to `FAILED`. |
+| Ambiguous timeout | `paymentClient.charge` throws network timeout | Order remains `CHARGING` for safe reconciliation. |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Local same-DB multi-table writes:** Updating `orders` and `outbox` in the same database has no external network call—do those in one short ACID transaction.
+- **Fire-and-forget non-critical calls:** Just enqueue an `outbox` row in TX 1 and let a background worker make the HTTP call later.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+
+- [Transaction Scope Minimisation](../data-access/05-transactions/00-transaction-scope-minimisation.md)
+- [Long Transaction Hazards](../data-access/05-transactions/05-long-transaction-hazards.md)
+- [Timeouts and Reconciliation Jobs](../consistency-and-concurrency/04-workflows/04-timeouts-and-reconciliation-jobs.md)
+- [Anti-Pattern: Dual Writes](./02-dual-writes.md)
+- [Anti-Pattern: Retries Without Idempotency](./07-retries-without-idempotency.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why is holding a SQLite write transaction open during an HTTP call even worse than in PostgreSQL?**
+   <details><summary>Answer</summary>PostgreSQL locks only the selected row(s) and consumes 1 connection from the pool. SQLite allows only **one writer at a time for the entire database file**—holding a write transaction open during a 2-second HTTP call freezes every single write across the entire application for 2 seconds.</details>
+
+2. **What happens if the server crashes after `stripe.charge()` succeeds, before `markOrderPaid()` commits?**
+   <details><summary>Answer</summary>The order remains in `CHARGING` with `charging_started_at` set. A background reconciliation job sweeps stale `CHARGING` orders, queries Stripe using the deterministic `idempotencyKey` (`order-charge:<orderId>`), sees the charge succeeded, and transitions the order to `PAID`.</details>
+
+3. **How can you detect this anti-pattern in production PostgreSQL?**
+   <details><summary>Answer</summary>Monitor `pg_stat_activity` for sessions in state `'idle in transaction'` lasting > 100 ms, and configure `idle_in_transaction_session_timeout` so runaway transactions are aborted automatically.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Anti-Pattern: Locks Held Across Network Calls</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Anti-Pattern: Locks Held Across Network Calls
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. **Reconciliation job:** Write a `reconcileStuckCharges(store, paymentClient)` function that fetches orders stuck in `CHARGING` for > 2 minutes, checks `paymentClient.getByIdempotencyKey(...)`, and calls `markPaid` or resets `CHARGING -> PENDING`.
+2. **Inventory + payment:** Combine [Select-Then-Update](./01-select-then-update.md) with this pattern: reserve inventory (`stock = stock - qty`) in TX 1, call Stripe outside TX, and release inventory in TX 2 if Stripe declines.
 
 ## 18. Summary
-- **Anti-Pattern: Locks Held Across Network Calls:** - **Symptom:** `BEGIN; SELECT ... FOR UPDATE; CALL stripe.charge(); COMMIT;`.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Never make external HTTP, gRPC, SMTP, or slow I/O calls inside an open database transaction.
+- Transition a durable state column (`PENDING -> CHARGING`) in a fast 2 ms transaction, perform the network call with zero DB locks held, and finalize (`PAID` / `FAILED`) in a second 2 ms transaction.
+- Always pair `CHARGING` states with deterministic idempotency keys and a reconciliation sweep.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- PostgreSQL Documentation: [`idle_in_transaction_session_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT)
+- Martin Kleppmann, *Designing Data-Intensive Applications*, Chapter 9 (Distributed Transactions & Sagas)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [07-retries-without-idempotency](./07-retries-without-idempotency.md) | [Module README](./README.md) | [09-cache-as-source-of-truth](./09-cache-as-source-of-truth.md) |
+**Navigation:** [Previous: Anti-Pattern: Retries Without Idempotency](./07-retries-without-idempotency.md) | [Section Index](./README.md) | [Next: Anti-Pattern: Cache as Source of Truth](./09-cache-as-source-of-truth.md)

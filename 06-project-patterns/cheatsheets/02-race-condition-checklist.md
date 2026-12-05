@@ -1,13 +1,13 @@
 # Race-Condition Checklist
 
-> **Intent:** - [ ] Zero `SELECT` → `INSERT` patterns (use `UNIQUE` + `ON CONFLICT`).
+> **Intent:** Eliminate TOCTOU races, lost updates, double-spent tokens, deadlocks, and pool exhaustion by enforcing 5 non-negotiable concurrency rules at the datastore boundary.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Backend |
-| **Prerequisites** | [01-idempotency-checklist](./01-idempotency-checklist.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
+| **Prerequisites** | [Module Index](./README.md), [One-Round-Trip SQL Recipes](./00-one-round-trip-sql-recipes.md) |
+| **Datastores** | Primary SQL DB (PostgreSQL / MySQL / SQLite), Redis |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,220 +37,274 @@
 ---
 
 ## 1. Problem
-In production systems, **Race-Condition Checklist** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Concurrency bugs rarely appear in single-user local testing, yet they routinely corrupt production data: duplicate user records, lost counter increments, double-redeemed promo codes, database deadlocks during multi-account transfers, and connection-pool exhaustion when transactions wait on slow third-party HTTP APIs.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Unsorted multi-row lock + external HTTP call inside open SQL transaction
+export async function transferFundsNaive(txRunner, fraudApi, fromId, toId, amount) {
+  return txRunner.inTransaction(async (tx) => {
+    const src = await tx.queryOne('SELECT balance FROM accounts WHERE id = $1 FOR UPDATE', [fromId]);
+    if (src.balance < amount) throw new Error('INSUFFICIENT_FUNDS');
+
+    // Hazard 1: External HTTP call holds row lock & DB connection for 200ms–5s!
+    const risk = await fraudApi.score({ fromId, toId, amount });
+    if (!risk.allowed) throw new Error('BLOCKED');
+
+    // Hazard 2: Unsorted lock order (A->B vs B->A) causes cyclic deadlock!
+    await tx.execute('UPDATE accounts SET balance = balance - $1 WHERE id = $2', [amount, fromId]);
+    await tx.execute('UPDATE accounts SET balance = balance + $1 WHERE id = $2', [amount, toId]);
+  });
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Cyclic deadlock:** Transfer `A -> B` locks `A` then requests `B`, while concurrent transfer `B -> A` locks `B` then requests `A`. Neither can proceed until the DB kills one with `40P01` (`deadlock_detected`).
+- **Lock & pool starvation:** Holding an open SQL transaction across `fraudApi.score()` pins a database connection and blocks all other transfers touching `fromId` for the entire network timeout.
+- **TOCTOU races:** Any `SELECT` -> `INSERT`, `SELECT` -> `UPDATE`, or `SELECT` -> `DELETE` without atomic SQL constraints allows concurrent requests to interleave between read and write.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Zero check-then-act:** Never rely on a prior `SELECT` to guard an `INSERT`, `UPDATE`, or `DELETE`.
+- **Total lock ordering:** Whenever a transaction must lock multiple rows of the same table (or parent/child tables), acquire locks in a deterministic canonical order (sorted IDs).
+- **Short transaction boundary:** Perform external HTTP calls (fraud checks, payment gateways, emails) *before* opening the SQL transaction or *after* committing via the Transactional Outbox.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Audit every write path against the **5-Point Race-Condition Checklist**:
+- [ ] Zero `SELECT` -> `INSERT` patterns (use `UNIQUE` + `ON CONFLICT`).
+- [ ] Zero `SELECT` -> `UPDATE` patterns (use expression updates `SET x = x + d WHERE ...` or `version`).
+- [ ] Zero `SELECT` -> `DELETE` on one-time tokens (use `DELETE ... RETURNING`).
+- [ ] Multi-row locks acquired in **sorted ID order** to prevent deadlocks.
+- [ ] No external HTTP calls inside open SQL transactions.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["Transfer Request (fromId, toId, amount)"] --> Ext["1. External HTTP Check (Fraud API) OUTSIDE Transaction"]
+    Ext --> Sort["2. Canonical Lock Order: [firstId, secondId] = sort(fromId, toId)"]
+    Sort --> TX["3. Short ACID Transaction"]
+    TX --> Lock["Lock rows in sorted order (FOR UPDATE)"]
+    Lock --> Guard["Expression Update: WHERE balance >= amount"]
+    Guard --> Commit["Commit & Release Locks"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION transferFundsSafe(txRunner, fraudClient, fromId, toId, amount)
+    IF fromId == toId OR amount <= 0 THEN THROW InvalidInput
+
+    // Rule 5: External HTTP call BEFORE opening SQL transaction
+    risk = CALL fraudClient.score(fromId, toId, amount)
+    IF NOT risk.allowed THEN RETURN { status: 403, error: "RISK_BLOCKED" }
+
+    // Rule 4: Acquire multi-row locks in sorted ID order
+    orderedIds = SORT([fromId, toId])
+
+    RETURN TRANSACTION txRunner
+        CALL tx.lockRowsInOrder(orderedIds)
+        // Rule 2: Expression update with balance guard
+        debited = CALL tx.debitIfSufficient(fromId, amount)
+        IF NOT debited THEN THROW InsufficientFunds
+        CALL tx.credit(toId, amount)
+        RETURN { status: 200 }
+    END TRANSACTION
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+export async function transferFundsSafe({ txRunner, fraudClient, fromId, toId, amount }) {
+  if (fromId === toId) throw new Error('SELF_TRANSFER_NOT_ALLOWED');
+  if (!Number.isInteger(amount) || amount <= 0) throw new RangeError('INVALID_AMOUNT');
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
-
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+  // Checklist #5: External HTTP call happens strictly OUTSIDE the SQL transaction
+  const risk = await fraudClient.score({ fromId, toId, amount });
+  if (!risk.allowed) {
+    return { status: 403, error: 'RISK_BLOCKED' };
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  // Checklist #4: Sort IDs canonically so A->B and B->A lock in the exact same order
+  const [firstId, secondId] = fromId < toId ? [fromId, toId] : [toId, fromId];
+
+  return txRunner.inTransaction(async (tx) => {
+    // Lock both accounts in deterministic order in 1 query
+    const locked = await tx.queryAll(
+      'SELECT id FROM accounts WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE',
+      [firstId, secondId],
+    );
+    if (locked.length !== 2) {
+      return { status: 404, error: 'ACCOUNT_NOT_FOUND' };
+    }
+
+    // Checklist #2: Expression update with balance guard (no JS-computed balance)
+    const debited = await tx.queryOne(
+      'UPDATE accounts SET balance = balance - $2 WHERE id = $1 AND balance >= $2 RETURNING balance',
+      [fromId, amount],
+    );
+    if (!debited) {
+      throw new Error('INSUFFICIENT_FUNDS'); // Triggers TX rollback
+    }
+
+    const credited = await tx.queryOne(
+      'UPDATE accounts SET balance = balance + $2 WHERE id = $1 RETURNING balance',
+      [toId, amount],
+    );
+
+    return { status: 200, fromBalance: debited.balance, toBalance: credited.balance };
+  });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **External call outside TX:** `fraudClient.score()` runs before `txRunner.inTransaction()`, ensuring zero DB locks or pool connections are held during network I/O.
+2. **Canonical ID sorting:** `fromId < toId ? [fromId, toId] : [toId, fromId]` guarantees that concurrent `A -> B` and `B -> A` transfers both request the lock on `min(A, B)` first, making a lock cycle mathematically impossible.
+3. **Single ordered lock query:** `ORDER BY id ASC FOR UPDATE` locks both rows in one round trip in sorted order.
+4. **Expression update:** `balance = balance - $2 WHERE id = $1 AND balance >= $2` avoids stale-read math in JS and enforces non-negativity atomically.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant T1 as Transfer A -> B
+    participant T2 as Transfer B -> A
+    participant DB as SQL DB (accounts)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    par Concurrent Opposite Transfers
+        T1->>DB: BEGIN; SELECT ... WHERE id IN (A, B) ORDER BY id FOR UPDATE
+        T2->>DB: BEGIN; SELECT ... WHERE id IN (A, B) ORDER BY id FOR UPDATE
     end
-    A-->>C: Authoritative HTTP Status & Payload
+    DB-->>T1: Locks A, then B (Success)
+    Note over DB: T2 waits cleanly on A (No cycle!)
+    T1->>DB: Debit A, Credit B, COMMIT
+    DB-->>T2: Locks A, then B (Success)
+    T2->>DB: Debit B, Credit A, COMMIT
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE accounts (
+    id UUID PRIMARY KEY,
+    balance BIGINT NOT NULL CHECK (balance >= 0),
+    version BIGINT NOT NULL DEFAULT 1
+);
+
+-- Prevents duplicate claims (Checklist #1)
+CREATE TABLE promo_redemptions (
+    promo_id UUID NOT NULL,
+    user_id UUID NOT NULL,
+    redeemed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (promo_id, user_id)
+);
+
+-- One-time token table (Checklist #3)
+CREATE TABLE one_time_tokens (
+    token_hash CHAR(64) PRIMARY KEY,
+    user_id UUID NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Unsorted Locks `A->B` vs `B->A`):**
+| Step | Tx 1 (`A -> B`) | Tx 2 (`B -> A`) | Lock Ownership | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | Locks `A` | Locks `B` | `T1: {A}`, `T2: {B}` | Both proceed |
+| 2 | Requests `B` (blocks) | Requests `A` (blocks) | Cycle `T1 -> B -> T2 -> A -> T1` | **Deadlock (`40P01`)** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Fixed (Sorted Lock Order `min(A, B)` first):**
+| Step | Tx 1 (`A -> B`) | Tx 2 (`B -> A`) | Lock Ownership | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Requests `A` then `B` | Requests `A` then `B` | `T1: {A, B}`, `T2` waits on `A` | No cycle |
+| 2 | Updates `A`, `B`, commits | Wakes up, locks `A`, `B` | `T2: {A, B}` | Both succeed cleanly |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Naive round trips:** 4–5 inside TX + blocking external HTTP call.
+- **Fixed round trips:** 3 SQL statements inside a tight TX (lock -> debit -> credit), 0 external calls inside TX.
+- **Locking / Isolation:** Pessimistic row locks (`FOR UPDATE`) in canonical order, safe under `READ COMMITTED`. For `SERIALIZABLE` / `REPEATABLE READ`, pair with bounded retry on `40001` / `40P01`.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **External state changes after pre-check** | Fraud score was valid at `t=0`, account frozen at `t=1` | Add `AND status = 'ACTIVE'` to the `UPDATE` inside the TX; use Outbox for post-commit notifications. |
+| **Multi-table lock ordering** | One endpoint locks `orders` then `items`; another locks `items` then `orders` | Document a global table-lock hierarchy (e.g., `tenants -> accounts -> orders -> order_items`). |
+| **Bulk batch deadlock** | Batch update touches `[id3, id1, id2]` in arbitrary order | Always `array.sort()` IDs before `IN (...)` or bulk `UPDATE`. |
+| **Transient `40001` serialization error** | Even with sorted locks, `SERIALIZABLE` can abort | Wrap `inTransaction` in a bounded retry loop (e.g., max 3 attempts with jitter). |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **TOCTOU privilege escalation:** Checking `user.role === 'ADMIN'` in one query and performing a sensitive mutation in a separate unguarded query can race with role revocation; enforce `WHERE EXISTS (SELECT 1 FROM users WHERE id = $1 AND role = 'ADMIN')` or lock the membership row inside the TX.
+- **Token replay:** Always use `DELETE ... RETURNING` for one-time tokens so an attacker firing parallel requests cannot redeem a password reset or invite twice.
 
 ## 12. Datastore Variants
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `ORDER BY id ASC FOR UPDATE`; `ON CONFLICT DO NOTHING`; `DELETE ... RETURNING` | Lock timeout (`SET LOCAL lock_timeout = '2s'`) prevents unbounded pileups. |
+| **MySQL 8.0+** | `ORDER BY id ASC FOR UPDATE`; `INSERT IGNORE`; `SET x = x + d WHERE ...` | InnoDB gap locks under `REPEATABLE READ` can deadlock on `INSERT` into ranges; prefer `READ COMMITTED` when using unique indexes. |
+| **SQLite** | `BEGIN IMMEDIATE` acquires the single writer lock upfront | No row-level locks; sorting IDs is still good practice, and `busy_timeout` prevents immediate `SQLITE_BUSY`. |
+| **Redis** | Single-threaded Lua script (`EVALSHA`) for multi-key atomic updates | Keys in Redis Cluster must share a hash tag (`{accountId}`) to run in one Lua script. |
+| **MongoDB** | `findOneAndUpdate` for single doc; multi-doc TX for transfers | Sort document IDs when updating multiple docs in a transaction to avoid WiredTiger write conflicts. |
+| **DynamoDB** | `TransactWriteItems` with `ConditionExpression` | All-or-nothing across up to 100 items; throws `TransactionCanceledException` on contention. |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Opposite-direction transfers | 20 concurrent `A -> B` and 20 `B -> A` transfers | 0 deadlocks; total `balance(A) + balance(B)` invariant preserved |
+| Concurrent promo claim | 10 parallel requests for same `(promo_id, user_id)` | 1 succeeds; 9 rejected cleanly via `ON CONFLICT` |
+| One-time token race | 5 parallel `consumeToken` calls | Exactly 1 succeeds; 4 return `null` |
+| Slow external fraud API | Inject 3s delay in `fraudClient.score()` | DB connection pool remains idle during the 3s delay |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Single-row optimistic updates:** If you only update one row (e.g., `docs` with `version`), a single `UPDATE ... WHERE id = $1 AND version = $2` is simpler and lock-free compared to `SELECT ... FOR UPDATE`.
+- **Append-only event logs:** Immutable `INSERT`-only tables with `UUIDv7` keys do not contend on shared rows and need no pessimistic locking.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [One-Round-Trip SQL Recipes](./00-one-round-trip-sql-recipes.md)
+- [Check-Then-Insert Anti-Pattern](../anti-patterns-and-decisions/00-check-then-insert.md)
+- [Select-Then-Update Anti-Pattern](../anti-patterns-and-decisions/01-select-then-update.md)
+- [Locks Held Across Network Calls](../anti-patterns-and-decisions/08-locks-held-across-network-calls.md)
+- [Retry on Serialisation Failure and Deadlock](../data-access/05-transactions/01-retry-on-serialisation-failure-and-deadlock.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. How does sorting row IDs before `FOR UPDATE` prevent deadlocks?</summary>
+A deadlock requires a circular wait (Coffman's 4th condition). By imposing a strict total order on lock acquisition (`min(id)` before `max(id)`), no transaction holding a higher ID can ever wait on a lower ID, breaking the cycle.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why is calling a payment gateway inside a SQL transaction an availability hazard even if the happy path takes 150ms?</summary>
+Under a third-party slowdown (e.g., 5-second timeout), every concurrent checkout holds a finite DB pool connection and row locks for 5 seconds, exhausting the connection pool and causing unrelated endpoints to fail with pool timeouts.
+</details>
+
+<details>
+<summary>3. Why is `SELECT` followed by `DELETE` unsafe for password-reset tokens?</summary>
+Two concurrent HTTP requests carrying the same token can both execute `SELECT` and see the row before either executes `DELETE`. Both requests then reset the password or issue sessions. `DELETE ... RETURNING` atomically claims and removes the row in one step.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Race-Condition Checklist</summary>
+<summary>Exercise 1: Deadlock-free bulk inventory reservation</summary>
+Given an array of `{ skuId, qty }` items in arbitrary order, write pseudocode to reserve stock without deadlocks or negative inventory.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Race-Condition Checklist
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION reserveCart(tx, items)
+    sorted = SORT_BY(items, item => item.skuId)
+    FOR EACH item IN sorted
+        updated = CALL tx.queryOne(
+            "UPDATE inventory SET stock = stock - $2 WHERE sku_id = $1 AND stock >= $2 RETURNING stock",
+            [item.skuId, item.qty]
+        )
+        IF updated IS NULL THEN THROW OutOfStock(item.skuId)
+    END FOR
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Race-Condition Checklist:** - [ ] Zero `SELECT` → `INSERT` patterns (use `UNIQUE` + `ON CONFLICT`).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- Eliminate all `SELECT` -> `INSERT`/`UPDATE`/`DELETE` races with `ON CONFLICT`, expression updates, and `DELETE ... RETURNING`.
+- Always acquire multi-row locks in sorted ID order.
+- Keep external HTTP calls strictly outside open SQL transactions.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [PostgreSQL Documentation: Explicit Locking & Deadlocks](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [Designing Data-Intensive Applications: Transactions & Concurrency](https://dataintensive.net/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-idempotency-checklist](./01-idempotency-checklist.md) | [Module README](./README.md) | [03-frontend-async-checklist](./03-frontend-async-checklist.md) |
+**Navigation:** [Previous: Idempotency Checklist](./01-idempotency-checklist.md) | [Section Index](./README.md) | [Next: Frontend Async Checklist](./03-frontend-async-checklist.md)

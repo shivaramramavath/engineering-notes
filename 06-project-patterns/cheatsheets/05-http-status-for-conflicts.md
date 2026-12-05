@@ -1,14 +1,14 @@
 # HTTP Status Codes for Conflicts & Concurrency
 
-> **Intent:** Production-ready pattern for HTTP Status Codes for Conflicts & Concurrency with atomic state guarantees and clean port interfaces.
+> **Intent:** Map optimistic-lock mismatches, missing preconditions, idempotency collisions, and rate limits to exact RFC-compliant HTTP status codes (`409`, `412`, `422`, `428`, `429`) so clients can recover deterministically.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Backend |
-| **Prerequisites** | [04-auth-flow-checklist](./04-auth-flow-checklist.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Both |
+| **Prerequisites** | [Module Index](./README.md), [Status Code Decision Table](../api-patterns/00-foundations/04-status-code-decision-table.md) |
+| **Datastores** | HTTP Boundary, Primary SQL DB (`version` / `ETag`), Redis (Rate Limits) |
+| **Estimated Time** | 15–20 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,279 @@
 ---
 
 ## 1. Problem
-In production systems, **HTTP Status Codes for Conflicts & Concurrency** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
-
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When concurrent writes, stale ETags, idempotency key collisions, or rate limits occur, returning generic `400 Bad Request` or `500 Internal Server Error` breaks client recovery. Automated SDKs retry `500`s endlessly, UIs cannot tell a syntax error apart from a stale version conflict, and browsers/proxies misinterpret rate limits without `Retry-After`.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE: Collapsing every concurrency & precondition failure into 400 or 500
+export async function updateOrderNaive(db, req) {
+  if (!req.headers['if-match']) {
+    return { status: 400, body: { error: 'Missing header' } }; // Should be 428!
+  }
+  const updated = await db.updateIfVersionMatches(req.params.id, req.body);
+  if (!updated) {
+    return { status: 400, body: { error: 'Update failed' } }; // Client can't distinguish 404 vs 409 vs 412!
+  }
+  return { status: 200, body: updated };
 }
 ```
 **Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+- **Ambiguous recovery:** Clients treat `400` as "fix user input" rather than "reload the resource and resolve the conflict" (`409`/`412`) or "include `If-Match`" (`428`).
+- **Blind retries on `500`:** Returning `500` on an in-flight idempotency collision or rate limit triggers aggressive client retry storms instead of honoring `Retry-After`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **RFC 9110 & RFC 6585 alignment:** HTTP intermediaries, browsers, and client SDKs already have standardized semantics for `409`, `412`, `422`, `428`, and `429`.
+- **Actionable problem details:** Pair the status code with a machine-readable `code` and, where applicable, `Retry-After` or the current server `ETag` / `version`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Use the **5-Code Conflict & Concurrency Decision Table**:
+
+| Code | Name | Use When |
+| :---: | :--- | :--- |
+| **`409`** | Conflict | Stale `version`, invalid state transition, or in-flight `Idempotency-Key` |
+| **`412`** | Precondition Failed | `If-Match` ETag mismatch (RFC 9110) |
+| **`422`** | Unprocessable Content | `Idempotency-Key` reused with different payload / semantic error |
+| **`428`** | Precondition Required | Required `If-Match` header omitted (RFC 6585) |
+| **`429`** | Too Many Requests | Rate limit exceeded (+ `Retry-After`) |
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Req["Incoming Mutation Request"] --> RL{"Rate limit exceeded?"}
+    RL -->|"Yes"| C429["429 Too Many Requests + Retry-After"]
+    RL -->|"No"| Idemp{"Idempotency-Key conflict?"}
+    Idemp -->|"Hash mismatch"| C422["422 Unprocessable Content"]
+    Idemp -->|"In-flight"| C409a["409 Conflict"]
+    Idemp -->|"Clear"| Pre{"If-Match required & present?"}
+    Pre -->|"Missing"| C428["428 Precondition Required"]
+    Pre -->|"Present"| Match{"ETag / version matches?"}
+    Match -->|"ETag mismatch"| C412["412 Precondition Failed"]
+    Match -->|"Body version / state conflict"| C409b["409 Conflict"]
+    Match -->|"Matches"| C200["200 OK / 201 Created"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+FUNCTION mapConcurrencyError(err)
+    SWITCH err.kind
+        CASE "RATE_LIMITED":
+            RETURN { status: 429, headers: { "Retry-After": err.retryAfterSec } }
+        CASE "MISSING_IF_MATCH":
+            RETURN { status: 428, error: "PRECONDITION_REQUIRED" }
+        CASE "ETAG_MISMATCH":
+            RETURN { status: 412, error: "PRECONDITION_FAILED" }
+        CASE "STALE_VERSION_OR_STATE_OR_INFLIGHT":
+            RETURN { status: 409, error: "CONFLICT" }
+        CASE "IDEMPOTENCY_PAYLOAD_MISMATCH":
+            RETURN { status: 422, error: "UNPROCESSABLE_CONTENT" }
+    END SWITCH
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+export function conflictResponse(kind, details = {}) {
+  switch (kind) {
+    case 'CONFLICT': // Stale body `version`, invalid state transition, or in-flight Idempotency-Key
+      return {
+        status: 409,
+        headers: details.retryAfter ? { 'Retry-After': String(details.retryAfter) } : {},
+        body: { type: 'about:blank', title: 'Conflict', status: 409, detail: details.detail },
+      };
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+    case 'PRECONDITION_FAILED': // `If-Match` ETag mismatch (RFC 9110)
+      return {
+        status: 412,
+        headers: details.currentEtag ? { ETag: details.currentEtag } : {},
+        body: { type: 'about:blank', title: 'Precondition Failed', status: 412, detail: details.detail },
+      };
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+    case 'UNPROCESSABLE_CONTENT': // `Idempotency-Key` reused with different payload / semantic error
+      return {
+        status: 422,
+        body: { type: 'about:blank', title: 'Unprocessable Content', status: 422, detail: details.detail },
+      };
+
+    case 'PRECONDITION_REQUIRED': // Required `If-Match` header omitted (RFC 6585)
+      return {
+        status: 428,
+        body: { type: 'about:blank', title: 'Precondition Required', status: 428, detail: 'If-Match header is required' },
+      };
+
+    case 'RATE_LIMITED': // Rate limit exceeded (+ Retry-After)
+      return {
+        status: 429,
+        headers: { 'Retry-After': String(details.retryAfter ?? 60) },
+        body: { type: 'about:blank', title: 'Too Many Requests', status: 429, detail: 'Rate limit exceeded' },
+      };
+
+    default:
+      throw new Error(`Unknown conflict kind: ${kind}`);
   }
+}
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+export async function updateResourceWithEtag({ db, id, ifMatchHeader, body }) {
+  if (!ifMatchHeader) {
+    return conflictResponse('PRECONDITION_REQUIRED');
+  }
+  const expectedVersion = Number(ifMatchHeader.replace(/^W\/"|"$/g, ''));
+  const updated = await db.queryOne(
+    'UPDATE docs SET body = $3, version = version + 1 WHERE id = $1 AND version = $2 RETURNING id, body, version',
+    [id, expectedVersion, body],
+  );
+  if (updated) {
+    return { status: 200, headers: { ETag: `"${updated.version}"` }, body: updated };
+  }
+  const current = await db.queryOne('SELECT version FROM docs WHERE id = $1', [id]);
+  if (!current) return { status: 404, body: { title: 'Not Found', status: 404 } };
+
+  return conflictResponse('PRECONDITION_FAILED', {
+    currentEtag: `"${current.version}"`,
+    detail: `Expected version ${expectedVersion}, current is ${current.version}`,
+  });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`428 Precondition Required`**: Checked first at the HTTP boundary when an endpoint requires `If-Match` to prevent lost updates.
+2. **`412 Precondition Failed`**: Returned when `If-Match` is present but does not match the current `ETag` (`version`), distinguishing "resource missing (`404`)" from "stale `ETag` (`412`)".
+3. **`409 Conflict`**: Reserved for body-level `version` mismatches, invalid state-machine transitions (e.g., cancelling a `SHIPPED` order), or an in-flight `Idempotency-Key`.
+4. **`422 Unprocessable Content`**: Returned when an `Idempotency-Key` is reused with a different `request_hash` or when syntactically valid JSON violates semantic rules.
+5. **`429 Too Many Requests`**: Always includes `Retry-After` (in seconds) so compliant clients back off cleanly.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as API Server
+    participant DB as SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    C->>A: PUT /docs/42 (no If-Match)
+    A-->>C: 428 Precondition Required
+    C->>A: GET /docs/42
+    A->>DB: SELECT body, version FROM docs WHERE id=42
+    A-->>C: 200 OK (ETag: "3")
+    Note over DB: Another writer bumps version to 4
+    C->>A: PUT /docs/42 (If-Match: "3")
+    A->>DB: UPDATE docs SET ... WHERE id=42 AND version=3 -> 0 rows
+    A->>DB: SELECT version FROM docs WHERE id=42 -> 4
+    A-->>C: 412 Precondition Failed (ETag: "4")
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+-- Resource table supporting ETag / version conflict detection
+CREATE TABLE docs (
+    id UUID PRIMARY KEY,
+    body TEXT NOT NULL,
+    version BIGINT NOT NULL DEFAULT 1
+);
+
+-- State-transition guard example (409 on invalid transition)
+CREATE TABLE orders (
+    id UUID PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'PAID', 'SHIPPED', 'CANCELLED'))
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+**Naive (Returning `400` for everything):**
+| Step | Condition | Naive Status | Client Interpretation | Outcome |
+| :--- | :--- | :---: | :--- | :--- |
+| 1 | Missing `If-Match` | `400` | Thinks JSON body is invalid | Cannot auto-recover |
+| 2 | Stale `If-Match` | `400` | Does not know resource changed | **Silent overwrite or stuck UI** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Fixed (RFC-aligned Conflict Statuses):**
+| Step | Condition | Fixed Status | Client Interpretation | Outcome |
+| :--- | :--- | :---: | :--- | :--- |
+| 1 | Missing `If-Match` | `428` | Fetches latest `ETag` first | Safe conditional write |
+| 2 | Stale `If-Match` | `412` | Shows Reload vs Overwrite UX | Zero lost updates |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **Happy path:** 1 SQL round trip (`UPDATE ... WHERE id = $1 AND version = $2 RETURNING ...`).
+- **Conflict path:** 1 `UPDATE` (`0` rows) + 1 `SELECT` to distinguish `404` from `412`/`409`.
+- **Consistency:** Optimistic CAS with zero long-held locks.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Weak vs Strong ETags (`W/"3"` vs `"3"`)** | Some proxies/CDNs weaken ETags on gzip compression | Strip `W/` when parsing `If-Match` for JSON APIs, or use strong ETags for version numbers. |
+| **Missing `Access-Control-Expose-Headers: ETag`** | Browser `fetch()` cannot read `ETag` on cross-origin responses | Configure CORS to expose `ETag` and `Retry-After`. |
+| **`409` vs `412` confusion** | Client sends `If-Match` and receives `409` | Follow RFC 9110: header precondition failure -> `412`; body/state conflict -> `409`. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Tenant-scoped `404` vs `409`/`412`:** Never return `409` or `412` for a resource belonging to another tenant; return `404` so existence is not leaked.
+- **Rate-limit headers:** Include `Retry-After` on `429`, and avoid leaking internal Redis bucket keys in error bodies.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+| Layer / Store | Conflict Signal | HTTP Mapping |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL / MySQL / SQLite** | `UPDATE ... WHERE version = :v` returns `0` rows (and row exists) | `412` (if `If-Match` used) or `409` (if body `version` / state transition) |
+| **PostgreSQL `UNIQUE` violation (`23505`)** | Duplicate natural key or in-flight `idempotency_keys` | `409 Conflict` |
+| **Redis Rate Limiter** | Token bucket / sliding window count `<= 0` | `429 Too Many Requests` + `Retry-After` |
+| **DynamoDB** | `ConditionalCheckFailedException` on `version = :v` | `412` or `409` |
+| **Client UI** | Receives `409` / `412` | Roll back optimistic update and prompt Reload vs Overwrite |
 
 ## 13. Test Checklist
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Omitted `If-Match` | `PUT /docs/1` without `If-Match` | `428 Precondition Required` |
+| Stale `If-Match` | `PUT /docs/1` with `If-Match: "1"` when DB is at `2` | `412 Precondition Failed` with `ETag: "2"` |
+| Invalid state transition | `POST /orders/1/cancel` when status is `SHIPPED` | `409 Conflict` |
+| Idempotency payload mismatch | Reuse `Idempotency-Key` with altered amount | `422 Unprocessable Content` |
+| Burst above quota | Exceed 60 req/min limit | `429 Too Many Requests` with `Retry-After` header |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Append-only `POST` collections:** Creating a brand-new resource without a client-supplied ID does not use `If-Match` (`428`/`412`), though it still uses `Idempotency-Key` (`409`/`422`).
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [Status Code Decision Table](../api-patterns/00-foundations/04-status-code-decision-table.md)
+- [CRUD with Conflict Semantics](../api-patterns/01-resources/00-crud-with-conflict-semantics.md)
+- [ETags and Conditional Requests](../api-patterns/01-resources/08-etags-and-conditional-requests.md)
+- [Conflict Handling 409/412 UI](../frontend/02-mutations/02-conflict-handling-409-412-ui.md)
+- [Idempotency Checklist](./01-idempotency-checklist.md)
 
 ## 16. Interview Questions
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. When should an API return `412 Precondition Failed` instead of `409 Conflict`?</summary>
+Return `412 Precondition Failed` when the client supplied an HTTP conditional header (`If-Match` or `If-Unmodified-Since`) that evaluated to false against the current resource state (RFC 9110). Return `409 Conflict` when the conflict stems from the request body or domain state (e.g., stale `version` field in JSON, invalid state transition, or an in-flight `Idempotency-Key`).
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why does RFC 6585 define `428 Precondition Required` instead of reusing `400 Bad Request`?</summary>
+`428` specifically tells the client that the server requires conditional writes (`If-Match`) to prevent the lost-update problem, whereas `400` indicates malformed syntax. Automated clients can respond to `428` by fetching the resource's `ETag` and retrying with `If-Match`.
+</details>
+
+<details>
+<summary>3. Why should `429 Too Many Requests` always include a `Retry-After` header?</summary>
+Without `Retry-After`, rate-limited clients either give up immediately or retry in tight loops that worsen the overload. `Retry-After` communicates the exact backoff window in seconds.
 </details>
 
 ## 17. Exercises
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for HTTP Status Codes for Conflicts & Concurrency</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for HTTP Status Codes for Conflicts & Concurrency
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
+<summary>Exercise 1: State-transition guard returning 409</summary>
+Write a one-hit SQL query and JS handler to cancel an order only if its current status is `'PENDING'` or `'PAID'`, returning `409` if it is already `'SHIPPED'`.
+
 ```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+const row = await db.queryOne(
+  "UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status IN ('PENDING', 'PAID') RETURNING *",
+  [orderId],
+);
+if (!row) return conflictResponse('CONFLICT', { detail: 'Order cannot be cancelled in its current state' });
 ```
 </details>
 
 ## 18. Summary
-- **HTTP Status Codes for Conflicts & Concurrency:** Production-ready pattern for HTTP Status Codes for Conflicts & Concurrency with atomic state guarantees and clean port interfaces.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- `409 Conflict`: Stale `version`, invalid state transition, or in-flight `Idempotency-Key`.
+- `412 Precondition Failed`: `If-Match` ETag mismatch.
+- `422 Unprocessable Content`: `Idempotency-Key` payload mismatch or semantic validation error.
+- `428 Precondition Required`: Required `If-Match` omitted; `429 Too Many Requests`: Rate limit exceeded (+ `Retry-After`).
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [RFC 9110: HTTP Semantics — 409, 412, 422](https://www.rfc-editor.org/rfc/rfc9110.html)
+- [RFC 6585: Additional HTTP Status Codes — 428, 429](https://www.rfc-editor.org/rfc/rfc6585.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [04-auth-flow-checklist](./04-auth-flow-checklist.md) | [Module README](./README.md) | [06-queue-and-cache-decision-table](./06-queue-and-cache-decision-table.md) |
+**Navigation:** [Previous: Auth Flow Checklist](./04-auth-flow-checklist.md) | [Section Index](./README.md) | [Next: Queue & Cache Decision Table](./06-queue-and-cache-decision-table.md)

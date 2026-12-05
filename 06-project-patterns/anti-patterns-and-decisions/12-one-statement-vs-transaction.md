@@ -1,14 +1,14 @@
 # Decision Guide: One Statement vs Explicit Transaction
 
-> **Intent:** - **Use 1 Statement (`ON CONFLICT`, `UPDATE ... WHERE ... RETURNING`, `DELETE ... RETURNING`):** Whenever touching a single table/row — zero round-trip lock hold, simpler code, saf
+> **Intent:** Choose between a single atomic SQL statement (`ON CONFLICT`, `UPDATE ... WHERE ... RETURNING`) for single-table invariants and an explicit `BEGIN ... COMMIT` transaction when 2+ tables must succeed or fail together.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Backend |
-| **Prerequisites** | [11-giant-transactions](./11-giant-transactions.md) |
-| **Datastores** | Primary SQL DB, Redis, Queue/Outbox |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [00-check-then-insert](./00-check-then-insert.md), [01-select-then-update](./01-select-then-update.md) |
+| **Datastores** | Primary SQL DB (PostgreSQL / MySQL / SQLite) |
+| **Estimated Time** | 15–20 min |
 | **Status** | Complete |
 
 ---
@@ -37,220 +37,298 @@
 ---
 
 ## 1. Problem
-In production systems, **Decision Guide: One Statement vs Explicit Transaction** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
+Engineers often reach for the wrong boundary in both directions:
+- **Over-transacting:** Opening `BEGIN; SELECT ...; UPDATE ...; COMMIT;` for a simple single-row stock decrement or idempotent upsert—adding 3–4 unnecessary network round trips and longer row locks.
+- **Under-transacting:** Executing two separate autocommit statements—such as inserting an `order` and then decrementing `inventory`—so a crash or failure in statement #2 leaves a paid order with unreserved inventory (or vice versa).
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Knowing **when one SQL statement is already atomic** versus **when an explicit `BEGIN ... COMMIT` transaction is mandatory** eliminates both race conditions and wasted round trips.
 
 ## 2. The Naive Approach (and Why It Fails)
 ```js
-// ❌ NAIVE: Synchronous dual-write / missing timeouts / unvalidated boundary
-export async function handleNaive(db, mailer, req) {
-  await db.save(req.body);       // Trusts raw body, no TX/Outbox!
-  await mailer.send(req.body);   // Network call blocks response; crash in between loses event!
-  return { status: 200 };
+// ❌ NAIVE A: Explicit TX + SELECT-then-UPDATE for a single row (unnecessary round trips + race)
+export async function claimCouponNaive(db, couponCode) {
+  return db.transaction(async (tx) => {
+    const row = await tx.query('SELECT uses_left FROM coupons WHERE code = $1', [couponCode]);
+    if (!row || row.uses_left <= 0) throw new Error('COUPON_EXHAUSTED');
+    await tx.query('UPDATE coupons SET uses_left = uses_left - 1 WHERE code = $1', [couponCode]);
+  }); // Still races under READ COMMITTED without FOR UPDATE, and wastes 4 round trips!
+}
+
+// ❌ NAIVE B: Two separate autocommit statements across two tables (partial failure!)
+export async function transferNaive(db, fromId, toId, amount) {
+  await db.query('UPDATE accounts SET balance = balance - $1 WHERE id = $2', [amount, fromId]);
+  // Process crashes or DB errors here -> money vanished!
+  await db.query('UPDATE accounts SET balance = balance + $1 WHERE id = $2', [amount, toId]);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+**Why the naive approaches break:**
+- **Naive A** wraps a single-table check-and-update in an explicit transaction with separate `SELECT` and `UPDATE` statements—still vulnerable to a `READ COMMITTED` race unless `FOR UPDATE` is added, while costing 4 round trips (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`).
+- **Naive B** mutates two rows/tables without `BEGIN ... COMMIT`, allowing partial state (money debited from `fromId` but never credited to `toId`).
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+- **Autocommit Atomicity:** In SQL, every single statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) runs in its own implicit atomic transaction.
+- **Round-Trip Latency:** Over a network (e.g., 1 ms per query), 1 statement = 1 ms, whereas `BEGIN + SELECT + UPDATE + COMMIT` = 4 ms plus application-side think time holding locks.
+- **Multi-Table Invariants:** Whenever 2+ tables (e.g., `orders` + `inventory` + `outbox`, or `debit` + `credit` + `ledger`) must change atomically, an explicit `BEGIN ... COMMIT` is non-negotiable.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+Apply a simple two-rule decision tree:
+1. **Touching 1 table/row?** Use **1 atomic statement**: `INSERT ... ON CONFLICT`, `UPDATE ... WHERE <guard> RETURNING *`, or `DELETE ... WHERE ... RETURNING *`. Zero round-trip lock hold, simpler code, and safe under `READ COMMITTED`.
+2. **Touching 2+ tables (or 2+ independent rows) that must succeed/fail together?** Use an **explicit `BEGIN ... COMMIT` transaction** (e.g., `orders` + `inventory` + `outbox`, or `debit` + `credit` + `ledger`).
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Start["Mutation Request"] --> Q{"How many tables/rows\nmust change atomically?"}
+    Q -->|"1 table / 1 row"| One["Use 1 Atomic Statement\n(ON CONFLICT / UPDATE ... WHERE ... RETURNING)"]
+    Q -->|"2+ tables or 2+ rows\n(e.g. orders + inventory + outbox)"| Tx["Use Explicit Transaction\n(BEGIN ... COMMIT)"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION handlePattern(repo, outbox, cache, validator, req)
-    valid = CALL validator.parseStrict(req.body)
-    TRANSACTION
-        saved = CALL repo.executeOneHit(valid)
-        CALL outbox.insert("domain.event", saved)
-    COMMIT
-    ASYNC CALL cache.invalidateOrBuffer(saved.id)
-    RETURN { status: 200, data: saved }
+// CASE 1: Single-table invariant -> 1 Statement (No explicit BEGIN/COMMIT needed)
+FUNCTION claimCouponOneHit(db, couponCode)
+    row = db.queryOne(
+        "UPDATE coupons SET uses_left = uses_left - 1
+         WHERE code = :code AND uses_left > 0
+         RETURNING code, uses_left",
+        { code: couponCode }
+    )
+    IF row IS NULL THEN THROW CouponExhaustedError()
+    RETURN row
+END FUNCTION
+
+// CASE 2: Multi-table invariant -> Explicit BEGIN ... COMMIT Transaction
+FUNCTION placeOrderWithOutbox(db, { orderId, sku, qty, userId })
+    RETURN db.transaction(FUNCTION (tx)
+        inv = tx.queryOne(
+            "UPDATE inventory SET stock = stock - :qty
+             WHERE sku = :sku AND stock >= :qty
+             RETURNING stock",
+            { sku, qty }
+        )
+        IF inv IS NULL THEN THROW OutOfStockError()
+
+        order = tx.queryOne(
+            "INSERT INTO orders (id, user_id, sku, qty) VALUES (:orderId, :userId, :sku, :qty) RETURNING *",
+            { orderId, userId, sku, qty }
+        )
+        tx.execute(
+            "INSERT INTO outbox_events (event_type, payload) VALUES ('order.created', :payload)",
+            { payload: { orderId, userId, sku, qty } }
+        )
+        RETURN order
+    END FUNCTION)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Validated boundary + 1-TX primary write + Outbox + Redis write-behind/invalidation
-export async function executeReliableEndpoint(txRunner, validator, cache, req) {
-  const input = validator.parseStrict(req.body); // Strip unknown fields, clamp limits
+// Dependency-free Ports & Adapters JavaScript (ES2024+)
 
-  const result = await txRunner.inTransaction(async (tx) => {
-    const record = await tx.applyAtomicWrite(input);
-    if (!record) return { conflict: true };
-    // Persist downstream event in the exact same ACID transaction (zero dual-write bug)
-    await tx.insertOutbox('resource.updated', { id: record.id, at: Date.now() });
-    return { conflict: false, record };
-  });
+export class ConflictError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ConflictError';
+    this.statusCode = 409;
+  }
+}
 
-  if (result.conflict) {
-    return {
-      status: 409,
-      headers: { 'Content-Type': 'application/problem+json' },
-      body: { title: 'Conflict', status: 409, detail: 'State conflict or stale version' },
-    };
+/**
+ * Pattern A: One Statement (Single-table conditional UPDATE ... RETURNING).
+ * Safe under READ COMMITTED with 1 round trip and zero cross-round-trip lock hold.
+ */
+export async function claimCoupon(db, couponCode) {
+  const updated = await db.queryOne(
+    `UPDATE coupons
+     SET uses_left = uses_left - 1
+     WHERE code = $1 AND uses_left > 0
+     RETURNING code, uses_left`,
+    [couponCode]
+  );
+
+  if (!updated) {
+    throw new ConflictError(`Coupon ${couponCode} is invalid or exhausted`);
   }
 
-  // Non-urgent cache invalidation or Redis delta buffering happens outside SQL TX
-  await cache.del(`resource:${result.record.id}`);
-  return { status: 200, body: result.record };
+  return updated;
+}
+
+/**
+ * Pattern B: Explicit Transaction (2+ tables: inventory + orders + outbox_events).
+ * Guarantees all three writes commit or roll back atomically.
+ */
+export async function placeOrderAtomically(db, { orderId, userId, sku, qty }) {
+  if (!Number.isInteger(qty) || qty <= 0) {
+    throw new RangeError('qty must be a positive integer');
+  }
+
+  return db.transaction(async (tx) => {
+    const reserved = await tx.queryOne(
+      `UPDATE inventory
+       SET available = available - $1
+       WHERE sku = $2 AND available >= $1
+       RETURNING sku, available`,
+      [qty, sku]
+    );
+
+    if (!reserved) {
+      throw new ConflictError(`Insufficient stock for SKU ${sku}`);
+    }
+
+    const order = await tx.queryOne(
+      `INSERT INTO orders (id, user_id, sku, qty, status)
+       VALUES ($1, $2, $3, $4, 'confirmed')
+       RETURNING id, user_id, sku, qty, status`,
+      [orderId, userId, sku, qty]
+    );
+
+    await tx.execute(
+      `INSERT INTO outbox_events (event_type, payload)
+       VALUES ($1, $2)`,
+      ['order.confirmed', JSON.stringify({ orderId: order.id, userId, sku, qty })]
+    );
+
+    return { order, remainingStock: reserved.available };
+  });
 }
 ```
 
-**Explanation:**
-1. **Strict Validation Boundary:** Parses explicit DTO fields so mass-assignment and unbounded limits are blocked upfront.
-2. **Transactional Outbox:** Combines the primary DB mutation and outbound event in one ACID commit, eliminating dual-write losses.
-3. **RFC 9457 Problem Details + Cache Invalidation:** Returns structured `409` errors on conflict and deletes stale cache keys after commit.
+### Step-by-Step Explanation
+1. **`claimCoupon` (1 statement):** Combines the `uses_left > 0` check and the decrement into a single `UPDATE ... WHERE ... RETURNING` statement. PostgreSQL/MySQL/SQLite locks the row only for the microseconds needed to evaluate and update it.
+2. **`placeOrderAtomically` (explicit transaction):** Touches three tables (`inventory`, `orders`, `outbox_events`). Wrapping them in `db.transaction` ensures that if `INSERT INTO orders` fails (e.g., duplicate `orderId`), the `inventory` decrement automatically rolls back.
+3. **Conditional update even inside TX:** Notice that `placeOrderAtomically` still uses `UPDATE ... WHERE available >= $1 RETURNING` inside the transaction rather than `SELECT` then `UPDATE`, eliminating an extra round trip and preventing `READ COMMITTED` races.
 
 ## 6. Sequence Diagram
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as API Service
+    participant DB as Primary SQL DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    Note over C,DB: Case 1: Single-Table (1 Statement)
+    C->>A: POST /coupons/SAVE20/claim
+    A->>DB: UPDATE coupons SET uses_left = uses_left - 1 WHERE code='SAVE20' AND uses_left > 0 RETURNING *
+    DB-->>A: { code: 'SAVE20', uses_left: 4 }
+    A-->>C: 200 OK
+
+    Note over C,DB: Case 2: Multi-Table (Explicit TX)
+    C->>A: POST /orders
+    A->>DB: BEGIN
+    A->>DB: UPDATE inventory ... WHERE available >= qty RETURNING *
+    A->>DB: INSERT INTO orders ...
+    A->>DB: INSERT INTO outbox_events ...
+    A->>DB: COMMIT
+    DB-->>A: Committed
+    A-->>C: 201 Created
 ```
 
 ## 7. Data Model & Constraints Required
 ```sql
-CREATE TABLE outbox (
-    id TEXT PRIMARY KEY,
-    topic TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    published_at TIMESTAMP NULL
+CREATE TABLE coupons (
+    code      TEXT PRIMARY KEY,
+    uses_left INTEGER NOT NULL CHECK (uses_left >= 0)
+);
+
+CREATE TABLE inventory (
+    sku       TEXT PRIMARY KEY,
+    available INTEGER NOT NULL CHECK (available >= 0)
+);
+
+CREATE TABLE orders (
+    id      UUID PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    sku     TEXT NOT NULL REFERENCES inventory(sku),
+    qty     INTEGER NOT NULL CHECK (qty > 0),
+    status  TEXT NOT NULL
+);
+
+CREATE TABLE outbox_events (
+    id         BIGSERIAL PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    payload    JSONB NOT NULL
 );
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
+**Case 1 — Coupon Claim (`uses_left = 1`):**
+| Step | Request A | Request B | DB State (`uses_left`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+| 1 | `UPDATE ... WHERE uses_left > 0` acquires row lock | `UPDATE ... WHERE uses_left > 0` waits on row lock | `1 -> 0` | Request A gets `uses_left = 0` |
+| 2 | Commits implicitly | Re-evaluates `WHERE uses_left > 0` -> **0 rows** | `0` | Request B gets `null` -> `409 Conflict` |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Case 2 — Order + Inventory (`available = 5`, `qty = 2`, duplicate `orderId`):**
+| Step | Action | `inventory.available` | `orders` | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `BEGIN` + `UPDATE inventory` | `5 -> 3` (uncommitted) | *(unchanged)* | Stock provisionally decremented |
+| 2 | `INSERT INTO orders` fails (`UNIQUE` violation) | Rolled back to `5` | *(unchanged)* | **`ROLLBACK` restores `available = 5`** |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Verification note:** 1 ACID DB transaction on the request path; async workers handle fan-out/external APIs.
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+- **One Statement:** 1 DB round trip; implicit autocommit; row lock held for microseconds; safe under `READ COMMITTED`.
+- **Explicit Transaction:** $2 + K$ round trips (`BEGIN` + $K$ statements + `COMMIT`); row locks held until `COMMIT`; atomic across all $K$ statements.
+- **Note on CTEs (PostgreSQL):** PostgreSQL can even combine 2 tables in 1 statement via writable CTEs (`WITH dec AS (UPDATE inventory ... RETURNING ...) INSERT INTO orders ...`), though explicit `BEGIN ... COMMIT` is often clearer for complex error handling.
 
 ## 10. Failure Modes & Edge Cases
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Updating 2 rows in same table (`debit` + `credit`)** | Deadlock if TX1 locks A then B, TX2 locks B then A | Always lock accounts in deterministic `ORDER BY id ASC` inside `BEGIN ... COMMIT` |
+| **`RETURNING` returns `null` in `claimCoupon`** | Could mean "unknown code" OR "0 uses left" | Acceptable for `409`, or run a fallback `SELECT` only on the error path if distinct `404` vs `409` is required |
+| **Connection drops mid-explicit-TX** | Uncommitted work stays locked briefly until TCP/idle timeout | DB automatically rolls back uncommitted TX on disconnect |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+- **Never skip `WHERE` ownership checks in single-statement updates:** Include tenant/user predicates directly in the statement (e.g., `UPDATE orders SET status = 'cancelled' WHERE id = $1 AND user_id = $2 AND status = 'pending' RETURNING *`).
+- **Database `CHECK` constraints as last line of defense:** Always pair `WHERE available >= $1` with `CHECK (available >= 0)` in DDL.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+- **PostgreSQL / SQLite (3.35+):** Full support for `UPDATE ... RETURNING *`, `DELETE ... RETURNING *`, and `INSERT ... ON CONFLICT ... RETURNING *`.
+- **MySQL (8.0):** Lacks `RETURNING` on `UPDATE`/`DELETE`; check `affectedRows === 1` on `UPDATE ... WHERE uses_left > 0` instead.
+- **Redis:** Single commands (`DECR`, `SET NX EX`) or Lua scripts act as "one statement"; `MULTI/EXEC` is the explicit transaction equivalent.
+- **MongoDB:** `findOneAndUpdate` is atomic for a single document; multi-document transactions (`session.withTransaction`) are required when updating 2+ documents/collections.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+- [ ] Run 20 concurrent `claimCoupon` calls on a coupon with `uses_left = 5`; verify exactly 5 succeed and 15 fail with `ConflictError`.
+- [ ] Simulate an error on `INSERT INTO outbox_events` inside `placeOrderAtomically`; verify `inventory.available` and `orders` are both rolled back.
+- [ ] Verify `claimCoupon` executes exactly 1 SQL statement (no `BEGIN`/`COMMIT` wrapper).
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+- **Do NOT use 1 statement** when two separate tables (`orders` + `inventory`, `debit` + `credit` + `ledger`) must be updated atomically—use explicit `BEGIN ... COMMIT`.
+- **Do NOT use explicit `BEGIN ... COMMIT`** for a single-row `INSERT ... ON CONFLICT` or `UPDATE ... WHERE ... RETURNING`—it only adds round trips and lock duration.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../data-access/README.md)
-- [Consistency & Concurrency](../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../08-solid-design-patterns/README.md)
+- [00-check-then-insert](./00-check-then-insert.md)
+- [01-select-then-update](./01-select-then-update.md)
+- [11-giant-transactions](./11-giant-transactions.md)
+- [13-optimistic-vs-pessimistic](./13-optimistic-vs-pessimistic.md)
+- [Enqueue via Outbox](../async-and-caching/01-queues-and-workers/00-enqueue-via-outbox.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
+1. **Why is `UPDATE coupons SET uses_left = uses_left - 1 WHERE code = $1 AND uses_left > 0` safe under `READ COMMITTED` without `FOR UPDATE`?**
+   <details><summary>Answer</summary>
+   In PostgreSQL/MySQL, an `UPDATE` acquires a row-level exclusive lock on matching rows. If a concurrent `UPDATE` modifies the row first, the second `UPDATE` waits for the lock, then re-evaluates the `WHERE uses_left > 0` predicate against the newly committed row version and updates 0 rows if `uses_left` is now `0`.
+   </details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+2. **When is a single SQL statement NOT enough, even if you only touch one table?**
+   <details><summary>Answer</summary>
+   When you must update two separate rows atomically (such as transferring money between `account_a` and `account_b` in the `accounts` table) or when you need to insert a companion `ledger` or `outbox_events` row atomically.
+   </details>
+
+3. **Why does MySQL require checking `affectedRows` instead of `RETURNING`?**
+   <details><summary>Answer</summary>
+   MySQL does not support `RETURNING` on `UPDATE` or `DELETE` statements. Checking `result.affectedRows === 1` tells you whether the conditional `WHERE` matched and updated the row.
+   </details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Decision Guide: One Statement vs Explicit Transaction</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Decision Guide: One Statement vs Explicit Transaction
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+1. **Idempotent transfer:** Write an explicit transaction function `transferFunds(db, { fromId, toId, amount, idempotencyKey })` that locks accounts in `id` order, debits `fromId`, credits `toId`, and inserts a `ledger_entries` row.
+2. **Soft-delete one-liner:** Convert a `SELECT ...; UPDATE ... SET deleted_at = NOW()` endpoint into a single `UPDATE ... WHERE id = $1 AND deleted_at IS NULL RETURNING *` statement.
 
 ## 18. Summary
-- **Decision Guide: One Statement vs Explicit Transaction:** - **Use 1 Statement (`ON CONFLICT`, `UPDATE ... WHERE ... RETURNING`, `DELETE ... RETURNING`):** Whenever touching a single table/row — zero round-trip lock hold, simpler code, saf
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+- **Single table / single row:** Use **1 atomic statement** (`ON CONFLICT`, `UPDATE ... WHERE ... RETURNING`, `DELETE ... RETURNING`).
+- **Two or more tables/rows:** Use an **explicit `BEGIN ... COMMIT` transaction**.
+- **Never** split a single-table check-and-act into separate `SELECT` and `UPDATE` statements.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+- [PostgreSQL Concurrency Control (READ COMMITTED Update Behavior)](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)
+- [SQLite RETURNING Clause](https://www.sqlite.org/lang_returning.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [11-giant-transactions](./11-giant-transactions.md) | [Module README](./README.md) | [13-optimistic-vs-pessimistic](./13-optimistic-vs-pessimistic.md) |
+**Navigation:** [Previous: Giant Transactions](./11-giant-transactions.md) | [Section Index](./README.md) | [Next: Optimistic vs Pessimistic Locking](./13-optimistic-vs-pessimistic.md)
