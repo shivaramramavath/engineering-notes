@@ -18,3 +18,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 5 — `consistency-and-concurrency/` (Modules `00`–`04`)
 - Authored all 5 modules of `consistency-and-concurrency/` (27 notes + 6 `README.md`s) covering race catalogue, idempotency keys (`409`/`422`), locking & fencing tokens, rate limiting/inventory/seat holds/double-spend, and Saga/Outbox/Inbox/reconciliation workflows.
+
+## Batch 6 — `frontend/` (Modules `00`–`05`)
+- Authored all 6 modules of `frontend/` (38 notes + 7 `README.md`s) covering state taxonomy, UI state machines, SWR/cancellation, optimistic updates with `409`/`412` & `Idempotency-Key`, single-flight token refresh, PKCE, realtime WS/SSE, and UI resilience/a11y.
