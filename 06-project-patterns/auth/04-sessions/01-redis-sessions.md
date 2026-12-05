@@ -49,21 +49,19 @@ Always **namespace** keys with a prefix so you can reason about and monitor them
 
 ## The service
 
-```js
+```pseudo
 // services/session.service.js
-import { redis } from "../config/redis.js";
-import { randomToken, hashToken } from "../utils/crypto.js";
 
 const SESSION_TTL = 30 * 24 * 60 * 60; // seconds
 const sKey = (id) => `session:${id}`;
 const uKey = (userId) => `user:sessions:${userId}`;
 
-export async function createSession(userId, meta = {}) {
+FUNCTION createSession(userId, meta = {}) {
   const sessionId = randomToken(32);
   const secret = randomToken(64);
   const now = Date.now();
 
-  await redis
+  CALL redis
     .multi()
     .hSet(sKey(sessionId), {
       userId,
@@ -82,13 +80,13 @@ export async function createSession(userId, meta = {}) {
   return { sessionId, refreshToken: `${sessionId}.${secret}` };
 }
 
-export async function getSession(sessionId) {
-  const s = await redis.hGetAll(sKey(sessionId));
+FUNCTION getSession(sessionId) {
+  const s = CALL redis.hGetAll(sKey(sessionId));
   return s.userId ? s : null;     // hGetAll returns {} for a missing key
 }
 
-export async function revokeSession(userId, sessionId) {
-  await redis.multi().del(sKey(sessionId)).sRem(uKey(userId), sessionId).exec();
+FUNCTION revokeSession(userId, sessionId) {
+  CALL redis.multi().del(sKey(sessionId)).sRem(uKey(userId), sessionId).exec();
 }
 ```
 
@@ -106,13 +104,13 @@ The `user:sessions:{userId}` set gets a TTL too, refreshed whenever a session is
 
 Create sets an **absolute** 30-day TTL. To make activity extend the session (sliding expiry), re-issue `EXPIRE` on rotation, but cap it with an absolute limit:
 
-```js
+```pseudo
 const MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 if (Date.now() - Number(session.createdAt) > MAX_AGE_MS) {
-  await revokeSession(session.userId, sessionId);   // hard stop
+  CALL revokeSession(session.userId, sessionId);   // hard stop
   throw new AuthError("Session expired");
 }
-await redis.expire(sKey(sessionId), SESSION_TTL);   // sliding
+CALL redis.expire(sKey(sessionId), SESSION_TTL);   // sliding
 ```
 
 ---
@@ -121,20 +119,20 @@ await redis.expire(sKey(sessionId), SESSION_TTL);   // sliding
 
 When a session hash expires by TTL, its id stays in `user:sessions:{userId}`. The set is an **index, not the source of truth**, so code that reads it must tolerate stale members and clean them:
 
-```js
-export async function listSessions(userId) {
-  const ids = await redis.sMembers(uKey(userId));
+```pseudo
+FUNCTION listSessions(userId) {
+  const ids = CALL redis.sMembers(uKey(userId));
   if (ids.length === 0) return [];
 
   const pipeline = redis.multi();
   ids.forEach((id) => pipeline.hGetAll(sKey(id)));
-  const rows = await pipeline.exec();
+  const rows = CALL pipeline.exec();
 
   const live = [];
   const dead = [];
   rows.forEach((row, i) => (row.userId ? live.push({ id: ids[i], ...row }) : dead.push(ids[i])));
 
-  if (dead.length) await redis.sRem(uKey(userId), dead);   // lazy cleanup
+  if (dead.length) CALL redis.sRem(uKey(userId), dead);   // lazy cleanup
   return live;
 }
 ```
@@ -166,7 +164,7 @@ export async function listSessions(userId) {
 
 ## Debugging
 
-```bash
+```text
 docker compose exec redis redis-cli -a devpass
 ```
 

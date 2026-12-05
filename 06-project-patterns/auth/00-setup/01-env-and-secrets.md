@@ -2,7 +2,7 @@
 
 Auth code depends on secrets: JWT signing keys, database URLs, SMTP credentials. This note covers how to load them, validate them, keep them out of Git, and rotate them.
 
-**Prerequisite:** [project-setup.md](./project-setup.md)
+**Prerequisite:** [project-setup.md](./00-project-setup.md)
 
 ---
 
@@ -14,7 +14,7 @@ Auth code depends on secrets: JWT signing keys, database URLs, SMTP credentials.
 .gitignore      # contains .env
 ```
 
-```bash
+```text
 # .env.example
 NODE_ENV=development
 PORT=4000
@@ -29,7 +29,7 @@ SMTP_HOST=localhost
 SMTP_PORT=1025
 ```
 
-```bash
+```text
 # .gitignore
 .env
 .env.*
@@ -38,7 +38,7 @@ SMTP_PORT=1025
 
 Node 20.6+ loads the file natively:
 
-```bash
+```text
 node --env-file=.env src/server.js
 ```
 
@@ -50,7 +50,7 @@ If a variable is already set in the real environment, it takes precedence over t
 
 Never invent a secret by typing something. Use the OS CSPRNG:
 
-```bash
+```text
 node -e "console.log(require('crypto').randomBytes(64).toString('base64url'))"
 ```
 
@@ -62,9 +62,8 @@ Use a **different secret per purpose**. Reusing one value across JWT signing, co
 
 A missing secret should crash the app at boot, not produce a vague `jwt must be provided` error in production.
 
-```js
+```pseudo
 // src/config/env.js
-import { z } from "zod";
 
 const schema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -75,7 +74,7 @@ const schema = z.object({
   ACCESS_TOKEN_SECRET: z.string().min(32),
 });
 
-export const env = schema.parse(process.env);
+const env = schema.parse(process.env);
 ```
 
 Import `env` instead of reading `process.env` all over the codebase. Everything is validated, typed by coercion, and defined in one place.
@@ -120,26 +119,25 @@ Because access tokens live ~10 minutes and refresh tokens are not signed, a JWT 
 
 Accept both keys for one access-token lifetime, sign only with the new one:
 
-```js
-import jwt from "jsonwebtoken";
+```pseudo
 
 const keys = {
-  k2: process.env.ACCESS_TOKEN_SECRET_NEW,
-  k1: process.env.ACCESS_TOKEN_SECRET_OLD,
+  k2: Config.get(ACCESS_TOKEN_SECRET_NEW,
+  k1: Config.get(ACCESS_TOKEN_SECRET_OLD,
 };
 
-export const sign = (payload) =>
+const sign = (payload) =>
   jwt.sign(payload, keys.k2, { keyid: "k2", expiresIn: "10m" });
 
-export const verify = (token) => {
+const verify = (token) => {
   const { header } = jwt.decode(token, { complete: true }) ?? {};
   const key = keys[header?.kid];
-  if (!key) throw new Error("Unknown key");
+  if (!key) THROW Error("Unknown key");
   return jwt.verify(token, key);
 };
 ```
 
-After more than 10 minutes, remove `k1`. For asymmetric keys and JWKS, see [jwt-algorithms-and-keys.md](../03-tokens/jwt-algorithms-and-keys.md).
+After more than 10 minutes, remove `k1`. For asymmetric keys and JWKS, see [jwt-algorithms-and-keys.md](../03-tokens/07-jwt-algorithms-and-keys.md).
 
 ---
 
@@ -162,4 +160,4 @@ After more than 10 minutes, remove `k1`. For asymmetric keys and JWKS, see [jwt-
 - A committed secret is a leaked secret: rotate it.
 - Rotate JWT keys with a `kid` and a temporary overlap of one token lifetime.
 
-**Next:** [dev-tooling.md](./dev-tooling.md)
+**Next:** [dev-tooling.md](./02-dev-tooling.md)

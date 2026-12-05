@@ -24,35 +24,34 @@ Prefer **allowlisting** (define what's allowed) over denylisting (try to list wh
 
 ## Schema validation with zod
 
-```bash
+```text
 npm i zod
 ```
 
-```js
-import { z } from "zod";
+```pseudo
 
-export const registerSchema = z
+const registerSchema = z
   .object({
     email: z.string().trim().toLowerCase().email().max(254),
     password: z.string().min(12).max(128),                    // never trim/alter passwords
   })
   .strict();                                                  // unknown keys → error (blocks mass assignment)
 
-export const loginSchema = z
+const loginSchema = z
   .object({
     email: z.string().trim().toLowerCase().max(254),          // no email-format check: don't leak format rules at login
     password: z.string().min(1).max(128),
   })
   .strict();
 
-export const resetSchema = z
+const resetSchema = z
   .object({
     token: z.string().min(20).max(200),
     password: z.string().min(12).max(128),
   })
   .strict();
 
-export const objectId = z.string().regex(/^[a-f\d]{24}$/i);
+const objectId = z.string().regex(/^[a-f\d]{24}$/i);
 ```
 
 Notes:
@@ -67,8 +66,8 @@ Notes:
 
 ## Validation middleware
 
-```js
-export const validate = (schemas) => (req, res, next) => {
+```pseudo
+const validate = (schemas) => (req, res, next) => {
   const out = {};
   for (const part of ["body", "query", "params"]) {
     if (!schemas[part]) continue;
@@ -99,15 +98,15 @@ router.get("/sessions/:id", authenticate, validate({ params: z.object({ id: z.st
 
 Express parses JSON bodies into objects, so this valid request:
 
-```json
+```text
 { "email": { "$gt": "" }, "password": { "$gt": "" } }
 ```
 
 becomes a query that matches the first user:
 
-```js
+```pseudo
 // ❌ vulnerable
-const user = await User.findOne({ email: req.body.email });     // email is an object: { $gt: "" }
+const user = CALL User.findOne({ email: req.body.email });     // email is an object: { $gt: "" }
 ```
 
 Defenses, in layers:
@@ -115,7 +114,7 @@ Defenses, in layers:
 1. **Validate types**: `z.string()` rejects objects, so the attack never reaches the query.
 2. **Mongoose `sanitizeFilter`**: wraps `$`-operators found in user-supplied filter values in `$eq`, neutralizing them:
 
-```js
+```pseudo
 mongoose.set("sanitizeFilter", true);
 ```
 
@@ -128,14 +127,14 @@ Also beware `$where`/server-side JS, and `req.query` objects produced by `qs` pa
 
 ## Mass assignment
 
-```js
+```pseudo
 // ❌ user controls every field, including role and isEmailVerified
-await User.create(req.body);
-await User.findByIdAndUpdate(id, req.body);
+CALL User.create(req.body);
+CALL User.findByIdAndUpdate(id, req.body);
 
 // ✅ construct from validated, explicitly-listed fields
 const { email, password } = req.valid.body;
-await User.create({ email, passwordHash: await hash(password) });
+CALL User.create({ email, passwordHash: CALL hash(password) });
 ```
 
 `.strict()` schemas + using only parsed output + per-actor writable-field lists ([01-permissions-and-policies.md](../07-authorization/01-permissions-and-policies.md)) shut this down.
@@ -144,9 +143,9 @@ await User.create({ email, passwordHash: await hash(password) });
 
 ## Request-level limits
 
-```js
-app.use(express.json({ limit: "10kb" }));                         // reject huge bodies early
-app.use(express.urlencoded({ extended: false, limit: "10kb" }));
+```pseudo
+app.use(HttpRouter.json({ limit: "10kb" }));                         // reject huge bodies early
+app.use(HttpRouter.urlencoded({ extended: false, limit: "10kb" }));
 ```
 
 | Limit | Why |
@@ -167,7 +166,7 @@ Check `Content-Type`: JSON endpoints should require `application/json` and rejec
 
 `?role=user&role=admin` makes `req.query.role` an **array**. A schema that expects a string rejects it; code that assumes a string may misbehave (e.g. `.toLowerCase()` throwing, or an array coerced to `"user,admin"`).
 
-```js
+```pseudo
 const pagination = z.object({
   page: z.coerce.number().int().min(1).max(10_000).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),

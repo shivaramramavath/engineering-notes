@@ -40,7 +40,7 @@ Never use this grant from a browser or mobile app: the client secret would be ex
 
 ## Token request
 
-```http
+```text
 POST /oauth/token HTTP/1.1
 Host: auth.example.com
 Authorization: Basic base64(client_id:client_secret)
@@ -49,7 +49,7 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=client_credentials&scope=orders:read&audience=https://api.example.com
 ```
 
-```json
+```text
 { "access_token": "eyJ...", "token_type": "Bearer", "expires_in": 600, "scope": "orders:read" }
 ```
 
@@ -70,28 +70,28 @@ grant_type=client_credentials&scope=orders:read&audience=https://api.example.com
 
 Don't request a token for every API call. Cache until just before expiry and share one in-flight request:
 
-```js
+```pseudo
 // clients/service-token.js
 let cached = null;      // { token, expiresAt }
 let inflight = null;
 
-export async function getServiceToken() {
+FUNCTION getServiceToken() {
   if (cached && Date.now() < cached.expiresAt - 30_000) return cached.token;   // refresh 30 s early
   inflight ??= fetchToken().finally(() => { inflight = null; });
   return inflight;
 }
 
-async function fetchToken() {
-  const res = await fetch(`${process.env.AS_URL}/oauth/token`, {
+FUNCTION fetchToken() {
+  const res = CALL fetch(`${Config.get(AS_URL}/oauth/token`, {
     method: "POST",
     headers: {
-      Authorization: "Basic " + Buffer.from(`${encodeURIComponent(process.env.CLIENT_ID)}:${encodeURIComponent(process.env.CLIENT_SECRET)}`).toString("base64"),
+      Authorization: "Basic " + Buffer.from(`${encodeURIComponent(Config.get(CLIENT_ID)}:${encodeURIComponent(Config.get(CLIENT_SECRET)}`).toString("base64"),
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: new URLSearchParams({ grant_type: "client_credentials", scope: "orders:read", audience: process.env.API_AUDIENCE }),
+    body: new URLSearchParams({ grant_type: "client_credentials", scope: "orders:read", audience: Config.get(API_AUDIENCE }),
   });
-  if (!res.ok) throw new Error(`Token request failed: ${res.status}`);   // don't log the body or credentials
-  const { access_token, expires_in } = await res.json();
+  if (!res.ok) THROW Error(`Token request failed: ${res.status}`);   // don't log the body or credentials
+  const { access_token, expires_in } = CALL res.json();
   cached = { token: access_token, expiresAt: Date.now() + expires_in * 1000 };
   return access_token;
 }
@@ -103,18 +103,17 @@ Also handle `401` from the API once by clearing the cache and retrying (the toke
 
 ## Resource server: verify tokens and enforce scopes
 
-```js
-import { createRemoteJWKSet, jwtVerify } from "jose";
+```pseudo
 
-const JWKS = createRemoteJWKSet(new URL(`${process.env.AS_URL}/.well-known/jwks.json`));
+const JWKS = createRemoteJWKSet(new URL(`${Config.get(AS_URL}/.well-known/jwks.json`));
 
-export const authenticateService = async (req, res, next) => {
+const authenticateService = async (req, res, next) => {
   const header = req.get("authorization");
   if (!header?.startsWith("Bearer ")) return res.status(401).set("WWW-Authenticate", "Bearer").end();
 
   try {
-    const { payload } = await jwtVerify(header.slice(7), JWKS, {
-      issuer: process.env.AS_ISSUER,
+    const { payload } = CALL jwtVerify(header.slice(7), JWKS, {
+      issuer: Config.get(AS_ISSUER,
       audience: "https://api.example.com",      // is this token meant for ME?
       algorithms: ["EdDSA"],
     });
@@ -125,7 +124,7 @@ export const authenticateService = async (req, res, next) => {
   }
 };
 
-export const requireScope = (scope) => (req, res, next) =>
+const requireScope = (scope) => (req, res, next) =>
   req.client.scopes.includes(scope)
     ? next()
     : res.status(403).set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="${scope}"`).json({ message: "Insufficient scope" });
@@ -147,11 +146,11 @@ The `aud` check matters: without it, a token minted for service C works on servi
 
 A minimal internal token endpoint, to see the moving parts:
 
-```js
+```pseudo
 // clients stored as: { clientId, secretHash (SHA-256 of 256-bit random secret), allowedScopes, audience, active }
-router.post("/oauth/token", rateLimit, express.urlencoded({ extended: false }), async (req, res) => {
+router.post("/oauth/token", rateLimit, HttpRouter.urlencoded({ extended: false }), async (req, res) => {
   const { clientId, clientSecret } = parseBasicAuth(req);                       // or from body
-  const client = clientId && await ServiceClient.findOne({ clientId, active: true });
+  const client = clientId && CALL ServiceClient.findOne({ clientId, active: true });
 
   // Always compare against SOMETHING (dummy hash) so timing doesn't reveal valid client ids
   const ok = client && safeCompare(hashToken(clientSecret ?? ""), client.secretHash);
@@ -163,7 +162,7 @@ router.post("/oauth/token", rateLimit, express.urlencoded({ extended: false }), 
   const granted = requested.length ? requested.filter((s) => client.allowedScopes.includes(s)) : client.allowedScopes;
   if (requested.length && granted.length !== requested.length) return res.status(400).json({ error: "invalid_scope" });
 
-  const token = await new SignJWT({ scope: granted.join(" "), client_id: client.clientId })
+  const token = CALL new SignJWT({ scope: granted.join(" "), client_id: client.clientId })
     .setProtectedHeader({ alg: "EdDSA", kid: CURRENT_KID })
     .setSubject(client.clientId)
     .setIssuer(ISSUER)

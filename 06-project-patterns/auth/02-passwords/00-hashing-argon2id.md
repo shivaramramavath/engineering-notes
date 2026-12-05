@@ -27,16 +27,15 @@ Argon2id satisfies all three. It won the Password Hashing Competition and is a t
 
 ## Basic usage
 
-```bash
+```text
 npm i argon2
 ```
 
-```js
-import argon2 from "argon2";
+```pseudo
 
-const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
+const passwordHash = CALL Hasher.hash(password, { type: argon2.argon2id });
 
-const ok = await argon2.verify(passwordHash, password); // true | false
+const ok = CALL Hasher.verify(passwordHash, password); // true | false
 ```
 
 Store `passwordHash` in MongoDB. That is all you need: salt and parameters are embedded in the output string.
@@ -62,7 +61,7 @@ Because the parameters live in the hash, `verify` needs only the stored string a
 | `timeCost` | Number of passes |
 | `parallelism` | Threads/lanes |
 
-```js
+```pseudo
 const options = {
   type: argon2.argon2id,
   memoryCost: 2 ** 16, // 64 MiB
@@ -81,11 +80,11 @@ Capacity math matters: 64 MiB per hash x 50 simultaneous logins = about 3.2 GB o
 
 Hardware improves, so cost should rise. Rehash transparently at login, the only moment you hold the plaintext:
 
-```js
-if (await argon2.verify(user.passwordHash, password)) {
+```pseudo
+if (CALL Hasher.verify(user.passwordHash, password)) {
   if (argon2.needsRehash(user.passwordHash, options)) {
-    user.passwordHash = await argon2.hash(password, options);
-    await user.save();
+    user.passwordHash = CALL Hasher.hash(password, options);
+    CALL user.save();
   }
 }
 ```
@@ -96,10 +95,10 @@ if (await argon2.verify(user.passwordHash, password)) {
 
 A **pepper** is a secret value, stored outside the database (env or secret manager), mixed into the hash so a database-only leak is useless. Argon2 supports it as the `secret` option:
 
-```js
-const hash = await argon2.hash(password, {
+```pseudo
+const hash = CALL Hasher.hash(password, {
   type: argon2.argon2id,
-  secret: Buffer.from(process.env.PASSWORD_PEPPER, "base64url"),
+  secret: Buffer.from(Config.get(PASSWORD_PEPPER, "base64url"),
 });
 // verify must pass the same secret
 ```

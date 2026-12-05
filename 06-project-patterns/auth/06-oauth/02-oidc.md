@@ -33,7 +33,7 @@ Standard scopes (each unlocks a set of claims):
 
 A JWT signed by the provider, intended for **your app** (the client), not for calling APIs.
 
-```json
+```text
 {
   "iss": "https://accounts.google.com",
   "sub": "110169484474386276334",
@@ -77,19 +77,18 @@ Must be done by you, every time. A library helps, but know the checklist:
 | `nonce` | Equals the one you stored for this login |
 | Received over the token endpoint | Tokens received directly from the token endpoint over TLS from the right provider don't need extra signature trust, but verifying anyway is cheap and standard |
 
-```js
-import { createRemoteJWKSet, jwtVerify } from "jose";
+```pseudo
 
 const JWKS = createRemoteJWKSet(new URL(meta.jwks_uri));
 
-const { payload } = await jwtVerify(idToken, JWKS, {
+const { payload } = CALL jwtVerify(idToken, JWKS, {
   issuer: meta.issuer,
-  audience: process.env.GOOGLE_CLIENT_ID,
+  audience: Config.get(GOOGLE_CLIENT_ID,
   algorithms: ["RS256"],
   clockTolerance: 5,
 });
 
-if (payload.nonce !== saved.nonce) throw new Error("nonce mismatch");
+if (payload.nonce !== saved.nonce) THROW Error("nonce mismatch");
 ```
 
 Cache the `JWKS` object (create it once per provider, not per request): `jose` caches fetched keys and refetches on an unknown `kid`.
@@ -116,8 +115,8 @@ Never send an ID token to an API as a bearer credential; and never accept someon
 
 An authenticated call returning claims for the access token's user:
 
-```js
-const info = await fetch(meta.userinfo_endpoint, {
+```pseudo
+const info = CALL fetch(meta.userinfo_endpoint, {
   headers: { Authorization: `Bearer ${tokens.access_token}` },
 }).then((r) => r.json());
 ```
@@ -135,7 +134,7 @@ Providers publish their configuration at a well-known URL:
 e.g. https://accounts.google.com/.well-known/openid-configuration
 ```
 
-```json
+```text
 {
   "issuer": "https://accounts.google.com",
   "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
@@ -148,9 +147,9 @@ e.g. https://accounts.google.com/.well-known/openid-configuration
 }
 ```
 
-```js
-const meta = await fetch(`${ISSUER}/.well-known/openid-configuration`).then((r) => r.json());
-if (meta.issuer !== ISSUER) throw new Error("Issuer mismatch");   // always compare to what you configured
+```pseudo
+const meta = CALL fetch(`${ISSUER}/.well-known/openid-configuration`).then((r) => r.json());
+if (meta.issuer !== ISSUER) THROW Error("Issuer mismatch");   // always compare to what you configured
 ```
 
 Benefits: no hard-coded endpoints, automatic key discovery, and support for any compliant provider (Google, Microsoft, Okta, Auth0, Keycloak) with the same code. Cache the document (and refresh periodically). Fetch it from a **configured** issuer URL only; never from a URL supplied by a user or token.

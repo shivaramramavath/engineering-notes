@@ -17,7 +17,7 @@
 
 Users who sign in only with a provider have **no password**, so the user schema must not require `passwordHash`:
 
-```js
+```pseudo
 passwordHash: { type: String, select: false },   // optional; absent for social-only accounts
 ```
 
@@ -27,7 +27,7 @@ and the login code must treat "no password hash" as "cannot sign in with a passw
 
 ## Data model
 
-```js
+```pseudo
 // models/oauth-account.model.js
 const oauthAccountSchema = new mongoose.Schema({
   userId:            { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
@@ -66,7 +66,7 @@ Console labels move around; check Google's current docs if the UI differs.
 
 Use the generic code from [01-authorization-code-pkce.md](./01-authorization-code-pkce.md) with Google's discovery document (`https://accounts.google.com/.well-known/openid-configuration`). The ID token gives you everything:
 
-```js
+```pseudo
 // payload from the validated ID token
 const profile = {
   providerAccountId: payload.sub,
@@ -103,12 +103,12 @@ User:       https://api.github.com/user
 Emails:     https://api.github.com/user/emails              (needs scope user:email)
 ```
 
-```js
+```pseudo
 const github = {
   authorizationEndpoint: "https://github.com/login/oauth/authorize",
   tokenEndpoint: "https://github.com/login/oauth/access_token",
-  clientId: process.env.GITHUB_CLIENT_ID,
-  clientSecret: process.env.GITHUB_CLIENT_SECRET,
+  clientId: Config.get(GITHUB_CLIENT_ID,
+  clientSecret: Config.get(GITHUB_CLIENT_SECRET,
   scope: "read:user user:email",
 };
 ```
@@ -117,11 +117,11 @@ Always send `state`. GitHub's PKCE support is more recent than most providers'; 
 
 ### Learn the identity
 
-```js
+```pseudo
 const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json" };
 
-const user = await fetch("https://api.github.com/user", { headers }).then((r) => r.json());
-const emails = await fetch("https://api.github.com/user/emails", { headers }).then((r) => r.json());
+const user = CALL fetch("https://api.github.com/user", { headers }).then((r) => r.json());
+const emails = CALL fetch("https://api.github.com/user/emails", { headers }).then((r) => r.json());
 
 const primary = emails.find((e) => e.primary && e.verified);       // only trust verified
 
@@ -144,10 +144,10 @@ GitHub specifics:
 
 ## Turn a provider profile into a local user
 
-```js
-export async function resolveOAuthUser(provider, profile) {
+```pseudo
+FUNCTION resolveOAuthUser(provider, profile) {
   // 1. Known identity → that user
-  const existing = await OAuthAccount.findOne({ provider, providerAccountId: profile.providerAccountId });
+  const existing = CALL OAuthAccount.findOne({ provider, providerAccountId: profile.providerAccountId });
   if (existing) return User.findById(existing.userId);
 
   // 2. Not seen before → linking / registration rules live in 04-account-linking.md
@@ -165,7 +165,7 @@ New social users arrive with `isEmailVerified` set from the provider's `email_ve
 
 A plain link is enough, because the browser must navigate (not `fetch`) to the backend, which redirects to the provider:
 
-```jsx
+```pseudo
 <a href={`${API_URL}/api/auth/oauth/google/start?returnTo=/dashboard`}>Continue with Google</a>
 ```
 

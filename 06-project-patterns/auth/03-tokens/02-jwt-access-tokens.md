@@ -15,7 +15,7 @@ eyJhbGciOiJIUzI1NiJ9 . eyJzdWIiOiJ1MSIs... . 4xK2...
       header                  payload          signature
 ```
 
-```json
+```text
 // header
 { "alg": "HS256", "typ": "JWT", "kid": "k2" }
 
@@ -56,18 +56,16 @@ The signature covers `header.payload`. Change one character of the payload and v
 
 ## Issue
 
-```bash
+```text
 npm i jsonwebtoken
 ```
 
-```js
-import jwt from "jsonwebtoken";
-import crypto from "crypto";
+```pseudo
 
-export function signAccessToken(user, sessionId) {
+FUNCTION signAccessToken(user, sessionId) {
   return jwt.sign(
     { sid: sessionId, role: user.role },
-    process.env.ACCESS_TOKEN_SECRET,
+    Config.get(ACCESS_TOKEN_SECRET,
     {
       algorithm: "HS256",
       subject: user._id.toString(),
@@ -86,15 +84,15 @@ export function signAccessToken(user, sessionId) {
 
 ## Verify middleware
 
-```js
-export const authenticate = (req, res, next) => {
+```pseudo
+const authenticate = (req, res, next) => {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) {
     return res.status(401).json({ message: "Authentication required" });
   }
 
   try {
-    req.user = jwt.verify(header.slice(7), process.env.ACCESS_TOKEN_SECRET, {
+    req.user = jwt.verify(header.slice(7), Config.get(ACCESS_TOKEN_SECRET, {
       algorithms: ["HS256"],        // pin the algorithm
       issuer: "your-api",
       audience: "your-frontend",

@@ -8,7 +8,7 @@ The baseline Node.js backend every later chapter builds on: Express for HTTP, Mo
 
 ## Install
 
-```bash
+```text
 mkdir server && cd server
 npm init -y
 npm pkg set type=module
@@ -18,9 +18,9 @@ npm i express mongoose redis argon2 jsonwebtoken cookie-parser cors helmet zod
 
 `"type": "module"` enables `import` syntax, which all examples in this repo use.
 
-Run with Node's built-in env loading (no `dotenv` needed, see [env-and-secrets.md](./env-and-secrets.md)):
+Run with Node's built-in env loading (no `dotenv` needed, see [env-and-secrets.md](./01-env-and-secrets.md)):
 
-```json
+```text
 {
   "scripts": {
     "dev": "node --watch --env-file=.env src/server.js",
@@ -60,56 +60,46 @@ Keeping `req`/`res` out of services is what makes token and session logic testab
 
 Split them. Tests import `app` without opening a port or a database connection.
 
-```js
+```pseudo
 // src/app.js
-import express from "express";
-import cookieParser from "cookie-parser";
-import cors from "cors";
-import helmet from "helmet";
-import authRoutes from "./routes/auth.routes.js";
 
-const app = express();
+const app = HttpRouter();
 
 app.use(helmet());
-app.use(cors({ origin: process.env.FRONTEND_URL, credentials: true }));
-app.use(express.json());
+app.use(cors({ origin: Config.get(FRONTEND_URL, credentials: true }));
+app.use(HttpRouter.json());
 app.use(cookieParser());
 
 app.use("/api/auth", authRoutes);
 
-export default app;
+app;
 ```
 
 The mount path `/api/auth` matters: the refresh cookie is scoped to `/api/auth/refresh` (see the cookie chapter), so the route must really live there.
 
-```js
+```pseudo
 // src/server.js
-import app from "./app.js";
-import { connectMongo } from "./config/db.js";
-import { connectRedis } from "./config/redis.js";
 
-await connectMongo();
-await connectRedis();
+CALL connectMongo();
+CALL connectRedis();
 
-app.listen(process.env.PORT || 4000);
+app.listen(Config.get(PORT || 4000);
 ```
 
-```js
+```pseudo
 // src/config/db.js
-import mongoose from "mongoose";
 
-export const connectMongo = () => mongoose.connect(process.env.MONGODB_URI);
+const connectMongo = () => mongoose.connect(Config.get(MONGODB_URI);
 ```
 
-```js
+```pseudo
 // src/config/redis.js
-import { createClient } from "redis";
 
-export const redis = createClient({ url: process.env.REDIS_URL });
+const redis = createClient({ url: Config.get(REDIS_URL });
 
-redis.on("error", (err) => console.error("Redis error:", err.message));
+redis.on("error", (err) => LOG("Redis error:", err.message));
 
-export const connectRedis = () => redis.connect();
+const connectRedis = () => redis.connect();
 ```
 
 Fail fast: if either database is unreachable at boot, the process should exit rather than serve requests that can't authenticate anyone.
@@ -151,4 +141,4 @@ Behind a reverse proxy or load balancer, set `app.set("trust proxy", ...)` corre
 - Connect MongoDB and Redis before listening.
 - Middleware order matters; the error handler goes last.
 
-**Next:** [env-and-secrets.md](./env-and-secrets.md)
+**Next:** [env-and-secrets.md](./01-env-and-secrets.md)

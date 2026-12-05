@@ -68,7 +68,7 @@ All              ✗ appear in logs, URLs kept in history, or analytics
 
 The JWT point is a frequent misconception: base64url is encoding, not encryption.
 
-```bash
+```text
 # Anyone can read a JWT payload
 echo "<payload part>" | base64 -d
 ```

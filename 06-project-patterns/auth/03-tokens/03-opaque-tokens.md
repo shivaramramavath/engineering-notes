@@ -69,8 +69,8 @@ The session id is a handle, not a secret, but it's still random (256-bit) so it 
 
 ## Parsing safely
 
-```js
-export function splitRefreshToken(token) {
+```pseudo
+FUNCTION splitRefreshToken(token) {
   if (typeof token !== "string") return null;
   const i = token.indexOf(".");
   if (i < 1 || i === token.length - 1) return null;

@@ -33,8 +33,7 @@ Everything here can be phished in real time, like TOTP.
 
 6 digits is only about 20 bits of entropy. That's acceptable **only** because of strict limits on lifetime and attempts:
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");   // uniform, no modulo bias
 ```
@@ -54,9 +53,9 @@ const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");   // unifo
 
 The code is low-entropy, so a plain SHA-256 hash in Redis can be reversed instantly by anyone who sees the hash (a million candidates). Use an HMAC with a server-side secret, so a Redis dump alone is not enough:
 
-```js
+```pseudo
 const otpHmac = (userId, purpose, code) =>
-  crypto.createHmac("sha256", process.env.OTP_KEY).update(`${userId}:${purpose}:${code}`).digest("hex");
+  crypto.createHmac("sha256", Config.get(OTP_KEY).update(`${userId}:${purpose}:${code}`).digest("hex");
 ```
 
 Including `userId` and `purpose` in the HMAC input binds the code to its context.
@@ -72,25 +71,25 @@ otp:{purpose}:{userId}  (Hash, TTL 300 s)
 
 ## Send
 
-```js
-export async function sendOtp(user, purpose, channel) {
+```pseudo
+FUNCTION sendOtp(user, purpose, channel) {
   const key = `otp:${purpose}:${user.id}`;
 
   // Cooldown: refuse to send again within 60 seconds
-  const cool = await redis.set(`otp:cooldown:${purpose}:${user.id}`, "1", { NX: true, EX: 60 });
+  const cool = CALL redis.set(`otp:cooldown:${purpose}:${user.id}`, "1", { NX: true, EX: 60 });
   if (!cool) throw new AuthError("Please wait before requesting another code", 429);
 
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
 
-  await redis
+  CALL redis
     .multi()
     .del(key)                                                     // invalidate any previous code
     .hSet(key, { codeHmac: otpHmac(user.id, purpose, code), attempts: 0 })
     .expire(key, 300)
     .exec();
 
-  if (channel === "email") await sendMail(user.email, "Your sign-in code", `Your code is ${code}. It expires in 5 minutes.`);
-  else await sendSms(user.phone, `Your YourApp code is ${code}. Don't share it.`);
+  if (channel === "email") CALL sendMail(user.email, "Your sign-in code", `Your code is ${code}. It expires in 5 minutes.`);
+  else CALL sendSms(user.phone, `Your YourApp code is ${code}. Don't share it.`);
 }
 ```
 
@@ -102,20 +101,20 @@ Message hygiene: say what the code is for, how long it lasts, and "never share i
 
 ## Verify
 
-```js
-export async function verifyOtp(userId, purpose, input) {
+```pseudo
+FUNCTION verifyOtp(userId, purpose, input) {
   const key = `otp:${purpose}:${userId}`;
 
-  const stored = await redis.hGet(key, "codeHmac");
+  const stored = CALL redis.hGet(key, "codeHmac");
   if (!stored) return false;                                      // expired / never sent (check first: HINCRBY would create a TTL-less key)
-  const attempts = await redis.hIncrBy(key, "attempts", 1);       // atomic: counts every try, before comparing
-  if (attempts > 5) { await redis.del(key); return false; }       // exhausted
+  const attempts = CALL redis.hIncrBy(key, "attempts", 1);       // atomic: counts every try, before comparing
+  if (attempts > 5) { CALL redis.del(key); return false; }       // exhausted
 
   const ok = safeCompare(otpHmac(userId, purpose, input), stored);
   if (!ok) return false;
 
   // Single-use: only the request whose DEL actually removed the key wins
-  return (await redis.del(key)) === 1;
+  return (CALL redis.del(key)) === 1;
 }
 ```
 

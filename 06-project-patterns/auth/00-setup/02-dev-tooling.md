@@ -2,13 +2,13 @@
 
 A reproducible local environment for auth work: MongoDB, Redis and a fake mail server in Docker, plus an API client that handles cookies. Auth flows involve email, cookies and multiple stores, so being able to see all three directly saves hours of debugging.
 
-**Prerequisites:** Docker with Compose, [env-and-secrets.md](./env-and-secrets.md)
+**Prerequisites:** Docker with Compose, [env-and-secrets.md](./01-env-and-secrets.md)
 
 ---
 
 ## Docker Compose
 
-```yaml
+```text
 # docker-compose.yml
 services:
   mongo:
@@ -33,7 +33,7 @@ volumes:
   redis-data:
 ```
 
-```bash
+```text
 docker compose up -d        # start
 docker compose logs -f redis
 docker compose down         # stop, keep data
@@ -42,7 +42,7 @@ docker compose down -v      # stop and wipe all data
 
 Ports are bound to `127.0.0.1` so the databases are not reachable from your network. Even locally, practice the habit from the Redis security rule: never expose it publicly. Matching `.env`:
 
-```bash
+```text
 MONGODB_URI=mongodb://localhost:27017/auth-mastery
 REDIS_URL=redis://:devpass@localhost:6379
 SMTP_HOST=localhost
@@ -59,12 +59,11 @@ Mailpit accepts any SMTP mail and shows it at `http://localhost:8025`. Nothing i
 
 With Nodemailer:
 
-```js
-import nodemailer from "nodemailer";
+```pseudo
 
-export const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT),
+const transporter = nodemailer.createTransport({
+  host: Config.get(SMTP_HOST,
+  port: Number(Config.get(SMTP_PORT),
   secure: false,
 });
 ```
@@ -75,7 +74,7 @@ export const transporter = nodemailer.createTransport({
 
 Look at what your auth code actually stores:
 
-```bash
+```text
 docker compose exec redis redis-cli -a devpass
 ```
 
@@ -90,11 +89,11 @@ A key with `TTL = -1` is a bug: temporary credentials must always expire.
 
 ## Inspecting MongoDB
 
-```bash
+```text
 docker compose exec mongo mongosh auth-mastery
 ```
 
-```js
+```pseudo
 db.users.find({}, { email: 1, isEmailVerified: 1 })
 ```
 
@@ -138,4 +137,4 @@ Things that trip people up:
 - Use `redis-cli` to verify TTLs and that only hashes are stored.
 - Use a cookie-aware API client to test login, refresh and logout.
 
-**Next:** [Fundamentals: authn vs authz](../01-fundamentals/authn-vs-authz.md)
+**Next:** [Fundamentals: authn vs authz](../01-fundamentals/00-authn-vs-authz.md)

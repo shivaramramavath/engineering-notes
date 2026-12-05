@@ -52,11 +52,11 @@ session:{sid}
 
 A sensitive route demands `now - lastAuthAt <= maxAge`:
 
-```js
+```pseudo
 // middleware/require-recent-auth.js
-export const requireRecentAuth = (maxAgeSeconds = 300, { mfa = false } = {}) =>
+const requireRecentAuth = (maxAgeSeconds = 300, { mfa = false } = {}) =>
   async (req, res, next) => {
-    const session = await getSession(req.user.sid);                 // from 01-redis-sessions.md
+    const session = CALL getSession(req.user.sid);                 // from 01-redis-sessions.md
     if (!session) return res.status(401).json({ message: "Session ended" });
 
     const age = (Date.now() - Number(session.lastAuthAt || 0)) / 1000;
@@ -85,26 +85,26 @@ POST /api/auth/step-up
 { method: "password" | "totp" | "webauthn", ...proof }
 ```
 
-```js
-export async function stepUp(req, res) {
-  const user = await User.findById(req.user.sub).select("+passwordHash +mfa.totpSecretEnc +mfa.lastTotpStep");
+```pseudo
+FUNCTION stepUp(req, res) {
+  const user = CALL User.findById(req.user.sub).select("+passwordHash +mfa.totpSecretEnc +mfa.lastTotpStep");
   const { method } = req.body;
 
   let ok = false;
   let amr;
 
   if (method === "password") {
-    ok = await argon2.verify(user.passwordHash, req.body.password);
+    ok = CALL Hasher.verify(user.passwordHash, req.body.password);
     amr = "pwd";
   } else if (method === "totp" && user.mfa.enabled) {
-    ok = await verifyTotpForLogin(user, req.body.code);            // from 01-totp.md
+    ok = CALL verifyTotpForLogin(user, req.body.code);            // from 01-totp.md
     amr = "pwd,otp";                                               // password was proven at login; this adds a fresh second factor
   }
   // webauthn: same flow as 04-webauthn-passkeys.md, ending with ok = true, amr = "hwk"
 
   if (!ok) return res.status(401).json({ message: "Verification failed" });
 
-  await redis.hSet(`session:${req.user.sid}`, { lastAuthAt: Date.now(), amr });
+  CALL redis.hSet(`session:${req.user.sid}`, { lastAuthAt: Date.now(), amr });
   res.status(204).end();
 }
 ```
@@ -120,12 +120,12 @@ Rules for this endpoint:
 
 ## Client flow
 
-```js
+```pseudo
 // axios interceptor
 api.interceptors.response.use(undefined, async (error) => {
   const data = error.response?.data;
   if (error.response?.status === 403 && data?.code === "STEP_UP_REQUIRED") {
-    await openReauthModal({ mfa: data.mfa });       // prompts password / TOTP / passkey, calls /auth/step-up
+    CALL openReauthModal({ mfa: data.mfa });       // prompts password / TOTP / passkey, calls /auth/step-up
     return api(error.config);                       // retry the original request once
   }
   return Promise.reject(error);
@@ -152,10 +152,10 @@ Status codes: use a distinct `code` (`STEP_UP_REQUIRED`) so the client can tell 
 
 For one-shot actions, use a **single-use step-up grant**: after verification, store `stepup:{sid}:{action}` in Redis with a 2-minute TTL and `GETDEL` it when the action executes. This prevents "I verified once, then ran five sensitive actions".
 
-```js
-await redis.set(`stepup:${sid}:delete-account`, "1", { EX: 120 });
+```pseudo
+CALL redis.set(`stepup:${sid}:delete-account`, "1", { EX: 120 });
 // in the action:
-if (!(await redis.getDel(`stepup:${req.user.sid}:delete-account`))) return res.status(403).json({ code: "STEP_UP_REQUIRED" });
+if (!(CALL redis.getDel(`stepup:${req.user.sid}:delete-account`))) return res.status(403).json({ code: "STEP_UP_REQUIRED" });
 ```
 
 ---

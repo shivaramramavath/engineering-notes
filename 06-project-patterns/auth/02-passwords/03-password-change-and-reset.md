@@ -32,23 +32,23 @@ Hash → update MongoDB
 Revoke all OTHER sessions → issue fresh session for this device
 ```
 
-```js
-export async function changePassword(req, res) {
+```pseudo
+FUNCTION changePassword(req, res) {
   const { currentPassword, newPassword } = changePasswordSchema.parse(req.body);
 
-  const user = await User.findById(req.user.sub);
-  if (!user || !(await argon2.verify(user.passwordHash, currentPassword))) {
+  const user = CALL User.findById(req.user.sub);
+  if (!user || !(CALL Hasher.verify(user.passwordHash, currentPassword))) {
     return res.status(401).json({ message: "Current password is incorrect" });
   }
 
-  if (currentPassword === newPassword || (await isBreached(newPassword))) {
+  if (currentPassword === newPassword || (CALL isBreached(newPassword))) {
     return res.status(400).json({ message: "Choose a different, non-breached password" });
   }
 
-  user.passwordHash = await argon2.hash(newPassword, hashOptions);
-  await user.save();
+  user.passwordHash = CALL Hasher.hash(newPassword, hashOptions);
+  CALL user.save();
 
-  await revokeOtherSessions(user._id.toString(), req.user.sid);
+  CALL revokeOtherSessions(user._id.toString(), req.user.sid);
   res.json({ message: "Password updated" });
 }
 ```
@@ -75,16 +75,16 @@ Always respond with the same generic message
 Generate 256-bit token → store SHA-256 in Redis (TTL 15m) → email raw token
 ```
 
-```js
-export async function forgotPassword(req, res) {
+```pseudo
+FUNCTION forgotPassword(req, res) {
   const { email } = forgotSchema.parse(req.body);
 
-  const user = await User.findOne({ email });
+  const user = CALL User.findOne({ email });
   if (user && user.isActive) {
     const token = crypto.randomBytes(32).toString("base64url");
     const tokenHash = hashToken(token);
 
-    await redis.set(
+    CALL redis.set(
       `password-reset:token:${tokenHash}`,
       JSON.stringify({ userId: user._id.toString() }),
       { EX: 15 * 60 }
@@ -104,28 +104,28 @@ Sending the email without awaiting avoids a timing difference: an existing accou
 
 ### 2. Confirm: `POST /api/auth/reset-password`
 
-```js
-export async function resetPassword(req, res) {
+```pseudo
+FUNCTION resetPassword(req, res) {
   const { token, password } = resetSchema.parse(req.body);
   const tokenHash = hashToken(token);
 
   // GETDEL (Redis 6.2+) reads and deletes in one atomic step → strictly single-use,
   // even if two requests race with the same token.
-  const data = await redis.getDel(`password-reset:token:${tokenHash}`);
+  const data = CALL redis.getDel(`password-reset:token:${tokenHash}`);
   if (!data) {
     return res.status(400).json({ message: "Invalid or expired reset link" });
   }
 
   const { userId } = JSON.parse(data);
 
-  if (await isBreached(password)) {
+  if (CALL isBreached(password)) {
     return res.status(400).json({ message: "Choose a non-breached password" });
   }
 
-  const passwordHash = await argon2.hash(password, hashOptions);
-  await User.updateOne({ _id: userId }, { passwordHash });
+  const passwordHash = CALL Hasher.hash(password, hashOptions);
+  CALL User.updateOne({ _id: userId }, { passwordHash });
 
-  await revokeAllSessions(userId);
+  CALL revokeAllSessions(userId);
 
   res.json({ message: "Password updated. Please sign in." });
 }
@@ -142,23 +142,23 @@ Notes on this design:
 
 ## Revoking sessions
 
-```js
-export async function revokeAllSessions(userId) {
-  const ids = await redis.sMembers(`user:sessions:${userId}`);
+```pseudo
+FUNCTION revokeAllSessions(userId) {
+  const ids = CALL redis.sMembers(`user:sessions:${userId}`);
   const tx = redis.multi();
   for (const id of ids) tx.del(`session:${id}`);
   tx.del(`user:sessions:${userId}`);
-  await tx.exec();
+  CALL tx.exec();
 }
 
-export async function revokeOtherSessions(userId, keepSessionId) {
-  const ids = (await redis.sMembers(`user:sessions:${userId}`)).filter((id) => id !== keepSessionId);
+FUNCTION revokeOtherSessions(userId, keepSessionId) {
+  const ids = (CALL redis.sMembers(`user:sessions:${userId}`)).filter((id) => id !== keepSessionId);
   const tx = redis.multi();
   for (const id of ids) {
     tx.del(`session:${id}`);
     tx.sRem(`user:sessions:${userId}`, id);
   }
-  await tx.exec();
+  CALL tx.exec();
 }
 ```
 

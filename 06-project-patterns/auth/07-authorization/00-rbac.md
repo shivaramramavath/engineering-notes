@@ -29,7 +29,7 @@ Why add the middle layer instead of giving users permissions directly: when the 
 
 This repo's user model already has a role:
 
-```js
+```pseudo
 role: { type: String, enum: ["user", "admin"], default: "user" }
 ```
 
@@ -46,17 +46,17 @@ That is enough for many apps. Grow only when a real requirement appears:
 
 ## Define roles in code
 
-```js
+```pseudo
 // authz/roles.js
-export const ROLES = Object.freeze({ USER: "user", EDITOR: "editor", ADMIN: "admin" });
+const ROLES = Object.freeze({ USER: "user", EDITOR: "editor", ADMIN: "admin" });
 
-export const PERMISSIONS = Object.freeze({
+const PERMISSIONS = Object.freeze({
   [ROLES.USER]:   ["articles:read", "profile:update"],
   [ROLES.EDITOR]: ["articles:read", "articles:create", "articles:update", "profile:update"],
   [ROLES.ADMIN]:  ["articles:read", "articles:create", "articles:update", "articles:delete", "users:read", "users:update", "profile:update"],
 });
 
-export const can = (role, permission) => PERMISSIONS[role]?.includes(permission) ?? false;
+const can = (role, permission) => PERMISSIONS[role]?.includes(permission) ?? false;
 ```
 
 Why **code** rather than the database to begin with: it is versioned, reviewed in pull requests, testable, and can't be changed by an attacker who gets write access to a data store. Move it to the DB only for customer-defined roles.
@@ -67,9 +67,9 @@ The `?? false` makes an unknown role or unknown permission **deny by default**, 
 
 Roles that include everything below them:
 
-```js
+```pseudo
 const RANK = { user: 1, editor: 2, admin: 3 };
-export const atLeast = (role, min) => (RANK[role] ?? 0) >= RANK[min];
+const atLeast = (role, min) => (RANK[role] ?? 0) >= RANK[min];
 ```
 
 Hierarchies are convenient but rigid (the *second* special role breaks the line). Explicit permission lists per role are clearer.
@@ -80,7 +80,7 @@ Hierarchies are convenient but rigid (the *second* special role breaks the line)
 
 The access JWT carries `role` ([02-jwt-access-tokens.md](../03-tokens/02-jwt-access-tokens.md)), so basic checks need no database call:
 
-```js
+```pseudo
 req.user = { sub, sid, role }       // from the verified token
 ```
 
@@ -106,7 +106,7 @@ Never trust a role sent by the client in a body, query, header, or localStorage.
 
 In a SaaS app, "admin" almost always means "admin **of this organization**", not of the whole system.
 
-```js
+```pseudo
 // models/membership.model.js
 const membershipSchema = new mongoose.Schema({
   userId: { type: ObjectId, ref: "User", required: true },
@@ -118,8 +118,8 @@ membershipSchema.index({ userId: 1, orgId: 1 }, { unique: true });
 
 The role must then be looked up **for the organization in the request**:
 
-```js
-const membership = await Membership.findOne({ userId: req.user.sub, orgId: req.params.orgId });
+```pseudo
+const membership = CALL Membership.findOne({ userId: req.user.sub, orgId: req.params.orgId });
 if (!membership) return res.status(404).end();               // not a member: don't reveal the org exists
 ```
 
@@ -133,9 +133,9 @@ Role assignment is itself the most sensitive authorization decision.
 
 - **No self-service**: never accept `role` from registration or profile-update bodies (mass assignment). Pick fields explicitly:
 
-```js
+```pseudo
 const { email, password } = registerSchema.parse(req.body);     // role is not in the schema
-await User.create({ email, passwordHash });                      // role defaults to "user"
+CALL User.create({ email, passwordHash });                      // role defaults to "user"
 ```
 
 - **Prevent privilege escalation**: a user may only grant roles at or below their own, and only to users in their scope.

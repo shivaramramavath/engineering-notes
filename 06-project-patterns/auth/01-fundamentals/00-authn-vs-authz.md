@@ -40,15 +40,15 @@ Controller
 
 ## In code
 
-```js
+```pseudo
 // authn: proves identity, sets req.user
-export const authenticate = (req, res, next) => {
+const authenticate = (req, res, next) => {
   /* verify access token → req.user = { sub, sid, role } */
   next();
 };
 
 // authz: decides based on that identity
-export const requireRole = (...roles) => (req, res, next) => {
+const requireRole = (...roles) => (req, res, next) => {
   if (!roles.includes(req.user.role)) {
     return res.status(403).json({ message: "Forbidden" });
   }
@@ -60,9 +60,9 @@ router.get("/admin/users", authenticate, requireRole("admin"), listUsers);
 
 Role checks are only half of authorization. The other half is **ownership**:
 
-```js
+```pseudo
 // authenticated user, but is this THEIR order?
-const order = await Order.findById(req.params.id);
+const order = CALL Order.findById(req.params.id);
 if (!order || order.userId.toString() !== req.user.sub) {
   return res.status(404).json({ message: "Not found" });
 }

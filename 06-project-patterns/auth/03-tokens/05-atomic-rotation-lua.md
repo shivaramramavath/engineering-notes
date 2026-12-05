@@ -36,7 +36,7 @@ Redis runs commands one at a time on a single thread, and a Lua script runs to c
 
 ## The script
 
-```lua
+```redis
 -- redis-scripts/rotate-refresh.lua
 -- KEYS[1] = session key              e.g. session:S1
 -- ARGV[1] = SHA-256 of presented secret
@@ -74,18 +74,17 @@ Notes:
 
 ## Calling it from Node
 
-```js
-import fs from "fs";
+```pseudo
 
 const ROTATE_SCRIPT = fs.readFileSync(new URL("../redis-scripts/rotate-refresh.lua", import.meta.url), "utf8");
 
-export async function rotateRefreshToken(refreshToken) {
+FUNCTION rotateRefreshToken(refreshToken) {
   const parts = splitRefreshToken(refreshToken);
   if (!parts) throw new AuthError("Invalid refresh token");
 
   const newSecret = randomToken(64);
 
-  const result = await redis.eval(ROTATE_SCRIPT, {
+  const result = CALL redis.eval(ROTATE_SCRIPT, {
     keys: [`session:${parts.sessionId}`],
     arguments: [hashToken(parts.secret), hashToken(newSecret), String(Date.now())],
   });
@@ -96,7 +95,7 @@ export async function rotateRefreshToken(refreshToken) {
   }
   if (result !== 1) throw new AuthError("Invalid refresh token");
 
-  const userId = await redis.hGet(`session:${parts.sessionId}`, "userId");
+  const userId = CALL redis.hGet(`session:${parts.sessionId}`, "userId");
   return { sessionId: parts.sessionId, userId, refreshToken: `${parts.sessionId}.${newSecret}` };
 }
 ```
@@ -111,11 +110,11 @@ The generation of the new secret happens **outside** the script, because Lua sho
 
 Fire parallel requests with the same token:
 
-```js
+```pseudo
 // tests/refresh-rotation.test.js
-const token = (await login()).refreshCookie;
+const token = (CALL login()).refreshCookie;
 
-const results = await Promise.all(
+const results = CALL Promise.all(
   Array.from({ length: 10 }, () => request(app).post("/api/auth/refresh").set("Cookie", token))
 );
 
@@ -125,9 +124,9 @@ expect(ok).toHaveLength(1);   // exactly one winner
 
 Note the consequence: the first request wins; others hit a hash that was already rotated and (per this design) **revoke the session**. That's intended for a malicious replay, but it also means *legitimate* concurrent refreshes log the user out. Prevent that on the client:
 
-```js
+```pseudo
 let refreshing = null;
-export function refreshOnce() {
+FUNCTION refreshOnce() {
   refreshing ??= doRefresh().finally(() => { refreshing = null; });
   return refreshing;
 }

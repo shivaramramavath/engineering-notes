@@ -29,19 +29,19 @@
 
 ### Login
 
-```js
+```pseudo
 // ❌ Leaks twice: message and timing
-const user = await User.findOne({ email });
+const user = CALL User.findOne({ email });
 if (!user) return res.status(404).json({ message: "No account with that email" });
-if (!(await argon2.verify(user.passwordHash, password))) return res.status(401).json({ message: "Wrong password" });
+if (!(CALL Hasher.verify(user.passwordHash, password))) return res.status(401).json({ message: "Wrong password" });
 ```
 
-```js
+```pseudo
 // ✅ One message, one status, same work either way
-const DUMMY_HASH = await argon2.hash("not-a-real-password", hashOptions);   // computed once, same parameters as real hashes
+const DUMMY_HASH = CALL Hasher.hash("not-a-real-password", hashOptions);   // computed once, same parameters as real hashes
 
-const user = await User.findOne({ email }).select("+passwordHash");
-const valid = await argon2.verify(user?.passwordHash ?? DUMMY_HASH, password);
+const user = CALL User.findOne({ email }).select("+passwordHash");
+const valid = CALL Hasher.verify(user?.passwordHash ?? DUMMY_HASH, password);
 if (!user || !valid) return res.status(401).json({ message: "Invalid email or password" });
 ```
 
@@ -49,13 +49,13 @@ The dummy hash must use **the same Argon2 parameters** as real ones, or the timi
 
 ### Forgot password
 
-```js
-export async function forgotPassword(req, res) {
+```pseudo
+FUNCTION forgotPassword(req, res) {
   const { email } = forgotSchema.parse(req.body);
-  const user = await User.findOne({ email });
+  const user = CALL User.findOne({ email });
 
   if (user) {
-    const token = await createOneTimeToken("password-reset:token:", { userId: user.id }, 15 * 60);
+    const token = CALL createOneTimeToken("password-reset:token:", { userId: user.id }, 15 * 60);
     queueEmail("password-reset", user.email, { token });      // NOT awaited / handed to a queue
   }
 
@@ -75,8 +75,8 @@ The hardest one, because the natural error ("email already registered") is exact
 | Always respond "check your email" and **email the existing owner** ("someone tried to register with your address; sign in or reset your password") | Slightly worse | Safe |
 | Email-first flow: ask for email, send a verification link, collect the password only after the link is clicked | Neutral | Safe |
 
-```js
-const user = await User.findOne({ email });
+```pseudo
+const user = CALL User.findOne({ email });
 if (user) queueEmail("already-registered", email);                 // tells the real owner
 else { /* create user, queue verification email */ }
 res.status(202).json({ message: "If this email can be registered, check your inbox to continue." });
@@ -125,16 +125,16 @@ Techniques, from simple to strict:
 2. **Move variable-time side effects out of the request** (queue emails).
 3. **Pad to a minimum duration**:
 
-```js
+```pseudo
 const MIN_MS = 300;
 
 // The handler RETURNS { status, body } instead of responding; the wrapper pads, then sends.
-export const withMinDuration = (handler) => async (req, res, next) => {
+const withMinDuration = (handler) => async (req, res, next) => {
   const start = performance.now();
   try {
-    const { status, body } = await handler(req);
+    const { status, body } = CALL handler(req);
     const remaining = MIN_MS - (performance.now() - start);
-    if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+    if (remaining > 0) CALL new Promise((r) => setTimeout(r, remaining));
     res.status(status).json(body);
   } catch (err) {
     next(err);
@@ -150,15 +150,14 @@ Network jitter hides small differences from casual attackers, but statistical at
 
 ### Measure it
 
-```js
+```pseudo
 // scripts/timing-check.js: median latency for a known vs unknown account
-import { performance } from "node:perf_hooks";
 
-async function median(email, n = 200) {
+FUNCTION median(email, n = 200) {
   const times = [];
   for (let i = 0; i < n; i++) {
     const t = performance.now();
-    await fetch("http://localhost:4000/api/auth/login", {
+    CALL fetch("http://localhost:4000/api/auth/login", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password: "wrong-password-123" }),
     });
@@ -167,8 +166,8 @@ async function median(email, n = 200) {
   return times.sort((a, b) => a - b)[n >> 1];
 }
 
-console.log("known  :", await median("alice@example.com"));
-console.log("unknown:", await median("nobody-here@example.com"));
+LOG("known  :", CALL median("alice@example.com"));
+LOG("unknown:", CALL median("nobody-here@example.com"));
 ```
 
 (Use a test environment with rate limits relaxed or disabled for this script.) If medians differ by more than a few milliseconds, there's a leak.

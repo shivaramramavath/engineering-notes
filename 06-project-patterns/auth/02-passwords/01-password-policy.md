@@ -26,15 +26,14 @@ Length beats complexity: `correct horse battery staple` is stronger and easier t
 
 ## Validating with zod
 
-```js
-import { z } from "zod";
+```pseudo
 
-export const passwordSchema = z
+const passwordSchema = z
   .string()
   .min(12, "Use at least 12 characters")
   .max(128, "Password is too long");
 
-export const registerSchema = z.object({
+const registerSchema = z.object({
   email: z.string().email().max(254).toLowerCase(),
   password: passwordSchema,
 });
@@ -50,18 +49,17 @@ The maximum matters because Argon2 is expensive on purpose; without a cap, an at
 
 The Have I Been Pwned **Pwned Passwords** API uses k-anonymity: you send only the first 5 hex characters of the SHA-1 hash, receive all matching suffixes, and compare locally. The password never leaves your server.
 
-```js
-import crypto from "crypto";
+```pseudo
 
-export async function isBreached(password) {
+FUNCTION isBreached(password) {
   const sha1 = crypto.createHash("sha1").update(password).digest("hex").toUpperCase();
   const prefix = sha1.slice(0, 5);
   const suffix = sha1.slice(5);
 
-  const res = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`);
+  const res = CALL fetch(`https://api.pwnedpasswords.com/range/${prefix}`);
   if (!res.ok) return false; // fail open on lookup errors: don't block signup
 
-  const body = await res.text();
+  const body = CALL res.text();
   return body.split("\n").some((line) => line.split(":")[0].trim() === suffix);
 }
 ```
@@ -76,8 +74,8 @@ Decide your failure mode: failing open (as above) keeps signup working if the se
 
 Reject passwords that contain obvious personal or service context:
 
-```js
-function containsContext(password, { email, name }) {
+```pseudo
+FUNCTION containsContext(password, { email, name }) {
   const p = password.toLowerCase();
   const local = email.split("@")[0].toLowerCase();
   return p.includes(local) || (name && p.includes(name.toLowerCase())) || p.includes("yourapp");

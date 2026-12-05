@@ -34,9 +34,9 @@ OAuth moves a user between several parties through browser redirects, so most at
 2. **Bound to the user's browser**, not just stored somewhere: compare the callback's `state` against a cookie (or session) from the **same browser** that started the flow.
 3. **Single-use** and **short-lived** (`GETDEL`, ~10 min).
 
-```js
+```pseudo
 if (req.query.state !== req.cookies.oauth_state) return res.sendStatus(400);   // different browser
-const saved = await redis.getDel(`oauth:state:${hashToken(req.query.state)}`);  // replay / expiry
+const saved = CALL redis.getDel(`oauth:state:${hashToken(req.query.state)}`);  // replay / expiry
 ```
 
 A `state` that's merely stored server-side and not tied to the browser doesn't stop the attack: the attacker simply starts a flow, gets a valid `state`, and sends the victim the callback link. The cookie binding is what makes it fail. Remember `SameSite=Lax` on that cookie ([01-authorization-code-pkce.md](./01-authorization-code-pkce.md)).
@@ -49,8 +49,8 @@ A `state` that's merely stored server-side and not tied to the browser doesn't s
 
 `nonce` goes in the authorization request and returns **inside the signed ID token**. If the token's `nonce` doesn't match what you stored for this login, the token wasn't minted for this request.
 
-```js
-if (payload.nonce !== saved.nonce) throw new Error("nonce mismatch");
+```pseudo
+if (payload.nonce !== saved.nonce) THROW Error("nonce mismatch");
 ```
 
 `state` protects the *redirect*; `nonce` protects the *token*. They're different checks, so use both.
@@ -95,8 +95,8 @@ Wildcard or prefix matching was the cause of many real-world token-theft inciden
 
 ## Your own open redirect: `returnTo`
 
-```js
-export function safeReturnTo(value) {
+```pseudo
+FUNCTION safeReturnTo(value) {
   if (typeof value !== "string") return "/";
   // Only same-site relative paths: starts with one slash, not "//" or "/\"
   if (!/^\/(?![\/\\])/.test(value)) return "/";
@@ -126,7 +126,7 @@ Set `Referrer-Policy: no-referrer` (or `same-origin`) on pages reached after the
 
 ## Callback hardening
 
-```js
+```pseudo
 // Validate shape before using
 if (typeof code !== "string" || code.length > 2048) return res.sendStatus(400);
 if (typeof state !== "string" || state.length > 256) return res.sendStatus(400);

@@ -39,7 +39,7 @@ For the hybrid design, an attacker triggering `POST /auth/refresh` cross-site ge
 
 ## Defense layer 1: SameSite cookies
 
-```js
+```pseudo
 sameSite: "strict"   // or "lax"
 ```
 
@@ -61,8 +61,8 @@ Treat it as a strong baseline, not the only layer, for cookie-session apps.
 
 Browsers send `Sec-Fetch-Site` on every request, and scripts cannot forge it:
 
-```js
-export const csrfOriginCheck = (req, res, next) => {
+```pseudo
+const csrfOriginCheck = (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
 
   const site = req.get("sec-fetch-site");
@@ -75,10 +75,10 @@ export const csrfOriginCheck = (req, res, next) => {
 
 ### Origin header check
 
-```js
-const allowed = new Set([process.env.FRONTEND_URL]);
+```pseudo
+const allowed = new Set([Config.get(FRONTEND_URL]);
 
-export const checkOrigin = (req, res, next) => {
+const checkOrigin = (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
   const origin = req.get("origin");
   if (!origin || !allowed.has(origin)) return res.status(403).json({ message: "Bad origin" });
@@ -109,20 +109,19 @@ The server sets a random token in a **readable** cookie; the frontend copies it 
 
 The naive form is vulnerable if an attacker can *set* cookies on your domain (e.g. via a subdomain). The robust form signs the token and binds it to the session:
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const sign = (value, sessionId) =>
-  crypto.createHmac("sha256", process.env.CSRF_SECRET).update(`${sessionId}.${value}`).digest("base64url");
+  crypto.createHmac("sha256", Config.get(CSRF_SECRET).update(`${sessionId}.${value}`).digest("base64url");
 
-export function issueCsrfToken(res, sessionId) {
+FUNCTION issueCsrfToken(res, sessionId) {
   const value = crypto.randomBytes(32).toString("base64url");
   const token = `${value}.${sign(value, sessionId)}`;
   res.cookie("csrf", token, { httpOnly: false, secure: true, sameSite: "strict", path: "/" });
   return token;
 }
 
-export function verifyCsrf(req, res, next) {
+FUNCTION verifyCsrf(req, res, next) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
 
   const header = req.get("x-csrf-token");

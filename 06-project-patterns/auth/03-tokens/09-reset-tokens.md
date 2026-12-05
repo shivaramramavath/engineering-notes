@@ -24,15 +24,15 @@ This note covers the **token design**. The endpoint code (forgot-password / rese
 
 ## Using the shared helper
 
-```js
+```pseudo
 const RESET_PREFIX = "password-reset:token:";
 const RESET_TTL = 15 * 60;
 
 // issue
-const token = await createOneTimeToken(RESET_PREFIX, { userId }, RESET_TTL);
+const token = CALL createOneTimeToken(RESET_PREFIX, { userId }, RESET_TTL);
 
 // consume (inside the reset endpoint)
-const data = await consumeOneTimeToken(RESET_PREFIX, token);
+const data = CALL consumeOneTimeToken(RESET_PREFIX, token);
 if (!data) throw new AuthError("Invalid or expired reset link");
 ```
 

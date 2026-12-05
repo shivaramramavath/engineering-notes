@@ -41,8 +41,7 @@ Two levers fix this: use at least 64-80 bits of randomness, and store `HMAC-SHA2
 
 ## Generate
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // no I, O, 0, 1
 
@@ -55,13 +54,13 @@ const rawCode = () => {
 
 const hmac = (code) =>
   crypto
-    .createHmac("sha256", process.env.RECOVERY_CODE_KEY)
+    .createHmac("sha256", Config.get(RECOVERY_CODE_KEY)
     .update(normalize(code))
     .digest("hex");
 
 const normalize = (code) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-export async function generateRecoveryCodes(count = 10) {
+FUNCTION generateRecoveryCodes(count = 10) {
   const plain = Array.from({ length: count }, rawCode);
   return { plain, hashes: plain.map(hmac) };
 }
@@ -73,12 +72,12 @@ export async function generateRecoveryCodes(count = 10) {
 
 ## Use at login
 
-```js
-export async function verifyRecoveryCode(userId, input) {
+```pseudo
+FUNCTION verifyRecoveryCode(userId, input) {
   const hash = hmac(input);
 
   // Atomic: remove the code only if it is still present. modifiedCount tells us who won.
-  const res = await User.updateOne(
+  const res = CALL User.updateOne(
     { _id: userId, "mfa.recoveryCodes": hash },
     { $pull: { "mfa.recoveryCodes": hash } }
   );
@@ -103,11 +102,11 @@ Recovery attempts go through the same challenge and attempt limits as any other 
 
 ## Regenerate
 
-```js
-export async function regenerateRecoveryCodes(req, res) {
+```pseudo
+FUNCTION regenerateRecoveryCodes(req, res) {
   // requires step-up: see 05-step-up-auth.md
-  const { plain, hashes } = await generateRecoveryCodes();
-  await User.updateOne({ _id: req.user.sub }, { "mfa.recoveryCodes": hashes });   // replaces ALL old codes
+  const { plain, hashes } = CALL generateRecoveryCodes();
+  CALL User.updateOne({ _id: req.user.sub }, { "mfa.recoveryCodes": hashes });   // replaces ALL old codes
   res.set("Cache-Control", "no-store").json({ recoveryCodes: plain });
 }
 ```

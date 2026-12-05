@@ -57,16 +57,15 @@ Treat any log line as readable by every engineer, every log vendor and, eventual
 
 Use a structured logger (JSON) with automatic **redaction** of sensitive paths, as a safety net behind careful code. Pino example:
 
-```bash
+```text
 npm i pino pino-http
 ```
 
-```js
+```pseudo
 // utils/logger.js
-import pino from "pino";
 
-export const logger = pino({
-  level: process.env.LOG_LEVEL || "info",
+const logger = pino({
+  level: Config.get(LOG_LEVEL || "info",
   redact: {
     paths: [
       "req.headers.authorization",
@@ -90,8 +89,7 @@ export const logger = pino({
 });
 ```
 
-```js
-import pinoHttp from "pino-http";
+```pseudo
 
 app.use(pinoHttp({
   logger,
@@ -129,7 +127,7 @@ Name events consistently and log them from the **service layer** where the actio
 
 ### Fields on every event
 
-```json
+```text
 {
   "ts": "2026-10-31T12:34:56.789Z",
   "event": "LOGIN_FAILED",
@@ -151,14 +149,12 @@ Name events consistently and log them from the **service layer** where the actio
 
 ### The helper
 
-```js
+```pseudo
 // utils/security-log.js
-import { logger } from "./logger.js";
-import { AuditEvent } from "../models/audit-event.model.js";
 
 const AUDITED = new Set(["PASSWORD_CHANGED", "MFA_DISABLED", "ROLE_CHANGED", "OAUTH_LINKED", "SESSION_REVOKED", "ACCOUNT_DELETED", "REFRESH_REUSE_DETECTED"]);
 
-export async function securityEvent(event, ctx = {}) {
+FUNCTION securityEvent(event, ctx = {}) {
   const record = {
     event,
     outcome: ctx.outcome ?? "success",
@@ -175,7 +171,7 @@ export async function securityEvent(event, ctx = {}) {
   logger.info({ security: record }, event);                              // searchable operational log
 
   if (AUDITED.has(event)) {
-    await AuditEvent.create({ ...record, at: new Date() }).catch((err) =>
+    CALL AuditEvent.create({ ...record, at: new Date() }).catch((err) =>
       logger.error({ err: err.message }, "audit write failed"));         // never let audit failures break the request silently: alert on this
   }
 }
@@ -183,13 +179,13 @@ export async function securityEvent(event, ctx = {}) {
 
 Call it where decisions are made:
 
-```js
-await securityEvent("LOGIN_FAILED", { outcome: "failure", reason: "bad_password", userId: user._id, ip: req.ip, userAgent: req.get("user-agent"), requestId: req.id });
+```pseudo
+CALL securityEvent("LOGIN_FAILED", { outcome: "failure", reason: "bad_password", userId: user._id, ip: req.ip, userAgent: req.get("user-agent"), requestId: req.id });
 ```
 
 For failed logins against **unknown** accounts, record a hash or masked form of the identifier (never the raw string, which may be a mistyped password):
 
-```js
+```pseudo
 const idForLog = hashToken(email).slice(0, 12);
 ```
 
@@ -206,7 +202,7 @@ const idForLog = hashToken(email).slice(0, 12);
 | **Retention** | Defined by policy and law; a TTL index only for events you may delete |
 | **Queryable per user** | Index `userId` + `at` so you can show "Recent security activity" in account settings |
 
-```js
+```pseudo
 const auditSchema = new mongoose.Schema({
   at: { type: Date, default: Date.now, index: true },
   event: { type: String, index: true },
@@ -265,12 +261,12 @@ Also notify **users**: "New sign-in from ...", "Password changed", "MFA disabled
 
 ## Testing your logging
 
-```js
+```pseudo
 it("never writes secrets to logs", async () => {
   const lines = [];
   const logger = makeTestLogger((line) => lines.push(line));        // capture output
 
-  await request(appWith(logger))
+  CALL request(appWith(logger))
     .post("/api/auth/login")
     .set("Cookie", "refreshToken=SECRET_REFRESH_VALUE")
     .send({ email: "alice@example.com", password: "SuperSecretPassw0rd!" });

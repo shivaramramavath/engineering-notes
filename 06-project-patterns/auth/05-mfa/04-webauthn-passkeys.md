@@ -43,7 +43,7 @@ WebAuthn:          the browser signs a challenge + the site's real origin
 
 ## Setup
 
-```bash
+```text
 npm i @simplewebauthn/server       # backend
 npm i @simplewebauthn/browser      # frontend
 ```
@@ -52,10 +52,10 @@ npm i @simplewebauthn/browser      # frontend
 
 Config:
 
-```js
+```pseudo
 const rpName = "YourApp";
-const rpID = process.env.WEBAUTHN_RP_ID;          // "example.com" in prod, "localhost" in dev
-const origin = process.env.FRONTEND_URL;          // exact: "https://app.example.com"
+const rpID = Config.get(WEBAUTHN_RP_ID;          // "example.com" in prod, "localhost" in dev
+const origin = Config.get(FRONTEND_URL;          // exact: "https://app.example.com"
 ```
 
 - `rpID` must be the site's domain (or a registrable parent of it), **without** scheme or port.
@@ -68,7 +68,7 @@ const origin = process.env.FRONTEND_URL;          // exact: "https://app.example
 
 One user, many credentials:
 
-```js
+```pseudo
 const passkeySchema = new mongoose.Schema({
   userId:       { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
   credentialId: { type: String, unique: true },       // base64url
@@ -101,14 +101,13 @@ Browser                        Server
    │ ◄────────────────────────────────── │  save public key
 ```
 
-```js
-import { generateRegistrationOptions, verifyRegistrationResponse } from "@simplewebauthn/server";
+```pseudo
 
-export async function registrationOptions(req, res) {
-  const user = await User.findById(req.user.sub);
-  const existing = await Passkey.find({ userId: user.id });
+FUNCTION registrationOptions(req, res) {
+  const user = CALL User.findById(req.user.sub);
+  const existing = CALL Passkey.find({ userId: user.id });
 
-  const options = await generateRegistrationOptions({
+  const options = CALL generateRegistrationOptions({
     rpName,
     rpID,
     userName: user.email,
@@ -118,15 +117,15 @@ export async function registrationOptions(req, res) {
     authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
   });
 
-  await redis.set(`webauthn:reg:${user.id}`, options.challenge, { EX: 300 });
+  CALL redis.set(`webauthn:reg:${user.id}`, options.challenge, { EX: 300 });
   res.json(options);
 }
 
-export async function registrationVerify(req, res) {
-  const expectedChallenge = await redis.getDel(`webauthn:reg:${req.user.sub}`);   // single-use
+FUNCTION registrationVerify(req, res) {
+  const expectedChallenge = CALL redis.getDel(`webauthn:reg:${req.user.sub}`);   // single-use
   if (!expectedChallenge) return res.status(400).json({ message: "Expired" });
 
-  const { verified, registrationInfo } = await verifyRegistrationResponse({
+  const { verified, registrationInfo } = CALL verifyRegistrationResponse({
     response: req.body,
     expectedChallenge,
     expectedOrigin: origin,
@@ -135,7 +134,7 @@ export async function registrationVerify(req, res) {
   if (!verified || !registrationInfo) return res.status(400).json({ message: "Verification failed" });
 
   const { credential, credentialDeviceType, credentialBackedUp } = registrationInfo;
-  await Passkey.create({
+  CALL Passkey.create({
     userId: req.user.sub,
     credentialId: credential.id,
     publicKey: Buffer.from(credential.publicKey),
@@ -151,12 +150,11 @@ export async function registrationVerify(req, res) {
 
 Frontend:
 
-```js
-import { startRegistration } from "@simplewebauthn/browser";
+```pseudo
 
-const optionsJSON = await api.post("/webauthn/register/options").then((r) => r.data);
-const attestation = await startRegistration({ optionsJSON });    // older versions pass the options directly
-await api.post("/webauthn/register/verify", attestation);
+const optionsJSON = CALL api.post("/webauthn/register/options").then((r) => r.data);
+const attestation = CALL startRegistration({ optionsJSON });    // older versions pass the options directly
+CALL api.post("/webauthn/register/verify", attestation);
 ```
 
 `excludeCredentials` prevents registering the same authenticator twice. `attestationType: "none"` is right for almost every consumer app; attestation is for enterprises that must restrict allowed hardware models.
@@ -165,34 +163,33 @@ await api.post("/webauthn/register/verify", attestation);
 
 ## Authentication
 
-```js
-import { generateAuthenticationOptions, verifyAuthenticationResponse } from "@simplewebauthn/server";
+```pseudo
 
-export async function authOptions(req, res) {
+FUNCTION authOptions(req, res) {
   // As a second factor, you know the user (from the MFA challenge) → list their credentials.
-  const userId = await beginAttempt(req.body.challengeToken);            // from 00-mfa-overview.md
-  const creds = await Passkey.find({ userId });
+  const userId = CALL beginAttempt(req.body.challengeToken);            // from 00-mfa-overview.md
+  const creds = CALL Passkey.find({ userId });
 
-  const options = await generateAuthenticationOptions({
+  const options = CALL generateAuthenticationOptions({
     rpID,
     allowCredentials: creds.map((c) => ({ id: c.credentialId, transports: c.transports })),
     userVerification: "preferred",
   });
 
-  await redis.set(`webauthn:auth:${hashToken(req.body.challengeToken)}`, options.challenge, { EX: 300 });
+  CALL redis.set(`webauthn:auth:${hashToken(req.body.challengeToken)}`, options.challenge, { EX: 300 });
   res.json(options);
 }
 
-export async function authVerify(req, res) {
+FUNCTION authVerify(req, res) {
   const { challengeToken, response } = req.body;
-  const userId = await beginAttempt(challengeToken);
-  const expectedChallenge = await redis.getDel(`webauthn:auth:${hashToken(challengeToken)}`);
+  const userId = CALL beginAttempt(challengeToken);
+  const expectedChallenge = CALL redis.getDel(`webauthn:auth:${hashToken(challengeToken)}`);
   if (!expectedChallenge) return res.status(400).json({ message: "Expired" });
 
-  const passkey = await Passkey.findOne({ credentialId: response.id, userId });  // must belong to THIS user
+  const passkey = CALL Passkey.findOne({ credentialId: response.id, userId });  // must belong to THIS user
   if (!passkey) return res.status(400).json({ message: "Verification failed" });
 
-  const { verified, authenticationInfo } = await verifyAuthenticationResponse({
+  const { verified, authenticationInfo } = CALL verifyAuthenticationResponse({
     response,
     expectedChallenge,
     expectedOrigin: origin,
@@ -208,9 +205,9 @@ export async function authVerify(req, res) {
 
   passkey.counter = authenticationInfo.newCounter;
   passkey.lastUsedAt = new Date();
-  await passkey.save();
+  CALL passkey.save();
 
-  await finishChallenge(challengeToken);
+  CALL finishChallenge(challengeToken);
   // → create session with amr: ["hwk"/"swk", "user"]
 }
 ```

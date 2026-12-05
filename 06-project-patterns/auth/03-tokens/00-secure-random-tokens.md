@@ -8,8 +8,7 @@ Every opaque credential in this system (refresh secrets, reset links, verificati
 
 ## The rule
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const token = crypto.randomBytes(32).toString("base64url");
 ```
@@ -48,7 +47,7 @@ Use `base64url` for tokens. Encoding doesn't change entropy; it only changes how
 
 ## Other generators
 
-```js
+```pseudo
 crypto.randomUUID();           // v4 UUID, 122 random bits, from the CSPRNG
 crypto.randomInt(0, 1_000_000) // uniform integer, e.g. 6-digit OTP
 ```
@@ -56,7 +55,7 @@ crypto.randomInt(0, 1_000_000) // uniform integer, e.g. 6-digit OTP
 - `randomUUID()` is fine for identifiers such as the JWT `jti`. Prefer `randomBytes` for secrets: the UUID format wastes bits on fixed characters and was designed as an identifier.
 - `randomInt` avoids **modulo bias** (what you get from `randomBytes()[0] % 10`, which favors small digits). Use it for numeric codes:
 
-```js
+```pseudo
 const otp = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
 ```
 
@@ -74,9 +73,9 @@ Libraries such as `nanoid` are also CSPRNG-based and fine for ids; confirm any l
 
 ## Helper
 
-```js
+```pseudo
 // utils/crypto.js
-export const randomToken = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
+const randomToken = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
 ```
 
 Use one helper everywhere so a code review can verify in one place that all tokens are generated correctly.

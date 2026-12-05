@@ -28,14 +28,13 @@ shared secret (random, base32)         current time
 
 ## Setup
 
-```bash
+```text
 npm i otplib qrcode
 ```
 
 `otplib`'s `authenticator` API shown here is from v12. Newer major versions reworked the API, so check the docs of the version you install and adapt the calls. The concepts and the surrounding code don't change.
 
-```js
-import { authenticator } from "otplib";
+```pseudo
 
 authenticator.options = { digits: 6, step: 30, window: 1 };
 ```
@@ -48,20 +47,19 @@ authenticator.options = { digits: 6, step: 30, window: 1 };
 
 If the database leaks, plaintext TOTP secrets let attackers generate every user's codes forever. Encrypt with AES-256-GCM using a key held outside the database:
 
-```js
+```pseudo
 // utils/encryption.js
-import crypto from "crypto";
 
-const KEY = Buffer.from(process.env.MFA_ENC_KEY, "base64");   // 32 random bytes
+const KEY = Buffer.from(Config.get(MFA_ENC_KEY, "base64");   // 32 random bytes
 
-export function encrypt(plain) {
+FUNCTION encrypt(plain) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", KEY, iv);
   const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
   return [iv, cipher.getAuthTag(), ct].map((b) => b.toString("base64url")).join(".");
 }
 
-export function decrypt(blob) {
+FUNCTION decrypt(blob) {
   const [iv, tag, ct] = blob.split(".").map((s) => Buffer.from(s, "base64url"));
   const decipher = crypto.createDecipheriv("aes-256-gcm", KEY, iv);
   decipher.setAuthTag(tag);
@@ -77,18 +75,17 @@ Generate the key once (`openssl rand -base64 32`) and keep it in your secret man
 
 ### 1. Start: generate a pending secret and QR
 
-```js
-import QRCode from "qrcode";
+```pseudo
 
-export async function startTotp(req, res) {
-  const user = await User.findById(req.user.sub);
+FUNCTION startTotp(req, res) {
+  const user = CALL User.findById(req.user.sub);
   const secret = authenticator.generateSecret();            // base32
 
   // Pending: not on the user yet, expires on its own
-  await redis.set(`mfa:totp:pending:${user.id}`, encrypt(secret), { EX: 10 * 60 });
+  CALL redis.set(`mfa:totp:pending:${user.id}`, encrypt(secret), { EX: 10 * 60 });
 
   const otpauth = authenticator.keyuri(user.email, "YourApp", secret);
-  const qrDataUrl = await QRCode.toDataURL(otpauth);
+  const qrDataUrl = CALL QRCode.toDataURL(otpauth);
 
   res.json({ qrDataUrl, manualKey: secret });               // manual entry as a fallback
 }
@@ -104,10 +101,10 @@ Always offer the **manual key** too, since users on the phone itself can't scan 
 
 ### 2. Confirm: the user proves the app works
 
-```js
-export async function confirmTotp(req, res) {
+```pseudo
+FUNCTION confirmTotp(req, res) {
   const { code } = req.body;
-  const pending = await redis.get(`mfa:totp:pending:${req.user.sub}`);
+  const pending = CALL redis.get(`mfa:totp:pending:${req.user.sub}`);
   if (!pending) return res.status(400).json({ message: "Setup expired, start again" });
 
   const secret = decrypt(pending);
@@ -115,8 +112,8 @@ export async function confirmTotp(req, res) {
     return res.status(400).json({ message: "Invalid code" });
   }
 
-  const recoveryCodes = await generateRecoveryCodes();      // see 02-recovery-codes.md
-  await User.updateOne(
+  const recoveryCodes = CALL generateRecoveryCodes();      // see 02-recovery-codes.md
+  CALL User.updateOne(
     { _id: req.user.sub },
     {
       "mfa.enabled": true,
@@ -126,8 +123,8 @@ export async function confirmTotp(req, res) {
       "mfa.recoveryCodes": recoveryCodes.hashes,
     }
   );
-  await redis.del(`mfa:totp:pending:${req.user.sub}`);
-  await revokeOtherSessions(req.user.sub, req.user.sid);
+  CALL redis.del(`mfa:totp:pending:${req.user.sub}`);
+  CALL revokeOtherSessions(req.user.sub, req.user.sid);
 
   res.json({ recoveryCodes: recoveryCodes.plain });         // shown once
 }
@@ -137,8 +134,8 @@ export async function confirmTotp(req, res) {
 
 ## Verification at login
 
-```js
-export async function verifyTotpForLogin(user, code) {
+```pseudo
+FUNCTION verifyTotpForLogin(user, code) {
   if (!/^\d{6}$/.test(code)) return false;                  // cheap format check first
 
   const secret = decrypt(user.mfa.totpSecretEnc);
@@ -149,7 +146,7 @@ export async function verifyTotpForLogin(user, code) {
 
   // Replay protection: accept each time step at most once.
   // The filter makes the check-and-update atomic.
-  const res = await User.updateOne(
+  const res = CALL User.updateOne(
     { _id: user._id, "mfa.lastTotpStep": { $lt: step } },
     { "mfa.lastTotpStep": step }
   );
@@ -181,12 +178,12 @@ Don't widen the window to hide a broken server clock: fix the clock.
 
 Requires step-up (password + current factor), then:
 
-```js
-await User.updateOne(
+```pseudo
+CALL User.updateOne(
   { _id },
   { "mfa.enabled": false, $unset: { "mfa.totpSecretEnc": 1 }, "mfa.recoveryCodes": [], $pull: { "mfa.methods": "totp" } }
 );
-await revokeOtherSessions(userId, currentSid);
+CALL revokeOtherSessions(userId, currentSid);
 // + notification email
 ```
 

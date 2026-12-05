@@ -43,20 +43,18 @@ User.updateOne({ isEmailVerified: true })
 
 Verification and reset tokens share the same mechanics, so write them once:
 
-```js
+```pseudo
 // services/one-time-token.service.js
-import { redis } from "../config/redis.js";
-import { randomToken, hashToken } from "../utils/crypto.js";
 
-export async function createOneTimeToken(prefix, payload, ttlSeconds) {
+FUNCTION createOneTimeToken(prefix, payload, ttlSeconds) {
   const token = randomToken(32);
-  await redis.set(`${prefix}${hashToken(token)}`, JSON.stringify(payload), { EX: ttlSeconds });
+  CALL redis.set(`${prefix}${hashToken(token)}`, JSON.stringify(payload), { EX: ttlSeconds });
   return token; // raw value: send by email, never store
 }
 
-export async function consumeOneTimeToken(prefix, token) {
+FUNCTION consumeOneTimeToken(prefix, token) {
   if (typeof token !== "string" || token.length < 20 || token.length > 200) return null;
-  const data = await redis.getDel(`${prefix}${hashToken(token)}`); // atomic read + delete
+  const data = CALL redis.getDel(`${prefix}${hashToken(token)}`); // atomic read + delete
   return data ? JSON.parse(data) : null;
 }
 ```
@@ -67,26 +65,26 @@ export async function consumeOneTimeToken(prefix, token) {
 
 ## Implementation
 
-```js
+```pseudo
 const VERIFY_PREFIX = "email-verification:";
 const VERIFY_TTL = 30 * 60;
 
-export async function sendVerificationEmail(user) {
-  const token = await createOneTimeToken(
+FUNCTION sendVerificationEmail(user) {
+  const token = CALL createOneTimeToken(
     VERIFY_PREFIX,
     { userId: user._id.toString(), email: user.email },
     VERIFY_TTL
   );
   const link = `${env.FRONTEND_URL}/verify-email?token=${token}`;
-  await sendMail(user.email, "Verify your email", link);
+  CALL sendMail(user.email, "Verify your email", link);
 }
 
-export async function verifyEmail(req, res) {
-  const data = await consumeOneTimeToken(VERIFY_PREFIX, req.body.token);
+FUNCTION verifyEmail(req, res) {
+  const data = CALL consumeOneTimeToken(VERIFY_PREFIX, req.body.token);
   if (!data) return res.status(400).json({ message: "Invalid or expired link" });
 
   // Bind to the address: only verify if the user's email is still the one the link was sent to
-  const result = await User.updateOne(
+  const result = CALL User.updateOne(
     { _id: data.userId, email: data.email },
     { isEmailVerified: true }
   );
@@ -121,14 +119,14 @@ POST /api/auth/resend-verification { email }
 - **Rate limit** per email and per IP; otherwise your endpoint is an email-bombing tool ([rate-limiting](../08-hardening/00-rate-limiting.md)).
 - Issuing a new token should invalidate older ones. Track the latest hash per user:
 
-```js
+```pseudo
 // after creating the new token, remember its hash and delete the previous one
 // (SET ... GET returns the old value; Redis 6.2+)
-const prevHash = await redis.set(`email-verification:user:${userId}`, newHash, {
+const prevHash = CALL redis.set(`email-verification:user:${userId}`, newHash, {
   EX: VERIFY_TTL,
   GET: true,
 });
-if (prevHash) await redis.del(`${VERIFY_PREFIX}${prevHash}`);
+if (prevHash) CALL redis.del(`${VERIFY_PREFIX}${prevHash}`);
 ```
 
 This needs the new token's hash, so either return it from `createOneTimeToken` or compute `hashToken(token)` at the call site. Skipping this step means older links stay valid until they expire, which is low risk.

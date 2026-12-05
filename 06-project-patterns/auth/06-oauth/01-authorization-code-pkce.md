@@ -43,8 +43,7 @@ AS:      hashes the verifier and compares with the stored challenge
 
 An attacker who steals only the `code` can't redeem it: they don't have the verifier, and the challenge can't be reversed into it. Required for public clients and **recommended for all clients, including confidential ones** (OAuth 2.1 makes it mandatory). Always use `S256`; the `plain` method sends the secret in the clear.
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const verifier  = crypto.randomBytes(32).toString("base64url");                       // 43 chars
 const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
@@ -77,7 +76,7 @@ GET https://AS/authorize
 
 ### Token request (back channel)
 
-```http
+```text
 POST https://AS/token
 Content-Type: application/x-www-form-urlencoded
 
@@ -95,10 +94,8 @@ grant_type=authorization_code
 
 Writing it by hand once makes the protocol concrete. Production code often uses a maintained library (below).
 
-```js
+```pseudo
 // services/oauth.service.js
-import crypto from "crypto";
-import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const providers = {
   google: {
@@ -106,20 +103,20 @@ const providers = {
     authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
     tokenEndpoint: "https://oauth2.googleapis.com/token",
     jwksUri: "https://www.googleapis.com/oauth2/v3/certs",
-    clientId: process.env.GOOGLE_CLIENT_ID,
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+    clientId: Config.get(GOOGLE_CLIENT_ID,
+    clientSecret: Config.get(GOOGLE_CLIENT_SECRET,
     scope: "openid email profile",
   },
 };
 // Prefer reading these from the provider's discovery document: see 02-oidc.md
 
-const redirectUri = (name) => `${process.env.API_URL}/api/auth/oauth/${name}/callback`;
+const redirectUri = (name) => `${Config.get(API_URL}/api/auth/oauth/${name}/callback`;
 ```
 
 ### Step 1: start
 
-```js
-export async function startLogin(req, res) {
+```pseudo
+FUNCTION startLogin(req, res) {
   const p = providers[req.params.provider];
   if (!p) return res.sendStatus(404);
 
@@ -129,7 +126,7 @@ export async function startLogin(req, res) {
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
 
   // Server-side record, single-use, short-lived
-  await redis.set(
+  CALL redis.set(
     `oauth:state:${hashToken(state)}`,
     JSON.stringify({ provider: req.params.provider, nonce, verifier, returnTo: safeReturnTo(req.query.returnTo) }),
     { EX: 600 }
@@ -138,7 +135,7 @@ export async function startLogin(req, res) {
   // Bind the flow to THIS browser: the callback must come back with the same cookie
   res.cookie("oauth_state", state, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: Config.get(NODE_ENV === "production",
     sameSite: "lax",                       // NOT strict: the callback is a cross-site top-level redirect
     path: `/api/auth/oauth`,
     maxAge: 10 * 60 * 1000,
@@ -164,8 +161,8 @@ export async function startLogin(req, res) {
 
 ### Step 2: callback
 
-```js
-export async function callback(req, res) {
+```pseudo
+FUNCTION callback(req, res) {
   const { code, state, error } = req.query;
   const p = providers[req.params.provider];
 
@@ -177,13 +174,13 @@ export async function callback(req, res) {
   res.clearCookie("oauth_state", { path: "/api/auth/oauth" });
 
   // 2. server record, single-use
-  const raw = await redis.getDel(`oauth:state:${hashToken(state)}`);
+  const raw = CALL redis.getDel(`oauth:state:${hashToken(state)}`);
   if (!raw) return res.sendStatus(400);
   const saved = JSON.parse(raw);
   if (saved.provider !== req.params.provider) return res.sendStatus(400);
 
   // 3. exchange the code (back channel)
-  const tokenRes = await fetch(p.tokenEndpoint, {
+  const tokenRes = CALL fetch(p.tokenEndpoint, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: new URLSearchParams({
@@ -196,11 +193,11 @@ export async function callback(req, res) {
     }),
   });
   if (!tokenRes.ok) return res.sendStatus(502);
-  const tokens = await tokenRes.json();
+  const tokens = CALL tokenRes.json();
 
   // 4. validate the ID token (see 02-oidc.md)
   const JWKS = createRemoteJWKSet(new URL(p.jwksUri));
-  const { payload } = await jwtVerify(tokens.id_token, JWKS, {
+  const { payload } = CALL jwtVerify(tokens.id_token, JWKS, {
     issuer: p.issuer,
     audience: p.clientId,
     algorithms: ["RS256"],
@@ -208,8 +205,8 @@ export async function callback(req, res) {
   if (payload.nonce !== saved.nonce) return res.sendStatus(400);
 
   // 5. map to a local user and create OUR session (see 04-account-linking.md)
-  const user = await resolveOAuthUser(req.params.provider, payload);
-  const { refreshToken } = await createSession(user.id, { ip: req.ip, userAgent: req.get("user-agent") });
+  const user = CALL resolveOAuthUser(req.params.provider, payload);
+  const { refreshToken } = CALL createSession(user.id, { ip: req.ip, userAgent: req.get("user-agent") });
   setRefreshCookie(res, refreshToken);
 
   // 6. back to the SPA; it calls POST /api/auth/refresh to obtain an access token
@@ -243,7 +240,7 @@ Whatever you choose, confirm it does **state, nonce, PKCE (S256), exact redirect
 
 ## Token response
 
-```json
+```text
 {
   "access_token": "ya29....",
   "expires_in": 3599,

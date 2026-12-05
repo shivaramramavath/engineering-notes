@@ -76,48 +76,48 @@ Mind that "email verified by the provider" means *the provider says the user con
 
 ## Implementation
 
-```js
-export async function linkOrCreate(provider, profile) {
+```pseudo
+FUNCTION linkOrCreate(provider, profile) {
   // Providers that don't assert a verified email can't be used to find or claim an account
   if (!profile.email || !profile.emailVerified) {
     throw new AuthError("A verified email is required to sign in with this provider");
   }
 
   const email = profile.email.toLowerCase();
-  const local = await User.findOne({ email }).select("+passwordHash");
+  const local = CALL User.findOne({ email }).select("+passwordHash");
 
   if (!local) {
-    const user = await User.create({ email, isEmailVerified: true, name: profile.name });
-    await OAuthAccount.create({ userId: user._id, provider, providerAccountId: profile.providerAccountId, email, emailVerified: true });
+    const user = CALL User.create({ email, isEmailVerified: true, name: profile.name });
+    CALL OAuthAccount.create({ userId: user._id, provider, providerAccountId: profile.providerAccountId, email, emailVerified: true });
     return user;
   }
 
   if (!local.isEmailVerified) {
     // Pre-hijack defense: the existing account was never proven to belong to anyone.
     // Neutralize everything the registrant set up, then adopt it as verified.
-    await User.updateOne({ _id: local._id }, { $unset: { passwordHash: 1 }, isEmailVerified: true });
-    await revokeAllSessions(local._id.toString());
-    await redis.del(`email-verification:user:${local._id}`);   // pending verification links
+    CALL User.updateOne({ _id: local._id }, { $unset: { passwordHash: 1 }, isEmailVerified: true });
+    CALL revokeAllSessions(local._id.toString());
+    CALL redis.del(`email-verification:user:${local._id}`);   // pending verification links
   } else {
     // Verified local account: require proof of ownership before linking
     throw new LinkRequiredError({ provider, userId: local._id });
   }
 
-  await OAuthAccount.create({ userId: local._id, provider, providerAccountId: profile.providerAccountId, email, emailVerified: true });
+  CALL OAuthAccount.create({ userId: local._id, provider, providerAccountId: profile.providerAccountId, email, emailVerified: true });
   return local;
 }
 ```
 
 Handle `LinkRequiredError` by showing: "You already have an account. Sign in with your password to connect Google." After a successful normal sign-in, finish the link using a **pending link** stored server-side (not in the URL):
 
-```js
+```pseudo
 // during callback, on LinkRequiredError
-await redis.set(`oauth:pending-link:${hashToken(token)}`, JSON.stringify({ userId, provider, profile }), { EX: 600 });
+CALL redis.set(`oauth:pending-link:${hashToken(token)}`, JSON.stringify({ userId, provider, profile }), { EX: 600 });
 res.cookie("pending_link", token, { httpOnly: true, secure: true, sameSite: "lax", maxAge: 600000 });
 res.redirect(`${FRONTEND_URL}/link-account`);
 
 // after the user authenticates normally (password + MFA), consume the pending link
-const pending = await redis.getDel(`oauth:pending-link:${hashToken(req.cookies.pending_link)}`);
+const pending = CALL redis.getDel(`oauth:pending-link:${hashToken(req.cookies.pending_link)}`);
 // verify pending.userId === the authenticated user's id before creating the OAuthAccount
 ```
 
@@ -142,7 +142,7 @@ Important checks:
 
 ## Unlinking
 
-```js
+```pseudo
 const methods = (user.passwordHash ? 1 : 0) + passkeyCount + linkedAccountCount;
 if (methods <= 1) throw new AuthError("Add another sign-in method before removing this one");
 ```

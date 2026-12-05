@@ -39,14 +39,13 @@ This only holds if the token really is high-entropy. A 6-digit OTP hashed with S
 
 ## Implementation
 
-```js
+```pseudo
 // utils/crypto.js
-import crypto from "crypto";
 
-export const hashToken = (token) =>
+const hashToken = (token) =>
   crypto.createHash("sha256").update(token).digest("hex");
 
-export const safeCompare = (aHex, bHex) => {
+const safeCompare = (aHex, bHex) => {
   if (typeof aHex !== "string" || typeof bHex !== "string") return false;
   const a = Buffer.from(aHex, "hex");
   const b = Buffer.from(bHex, "hex");
@@ -61,8 +60,8 @@ Two usage patterns:
 
 The hash **is** the Redis key. A wrong token simply doesn't exist.
 
-```js
-const data = await redis.getDel(`password-reset:token:${hashToken(token)}`);
+```pseudo
+const data = CALL redis.getDel(`password-reset:token:${hashToken(token)}`);
 ```
 
 There is no separate comparison step: the keyed lookup is the verification.
@@ -71,9 +70,9 @@ There is no separate comparison step: the keyed lookup is the verification.
 
 The token carries a session id; the hash is a field in that session.
 
-```js
+```pseudo
 const [sessionId, secret] = splitToken(refreshToken);
-const stored = await redis.hGet(`session:${sessionId}`, "refreshTokenHash");
+const stored = CALL redis.hGet(`session:${sessionId}`, "refreshTokenHash");
 const ok = stored && safeCompare(hashToken(secret), stored);
 ```
 
@@ -91,7 +90,7 @@ Honest answer: it's cheap insurance, with a limited effect here. Timing leaks he
 
 For the refresh token `sessionId.secret`, hash **only the secret**:
 
-```js
+```pseudo
 const refreshTokenHash = hashToken(secret); // not the whole string
 ```
 

@@ -21,7 +21,7 @@ http://localhost:5173    →  http://localhost:4000      different origin (diffe
 
 ### The opt-in headers
 
-```http
+```text
 Access-Control-Allow-Origin: https://app.example.com
 Access-Control-Allow-Credentials: true
 Access-Control-Allow-Methods: GET, POST, PATCH, DELETE
@@ -52,10 +52,9 @@ If the preflight fails, the real request is **never sent**. That is why requirin
 
 ## Configuring it correctly
 
-```js
-import cors from "cors";
+```pseudo
 
-const allowed = new Set([process.env.FRONTEND_URL]);              // exact origins, from config
+const allowed = new Set([Config.get(FRONTEND_URL]);              // exact origins, from config
 
 app.use(
   cors({
@@ -84,7 +83,7 @@ Rules:
 | Allow only needed methods/headers | Smaller attack surface |
 | Keep it before your routes | Preflights must be answered before auth middleware (an `OPTIONS` has no token) |
 
-```js
+```pseudo
 // ❌ All three are vulnerable
 cors({ origin: "*", credentials: true });
 cors({ origin: true, credentials: true });                        // reflects any Origin
@@ -109,12 +108,11 @@ Common setup by environment:
 
 ## Security headers with Helmet
 
-```bash
+```text
 npm i helmet
 ```
 
-```js
-import helmet from "helmet";
+```pseudo
 app.disable("x-powered-by");           // Helmet also removes it
 app.use(helmet());
 ```
@@ -146,7 +144,7 @@ A **CSP protects HTML pages**, so it belongs where your SPA's `index.html` is se
 
 ## HSTS
 
-```http
+```text
 Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
 ```
 
@@ -162,7 +160,7 @@ CSP is the strongest defense-in-depth layer against XSS: even if an attacker inj
 
 A reasonable starting policy for a React SPA with a separate API:
 
-```http
+```text
 Content-Security-Policy:
   default-src 'self';
   script-src 'self';
@@ -202,7 +200,7 @@ CSP does not replace output encoding; it limits the damage when encoding fails. 
 
 URLs often contain secrets (reset/verification tokens, OAuth `code`/`state`). The `Referer` header would send the full URL to any third-party resource on the page.
 
-```http
+```text
 Referrer-Policy: no-referrer
 ```
 
@@ -215,7 +213,7 @@ Referrer-Policy: no-referrer
 
 Tokens and personal data must not be stored by browsers or intermediaries:
 
-```js
+```pseudo
 app.use("/api/auth", (req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
@@ -241,7 +239,7 @@ Apply `no-store` to login, refresh, MFA, session-list and any response that cont
 
 ## Verify what you ship
 
-```bash
+```text
 curl -sI https://api.example.com/api/health | grep -iE "strict-transport|content-security|x-content-type|referrer|cache-control|x-powered-by"
 ```
 

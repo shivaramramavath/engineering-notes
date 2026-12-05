@@ -27,8 +27,8 @@ A shared refresh token across devices would break all three properties.
 
 ## Capture device metadata at login
 
-```js
-const { refreshToken, sessionId } = await createSession(user._id.toString(), {
+```pseudo
+const { refreshToken, sessionId } = CALL createSession(user._id.toString(), {
   ip: req.ip,
   userAgent: req.get("user-agent"),
 });
@@ -57,9 +57,9 @@ DELETE /api/auth/sessions             sign out all OTHER devices
 
 ### List
 
-```js
+```pseudo
 router.get("/sessions", authenticate, async (req, res) => {
-  const sessions = await listSessions(req.user.sub);        // from 01-redis-sessions.md
+  const sessions = CALL listSessions(req.user.sub);        // from 01-redis-sessions.md
 
   res.json(
     sessions
@@ -82,16 +82,16 @@ Never return `refreshTokenHash`, and consider whether to expose raw session ids 
 
 ### Revoke one: check ownership
 
-```js
+```pseudo
 router.delete("/sessions/:id", authenticate, async (req, res) => {
-  const session = await getSession(req.params.id);
+  const session = CALL getSession(req.params.id);
 
   // The session must exist AND belong to the caller (prevents IDOR)
   if (!session || session.userId !== req.user.sub) {
     return res.status(404).json({ message: "Not found" });
   }
 
-  await revokeSession(req.user.sub, req.params.id);
+  CALL revokeSession(req.user.sub, req.params.id);
   res.status(204).end();
 });
 ```
@@ -100,9 +100,9 @@ Skipping the `userId` comparison would let any logged-in user delete anyone's se
 
 ### Revoke all others
 
-```js
+```pseudo
 router.delete("/sessions", authenticate, async (req, res) => {
-  await revokeOtherSessions(req.user.sub, req.user.sid);   // from 03-password-change-and-reset.md
+  CALL revokeOtherSessions(req.user.sub, req.user.sid);   // from 03-password-change-and-reset.md
   res.status(204).end();
 });
 ```
@@ -115,15 +115,15 @@ If the user revokes the **current** session via `DELETE /sessions/:id`, treat it
 
 Unbounded sessions let one account (or an attacker credential-stuffing) fill your Redis.
 
-```js
+```pseudo
 const MAX_SESSIONS = 10;
 
-async function enforceSessionLimit(userId) {
-  const sessions = await listSessions(userId);
+FUNCTION enforceSessionLimit(userId) {
+  const sessions = CALL listSessions(userId);
   if (sessions.length < MAX_SESSIONS) return;
 
   const oldest = sessions.sort((a, b) => Number(a.lastUsedAt) - Number(b.lastUsedAt))[0];
-  await revokeSession(userId, oldest.id);     // evict least-recently-used
+  CALL revokeSession(userId, oldest.id);     // evict least-recently-used
 }
 ```
 

@@ -38,11 +38,10 @@ Keep them **verbs on nouns**, specific enough to grant independently, but not on
 
 A policy takes the **actor**, the **action** and the **resource**, and returns allow/deny. Plain functions are testable and need no framework:
 
-```js
+```pseudo
 // authz/policies/article.policy.js
-import { can } from "../roles.js";
 
-export const articlePolicy = {
+const articlePolicy = {
   read(user, article) {
     if (article.status === "published") return true;                       // public once published
     return article.authorId.equals(user.sub) || can(user.role, "articles:update");
@@ -74,7 +73,7 @@ Principles:
 
 Attribute-Based Access Control means decisions use attributes of the user, resource and environment. The policy above already does it (`status`, `authorId`). More examples:
 
-```js
+```pseudo
 approveExpense(user, expense) {
   const limit = { manager: 1000, director: 10000 }[user.role] ?? 0;
   return expense.amount <= limit && !expense.submittedBy.equals(user.sub);   // no self-approval
@@ -91,13 +90,13 @@ Two checks come up constantly.
 
 **Ownership**: the resource belongs to the user.
 
-```js
+```pseudo
 article.authorId.equals(user.sub)
 ```
 
 **Tenant isolation**: the resource belongs to the user's organization. Every multi-tenant query and policy includes it:
 
-```js
+```pseudo
 document.orgId.equals(membership.orgId)
 ```
 
@@ -109,24 +108,24 @@ Mongoose ids are ObjectIds: compare with `.equals()` or `String(a) === String(b)
 
 Policies guard single records. Lists need the rule **inside the query** so unauthorized rows are never fetched:
 
-```js
+```pseudo
 // Wrong: fetch everything, filter in memory (leaks via pagination counts, wastes memory, easy to forget)
-const all = await Article.find();
+const all = CALL Article.find();
 
 // Right: authorization as a query filter
-export function articleScope(user) {
+FUNCTION articleScope(user) {
   if (can(user.role, "articles:update")) return {};                          // editors/admins see all
   return { $or: [{ status: "published" }, { authorId: user.sub }] };         // others: published + own
 }
 
-const articles = await Article.find({ ...articleScope(req.user), ...userFilters });
+const articles = CALL Article.find({ ...articleScope(req.user), ...userFilters });
 ```
 
 The same idea secures single-record lookups and prevents IDOR (insecure direct object reference):
 
-```js
+```pseudo
 // Scoped lookup: a foreign id simply isn't found
-const order = await Order.findOne({ _id: req.params.id, userId: req.user.sub });
+const order = CALL Order.findOne({ _id: req.params.id, userId: req.user.sub });
 if (!order) return res.status(404).json({ message: "Not found" });
 ```
 
@@ -140,9 +139,9 @@ Bulk operations (`updateMany`, `deleteMany`, "delete these ids") need the same s
 
 Different actors may read or write different **fields** of the same record:
 
-```js
+```pseudo
 // Output: only expose what this viewer may see
-export function serializeUser(target, viewer) {
+FUNCTION serializeUser(target, viewer) {
   const base = { id: target.id, name: target.name, picture: target.picture };
   if (viewer.sub === target.id || can(viewer.role, "users:read")) {
     return { ...base, email: target.email, createdAt: target.createdAt };
@@ -166,7 +165,7 @@ Never return the raw Mongoose document: `passwordHash`, `mfa.*` and internal fla
 
 "Alice can view this doc because Bob **shared** it with her" is a relationship, not a role or attribute. For small cases, model it directly:
 
-```js
+```pseudo
 document.sharedWith.some((s) => s.userId.equals(user.sub) && s.permission !== "none")
 ```
 
@@ -192,7 +191,7 @@ Check each project's current documentation before adopting; start with plain fun
 
 Policies are pure functions, so test them as a table:
 
-```js
+```pseudo
 const cases = [
   // [actor,                         action,   resource,                                  expected]
   [{ sub: A, role: "user" },         "update", { authorId: A, status: "draft" },          true ],

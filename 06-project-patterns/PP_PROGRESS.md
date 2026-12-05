@@ -5,8 +5,8 @@
 
 ## Batch Checklist
 - [x] **Batch 1** — Backup `auth/` originals, Root files (`README`, `INDEX`, `ROADMAP`, `GLOSSARY`, `CONTRIBUTING`, `LICENSE`), `_templates/`, `lint_pp.js` — *Done*
-- [ ] **Batch 2** — `auth/` Modules `00-setup` through `04-sessions` (convert + new notes + READMEs) — *In progress*
-- [ ] **Batch 3** — `auth/` Modules `05-mfa` through `10-advanced-flows` + `auth/README.md` — *Not started*
+- [x] **Batch 2** — `auth/` Modules `00-setup` through `04-sessions` (convert + new notes + READMEs) — *Done*
+- [ ] **Batch 3** — `auth/` Modules `05-mfa` through `10-advanced-flows` + `auth/README.md` — *In progress*
 - [ ] **Batch 4** — `data-access/` (all 7 modules + SQLite 3.50.4 validations) — *Not started*
 - [ ] **Batch 5** — `consistency-and-concurrency/` (all 5 modules) — *Not started*
 - [ ] **Batch 6** — `frontend/` (all 6 modules) — *Not started*

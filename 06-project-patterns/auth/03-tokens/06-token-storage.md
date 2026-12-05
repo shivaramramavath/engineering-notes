@@ -44,10 +44,10 @@ Why not put the refresh token in `localStorage`: a single XSS bug would let an a
 
 ## Cookie flags
 
-```js
+```pseudo
 res.cookie("refreshToken", refreshToken, {
   httpOnly: true,                                   // no document.cookie access
-  secure: process.env.NODE_ENV === "production",    // HTTPS only
+  secure: Config.get(NODE_ENV === "production",    // HTTPS only
   sameSite: "strict",                               // not sent on cross-site requests
   path: "/api/auth/refresh",                        // only attached to this endpoint
   maxAge: 30 * 24 * 60 * 60 * 1000,                 // ms
@@ -64,16 +64,16 @@ Gotchas:
 
 ## Frontend: the access token holder
 
-```js
+```pseudo
 // auth/tokenStore.js: module-level, never persisted
 let accessToken = null;
-export const getAccessToken = () => accessToken;
-export const setAccessToken = (t) => { accessToken = t; };
+const getAccessToken = () => accessToken;
+const setAccessToken = (t) => { accessToken = t; };
 ```
 
 ### Restoring the session on page load
 
-```js
+```pseudo
 // AuthProvider.jsx
 useEffect(() => {
   refreshOnce()                         // POST /api/auth/refresh with credentials
@@ -87,8 +87,7 @@ Render protected routes only after `ready`, or users flash to the login page on 
 
 ### Automatic refresh on 401 (single-flight)
 
-```js
-import axios from "axios";
+```pseudo
 
 const api = axios.create({ baseURL: "/api", withCredentials: true });
 
@@ -110,7 +109,7 @@ api.interceptors.response.use(undefined, async (error) => {
   if (error.response?.status === 401 && !original._retried && !original.url.includes("/auth/refresh")) {
     original._retried = true;
     try {
-      await refreshOnce();
+      CALL refreshOnce();
       return api(original);
     } catch {
       setAccessToken(null);   // refresh failed: log out in the UI

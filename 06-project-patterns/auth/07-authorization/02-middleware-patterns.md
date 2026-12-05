@@ -38,13 +38,13 @@ Order matters: cheap, general checks first; per-record checks last, because they
 
 Verifies the access token and sets the actor ([02-jwt-access-tokens.md](../03-tokens/02-jwt-access-tokens.md)):
 
-```js
-export const authenticate = (req, res, next) => {
+```pseudo
+const authenticate = (req, res, next) => {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) return res.status(401).json({ message: "Authentication required" });
 
   try {
-    const p = jwt.verify(header.slice(7), process.env.ACCESS_TOKEN_SECRET, {
+    const p = jwt.verify(header.slice(7), Config.get(ACCESS_TOKEN_SECRET, {
       algorithms: ["HS256"], issuer: "your-api", audience: "your-frontend",
     });
     req.user = { sub: p.sub, sid: p.sid, role: p.role };       // only what policies need
@@ -63,19 +63,18 @@ export const authenticate = (req, res, next) => {
 
 Middleware **factories** (functions that return middleware) keep routes declarative:
 
-```js
-import { can } from "../authz/roles.js";
+```pseudo
 
-export const requireRole = (...roles) => (req, res, next) =>
+const requireRole = (...roles) => (req, res, next) =>
   roles.includes(req.user.role) ? next() : deny(res);
 
-export const requirePermission = (permission) => (req, res, next) =>
+const requirePermission = (permission) => (req, res, next) =>
   can(req.user.role, permission) ? next() : deny(res);
 
 const deny = (res) => res.status(403).json({ message: "Forbidden" });
 ```
 
-```js
+```pseudo
 router.get("/users", authenticate, requirePermission("users:read"), listUsers);
 ```
 
@@ -83,9 +82,9 @@ Prefer `requirePermission` over `requireRole`: when roles change, route code doe
 
 ### Fresh role from the database (sensitive routes)
 
-```js
-export const requireFreshRole = (...roles) => async (req, res, next) => {
-  const user = await User.findById(req.user.sub).select("role isActive").lean();
+```pseudo
+const requireFreshRole = (...roles) => async (req, res, next) => {
+  const user = CALL User.findById(req.user.sub).select("role isActive").lean();
   if (!user?.isActive || !roles.includes(user.role)) return deny(res);
   req.user.role = user.role;                       // use the fresh value downstream
   next();
@@ -107,7 +106,7 @@ Use this on admin and destructive endpoints so a demotion or disablement applies
 
 Give each failure a distinct machine-readable `code`, so the frontend can react (open the re-auth modal, show the verify-email banner) instead of showing a generic error.
 
-```js
+```pseudo
 router.post("/billing/payout",
   authenticate,
   requireActiveSession,
@@ -123,11 +122,11 @@ router.post("/billing/payout",
 
 A loader fetches the record the route refers to, **scoped to the actor**, and attaches it for later steps:
 
-```js
-export const loadArticle = async (req, res, next) => {
+```pseudo
+const loadArticle = async (req, res, next) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: "Not found" });
 
-  const article = await Article.findOne({ _id: req.params.id, ...articleScope(req.user) });   // layer-3 scoping
+  const article = CALL Article.findOne({ _id: req.params.id, ...articleScope(req.user) });   // layer-3 scoping
   if (!article) return res.status(404).json({ message: "Not found" });
 
   req.resource = article;
@@ -139,11 +138,11 @@ Validating the id first avoids `CastError` crashes and gives a consistent `404`.
 
 A reusable factory:
 
-```js
-export const load = (Model, { param = "id", scope = () => ({}) } = {}) => async (req, res, next) => {
+```pseudo
+const load = (Model, { param = "id", scope = () => ({}) } = {}) => async (req, res, next) => {
   const id = req.params[param];
   if (!mongoose.isValidObjectId(id)) return res.sendStatus(404);
-  const doc = await Model.findOne({ _id: id, ...scope(req.user) });
+  const doc = CALL Model.findOne({ _id: id, ...scope(req.user) });
   if (!doc) return res.sendStatus(404);
   req.resource = doc;
   next();
@@ -154,8 +153,8 @@ export const load = (Model, { param = "id", scope = () => ({}) } = {}) => async 
 
 ## 5. Policy middleware
 
-```js
-export const authorize = (policy, action) => (req, res, next) => {
+```pseudo
+const authorize = (policy, action) => (req, res, next) => {
   const allowed = policy[action]?.(req.user, req.resource) === true;     // missing action => deny
   if (!allowed) {
     logDenied(req, action);                                              // actor, action, resource id: no secrets
@@ -167,7 +166,7 @@ export const authorize = (policy, action) => (req, res, next) => {
 
 `=== true` makes truthy-but-wrong return values (`undefined`, `{}`) deny. Combine:
 
-```js
+```pseudo
 router.get   ("/articles/:id", authenticate, load(Article, { scope: articleScope }), authorize(articlePolicy, "read"),   getArticle);
 router.patch ("/articles/:id", authenticate, load(Article, { scope: articleScope }), authorize(articlePolicy, "update"), validate(updateSchema), updateArticle);
 router.delete("/articles/:id", authenticate, requireFreshRole("admin"), load(Article), authorize(articlePolicy, "delete"), deleteArticle);
@@ -181,10 +180,10 @@ Validate (`zod`) **after** authorization so unauthenticated callers can't use va
 
 The most dangerous bug is the route someone forgot to protect. Make protection structural:
 
-```js
+```pseudo
 // routes/index.js
-const publicRouter  = express.Router();   // login, register, refresh, forgot-password, health
-const privateRouter = express.Router();
+const publicRouter  = HttpRouter.Router();   // login, register, refresh, forgot-password, health
+const privateRouter = HttpRouter.Router();
 
 privateRouter.use(authenticate);          // EVERYTHING added here is authenticated
 
@@ -202,9 +201,9 @@ New routes land in `privateRouter` by default; adding to `publicRouter` is a vis
 
 ## 7. Tenant scoping middleware
 
-```js
-export const requireOrgMember = (...roles) => async (req, res, next) => {
-  const membership = await Membership.findOne({ userId: req.user.sub, orgId: req.params.orgId }).lean();
+```pseudo
+const requireOrgMember = (...roles) => async (req, res, next) => {
+  const membership = CALL Membership.findOne({ userId: req.user.sub, orgId: req.params.orgId }).lean();
   if (!membership) return res.sendStatus(404);                        // hide the org's existence
   if (roles.length && !roles.includes(membership.role)) return res.sendStatus(403);
   req.org = { id: membership.orgId, role: membership.role };
@@ -231,8 +230,8 @@ Every query in those controllers must include `orgId: req.org.id`; scope helpers
 
 Express 5 forwards errors from rejected promises in async middleware to the error handler automatically; in Express 4 wrap async middleware so rejections don't hang the request:
 
-```js
-export const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+```pseudo
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 ```
 
 Central error handler: map `AuthError` types to statuses, never leak stack traces or internal ids, and log the details server-side.
@@ -241,11 +240,11 @@ Central error handler: map `AuthError` types to statuses, never leak stack trace
 
 ## Anti-patterns
 
-```js
+```pseudo
 // ❌ Authorization inside the controller, after doing work
-async function deleteArticle(req, res) {
-  const article = await Article.findById(req.params.id);
-  await article.deleteOne();                    // oops: no check at all
+FUNCTION deleteArticle(req, res) {
+  const article = CALL Article.findById(req.params.id);
+  CALL article.deleteOne();                    // oops: no check at all
 }
 
 // ❌ Role from the client
@@ -279,9 +278,9 @@ Test each route with a matrix of actors:
 | Editor | `200` |
 | Demoted admin (stale token) on admin route | `403` (fresh role check) |
 
-```js
+```pseudo
 it("does not let a user read another user's order", async () => {
-  const res = await request(app).get(`/api/orders/${bobsOrder.id}`).set("Authorization", `Bearer ${aliceToken}`);
+  const res = CALL request(app).get(`/api/orders/${bobsOrder.id}`).set("Authorization", `Bearer ${aliceToken}`);
   expect(res.status).toBe(404);
 });
 ```

@@ -57,7 +57,7 @@ The attacker's cost grows exponentially, while the owner on a known device is un
 
 Keys use a **hash of the normalized email** so they don't hold personal data and work the same for unknown accounts:
 
-```js
+```pseudo
 const acct = (emailHash) => `lock:acct:${emailHash}`;          // failure counter (window)
 const pair = (emailHash, ip) => `lock:pair:${emailHash}:${ip}`;
 const until = (emailHash) => `lock:until:${emailHash}`;        // account-level cooldown
@@ -67,9 +67,9 @@ const WINDOW = 15 * 60;
 
 ### Check before verifying the password
 
-```js
-export async function assertNotLocked(emailHash, ip, knownDevice) {
-  const [ttl, pairFails] = await Promise.all([
+```pseudo
+FUNCTION assertNotLocked(emailHash, ip, knownDevice) {
+  const [ttl, pairFails] = CALL Promise.all([
     redis.pTTL(until(emailHash)),
     redis.get(`rl:${pair(emailHash, ip)}`),          // counters live under the limiter's "rl:" prefix
   ]);
@@ -83,20 +83,20 @@ Checking **first** matters: it avoids spending an Argon2 hash on blocked attempt
 
 ### Record a failure
 
-```js
-export async function recordFailure(emailHash, ip) {
-  await hit(`${pair(emailHash, ip)}`, 5, WINDOW);                          // atomic counter from 00-rate-limiting.md
-  const { count } = await hit(acct(emailHash), 10, WINDOW);
+```pseudo
+FUNCTION recordFailure(emailHash, ip) {
+  CALL hit(`${pair(emailHash, ip)}`, 5, WINDOW);                          // atomic counter from 00-rate-limiting.md
+  const { count } = CALL hit(acct(emailHash), 10, WINDOW);
 
   if (count > 10) {
     const over = count - 10;
     const seconds = Math.min(2 ** over, 15 * 60);                          // 2, 4, 8 ... capped at 15 min
-    await redis.set(until(emailHash), "1", { EX: seconds });               // escalating cooldown
+    CALL redis.set(until(emailHash), "1", { EX: seconds });               // escalating cooldown
   }
 }
 
-export async function recordSuccess(emailHash, ip) {
-  await redis.del(`rl:${pair(emailHash, ip)}`);                            // clear this pair; keep account counter to decay naturally
+FUNCTION recordSuccess(emailHash, ip) {
+  CALL redis.del(`rl:${pair(emailHash, ip)}`);                            // clear this pair; keep account counter to decay naturally
 }
 ```
 
@@ -104,14 +104,14 @@ export async function recordSuccess(emailHash, ip) {
 
 ### In the login handler
 
-```js
-export async function login(req, res) {
+```pseudo
+FUNCTION login(req, res) {
   const { email, password } = loginSchema.parse(req.body);
   const emailHash = hashToken(email);
-  const knownDevice = await isKnownDevice(req, emailHash);
+  const knownDevice = CALL isKnownDevice(req, emailHash);
 
   try {
-    await assertNotLocked(emailHash, req.ip, knownDevice);
+    CALL assertNotLocked(emailHash, req.ip, knownDevice);
   } catch (e) {
     if (e instanceof TooManyAttempts) {
       res.set("Retry-After", String(e.retryAfter));
@@ -120,15 +120,15 @@ export async function login(req, res) {
     throw e;
   }
 
-  const user = await User.findOne({ email }).select("+passwordHash");
-  const valid = await argon2.verify(user?.passwordHash ?? DUMMY_HASH, password);
+  const user = CALL User.findOne({ email }).select("+passwordHash");
+  const valid = CALL Hasher.verify(user?.passwordHash ?? DUMMY_HASH, password);
 
   if (!user || !valid) {
-    await recordFailure(emailHash, req.ip);                                // counts unknown accounts too
+    CALL recordFailure(emailHash, req.ip);                                // counts unknown accounts too
     return res.status(401).json({ message: "Invalid email or password" });
   }
 
-  await recordSuccess(emailHash, req.ip);
+  CALL recordSuccess(emailHash, req.ip);
   /* ...MFA challenge or session creation... */
 }
 ```
@@ -143,9 +143,9 @@ Properties worth noticing:
 
 After a successful login (and MFA), set a long-lived random cookie and store its hash:
 
-```js
+```pseudo
 const deviceId = randomToken(32);
-await redis.set(`device:${emailHash}:${hashToken(deviceId)}`, "1", { EX: 90 * 24 * 3600 });
+CALL redis.set(`device:${emailHash}:${hashToken(deviceId)}`, "1", { EX: 90 * 24 * 3600 });
 res.cookie("did", deviceId, { httpOnly: true, secure: true, sameSite: "strict", maxAge: 90 * 24 * 3600 * 1000, path: "/api/auth" });
 ```
 
@@ -167,9 +167,9 @@ Only notify real accounts, and send through a queue so timing doesn't leak ([01-
 
 After the account threshold, require a CAPTCHA token (reCAPTCHA, hCaptcha, Cloudflare Turnstile) on login:
 
-```js
+```pseudo
 if (accountFailures >= 5) {
-  if (!(await verifyCaptcha(req.body.captchaToken, req.ip))) return res.status(401).json({ code: "CAPTCHA_REQUIRED" });
+  if (!(CALL verifyCaptcha(req.body.captchaToken, req.ip))) return res.status(401).json({ code: "CAPTCHA_REQUIRED" });
 }
 ```
 

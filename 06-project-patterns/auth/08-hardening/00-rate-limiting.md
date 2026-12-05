@@ -57,15 +57,15 @@ For authentication endpoints a **fixed window with a modest limit** is usually e
 
 The naive version has a classic bug:
 
-```js
+```pseudo
 // ❌ if the process crashes between these two calls, the key never expires → permanent block
-const count = await redis.incr(key);
-if (count === 1) await redis.expire(key, windowSeconds);
+const count = CALL redis.incr(key);
+if (count === 1) CALL redis.expire(key, windowSeconds);
 ```
 
 A Lua script does both steps atomically:
 
-```lua
+```redis
 -- redis-scripts/rate-limit.lua
 -- KEYS[1] = counter key; ARGV[1] = window seconds
 local n = redis.call('INCR', KEYS[1])
@@ -76,13 +76,12 @@ local ttl = redis.call('TTL', KEYS[1])
 return { n, ttl }
 ```
 
-```js
+```pseudo
 // utils/rate-limit.js
-import fs from "fs";
 const SCRIPT = fs.readFileSync(new URL("../redis-scripts/rate-limit.lua", import.meta.url), "utf8");
 
-export async function hit(key, limit, windowSeconds) {
-  const [count, ttl] = await redis.eval(SCRIPT, { keys: [`rl:${key}`], arguments: [String(windowSeconds)] });
+FUNCTION hit(key, limit, windowSeconds) {
+  const [count, ttl] = CALL redis.eval(SCRIPT, { keys: [`rl:${key}`], arguments: [String(windowSeconds)] });
   return { allowed: count <= limit, count, remaining: Math.max(0, limit - count), retryAfter: ttl > 0 ? ttl : windowSeconds };
 }
 ```
@@ -91,12 +90,12 @@ export async function hit(key, limit, windowSeconds) {
 
 ### Middleware factory
 
-```js
-export const rateLimit = ({ name, limit, windowSeconds, key }) => async (req, res, next) => {
+```pseudo
+const rateLimit = ({ name, limit, windowSeconds, key }) => async (req, res, next) => {
   try {
-    const id = await key(req);                               // e.g. req.ip, or hashed email from body
+    const id = CALL key(req);                               // e.g. req.ip, or hashed email from body
     if (!id) return next();
-    const r = await hit(`${name}:${id}`, limit, windowSeconds);
+    const r = CALL hit(`${name}:${id}`, limit, windowSeconds);
 
     res.set("RateLimit-Limit", String(limit));
     res.set("RateLimit-Remaining", String(r.remaining));
@@ -114,7 +113,7 @@ export const rateLimit = ({ name, limit, windowSeconds, key }) => async (req, re
 
 Usage:
 
-```js
+```pseudo
 const byIp = (name, limit, windowSeconds) => rateLimit({ name, limit, windowSeconds, key: (req) => req.ip });
 const byEmail = (name, limit, windowSeconds) =>
   rateLimit({ name, limit, windowSeconds, key: (req) => hashToken(String(req.body?.email ?? "").trim().toLowerCase()) });
@@ -133,10 +132,10 @@ Note the email limiter must run **after** `express.json()` so the body exists, a
 - **Per-IP:** count all attempts. It limits load and scanning.
 - **Per-account:** count **failures** and reset on success, otherwise a legitimate user is punished for logging in normally. Full lockout designs are in [02-account-lockout.md](./02-account-lockout.md).
 
-```js
+```pseudo
 // after verifying credentials
-if (!valid) await hit(`login-fail:${emailHash}`, 10, 900);        // record
-else await redis.del(`rl:login-fail:${emailHash}`);                // clear on success
+if (!valid) CALL hit(`login-fail:${emailHash}`, 10, 900);        // record
+else CALL redis.del(`rl:login-fail:${emailHash}`);                // clear on success
 // and check the counter BEFORE doing the expensive hash verification
 ```
 
@@ -146,11 +145,9 @@ else await redis.del(`rl:login-fail:${emailHash}`);                // clear on s
 
 `express-rate-limit` with a Redis store covers the common cases:
 
-```js
-import { rateLimit } from "express-rate-limit";
-import { RedisStore } from "rate-limit-redis";
+```pseudo
 
-export const loginLimiter = rateLimit({
+const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,                                   // called `max` in older versions
   standardHeaders: "draft-7",
@@ -168,7 +165,7 @@ Option names, header modes and IPv6 key handling have changed between major vers
 
 `req.ip` is only the real client address if Express is told how many proxies sit in front of it:
 
-```js
+```pseudo
 app.set("trust proxy", 1);      // e.g. exactly one load balancer in front
 ```
 

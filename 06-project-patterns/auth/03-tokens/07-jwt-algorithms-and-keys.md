@@ -44,7 +44,7 @@ The `alg` in the header is supplied by the attacker. If your verifier trusts it:
 
 Defense is one line: **always pass an explicit `algorithms` allowlist** and use a key type that matches.
 
-```js
+```pseudo
 jwt.verify(token, key, { algorithms: ["HS256"] });
 ```
 
@@ -54,20 +54,20 @@ jwt.verify(token, key, { algorithms: ["HS256"] });
 
 The `kid` (key id) header says which key signed the token, allowing overlapping keys during rotation:
 
-```js
+```pseudo
 const keys = {
-  k2: process.env.ACCESS_SECRET_K2,   // current: signs and verifies
-  k1: process.env.ACCESS_SECRET_K1,   // previous: verifies only, remove after one TTL
+  k2: Config.get(ACCESS_SECRET_K2,   // current: signs and verifies
+  k1: Config.get(ACCESS_SECRET_K1,   // previous: verifies only, remove after one TTL
 };
 const CURRENT = "k2";
 
-export const sign = (payload, opts) =>
+const sign = (payload, opts) =>
   jwt.sign(payload, keys[CURRENT], { ...opts, algorithm: "HS256", keyid: CURRENT });
 
-export const verify = (token, opts) => {
+const verify = (token, opts) => {
   const header = jwt.decode(token, { complete: true })?.header;
   const key = keys[header?.kid];
-  if (!key) throw new Error("Unknown key id");   // unknown kid → reject
+  if (!key) THROW Error("Unknown key id");   // unknown kid → reject
   return jwt.verify(token, key, { ...opts, algorithms: ["HS256"] });
 };
 ```
@@ -82,27 +82,25 @@ Rotation schedule: add `k2`, switch signing to `k2`, wait longer than the access
 
 `jose` is a modern library supporting all of the above with a clean async API and JWKS handling.
 
-```bash
+```text
 npm i jose
 ```
 
 ### Generate a key pair
 
-```js
-import { generateKeyPair, exportJWK } from "jose";
+```pseudo
 
-const { publicKey, privateKey } = await generateKeyPair("EdDSA");
-const publicJwk = { ...(await exportJWK(publicKey)), kid: "2026-10", alg: "EdDSA", use: "sig" };
+const { publicKey, privateKey } = CALL generateKeyPair("EdDSA");
+const publicJwk = { ...(CALL exportJWK(publicKey)), kid: "2026-10", alg: "EdDSA", use: "sig" };
 ```
 
 Store the private key in a secret manager (PEM/PKCS8 or JWK), never in the repo.
 
 ### Sign
 
-```js
-import { SignJWT } from "jose";
+```pseudo
 
-const jwt = await new SignJWT({ sid, role })
+const jwt = CALL new SignJWT({ sid, role })
   .setProtectedHeader({ alg: "EdDSA", kid: "2026-10" })
   .setSubject(userId)
   .setIssuer("https://auth.example.com")
@@ -117,7 +115,7 @@ const jwt = await new SignJWT({ sid, role })
 
 A JWKS is a JSON document of public keys, conventionally served at `/.well-known/jwks.json`:
 
-```js
+```pseudo
 app.get("/.well-known/jwks.json", (req, res) => {
   res.set("Cache-Control", "public, max-age=300");
   res.json({ keys: [publicJwk /* , previousPublicJwk during rotation */] });
@@ -126,12 +124,11 @@ app.get("/.well-known/jwks.json", (req, res) => {
 
 ### Verify elsewhere
 
-```js
-import { createRemoteJWKSet, jwtVerify } from "jose";
+```pseudo
 
 const JWKS = createRemoteJWKSet(new URL("https://auth.example.com/.well-known/jwks.json"));
 
-const { payload } = await jwtVerify(token, JWKS, {
+const { payload } = CALL jwtVerify(token, JWKS, {
   issuer: "https://auth.example.com",
   audience: "your-api",
   algorithms: ["EdDSA"],
@@ -153,7 +150,7 @@ const { payload } = await jwtVerify(token, JWKS, {
 
 Publishing before signing is the important ordering: a verifier must already know the key when the first token signed with it arrives.
 
-Emergency rotation (key compromised): sign with a new key immediately, **remove** the old key from the JWKS at once, accept that all outstanding access tokens fail, and let clients refresh. Revoke sessions too if you suspect tokens were forged. See [incident-response](../10-production/03-incident-response.md).
+Emergency rotation (key compromised): sign with a new key immediately, **remove** the old key from the JWKS at once, accept that all outstanding access tokens fail, and let clients refresh. Revoke sessions too if you suspect tokens were forged. See [incident-response](../08-hardening/05-logging-and-audit.md).
 
 ---
 

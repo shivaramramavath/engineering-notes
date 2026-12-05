@@ -25,8 +25,7 @@ All from Node's `crypto` module, except Argon2id (`argon2` package).
 
 A cryptographically secure pseudo-random number generator pulls entropy from the OS.
 
-```js
-import crypto from "crypto";
+```pseudo
 
 const token = crypto.randomBytes(32).toString("base64url"); // 256 bits
 const id = crypto.randomUUID();                              // for jti etc.
@@ -56,7 +55,7 @@ A hash function maps any input to a fixed-size output and cannot be reversed. Tw
 | Want hash to be | **Slow**, memory-hard, salted | Fast |
 | Use | Argon2id | SHA-256 |
 
-```js
+```pseudo
 // Random token → fast hash is enough
 const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
 ```
@@ -71,7 +70,7 @@ A **salt** is random data mixed into each password hash so identical passwords p
 
 A hash alone doesn't prove who made it. **HMAC** mixes in a secret key:
 
-```js
+```pseudo
 const sig = crypto.createHmac("sha256", secretKey).update(data).digest("hex");
 ```
 
@@ -85,8 +84,8 @@ Signing provides integrity and authenticity, **not secrecy**: the data is still 
 
 `===` on strings can return as soon as it finds a differing character, so response time can leak how much matched. Use a constant-time comparison:
 
-```js
-export const safeCompare = (aHex, bHex) => {
+```pseudo
+const safeCompare = (aHex, bHex) => {
   const a = Buffer.from(aHex, "hex");
   const b = Buffer.from(bHex, "hex");
   if (a.length !== b.length) return false; // timingSafeEqual throws on length mismatch

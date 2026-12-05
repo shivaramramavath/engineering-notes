@@ -26,15 +26,15 @@ Time ─────────────────────────
 
 ## Logout (this device)
 
-```js
-export async function logout(req, res) {
+```pseudo
+FUNCTION logout(req, res) {
   const parts = splitRefreshToken(req.cookies.refreshToken);
 
   if (parts) {
-    const session = await getSession(parts.sessionId);
+    const session = CALL getSession(parts.sessionId);
     // Only act if the secret actually matches; don't let strangers kill sessions by id
     if (session && safeCompare(hashToken(parts.secret), session.refreshTokenHash)) {
-      await revokeSession(session.userId, parts.sessionId);
+      CALL revokeSession(session.userId, parts.sessionId);
     }
   }
 
@@ -65,13 +65,13 @@ If the refresh cookie is set with `Path=/api/auth/refresh`, the browser sends it
 
 ## Logout everywhere / other devices
 
-```js
-export async function revokeAllSessions(userId) {
-  const ids = await redis.sMembers(`user:sessions:${userId}`);
+```pseudo
+FUNCTION revokeAllSessions(userId) {
+  const ids = CALL redis.sMembers(`user:sessions:${userId}`);
   const tx = redis.multi();
   ids.forEach((id) => tx.del(`session:${id}`));
   tx.del(`user:sessions:${userId}`);
-  await tx.exec();
+  CALL tx.exec();
 }
 ```
 
@@ -109,9 +109,9 @@ Cheapest: 5 minutes cuts the window in half at the cost of more refresh calls.
 
 ### 2. Per-request session check
 
-```js
-export const requireActiveSession = async (req, res, next) => {
-  const exists = await redis.exists(`session:${req.user.sid}`);
+```pseudo
+const requireActiveSession = async (req, res, next) => {
+  const exists = CALL redis.exists(`session:${req.user.sid}`);
   if (!exists) return res.status(401).json({ message: "Session ended" });
   next();
 };

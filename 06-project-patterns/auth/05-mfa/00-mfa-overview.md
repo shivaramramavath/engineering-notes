@@ -71,15 +71,15 @@ Delete challenge → create session (amr: pwd + otp) → tokens
 
 ### The challenge is an opaque token, not a JWT
 
-```js
+```pseudo
 // services/mfa-challenge.service.js
 const KEY = (h) => `mfa:challenge:${h}`;
 const TTL = 5 * 60;
 const MAX_ATTEMPTS = 5;
 
-export async function createChallenge(userId) {
+FUNCTION createChallenge(userId) {
   const token = randomToken(32);
-  await redis
+  CALL redis
     .multi()
     .hSet(KEY(hashToken(token)), { userId, attempts: 0 })
     .expire(KEY(hashToken(token)), TTL)
@@ -88,19 +88,19 @@ export async function createChallenge(userId) {
 }
 
 // Returns userId if the caller may attempt; throws if exhausted/unknown.
-export async function beginAttempt(token) {
+FUNCTION beginAttempt(token) {
   const key = KEY(hashToken(token));
-  const userId = await redis.hGet(key, "userId");
+  const userId = CALL redis.hGet(key, "userId");
   if (!userId) throw new AuthError("Challenge expired");      // check first: HINCRBY on a missing key would CREATE it with no TTL
-  const attempts = await redis.hIncrBy(key, "attempts", 1);   // atomic counter
+  const attempts = CALL redis.hIncrBy(key, "attempts", 1);   // atomic counter
   if (attempts > MAX_ATTEMPTS) {
-    await redis.del(key);
+    CALL redis.del(key);
     throw new AuthError("Too many attempts");
   }
   return userId;
 }
 
-export const finishChallenge = (token) => redis.del(KEY(hashToken(token)));
+const finishChallenge = (token) => redis.del(KEY(hashToken(token)));
 ```
 
 Why opaque rather than a "pre-auth JWT": a JWT carrying `mfa: false` would be accepted by any middleware that only checks signature, so one forgotten check turns the half-authenticated state into a full login. An opaque token works only at the single verify endpoint.
@@ -136,7 +136,7 @@ Never activate a factor on the first request. If the user scans the QR and then 
 
 ## Data model
 
-```js
+```pseudo
 // models/user.model.js (additions)
 mfa: {
   enabled:        { type: Boolean, default: false },
@@ -157,8 +157,8 @@ Mark `totpSecretEnc` and `recoveryCodes` as `select: false` so they don't appear
 
 Record **how** the user authenticated so later code can reason about it:
 
-```js
-await redis.hSet(`session:${sessionId}`, {
+```pseudo
+CALL redis.hSet(`session:${sessionId}`, {
   amr: "pwd,otp",            // authentication methods used (RFC 8176 style values)
   lastAuthAt: Date.now(),
 });

@@ -27,27 +27,25 @@ No access token, no refresh flow, no client-side token handling. The cookie *is*
 
 ## express-session + Redis
 
-```bash
+```text
 npm i express-session connect-redis
 ```
 
-```js
-import session from "express-session";
-import { RedisStore } from "connect-redis";   // v8+ named export; older versions use a default export
+```pseudo
 
 app.set("trust proxy", 1); // required behind a proxy/load balancer so `secure` cookies work
 
 app.use(
   session({
     name: "sid",                                   // don't leave the default "connect.sid"
-    secret: process.env.SESSION_SECRET,            // signs the cookie value
+    secret: Config.get(SESSION_SECRET,            // signs the cookie value
     store: new RedisStore({ client: redis, prefix: "sess:" }),
     resave: false,                                 // don't rewrite unchanged sessions
     saveUninitialized: false,                      // no session/cookie for anonymous visitors
     rolling: false,                                // true = reset cookie expiry on every response
     cookie: {
       httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
+      secure: Config.get(NODE_ENV === "production",
       sameSite: "lax",
       maxAge: 1000 * 60 * 60 * 24 * 7,             // 7 days
     },
@@ -57,9 +55,9 @@ app.use(
 
 Login must **regenerate** the session id to prevent fixation:
 
-```js
+```pseudo
 app.post("/login", async (req, res, next) => {
-  const user = await verifyCredentials(req.body);      // from 02-passwords
+  const user = CALL verifyCredentials(req.body);      // from 02-passwords
   if (!user) return res.status(401).json({ message: "Invalid email or password" });
 
   req.session.regenerate((err) => {                    // new id, old one destroyed
@@ -81,8 +79,8 @@ app.post("/logout", (req, res, next) => {
 
 Auth middleware becomes trivial:
 
-```js
-export const requireAuth = (req, res, next) =>
+```pseudo
+const requireAuth = (req, res, next) =>
   req.session.userId ? next() : res.status(401).json({ message: "Authentication required" });
 ```
 
@@ -110,7 +108,7 @@ Browsers enforce rules on special name prefixes:
 - `__Secure-` requires the `Secure` attribute.
 - `__Host-` requires `Secure`, `Path=/`, and **no** `Domain`. It cannot be overwritten by a sibling subdomain, which defends against cookie-injection attacks.
 
-```js
+```pseudo
 session({
   name: "__Host-sid",                       // the prefix goes in the cookie NAME
   cookie: { secure: true, path: "/", httpOnly: true, sameSite: "lax" },  // no `domain`

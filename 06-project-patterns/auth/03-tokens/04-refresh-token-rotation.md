@@ -43,13 +43,13 @@ Only the **current** hash is stored. A previous secret has no hash on record; th
 
 ## Create (login)
 
-```js
-export async function createSession(userId) {
+```pseudo
+FUNCTION createSession(userId) {
   const sessionId = randomToken(32);
   const secret = randomToken(64);
 
   const key = `session:${sessionId}`;
-  await redis
+  CALL redis
     .multi()
     .hSet(key, {
       userId,
@@ -94,23 +94,23 @@ hash(SECRET_A) == stored hash?
 
 A readable, non-atomic version to understand the logic first:
 
-```js
-export async function rotate(refreshToken) {
+```pseudo
+FUNCTION rotate(refreshToken) {
   const parts = splitRefreshToken(refreshToken);
   if (!parts) throw new AuthError("Invalid refresh token");
 
   const key = `session:${parts.sessionId}`;
-  const session = await redis.hGetAll(key);
+  const session = CALL redis.hGetAll(key);
   if (!session.userId || session.status !== "active") throw new AuthError("Invalid refresh token");
 
   if (!safeCompare(hashToken(parts.secret), session.refreshTokenHash)) {
-    await redis.del(key);                       // reuse detected → kill session
+    CALL redis.del(key);                       // reuse detected → kill session
     logSecurityEvent("REFRESH_REUSE_DETECTED", { sessionId: parts.sessionId });
     throw new AuthError("Invalid refresh token");
   }
 
   const newSecret = randomToken(64);
-  await redis.hSet(key, { refreshTokenHash: hashToken(newSecret), lastUsedAt: Date.now() });
+  CALL redis.hSet(key, { refreshTokenHash: hashToken(newSecret), lastUsedAt: Date.now() });
 
   return { sessionId: parts.sessionId, userId: session.userId, refreshToken: `${parts.sessionId}.${newSecret}` };
 }
