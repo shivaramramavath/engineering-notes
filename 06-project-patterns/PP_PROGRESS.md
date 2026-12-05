@@ -10,8 +10,8 @@
 - [x] **Batch 4** — `data-access/` (all 7 modules + SQLite 3.50.4 validations) — *Done*
 - [x] **Batch 5** — `consistency-and-concurrency/` (all 5 modules) — *Done*
 - [x] **Batch 6** — `frontend/` (all 6 modules) — *Done*
-- [ ] **Batch 7** — `end-to-end-flows/` (19 flow notes + README) — *In progress*
-- [ ] **Batch 8** — `api-patterns/` (all 4 modules) — *Not started*
+- [x] **Batch 7** — `end-to-end-flows/` (19 flow notes + README) — *Done*
+- [ ] **Batch 8** — `api-patterns/` (all 4 modules) — *In progress*
 - [ ] **Batch 9** — `async-and-caching/` (all 5 modules) — *Not started*
 - [ ] **Batch 10** — `anti-patterns-and-decisions/`, `interview/`, `cheatsheets/` — *Not started*
 - [ ] **Batch 11** — Phase 4 Full Verification, `tree.txt`, `PP_FINAL_REPORT.md` — *Not started*

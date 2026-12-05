@@ -21,3 +21,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 
 ## Batch 6 — `frontend/` (Modules `00`–`05`)
 - Authored all 6 modules of `frontend/` (38 notes + 7 `README.md`s) covering state taxonomy, UI state machines, SWR/cancellation, optimistic updates with `409`/`412` & `Idempotency-Key`, single-flight token refresh, PKCE, realtime WS/SSE, and UI resilience/a11y.
+
+## Batch 7 — `end-to-end-flows/` (19 Flows)
+- Authored `end-to-end-flows/README.md` and all 19 end-to-end full-stack flow notes (`00`–`18`).
