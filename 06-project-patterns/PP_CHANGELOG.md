@@ -15,3 +15,6 @@ All conversions, verified corrections, and newly authored pattern families are l
 ## Batch 4 — `data-access/` (Modules `00`–`06`)
 - Authored all 7 modules of `data-access/` (42 notes + 8 `README.md`s) covering one-database-hit creates, expression updates, guarded counters, `SKIP LOCKED`, leases, keyset pagination, soft-delete partial indexes, transactions, and 6 datastore variant guides.
 - Verified core SQL patterns and reproduced check-then-act & lost-update races locally on **SQLite 3.50.4** (`validate_data_access.py`).
+
+## Batch 5 — `consistency-and-concurrency/` (Modules `00`–`04`)
+- Authored all 5 modules of `consistency-and-concurrency/` (27 notes + 6 `README.md`s) covering race catalogue, idempotency keys (`409`/`422`), locking & fencing tokens, rate limiting/inventory/seat holds/double-spend, and Saga/Outbox/Inbox/reconciliation workflows.

@@ -8,8 +8,8 @@
 - [x] **Batch 2** — `auth/` Modules `00-setup` through `04-sessions` (convert + new notes + READMEs) — *Done*
 - [x] **Batch 3** — `auth/` Modules `05-mfa` through `10-advanced-flows` + `auth/README.md` — *Done*
 - [x] **Batch 4** — `data-access/` (all 7 modules + SQLite 3.50.4 validations) — *Done*
-- [ ] **Batch 5** — `consistency-and-concurrency/` (all 5 modules) — *In progress*
-- [ ] **Batch 6** — `frontend/` (all 6 modules) — *Not started*
+- [x] **Batch 5** — `consistency-and-concurrency/` (all 5 modules) — *Done*
+- [ ] **Batch 6** — `frontend/` (all 6 modules) — *In progress*
 - [ ] **Batch 7** — `end-to-end-flows/` (19 flow notes + README) — *Not started*
 - [ ] **Batch 8** — `api-patterns/` (all 4 modules) — *Not started*
 - [ ] **Batch 9** — `async-and-caching/` (all 5 modules) — *Not started*
