@@ -1,45 +1,31 @@
-# JSX Transform and What It Compiles To
+# JSX Transform and Compilation
 
 - **Topic**: `01-fundamentals`
-- **React version**: React 19+ (introduced in React 17, standard across 18 & 19)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Covers the modern automatic JSX transform (`react/jsx-runtime` and `react/jsx-dev-runtime`), eliminating legacy `React.createElement`.
+- **React version**: React 19+ (automatic transform introduced in React 17, modernized in React 19)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Uses the automatic JSX transform (`react/jsx-runtime` and `react/jsx-dev-runtime`); React Compiler 1.0 hoists static JSX subtrees and auto-memoizes dynamic `_jsx` allocations.
 
 ---
 
 ## 1. Concept Overview
 
-**JSX (JavaScript XML)** is a syntax extension for JavaScript that looks like HTML, allowing developers to write declarative component markup directly alongside rendering logic.
+**JSX (JavaScript XML)** is a syntax extension for JavaScript that lets you write declarative UI trees alongside TypeScript logic. Browsers **cannot execute JSX natively**—build tools (Vite 8/Rolldown, SWC, Babel, or TypeScript `tsgo`) transform JSX into standard JavaScript function calls before execution.
 
-Browsers **cannot execute JSX natively**. Before reaching the browser, JSX must be transformed into standard JavaScript function calls by a compiler (such as Babel, SWC, or esbuild).
+The JSX transform evolved through two eras:
+1. **Classic Transform (React 16 and earlier)**: Compiled JSX to `React.createElement(type, props, ...children)`, forcing every file with JSX to include `import React from 'react'`.
+2. **Modern Automatic Transform (React 17, 18, and 19)**: Compiles JSX to `_jsx` / `_jsxs` imported automatically from `react/jsx-runtime` (or `react/jsx-dev-runtime` in development), eliminating manual `React` imports.
 
-The evolution of the JSX transform spans two distinct eras:
-1. **The Classic Transform (React 16 and earlier)**:
-   - JSX compiled to `React.createElement(type, props, ...children)`.
-   - **Requirement**: Every JSX file was forced to import React explicitly (`import React from 'react';`), even if the `React` identifier was never referenced directly in the code!
-2. **The Modern Automatic Transform (React 17, 18, and 19)**:
-   - JSX compiles to functions imported automatically from **`react/jsx-runtime`** (in production) and **`react/jsx-dev-runtime`** (in development).
-   - **Requirement**: No manual React import required (`import React from 'react'` is completely unnecessary for JSX).
-   - Improves bundle size slightly by passing props and children in a single object argument rather than variadic arguments.
-
+```mermaid
+flowchart LR
+  UI["ui/ UserBadge.tsx (JSX)"] --> Compiler["Vite 8 / TypeScript (jsx: react-jsx)"]
+  Compiler --> Runtime["_jsx / _jsxs from react/jsx-runtime"]
+  Runtime --> Element["Immutable React Element ($$typeof Symbol)"]
+  Domain["domain/ Pure TS (.ts)"] -. "Zero JSX / Zero react imports" .-> Bundle["Plain JS Functions"]
 ```
-Source JSX:
-<div id="card" className="p-4">
-  <h1>Welcome</h1>
-</div>
 
-        ||  Compiled via Modern Automatic Transform:
-        \/
-import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
-
-_jsxs("div", {
-  id: "card",
-  className: "p-4",
-  children: [
-    _jsx("h1", { children: "Welcome" })
-  ]
-});
-```
+In our layered architecture:
+- **`ui/`** (and thin `model/` container wrappers) are the **only** layers that contain `.tsx` JSX and emit `react/jsx-runtime` calls.
+- **`domain/`**, **`api/`**, and **`state/`** remain plain `.ts` modules with zero JSX transform overhead.
 
 ---
 
@@ -50,24 +36,28 @@ _jsxs("div", {
 | Feature | Classic Transform (`React.createElement`) | Modern Automatic Transform (`jsx / jsxs`) |
 | :--- | :--- | :--- |
 | **Compiler Function** | `React.createElement(type, props, ...children)` | `_jsx(type, props, key)` and `_jsxs(type, props, key)` |
-| **Import Required** | `import React from 'react'` in every file | **None** (compiler injects import automatically) |
+| **Manual Import** | `import React from 'react'` required | **None** (compiler injects runtime import automatically) |
 | **Runtime Module** | `react` | `react/jsx-runtime` (prod) or `react/jsx-dev-runtime` (dev) |
-| **Static Children** | Variadic arguments: `React.createElement('div', null, c1, c2)` | Array in props: `_jsxs('div', { children: [c1, c2] })` |
-| **Key Extraction** | `key` passed inside props, stripped inside `createElement` | `key` passed as a separate third parameter |
-| **Development Checks** | Runtime warnings inside `createElement` | Dedicated `_jsxDEV` adds line/column metadata |
+| **Static Children** | Variadic args: `createElement('div', null, c1, c2)` | Array in props: `_jsxs('div', { children: [c1, c2] })` |
+| **Key Extraction** | Passed inside `props`, stripped at runtime | Passed as a dedicated 3rd argument |
+| **Dev Metadata** | Runtime warnings inside `createElement` | `_jsxDEV` attaches source file/line/column metadata |
 
-### Why `_jsx` vs `_jsxs`?
-The modern runtime provides two distinct functions:
-- `_jsx`: Used when an element has **0 or 1 child** (e.g. `<div><span>Hi</span></div>`).
-- `_jsxs`: Used when an element has **static multiple children** (e.g. `<div><h1>Title</h1><p>Body</p></div>`). This hints to the reconciler that children are a static tuple, bypassing dynamic array re-checks.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | JSX transforms at **build/compile time**; `_jsx()` executes during **Render** to produce plain element objects |
+| **Batching Semantics** | Element creation is synchronous and side-effect-free; reconciliation batches resulting Fiber updates |
+| **StrictMode Behavior** | `_jsxDEV` enables owner stack & key-spread warnings in development |
+| **React Compiler Impact** | Compiler 1.0 hoists constant JSX elements to module scope and caches dynamic `_jsx` allocations in memo slots |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: What a Simple Component Compiles To
+### Example 1: Component Compilation Output (`ui/`)
 ```tsx
-// Source code:
+// Source: ui/UserBadge.tsx
 export function UserBadge({ name, role }: { name: string; role: string }) {
   return (
     <div className="badge">
@@ -77,30 +67,27 @@ export function UserBadge({ name, role }: { name: string; role: string }) {
   );
 }
 ```
-Compiled Output (ES2022 output from Vite/esbuild):
-```javascript
-import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+Compiled JavaScript (automatic transform):
+```ts
+import { jsx as _jsx, jsxs as _jsxs } from 'react/jsx-runtime';
 
-export function UserBadge({ name, role }) {
-  return _jsxs("div", {
-    className: "badge",
+export function UserBadge({ name, role }: { name: string; role: string }) {
+  return _jsxs('div', {
+    className: 'badge',
     children: [
-      _jsx("span", { children: name }),
-      _jsx("span", { className: "role", children: role })
-    ]
+      _jsx('span', { children: name }),
+      _jsx('span', { className: 'role', children: role }),
+    ],
   });
 }
 ```
-Output:
-```
-// Clean static tree with automatic runtime imports
-```
+Notice `_jsx` is used for single/no children, while `_jsxs` is used when multiple static sibling children appear as a tuple.
 
 ### Example 2: Key Extraction in Dynamic Lists
 ```tsx
-// Source JSX:
+// Source JSX
 const items = ['Alpha', 'Beta'];
-const list = (
+export const list = (
   <ul>
     {items.map((item) => (
       <li key={item}>{item}</li>
@@ -108,31 +95,24 @@ const list = (
   </ul>
 );
 ```
-Compiled Output:
-```javascript
-import { jsx as _jsx } from "react/jsx-runtime";
+Compiled JavaScript:
+```ts
+import { jsx as _jsx } from 'react/jsx-runtime';
 
 const items = ['Alpha', 'Beta'];
-const list = _jsx("ul", {
-  children: items.map((item) =>
-    // Notice key is extracted as the 3rd argument in the modern runtime!
-    _jsx("li", { children: item }, item)
-  )
+export const list = _jsx('ul', {
+  children: items.map((item) => _jsx('li', { children: item }, item)),
 });
 ```
-Output:
-```
-// Key is separated from props object, optimizing Fiber key lookup
-```
+`key` is extracted into the 3rd argument so React never has to clone `props` to strip `key` out.
 
 ### Example 3: Inspecting the Resulting React Element Object
 ```tsx
 import { jsx as _jsx } from 'react/jsx-runtime';
 
-// When _jsx runs, it returns a plain immutable JavaScript object (Virtual DOM Element)
 const element = _jsx('button', {
   className: 'btn',
-  children: 'Click Me'
+  children: 'Click Me',
 });
 
 console.log('Element Type:', typeof element);
@@ -141,50 +121,55 @@ console.log('type:', element.type);
 console.log('props:', element.props);
 ```
 Output:
-```
+```text
 Element Type: object
-$$typeof: Symbol(react.transitional.element) // or Symbol(react.element)
+$$typeof: Symbol(react.transitional.element)
 type: button
 props: { className: 'btn', children: 'Click Me' }
 ```
 
-### Example 4: The `$$typeof` Security Tag Demonstration
-```tsx
-// React protects against XSS attacks from injected JSON payloads using Symbol.for('react.element')
-const fakeElementFromMaliciousJSON = JSON.parse(`{
-  "type": "div",
-  "props": { "dangerouslySetInnerHTML": { "__html": "<img src=x onerror=alert(1)>" } }
-}`);
+### Example 4: Failure Mode & Fix — `$$typeof` XSS Protection Against Forged JSON
+```ts
+// Attacker injects a JSON payload shaped like a React element
+const fakeElementFromJSON = JSON.parse(
+  '{"type":"div","props":{"dangerouslySetInnerHTML":{"__html":"<img src=x onerror=alert(1)>"}}}',
+);
 
-// JSON.parse cannot serialize Symbols! Therefore fakeElement has no valid $$typeof Symbol!
-console.log('Is valid element?', Boolean(fakeElementFromMaliciousJSON.$$typeof));
+// JSON.parse cannot produce Symbol values, so $$typeof is missing
+console.log('Has $$typeof Symbol?', typeof fakeElementFromJSON.$$typeof === 'symbol');
 ```
 Output:
+```text
+Has $$typeof Symbol? false
 ```
-Is valid element? false
-```
+React rejects any element-like object lacking the internal `REACT_ELEMENT_TYPE` Symbol, neutralizing JSON-injection XSS attacks.
 
-### Example 5: Fragment Transformation
+### Example 5: Fragment Compilation & Layered `domain/` Separation
 ```tsx
-// Source JSX:
-const fragment = (
-  <>
-    <h1>Title</h1>
-    <p>Body</p>
-  </>
-);
+// Source JSX
+export function HeaderBlock() {
+  return (
+    <>
+      <h1>Dashboard</h1>
+      <p>Live metrics</p>
+    </>
+  );
+}
 ```
-Compiled Output:
-```javascript
-import { Fragment as _Fragment, jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
+Compiled JavaScript:
+```ts
+import { Fragment as _Fragment, jsx as _jsx, jsxs as _jsxs } from 'react/jsx-runtime';
 
-const fragment = _jsxs(_Fragment, {
-  children: [
-    _jsx("h1", { children: "Title" }),
-    _jsx("p", { children: "Body" })
-  ]
-});
+export function HeaderBlock() {
+  return _jsxs(_Fragment, {
+    children: [
+      _jsx('h1', { children: 'Dashboard' }),
+      _jsx('p', { children: 'Live metrics' }),
+    ],
+  });
+}
 ```
+Meanwhile, `domain/` files stay `.ts` (never `.tsx`), ensuring zero `react/jsx-runtime` imports leak into business rules.
 
 ---
 
@@ -192,49 +177,49 @@ const fragment = _jsxs(_Fragment, {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Writing `import React from 'react'` in every modern file | Outdated React 16 reflex; adds unnecessary boilerplate | Omit `import React`; let modern JSX runtime inject it |
-| Passing `key` inside a spread object: `<div {...props} key={id} />` | Spreading `key` triggers React warnings in modern transform | Always pass `key` explicitly as a distinct prop |
-| Returning raw JSON objects pretending to be React elements | Missing the internal security `$$typeof` Symbol; React will refuse to render it | Use real JSX syntax or `React.createElement` |
-| Using lowercase names for custom components: `<myComponent />` | Compilers treat lowercase names as native HTML strings (`"myComponent"`) | Capitalize custom component names (`<MyComponent />`) |
-| Manually calling `MyComponent(props)` as a function instead of `<MyComponent />` | Bypasses Fiber node allocation, hooks linked list, and reconciliation tracking | Always render via JSX: `<MyComponent />` |
-| Attempting to mutate `element.props` directly | React elements are frozen via `Object.freeze` | Use `React.cloneElement` or pass new props via parent render |
+| Writing `import React from 'react'` in every JSX file | Outdated React 16 habit; triggers unused-import lint errors | Omit `import React`; use `"jsx": "react-jsx"` in `tsconfig.json` |
+| Spreading `key`: `<div {...props} key={id} />` when `props` has `key` | React 19 warns/errors when `key` is spread alongside JSX `key` | Extract `key` before spreading (`const { key, ...rest } = props`) |
+| Lowercase custom component: `<myCard />` | Compiler treats lowercase tags as HTML string `"myCard"` | Always PascalCase custom components (`<MyCard />`) |
+| Calling `MyComponent(props)` directly as a function | Bypasses Fiber node creation, hooks state, and error boundaries | Always render via JSX (`<MyComponent {...props} />`) |
+| Mutating `element.props` directly | React element objects are immutable/frozen in dev | Pass new props from parent or compose children cleanly |
+| Putting `.tsx` JSX helpers inside `domain/` | Violates layer boundary: couples pure business logic to React runtime | Keep `domain/` as pure `.ts`; map view-models to JSX in `ui/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Security Architecture: Why `$$typeof` Uses Symbols
-When an application accepts user-generated JSON from an external database or API and renders dynamic content, an attacker might attempt to forge a server response containing a malicious React element with `dangerouslySetInnerHTML`.
-
-To prevent this:
-- Every valid React element contains a special property: `element.$$typeof = Symbol.for('react.transitional.element')` (or `Symbol.for('react.element')`).
-- Because standard JSON cannot serialize `Symbol` primitives, an injected JSON payload cannot contain a true Symbol.
-- When React renders, it verifies `element.$$typeof === REACT_ELEMENT_TYPE`. If the Symbol is missing or invalid, React refuses to render the object and logs an error, neutralising the XSS attack vector completely.
+### Why React 19 Uses `Symbol.for('react.transitional.element')`
+Every object returned by `_jsx()` is tagged with `$$typeof`:
+- In React 18, this was `Symbol.for('react.element')`.
+- In React 19, React transitioned to `Symbol.for('react.transitional.element')` as part of internal element/ref-prop unification (moving `ref` from a special top-level field into `props.ref`).
+- Because `Symbol` values cannot be represented in JSON, an untrusted JSON payload from a compromised API or database can never forge a valid React element.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Memory Efficiency**: In React 19, the automatic JSX transform reduces object allocation overhead by passing children directly inside the single `props` bag, reducing GC pressure during heavy render loops.
-- **Compiler Hoisting**: Static JSX elements that contain no variable expressions (e.g. `<div className="divider" />`) can be hoisted outside of component render functions by the React Compiler, creating a single immutable object shared across all renders.
+- **Smaller bundles & faster allocation**: `_jsx(type, props, key)` avoids `Object.assign`/argument-slicing overhead from `React.createElement`.
+- **Static JSX hoisting**: React Compiler 1.0 lifts constant JSX (like `<span className="dot" />`) into cached slots or module constants so zero new element objects are allocated on re-renders.
+- **Tree-shaking**: Keeping `domain/`, `api/`, and `state/` in `.ts` files ensures non-UI unit tests and workers never pull `react/jsx-runtime` into their module graph.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **ARIA Attribute Transpilation**: Unlike standard HTML where attributes are kebab-cased (`aria-hidden`, `tabindex`), JSX preserves `aria-*` and `data-*` in hyphenated format, but transforms other DOM attributes into camelCase (`tabIndex`, `className`, `htmlFor`).
+- **Attribute casing rules in JSX**: Standard DOM attributes use camelCase (`tabIndex`, `className`, `htmlFor`, `readOnly`), whereas **`aria-*`** and **`data-*`** attributes preserve hyphenated kebab-case (`aria-label`, `aria-describedby`, `data-testid`) so assistive technologies and DOM APIs receive exact attribute names.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
 ```tsx
+// ui/UserBadge.test.tsx (Props-only UI test)
 import { render, screen } from '@testing-library/react';
 import { describe, it, expect } from 'vitest';
 import { UserBadge } from './UserBadge';
 
-describe('JSX Transformation Verification', () => {
-  it('renders compiled markup accurately', () => {
+describe('UserBadge', () => {
+  it('renders compiled JSX markup with expected classes', () => {
     render(<UserBadge name="Alice" role="Admin" />);
 
     expect(screen.getByText('Alice')).toBeInTheDocument();
@@ -245,28 +230,29 @@ describe('JSX Transformation Verification', () => {
 
 ---
 
-## 9. Version History & Migration
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | JSX Transform Specification |
-| :--- | :--- |
-| **React 0.14–16** | `React.createElement` (requires `import React from 'react'`) |
-| **React 17** | Modern Automatic Transform introduced via `react/jsx-runtime` |
-| **React 18 & 19** | Modern Automatic Transform is the universal standard; `$$typeof` modernized |
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Introduced automatic JSX transform (`react/jsx-runtime`) | Set `"jsx": "react-jsx"` in `tsconfig.json`; remove unused `import React` |
+| **React 18** | Automatic transform adopted as default across Vite/Babel/SWC | Same runtime contract; `key` spread warnings tightened |
+| **React 19** | `$$typeof` updated to `react.transitional.element`; `ref` is now a regular prop inside `props` | Remove `forwardRef`; never spread `key` inside `{...props}` |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Never Deserialize Untrusted Elements**: Never use `eval()` or un-sanitized deserializers to reconstruct components. Trust React's JSX compiler and static Symbol validation to maintain XSS boundaries.
+- **Never bypass JSX element creation**: Never construct raw element objects manually or use `eval()` to deserialize UI from strings.
+- **Avoid `dangerouslySetInnerHTML`**: JSX escapes text children automatically by default. Only render sanitized HTML (e.g. DOMPurify in `domain/`/`shared/`) when rich HTML is explicitly required.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Eliminating 15,000 Unnecessary Imports in an Enterprise App
-A legacy enterprise application contained 15,000 `.tsx` files, every single one beginning with `import React from 'react';`.
-- By configuring TypeScript `compilerOptions.jsx: "react-jsx"` and running the official React automated codemod (`npx react-codemod update-react-imports`), the team removed all 15,000 unused imports in seconds.
-- Resulted in cleaner code reviews, reduced cognitive clutter, and slightly faster IDE language server indexing.
+### Migrating an Enterprise Monorepo to `react-jsx` + React 19
+A 12-package enterprise monorepo had mixed `"jsx": "react"` and `"jsx": "react-jsx"` configs, causing duplicate `React` namespace imports and failing `forwardRef` cleanup.
+- **Action**: Standardized every `tsconfig.json` to `"jsx": "react-jsx"`, ran `npx react-codemod update-react-imports`, and added an ESLint rule banning `.tsx` files outside `ui/` and `model/` containers.
+- **Outcome**: Removed over 10,000 redundant `import React` lines, eliminated `forwardRef` wrappers in `ui/`, and enabled React Compiler 1.0 across all UI packages.
 
 ---
 
@@ -274,44 +260,42 @@ A legacy enterprise application contained 15,000 `.tsx` files, every single one 
 
 <details>
 <summary>1. What does JSX compile to in modern React 19?</summary>
-In modern React, JSX compiles into calls to <code>_jsx(type, props, key)</code> or <code>_jsxs(type, props, key)</code> imported automatically from <code>react/jsx-runtime</code>. It no longer compiles to <code>React.createElement</code>.
+JSX compiles to calls to <code>_jsx(type, props, key)</code> or <code>_jsxs(type, props, key)</code> imported automatically from <code>react/jsx-runtime</code> (or <code>_jsxDEV</code> from <code>react/jsx-dev-runtime</code> in development), rather than <code>React.createElement</code>.
 </details>
 
 <details>
-<summary>2. Why did the React team introduce the modern automatic JSX transform?</summary>
-1. To eliminate the confusing requirement of writing <code>import React from 'react'</code> in files that only used JSX syntax.
-2. To improve bundle size and memory allocation by passing props and children in a single object.
-3. To enable future compiler optimizations (like static JSX hoisting).
+<summary>2. Why did React introduce the automatic JSX transform?</summary>
+To eliminate the need for <code>import React from 'react'</code> in every JSX file, reduce bundle and object-allocation overhead by passing children inside <code>props</code>, and pass <code>key</code> as a separate 3rd parameter.
 </details>
 
 <details>
 <summary>3. What is the difference between _jsx and _jsxs?</summary>
-<code>_jsx</code> is used for elements with single or no children. <code>_jsxs</code> is used for elements with static multiple children (passed as an array). This allows the runtime reconciler to skip dynamic key checking on static children.
+<code>_jsx</code> is emitted for elements with 0 or 1 child, while <code>_jsxs</code> is emitted when an element has static multiple children (passed as an array), signaling to the reconciler that the children array is a static tuple.
 </details>
 
 <details>
-<summary>4. Why must custom React components start with a capital letter in JSX?</summary>
-The JSX compiler uses capitalization to differentiate between native HTML elements and custom components. An element starting with a lowercase letter (e.g. <code>&lt;div /&gt;</code>) compiles to a string type (<code>_jsx("div", ...)</code>). An element starting with a capital letter (e.g. <code>&lt;Button /&gt;</code>) compiles to a direct reference to the component function or class (<code>_jsx(Button, ...)</code>).
+<summary>4. Why must custom React components start with an uppercase letter?</summary>
+The JSX compiler treats lowercase tag names (<code>&lt;div /&gt;</code>) as HTML string types (<code>_jsx("div", ...)</code>) and uppercase names (<code>&lt;Button /&gt;</code>) as JavaScript identifier references (<code>_jsx(Button, ...)</code>).
 </details>
 
 <details>
-<summary>5. What is the $$typeof property on a React element and why is it important?</summary>
-<code>$$typeof</code> is a security mechanism implemented as a Symbol (<code>Symbol.for('react.transitional.element')</code>). Because JSON cannot contain Symbol values, malicious JSON payloads from attackers cannot fake valid React elements, effectively preventing cross-site scripting (XSS) via injected element structures.
+<summary>5. What is $$typeof on a React element and how does it prevent XSS?</summary>
+<code>$$typeof</code> is a Symbol (<code>Symbol.for('react.transitional.element')</code> in React 19). Because JSON cannot serialize Symbols, malicious JSON payloads from an API cannot forge valid React elements.
 </details>
 
 <details>
-<summary>6. How do you configure TypeScript to use the modern JSX transform?</summary>
-In <code>tsconfig.json</code>, set <code>"compilerOptions": { "jsx": "react-jsx" }</code>. For development with debug metadata, use <code>"react-jsxdev"</code>.
+<summary>6. How do you configure TypeScript for the modern JSX transform?</summary>
+Set <code>"jsx": "react-jsx"</code> in <code>tsconfig.json</code> <code>compilerOptions</code> (Vite handles dev vs prod runtime automatically).
 </details>
 
 <details>
-<summary>7. Why is calling a component as a plain function MyComponent() an anti-pattern?</summary>
-When you call <code>MyComponent()</code> directly, React treats its return value as part of the parent component's render output. It does NOT allocate a separate Fiber node, meaning hooks called inside <code>MyComponent</code> are incorrectly bound to the parent, breaking encapsulation, memoization, and error boundary isolation.
+<summary>7. Why is calling MyComponent(props) directly an anti-pattern?</summary>
+Calling a component as a plain function executes its hooks inside the <em>parent's</em> Fiber node instead of allocating its own Fiber, breaking hook order, state isolation, memoization, and error boundaries.
 </details>
 
 <details>
-<summary>8. How does JSX handle booleans, null, and undefined as children?</summary>
-In JSX, <code>false</code>, <code>null</code>, <code>undefined</code>, and <code>true</code> are valid children that simply render nothing. This facilitates conditional rendering idioms like <code>{isOpen && &lt;Modal /&gt;}</code>. Note that the number <code>0</code> is truthy in rendering and WILL render on screen.
+<summary>8. How does JSX render booleans, null, undefined, and 0?</summary>
+<code>false</code>, <code>true</code>, <code>null</code>, and <code>undefined</code> render nothing. However, the number <code>0</code> is rendered as the text <code>"0"</code>, which is why <code>{count &gt; 0 &amp;&amp; &lt;Badge /&gt;}</code> is safer than <code>{count &amp;&amp; &lt;Badge /&gt;}</code>.
 </details>
 
 ---
@@ -319,30 +303,37 @@ In JSX, <code>false</code>, <code>null</code>, <code>undefined</code>, and <code
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Manual _jsx Element Construction</summary>
+<summary>Exercise 1 (Easy): Manual `_jsx` Element Construction</summary>
 
-**Specification**: Construct a valid virtual DOM element object manually using `_jsx` from `react/jsx-runtime` and render it.
+Construct a valid React element manually using `_jsx` from `react/jsx-runtime`.
 
 ```tsx
 import { jsx as _jsx } from 'react/jsx-runtime';
 
-export function ManualElement() {
+export function ManualAlert() {
   return _jsx('div', {
+    role: 'alert',
     className: 'alert',
-    children: 'Manual JSX runtime element'
+    children: 'Manual JSX runtime element',
   });
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Capitalization Transformer</summary>
+<summary>Exercise 2 (Easy): Dynamic Capitalized Tag Component</summary>
 
-**Specification**: Write a function component that dynamically accepts a tag name (e.g. `'h1'` or `'p'`) and renders it cleanly.
+Write a component that accepts a tag name prop `as` (`'h1' | 'h2' | 'p' | 'div'`) and renders it using JSX capitalization rules.
 
 ```tsx
-export function DynamicTag({ as: Component = 'div', text }: { as?: 'h1' | 'h2' | 'p' | 'div'; text: string }) {
-  return <Component className="dynamic-text">{text}</Component>;
+export function DynamicText({
+  as: Tag = 'div',
+  text,
+}: {
+  as?: 'h1' | 'h2' | 'p' | 'div';
+  text: string;
+}) {
+  return <Tag className="dynamic-text">{text}</Tag>;
 }
 ```
 </details>
@@ -350,27 +341,24 @@ export function DynamicTag({ as: Component = 'div', text }: { as?: 'h1' | 'h2' |
 <details>
 <summary>Exercise 3 (Medium): Validating React Element Identity</summary>
 
-**Specification**: Write a type guard `isReactElement(obj)` that safely checks if an unknown object is a valid React element using `React.isValidElement`.
+Write a type guard `isReactElement` using `isValidElement` from `'react'`.
 
 ```tsx
-import React from 'react';
+import { isValidElement, type ReactElement } from 'react';
 
-export function isReactElement(value: unknown): value is React.ReactElement {
-  return React.isValidElement(value);
+export function isReactElement(value: unknown): value is ReactElement {
+  return isValidElement(value);
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Number Zero Conditional Bug Fix</summary>
+<summary>Exercise 4 (Medium): Fix the `0` Conditional Rendering Bug</summary>
 
-**Specification**: Fix a classic JSX bug where `{messages.length && <Badge />}` renders `0` on screen when the list is empty.
+Fix `{messages.length && <Badge />}` so it renders nothing when `messages.length === 0`.
 
 ```tsx
-// BUGGY: {messages.length && <Badge />} -> renders '0' when messages.length === 0
-
-// FIXED: Use boolean conversion or comparison
-export function MessageBadge({ count }: { count: number }) {
+export function InboxBadge({ count }: { count: number }) {
   return (
     <div>
       <span>Inbox</span>
@@ -382,11 +370,11 @@ export function MessageBadge({ count }: { count: number }) {
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): AST Inspector for JSX Compilation</summary>
+<summary>Exercise 5 (Hard): Detect Classic vs Modern JSX Output</summary>
 
-**Specification**: Write a simulated compile checker that verifies whether an input string contains legacy `React.createElement` or modern `_jsx`.
+Write a pure `domain/` helper that inspects compiled JS code and classifies its JSX runtime.
 
-```typescript
+```ts
 export function detectJsxRuntime(sourceCode: string): 'modern' | 'classic' | 'none' {
   if (sourceCode.includes('react/jsx-runtime') || sourceCode.includes('_jsx(')) {
     return 'modern';
@@ -400,15 +388,22 @@ export function detectJsxRuntime(sourceCode: string): 'modern' | 'classic' | 'no
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Custom Dynamic Element Builder</summary>
+<summary>Exercise 6 (Hard): Nested Tag Wrapper Without `dangerouslySetInnerHTML`</summary>
 
-**Specification**: Build a polymorphic builder function that dynamically wraps child elements in nested tags without using innerHTML.
+Build a pure helper that wraps `ReactNode` content in a sequence of semantic tags safely using JSX.
 
 ```tsx
-import React from 'react';
+import type { ReactNode } from 'react';
 
-export function wrapInTags(content: React.ReactNode, tags: Array<'strong' | 'em' | 'span'>): React.ReactNode {
-  return tags.reduceRight((acc, Tag) => <Tag>{acc}</Tag>, content);
+export function wrapInTags(
+  content: ReactNode,
+  tags: ReadonlyArray<'strong' | 'em' | 'span'>,
+): ReactNode {
+  return tags.reduceRight<ReactNode>((acc, Tag) => <Tag>{acc}</Tag>, content);
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Forms Basics](./07-forms-basics.md) | [Module Index](./README.md) | [Next: Component Purity and Side Effects →](./09-component-purity-and-side-effects.md)

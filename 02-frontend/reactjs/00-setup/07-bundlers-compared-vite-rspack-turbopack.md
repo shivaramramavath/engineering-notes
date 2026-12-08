@@ -1,96 +1,99 @@
-# Bundlers Compared: Vite, Rspack, Turbopack, and Legacy Webpack
+# Bundlers Compared: Vite 8, Rspack, Turbopack, and CRA Deprecation
 
 - **Topic**: `00-setup`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: Vite 6.0, Rspack 1.0, Turbopack (Next.js 15), Webpack 5.95
-- **Bundle / compiler notes**: Compares native ESM development against Rust-based bundlers and production rollup outputs.
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Vite 8 unifies dev and production bundling on Rolldown (Rust), while Rspack and Turbopack target Webpack-compatible and Next.js-native Rust pipelines respectively. Create React App (CRA) is deprecated and unmaintained.
 
 ---
 
 ## 1. Concept Overview
 
-A frontend bundler takes an application's modular source files (JSX, TSX, CSS, images) and transforms, resolves, and packages them into optimized static assets that browsers can execute efficiently.
+A frontend bundler resolves an application's module graph (TSX, CSS, static assets), runs transforms (TypeScript, React Compiler 1.0, Tailwind CSS v4), and emits cache-busted chunks for browsers.
 
-In the modern React ecosystem, the bundler landscape has undergone a seismic shift away from monolithic Node.js-based bundlers toward **Native ESM (Vite)** and **Rust-powered compilation engines (Rspack, Turbopack)**:
-1. **Webpack (The Legacy Standard)**: Bundles the entire dependency graph in memory before serving. Historically powerful via its plugin ecosystem, but suffers from slow cold starts and sluggish Hot Module Replacement (HMR) in large codebases.
-2. **Vite (The Modern Industry Standard for SPAs)**: Uses unbundled native ES Modules during development via esbuild for instant server start, and bundles with Rollup (and transitioning to Rolldown) for battle-tested production builds.
-3. **Rspack (The Drop-in High-Performance Successor)**: A Rust port of Webpack's architecture by ByteDance, offering Webpack plugin/loader compatibility with 5–10x build speedups.
-4. **Turbopack (Vercel's Engine)**: Incremental, Rust-based bundler deeply integrated into Next.js.
+The React ecosystem has moved from Node.js-bound Webpack/CRA setups to **Native ESM + Rust engines**:
 
+1. **Vite 8 (Rolldown)**: Serves unbundled Native ES Modules in development and bundles production assets with **Rolldown** (a Rust port of Rollup), eliminating dev/prod bundler drift.
+2. **Rspack**: A Rust-native, Webpack-API-compatible bundler from ByteDance—ideal for migrating massive legacy Webpack monorepos without rewriting custom loaders.
+3. **Turbopack**: Vercel's incremental Rust bundler built into Next.js App Router with fine-grained function-level caching.
+4. **Create React App (CRA)**: Officially deprecated. Relies on unmaintained Webpack 5 + Babel scripts with slow cold starts and no React 19/Compiler integration.
+
+```mermaid
+flowchart LR
+  subgraph Legacy["Legacy Webpack / CRA"]
+    W1["Parse Full Graph in JS"] --> W2["Bundle in Memory"] --> W3["Serve (Slow Cold Start)"]
+  end
+  subgraph Modern["Vite 8 (Rolldown)"]
+    V1["Browser Requests Entry ESM"] --> V2["On-Demand File Transform"] --> V3["Instant Dev + Rolldown Prod"]
+  end
 ```
-Webpack Architecture (Bundle Everything First):
-Entry -> Parse Graph -> Bundle In Memory -> Serve (Slow Cold Start)
 
-Vite Architecture (Native ESM + On-Demand Compilation):
-Browser requests module -> Vite compiles THAT single file on the fly -> Instant!
-```
+In our layered architecture (`ui/`, `model/`, `state/`, `api/`, `domain/`), bundler config lives at the app shell root (`vite.config.ts`). Keeping `domain/` framework-free and `ui/` free of data-fetching imports enables clean route-level code splitting and dead-code elimination.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Performance & Architectural Comparison
+### Bundler Comparison Matrix
 
-| Dimension | Vite 6 | Rspack 1.x | Turbopack | Webpack 5 (Legacy) |
+| Dimension | Vite 8.4 (Rolldown) | Rspack | Turbopack | Legacy CRA / Webpack 5 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Language** | TypeScript + Go (`esbuild`) | Rust | Rust | JavaScript (Node.js) |
-| **Dev Server Model** | Unbundled Native ESM | Bundled (Rust-accelerated) | Incremental Rust Graph | Bundled (JS-based) |
-| **Production Bundler** | Rollup / Rolldown | Native Rust Rspack | Turbopack | Webpack JS |
-| **HMR Latency** | Instant (~10–50ms) | Very Fast (~20–80ms) | Instant (~15–50ms) | Slow in large apps (1–5s+) |
-| **Configuration Style** | Clean, minimal (`vite.config.ts`) | Webpack-compatible syntax | Zero-config / Next.js config | Verbose, complex loaders |
-| **Primary Use Case** | SPAs, component libraries, Vite SSR | Migrating massive Webpack monorepos | Next.js full-stack applications | Legacy enterprise apps |
+| **Core Engine** | Rust (`Rolldown` + `Oxc`) | Rust (`SWC` + Rspack) | Rust (Turbo engine) | JavaScript (Node.js) |
+| **Dev Server Model** | Native ESM on-demand | Rust-bundled dev server | Incremental Rust graph | Full JS in-memory bundle |
+| **Prod Bundler** | **Rolldown** (unified) | Rspack | Turbopack | Webpack 5 |
+| **HMR Latency** | ~10–40ms | ~20–70ms | ~15–50ms | 1–5s+ in large apps |
+| **Config Style** | `vite.config.ts` | Webpack-compatible config | `next.config.ts` | Ejected Webpack / CRACO |
+| **Best Fit** | SPAs, libraries, Vite SSR | Legacy Webpack migrations | Next.js full-stack apps | None (migrate off CRA) |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in Vite 8 + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Build-time module resolution, JSX/TSX compilation, and React Compiler 1.0 AST transforms before browser execution. |
+| **Batching Semantics** | Dev server pre-bundles CJS dependencies once; HMR batches module graph invalidations over WebSocket. |
+| **StrictMode Behavior** | Bundlers preserve `<StrictMode>` in `dev` (`import.meta.env.DEV === true`) and tree-shake dev-only checks in `build`. |
+| **React Compiler Impact** | Vite's `@vitejs/plugin-react` runs `babel-plugin-react-compiler` (or Oxc/SWC pipeline) during transform to auto-memoize components. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Minimal Modern Vite Configuration with React 19
-```typescript
+### Example 1: Minimal Vite 8 + React 19.3 + Tailwind v4 Config (Basic)
+
+```ts
 // vite.config.ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
-  plugins: [
-    react({
-      // React 19 JSX runtime is automatic by default
-    }),
-    tailwindcss(),
-  ],
-  server: {
-    port: 3000,
-    open: true,
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    tsconfigPaths: true, // Native tsconfig path alias resolution in Vite 8
   },
   build: {
     target: 'esnext',
     sourcemap: true,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom'],
-        },
-      },
-    },
   },
 });
 ```
+
 Output:
-```
-// Dev server starts in ~120ms; HMR updates sub-50ms
+
+```text
+VITE v8.4.x ready in ~90 ms; native tsconfigPaths resolves @/ aliases without extra plugins.
 ```
 
-### Example 2: Equivalent Rspack Configuration
-```javascript
-// rspack.config.js
-const { defineConfig } = require('@rspack/cli');
-const rspack = require('@rspack/core');
+### Example 2: Equivalent Rspack Configuration for Webpack Migrations (Realistic)
 
-module.exports = defineConfig({
+```js
+// rspack.config.mjs
+import { defineConfig } from '@rspack/cli';
+import rspack from '@rspack/core';
+
+export default defineConfig({
   entry: './src/main.tsx',
-  resolve: {
-    extensions: ['.ts', '.tsx', '.js'],
-  },
+  resolve: { extensions: ['.ts', '.tsx', '.js'] },
   module: {
     rules: [
       {
@@ -107,75 +110,80 @@ module.exports = defineConfig({
       },
     ],
   },
-  plugins: [
-    new rspack.HtmlRspackPlugin({ template: './index.html' }),
-  ],
+  plugins: [new rspack.HtmlRspackPlugin({ template: './index.html' })],
 });
 ```
+
 Output:
-```
-// Compiles 10,000 modules in under 1.2s using Rust SWC cores
+
+```text
+Rspack compiles TypeScript + React automatic JSX in Rust with Webpack-compatible plugin hooks.
 ```
 
-### Example 3: Measuring Build Times with Performance Hooks
-```typescript
-import { performance } from 'perf_hooks';
+### Example 3: Environment Adapter (`api/` Boundary, Not `ui/`) (Realistic)
 
-export async function benchmarkBuild(buildFn: () => Promise<void>, bundlerName: string) {
-  const start = performance.now();
-  await buildFn();
-  const elapsed = (performance.now() - start).toFixed(2);
-  console.log(`[${bundlerName}] Production build completed in ${elapsed}ms`);
+```ts
+// src/shared/config/env.ts
+export interface AppEnv {
+  apiBaseUrl: string;
+  mode: string;
+}
+
+export function readAppEnv(metaEnv: Record<string, string | boolean | undefined> = import.meta.env): AppEnv {
+  const rawUrl = typeof metaEnv.VITE_API_URL === 'string' ? metaEnv.VITE_API_URL : '/api';
+  const mode = typeof metaEnv.MODE === 'string' ? metaEnv.MODE : 'development';
+  return { apiBaseUrl: rawUrl, mode };
 }
 ```
+
 Output:
-```
-[Vite 6] Production build completed in 412.30ms
-[Legacy Webpack] Production build completed in 3240.15ms
+
+```text
+readAppEnv({ VITE_API_URL: 'https://api.example.com', MODE: 'production' })
+// => { apiBaseUrl: 'https://api.example.com', mode: 'production' }
 ```
 
-### Example 4: Environment Variables Handling Across Bundlers
-```typescript
-// Vite: Uses import.meta.env
-const apiUrlVite = import.meta.env.VITE_API_URL;
+### Example 4: Failure Mode & Fix — `process.env` in Vite Browser Code
 
-// Webpack / Rspack: Uses process.env
-const apiUrlWebpack = process.env.REACT_APP_API_URL;
+```ts
+// BAD: Crashes in Vite browser builds with "ReferenceError: process is not defined"
+// const url = process.env.REACT_APP_API_URL;
 
-export function getApiBaseUrl(): string {
-  // Universal cross-bundler fallback
-  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
-    return import.meta.env.VITE_API_URL;
-  }
-  return process.env.REACT_APP_API_URL || 'http://localhost:8000';
-}
+// GOOD: Use Vite's statically replaced import.meta.env with VITE_ prefix
+export const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 ```
+
 Output:
-```
-// Correctly reads environment variable based on active bundler pipeline
+
+```text
+Vite statically replaces import.meta.env.VITE_API_URL at build time with zero Node polyfills.
 ```
 
-### Example 5: Code Splitting Dynamic Import Demonstration
+### Example 5: Route-Level Lazy Chunking with Layered Container (Modern React 19)
+
 ```tsx
+// src/app/Routes.tsx (app/ composition layer)
 import { lazy, Suspense } from 'react';
 
-// All modern bundlers recognize dynamic import() as a chunk split point
-const HeavyAnalyticsChart = lazy(() => import('./AnalyticsChart'));
+const AnalyticsContainer = lazy(() =>
+  import('../features/analytics/model/AnalyticsContainer').then((m) => ({
+    default: m.AnalyticsContainer,
+  }))
+);
 
-export function Dashboard() {
+export function AppRoutes() {
   return (
-    <div className="p-4">
-      <h2 className="text-xl font-bold">System Metrics</h2>
-      <Suspense fallback={<div className="h-64 bg-gray-100 animate-pulse" />}>
-        <HeavyAnalyticsChart />
-      </Suspense>
-    </div>
+    <Suspense fallback={<div role="status" aria-busy="true">Loading analytics...</div>}>
+      <AnalyticsContainer />
+    </Suspense>
   );
 }
 ```
+
 Output:
-```
-// Network tab confirms separate chunk 'AnalyticsChart-[hash].js' requested on mount
+
+```text
+Rolldown emits a separate AnalyticsContainer-[hash].js chunk loaded only when rendered.
 ```
 
 ---
@@ -184,51 +192,57 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Using `process.env.VARIABLE` in standard Vite code | Vite does not polyfill Node's `process` object in the browser | Use `import.meta.env.VITE_VARIABLE` |
-| Forgetting `VITE_` prefix on client-side environment variables | Vite ignores non-prefixed variables to prevent leaking server secrets | Prefix all client-facing variables with `VITE_` |
-| Using CommonJS `require()` in Vite modules | Native ESM does not support synchronous `require` | Use standard ES module `import` syntax |
-| Over-configuring Rollup `manualChunks` into tiny fragments | Causes excessive HTTP requests and waterfall delays | Group related vendor dependencies into cohesive chunks |
-| Choosing Webpack for a new greenfield SPA | Massive initial configuration burden and slow dev experience | Default to Vite 6 for client-side React apps |
-| Failing to configure base path (`base: "/my-app/"`) for subpath deployments | Causes asset 404s when hosted on non-root domains | Set `base: process.env.BASE_URL || "/"` in `vite.config.ts` |
+| Using `process.env.REACT_APP_*` in Vite | Vite does not polyfill Node's `process` in browser bundles | Use `import.meta.env.VITE_*` behind a typed `shared/config/env.ts` helper |
+| Importing `import.meta.env` directly inside `ui/` | Couples presentational components to bundler globals | Pass config values down via props from `model/` or `app/` |
+| Starting new SPAs with Create React App | CRA is deprecated, unmaintained, and lacks React 19/Compiler support | Scaffold with `npm create vite@latest` using React + TypeScript |
+| Over-splitting `manualChunks` per small package | Creates HTTP request waterfalls and slows first paint | Group stable vendor frameworks (`react`, `react-dom`) into cohesive chunks |
+| Using `require()` in Vite ESM modules | Browser native ESM has no synchronous `require` | Use static `import` or dynamic `import()` |
+| Omitting `base` on subpath deployments | Asset URLs resolve to `/` instead of `/subpath/` and 404 | Configure `base: '/subpath/'` in `vite.config.ts` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### How HMR Works with React Fast Refresh
-Both Vite and Rspack integrate **React Fast Refresh** (`@vitejs/plugin-react` and `@rspack/plugin-react-refresh`):
-1. During compilation, the bundler transforms component definitions by wrapping them with registration hooks (`$RefreshReg$`, `$RefreshSig$`).
-2. When a file is edited, the HMR server sends a WebSocket message containing the updated module code.
-3. React Fast Refresh compares component signatures:
-   - If only the render function or JSX changed, React re-renders the component in-place, **preserving its existing `useState` and `useRef` values**.
-   - If hooks were added, removed, or reordered, Fast Refresh forces a clean remount of that component subtree to prevent state corruption.
+### React Fast Refresh & Fiber State Preservation
+1. `@vitejs/plugin-react` instruments each exported React component with `$RefreshReg$` and `$RefreshSig$` (hashing the component's hook call order).
+2. On file save, Vite pushes the updated ESM module over WebSocket.
+3. React Fast Refresh compares the new `$RefreshSig$` against the mounted Fiber's hook signature:
+   - **Same hook signature**: React updates the component's render function in-place and re-renders while preserving `fiber.memoizedState` (`useState`, `useRef` values).
+   - **Changed hook signature**: React discards and remounts the subtree so hook linked-list indices cannot corrupt.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Rolldown Future**: Vite is actively developing **Rolldown** (a Rust port of Rollup), which will unify the fast esbuild development server with the production bundler, eliminating behavioral discrepancies between dev and build.
-- **Tree-Shaking Efficiency**: Native ES Module imports enable bundlers to eliminate dead code reliably via static syntax analysis.
+- **Rolldown Unification**: Vite 8 replaces Rollup + esbuild splitting with Rust-native Rolldown, cutting production build times dramatically while keeping Rollup plugin compatibility.
+- **React Compiler 1.0**: Runs during the bundler's JS/TSX transform phase, emitting memoized Fiber cache checks (`useMemoCache`) so UI re-renders skip unchanged JSX subtrees automatically.
+- **Tree-Shaking**: Side-effect-free ES modules in `domain/` and `shared/utils/` are dead-code eliminated by Rolldown static analysis.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Lazy Chunk Loading States**: When using dynamic `React.lazy()` chunking, always provide accessible fallback UI with `role="status"` or `aria-busy="true"` so screen readers acknowledge that content is loading.
+- Always provide an accessible `<Suspense fallback={...}>` with `role="status"` and `aria-busy="true"` when lazy-loading bundler chunks so screen readers announce loading transitions.
+- Avoid layout shift (CLS) by sizing skeleton fallbacks to match the lazy chunk's container.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-```typescript
+```ts
+// src/shared/config/env.test.ts
 import { describe, it, expect } from 'vitest';
-import { getApiBaseUrl } from './envHelper';
+import { readAppEnv } from './env';
 
-describe('Bundler Environment Resolution', () => {
-  it('resolves API URL accurately', () => {
-    const url = getApiBaseUrl();
-    expect(url).toBeDefined();
-    expect(typeof url).toBe('string');
+describe('readAppEnv', () => {
+  it('reads VITE_API_URL and MODE when provided', () => {
+    const env = readAppEnv({ VITE_API_URL: 'https://api.acme.dev', MODE: 'production' });
+    expect(env).toEqual({ apiBaseUrl: 'https://api.acme.dev', mode: 'production' });
+  });
+
+  it('falls back to /api when VITE_API_URL is absent', () => {
+    const env = readAppEnv({});
+    expect(env.apiBaseUrl).toBe('/api');
   });
 });
 ```
@@ -237,70 +251,67 @@ describe('Bundler Environment Resolution', () => {
 
 ## 9. Version History & Migration
 
-| Era | Dominant Bundler | Key Characteristics |
+| Era | Bundler Baseline | Migration Notes |
 | :--- | :--- | :--- |
-| **2015–2020** | Webpack 1–4 (via CRA) | Slow, monolithic bundling, Babel transpilation |
-| **2021–2023** | Vite 2–4 | Native ESM revolution, instant cold start, esbuild |
-| **2024–2026+** | Vite 6 / Rspack / Turbopack | Rust-native compilers, Lightning CSS, Rolldown unification |
+| **2016–2021** | Create React App / Webpack 4–5 | Monolithic JS bundling; migrate off CRA to Vite 8 or Next.js/Turbopack. |
+| **2021–2025** | Vite 2–6 (esbuild + Rollup) | Native ESM dev server; Rollup production builds. |
+| **2026+** | **Vite 8.4 (Rolldown)** / Rspack / Turbopack | Unified Rust bundling (`Rolldown`), native `tsconfigPaths`, Vite 8 strict file-serving defaults. |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Preventing Secret Leaks**: Never put private API keys, database credentials, or server secrets in client-side bundler env files. Anything bundled into client JS is completely visible to any user via DevTools.
+- **Never store secrets in `VITE_*` variables**: Every `import.meta.env.VITE_*` value is inlined into client JS and readable in browser DevTools.
+- **Vite 8 File-Serving Hardening**: Keep `server.fs.strict: true` (default) in `vite.config.ts` so the dev server never exposes files outside the workspace root.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Migrating a 250,000-Line Webpack Monorepo to Rspack
-An enterprise dashboard suffered from an 85-second cold start and 4.5-second HMR latency on Webpack 5.
-- Because the repository relied on 30+ complex Webpack plugins, switching to Vite required rewriting too many custom loaders.
-- Team dropped in Rspack as a direct replacement.
-- Cold start plummeted from **85s to 4.2s** (20x improvement), and HMR latency dropped from **4500ms to 75ms**, saving engineers hours of developer downtime daily.
+An engineering team maintaining a 200k-LOC Webpack 5 / CRA-ejected portal faced 65-second cold starts and broken React 19 upgrades. Because they had 25 custom Webpack loaders, they migrated first to **Rspack** in 2 sprints (cutting cold starts to 3.8s), then extracted greenfield micro-apps onto **Vite 8 (Rolldown)** with `tsconfigPaths: true` and React Compiler 1.0 enabled.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why is Vite's dev server exponentially faster than Webpack?</summary>
-Webpack bundles the entire dependency graph in memory before serving files. As an application grows, dev server startup degrades linearly or worse. Vite does NOT bundle source code in dev: it serves source files as Native ES Modules directly to the browser. The browser requests only the specific files needed for the current screen, and Vite compiles them on-demand using esbuild.
+<summary>1. Why did Create React App (CRA) get deprecated?</summary>
+CRA coupled React apps to an opaque, unmaintained Webpack 5 + Babel setup with slow cold starts, no native ESM dev server, and no built-in support for modern React 19/SSR/Compiler workflows. The React team recommends Vite for SPAs or full-stack frameworks like Next.js/React Router.
 </details>
 
 <details>
-<summary>2. What is the role of esbuild in Vite?</summary>
-Vite uses esbuild (written in Go) for pre-bundling third-party CommonJS/UMD dependencies into clean ESM and for fast TypeScript/JSX transpilation during development.
+<summary>2. What changed in Vite 8 compared to Vite 6?</summary>
+Vite 8 adopts <strong>Rolldown</strong> (Rust-based Rollup replacement) to unify development pre-bundling and production bundling in one fast Rust engine, and includes native <code>resolve.tsconfigPaths</code> support.
 </details>
 
 <details>
-<summary>3. Why doesn't Vite use esbuild for production bundling?</summary>
-While esbuild is blazing fast, its JavaScript API and CSS code-splitting capabilities are not as mature or fine-grained as Rollup's. Vite uses Rollup for production builds to produce optimal chunk splitting, tree-shaking, and plugin flexibility.
+<summary>3. Why is Vite's dev server faster than Webpack's?</summary>
+Webpack bundles the entire dependency graph before serving. Vite serves source files as Native ES Modules on demand, transforming only the modules requested by the current route.
 </details>
 
 <details>
-<summary>4. What is Rspack and when should you choose it over Vite?</summary>
-Rspack is a high-performance, Rust-based bundler developed by ByteDance designed to be a drop-in replacement for Webpack. Choose Rspack when migrating large legacy enterprise codebases that depend heavily on complex Webpack loaders, plugins, and custom compilation hooks that cannot easily be ported to Vite.
+<summary>4. When should a team choose Rspack over Vite?</summary>
+Choose Rspack when migrating a large legacy Webpack codebase that relies heavily on custom Webpack loaders and plugins that would be too expensive to rewrite for Vite/Rolldown.
 </details>
 
 <details>
-<summary>5. How does React Fast Refresh preserve state during HMR?</summary>
-React Fast Refresh instruments component definitions with internal signatures. When code changes, it updates the component's prototype and forces a re-render while leaving the Fiber node's <code>memoizedState</code> (holding state and refs) untouched, as long as hook counts and types have not altered.
+<summary>5. What is Turbopack?</summary>
+Turbopack is Vercel's incremental Rust bundler integrated into Next.js, using function-level memoization to recompute only changed graph nodes.
 </details>
 
 <details>
-<summary>6. How do environment variables differ between Vite and Webpack?</summary>
-In Webpack (and Create React App), variables are accessed via <code>process.env.REACT_APP_*</code>. In Vite, variables are accessed via the ESM standard <code>import.meta.env.VITE_*</code>, and <code>process</code> is not polyfilled in the browser by default.
+<summary>6. How does React Fast Refresh preserve component state on edit?</summary>
+It hashes each component's hook signature. If only JSX or render logic changes, Fast Refresh updates the component in-place and preserves Fiber <code>memoizedState</code>; if hook order changes, it safely remounts.
 </details>
 
 <details>
-<summary>7. What is Turbopack?</summary>
-Turbopack is an incremental bundler written in Rust by the creators of Webpack and Vercel. It is built directly into Next.js and uses function-level caching (via the Turbo engine) to avoid ever recalculating unchanged work.
+<summary>7. Why does Vite require a VITE_ prefix on client environment variables?</summary>
+To prevent accidentally bundling server secrets (like <code>DATABASE_URL</code> or <code>AWS_SECRET_KEY</code>) from <code>.env</code> files into public browser JavaScript.
 </details>
 
 <details>
-<summary>8. What is Rolldown?</summary>
-Rolldown is an ongoing project by the Vite team to rewrite Rollup in Rust. Once complete, it will replace Rollup in Vite, providing near-esbuild speeds for production builds with complete Rollup plugin compatibility.
+<summary>8. How do you code-split a layered feature without coupling ui/ to the router?</summary>
+Lazy-load the feature's thin container in <code>model/FeatureContainer.tsx</code> from the app router/shell using <code>React.lazy()</code> and <code>&lt;Suspense&gt;</code>, keeping <code>ui/</code> purely presentational.
 </details>
 
 ---
@@ -308,38 +319,29 @@ Rolldown is an ongoing project by the Vite team to rewrite Rollup in Rust. Once 
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Vite Custom Path Aliases</summary>
+<summary>Exercise 1 (Easy): Vite 8 Config with tsconfigPaths</summary>
 
-**Specification**: Configure path aliases (`@/` mapping to `src/`) in `vite.config.ts`.
-
-```typescript
+```ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import path from 'path';
 
 export default defineConfig({
   plugins: [react()],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
-  },
+  resolve: { tsconfigPaths: true },
+  server: { port: 5173 },
 });
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Strict Environment Type Definitions</summary>
+<summary>Exercise 2 (Easy): Typed Vite Environment Declarations</summary>
 
-**Specification**: Write a `vite-env.d.ts` file extending `ImportMetaEnv` with typed custom variables.
-
-```typescript
+```ts
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
   readonly VITE_API_URL: string;
-  readonly VITE_APP_TITLE: string;
-  readonly VITE_ENABLE_ANALYTICS: string;
+  readonly VITE_APP_ENV: 'local' | 'staging' | 'production';
 }
 
 interface ImportMeta {
@@ -349,28 +351,20 @@ interface ImportMeta {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Vendor Chunk Splitting Strategy</summary>
+<summary>Exercise 3 (Medium): Vendor Chunk Splitting in Vite 8</summary>
 
-**Specification**: Configure Rollup output in Vite to isolate `react`, `react-dom`, and large UI libraries into separate vendor chunks.
-
-```typescript
+```ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
   build: {
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('react') || id.includes('react-dom')) {
-              return 'react-core';
-            }
-            if (id.includes('@radix-ui') || id.includes('lucide-react')) {
-              return 'ui-primitives';
-            }
-            return 'vendor';
+          if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
+            return 'react-vendor';
           }
         },
       },
@@ -381,73 +375,58 @@ export default defineConfig({
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Bundle Visualizer Integration</summary>
-
-**Specification**: Add `rollup-plugin-visualizer` to Vite to generate a visual bundle breakdown report on build.
-
-```typescript
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-import { visualizer } from 'rollup-plugin-visualizer';
-
-export default defineConfig({
-  plugins: [
-    react(),
-    visualizer({
-      open: false,
-      filename: 'dist/stats.html',
-      gzipSize: true,
-      brotliSize: true,
-    }),
-  ],
-});
-```
-</details>
-
-<details>
-<summary>Exercise 5 (Hard): Dynamic Route Prefetcher</summary>
-
-**Specification**: Implement a custom prefetch utility that triggers network prefetching of lazy chunk components on link hover.
+<summary>Exercise 4 (Medium): Accessible Lazy Chunk Boundary</summary>
 
 ```tsx
-import { ComponentType } from 'react';
+import { lazy, Suspense } from 'react';
 
-type ComponentLoader = () => Promise<{ default: ComponentType<any> }>;
+const SettingsContainer = lazy(() => import('./SettingsContainer'));
 
-export function prefetchComponent(loader: ComponentLoader) {
-  // Executing the import() promise triggers browser chunk fetch
-  loader().catch((err) => console.warn('Prefetch failed', err));
-}
-
-export function PrefetchLink({ to, loader, children }: { to: string; loader: ComponentLoader; children: React.ReactNode }) {
+export function SettingsRoute() {
   return (
-    <a href={to} onMouseEnter={() => prefetchComponent(loader)} className="text-blue-500 hover:underline">
-      {children}
-    </a>
+    <Suspense fallback={<p role="status" aria-busy="true">Loading settings...</p>}>
+      <SettingsContainer />
+    </Suspense>
   );
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Custom Vite HTML Transform Plugin</summary>
+<summary>Exercise 5 (Hard): Custom Vite HTML Build Metadata Plugin</summary>
 
-**Specification**: Write a custom inline Vite plugin that injects a build timestamp and git commit SHA meta tag into `index.html`.
+```ts
+import type { Plugin } from 'vite';
 
-```typescript
-import { Plugin } from 'vite';
-
-export function injectBuildMetadataPlugin(commitSha: string): Plugin {
+export function buildMetaPlugin(commitSha: string): Plugin {
   return {
-    name: 'inject-build-metadata',
+    name: 'build-meta-plugin',
     transformIndexHtml(html) {
-      const metaTags = `
-        <meta name="build-time" content="${new Date().toISOString()}" />
-        <meta name="commit-sha" content="${commitSha}" />
-      `;
-      return html.replace('</head>', `${metaTags}\n</head>`);
+      return html.replace(
+        '</head>',
+        `  <meta name="x-commit-sha" content="${commitSha}" />\n</head>`
+      );
     },
   };
 }
 ```
 </details>
+
+<details>
+<summary>Exercise 6 (Hard): Migrating CRA Env Helper to Vite</summary>
+
+```ts
+export function getEnvVar(
+  viteKey: `VITE_${string}`,
+  fallback: string,
+  env: Record<string, unknown> = import.meta.env
+): string {
+  const val = env[viteKey];
+  return typeof val === 'string' && val.length > 0 ? val : fallback;
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: React Versions and Upgrade Guide](./06-react-versions-and-upgrade-guide.md) | [Module Index](./README.md) | [Next: StrictMode and Development Behaviours →](./08-strict-mode-and-dev-behaviours.md)

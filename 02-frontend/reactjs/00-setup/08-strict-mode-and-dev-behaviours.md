@@ -1,194 +1,184 @@
 # StrictMode and Development Behaviours
 
 - **Topic**: `00-setup`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: StrictMode is purely a development-only tool. It compiles away with zero runtime or bundle impact in production builds.
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `<StrictMode>` is a development-only wrapper (`NODE_ENV !== 'production'`). It compiles away to a zero-overhead pass-through in production builds and validates the purity assumptions required by React Compiler 1.0.
 
 ---
 
 ## 1. Concept Overview
 
-`<React.StrictMode>` is a development-only wrapper component that enables a suite of internal runtime checks, deprecation warnings, and behavioral stress tests to help developers write pure, resilient components compatible with Concurrent React.
+`<StrictMode>` is React's built-in development stress-tester. It does not render any visible DOM elements; instead, it intentionally double-invokes pure computations and simulates effect unmount/remount cycles so latent bugs surface immediately in local development rather than in production.
 
-The most widely discussed and misunderstood feature of StrictMode is **double invocation**:
-1. **Components and state initializers render twice**.
-2. **Effects (`useEffect`, `useLayoutEffect`) mount, unmount, and immediately re-mount (`Mount -> Cleanup -> Remount`)**.
+Specifically, in development under `<StrictMode>`:
+1. **Render bodies, `useState` initializers, `useReducer` reducers, and `useMemo` callbacks run twice** to expose impure mutations.
+2. **Effects (`useEffect`, `useLayoutEffect`) run `Mount -> Cleanup -> Remount`** to expose missing cleanups, leaked listeners, and un-aborted network requests.
+3. **Deprecated APIs** (`findDOMNode`, legacy string refs, legacy context) trigger immediate console warnings.
 
-This intentional behavior is **not a bug**; it is a sanity check designed to catch:
-- Impure component renders (mutating variables or objects during render).
-- Missing cleanup functions in effects (leaking event listeners, intervals, sockets).
-- Incomplete state reset handling when components unmount and remount (essential for Fast Refresh, offscreen caching, and Activity components).
-
+```mermaid
+flowchart LR
+  M["Mount + Render (x2 in Dev)"] --> E1["Run useEffect Setup"]
+  E1 --> C["Simulate Cleanup (Dev StrictMode)"]
+  C --> E2["Re-run useEffect Setup"]
+  E2 --> P["Verify Idempotency (matches <Activity> / Fast Refresh)"]
 ```
-Standard Production Lifecycle:
-[ Mount Component ] ──> [ Execute useEffect ]
 
-StrictMode Development Lifecycle (React 18 & 19):
-[ Mount Component ] ──> [ Execute useEffect ]
-          │
-          ▼  (React simulates immediate unmount & remount)
-[ Run Cleanup ] ──────> [ Re-execute useEffect ]
-```
+In our layered architecture, keeping `domain/` pure TypeScript and `ui/` purely presentational (props in, events out) eliminates render-phase side effects by construction, while `model/` hooks focus on idempotent effect cleanups.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### What StrictMode Does Under the Hood
+### Development vs Production Matrix
 
-| Behavior | In Development (`<StrictMode>`) | In Production (`NODE_ENV === "production"`) |
+| Behaviour | Development (`<StrictMode>`) | Production (`vite build`) |
 | :--- | :--- | :--- |
-| **Component Render Invocation** | **Called 2x** per update | **Called 1x** per update |
-| **`useState(initializerFn)`** | Initializer called **2x** | Initializer called **1x** |
-| **`useReducer(reducer, init)`** | Reducer called **2x** | Reducer called **1x** |
-| **`useEffect` Execution** | `Mount -> Unmount/Cleanup -> Remount` | `Mount` only |
-| **Console Logs** | Second render logs are slightly dimmed in DevTools | Normal logs |
-| **Deprecated API Detection** | Warns on legacy context, findDOMNode, string refs | Ignored |
+| **Component Function Body** | Invoked **2x** per render | Invoked **1x** per render |
+| **`useState(initFn)` / `useReducer`** | Initializer / reducer invoked **2x** | Invoked **1x** |
+| **`useEffect` / `useLayoutEffect`** | `Setup -> Cleanup -> Setup` | `Setup` only |
+| **Console Output** | Second render's `console.log` is dimmed by React DevTools | Normal logs |
+| **Bundle / Runtime Cost** | Dev-only checks | **Zero** (`StrictMode` is a no-op) |
 
-### Why StrictMode Simulates Remounting
-In modern and future versions of React (such as the `<Activity>` component or tab switching), React preserves the state of hidden components and remounts them when visible again. If an effect does not implement a proper cleanup function, remounting leaks memory and creates duplicate subscriptions. StrictMode surfaces these bugs on day one.
+### Technical Characteristics Table
+
+| Characteristic | Behavior in React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Render double-invocation happens synchronously in `beginWork`; effect double-invocation runs after commit. |
+| **Batching Semantics** | Both render passes are reconciled before commit; only the second render's Fiber output is committed to the DOM. |
+| **StrictMode Behavior** | Verifies component purity, effect cleanup symmetry, and React 19 `<Activity>` / Action idempotency. |
+| **React Compiler Impact** | React Compiler 1.0 assumes components are pure; StrictMode catches impurities that would otherwise break auto-memoization. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Effect Cleanup Bug Caught by StrictMode
+### Example 1: Effect Cleanup Caught by StrictMode (Basic)
+
 ```tsx
+// src/shared/dom-hooks/useWindowWidth.ts (neutral browser hook)
 import { useEffect, useState } from 'react';
 
-// BAD: Missing cleanup creates duplicate listeners!
-export function BuggyWindowListener() {
-  const [width, setWidth] = useState(window.innerWidth);
+export function useWindowWidth(): number {
+  const [width, setWidth] = useState(() => window.innerWidth);
 
   useEffect(() => {
-    const handleResize = () => setWidth(window.innerWidth);
-    window.addEventListener('resize', handleResize);
-    // BUG: Missing return () => window.removeEventListener('resize', handleResize)!
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  return <div>Width: {width}px</div>;
-}
-
-// GOOD: Clean implementation handles unmount/remount
-export function CorrectWindowListener() {
-  const [width, setWidth] = useState(window.innerWidth);
-
-  useEffect(() => {
-    const handleResize = () => setWidth(window.innerWidth);
-    window.addEventListener('resize', handleResize);
-    return () => {
-      window.removeEventListener('resize', handleResize);
-    };
-  }, []);
-
-  return <div>Width: {width}px</div>;
+  return width;
 }
 ```
+
 Output:
-```
-// StrictMode mounts, unmounts, and remounts.
-// In BuggyWindowListener: 2 active listeners now exist in window.
-// In CorrectWindowListener: 1 active listener cleanly maintained.
+
+```text
+StrictMode runs Setup -> Cleanup -> Setup; exactly 1 resize listener remains attached on window.
 ```
 
-### Example 2: Data Fetching Race Condition and AbortController
-```tsx
+### Example 2: AbortController for In-Flight Requests in `model/` (Realistic)
+
+```ts
+// src/features/users/model/useUserSummary.ts (model layer)
 import { useEffect, useState } from 'react';
+import type { UserApiClient, UserSummary } from '../api/userApi';
 
-export function UserProfile({ userId }: { userId: string }) {
-  const [name, setName] = useState<string | null>(null);
+export function useUserSummary(userId: string, api: UserApiClient) {
+  const [user, setUser] = useState<UserSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
 
-    async function loadData() {
-      try {
-        const res = await fetch(`/api/users/${userId}`, { signal: controller.signal });
-        const data = await res.json();
-        setName(data.name);
-      } catch (err: any) {
-        if (err.name !== 'AbortError') {
-          console.error('Fetch failed:', err);
-        }
-      }
-    }
+    api
+      .getById(userId, controller.signal)
+      .then((data) => setUser(data))
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setError(err instanceof Error ? err.message : 'Failed to load user');
+      });
 
-    loadData();
+    return () => controller.abort();
+  }, [userId, api]);
 
-    // Cleanup aborts in-flight network request on unmount
-    return () => {
-      controller.abort();
-    };
-  }, [userId]);
+  return { user, error };
+}
+```
 
+Output:
+
+```text
+First StrictMode effect run is aborted cleanly on simulated unmount; second run resolves and sets user state.
+```
+
+### Example 3: Failure Mode & Fix — Impure Mutation During Render (Edge Case)
+
+```tsx
+// BAD: Mutating an external array during render duplicates items in StrictMode!
+const renderAuditLog: string[] = [];
+
+export function ImpureBadge({ label }: { label: string }) {
+  renderAuditLog.push(label); // Side effect during render!
+  return <span>{label} ({renderAuditLog.length})</span>;
+}
+
+// GOOD: Derive values purely from props/domain; log only inside event handlers or effects
+export function PureBadge({ label, count }: { label: string; count: number }) {
+  return <span>{label} ({count})</span>;
+}
+```
+
+Output:
+
+```text
+ImpureBadge renders "(2)" on first mount in StrictMode; PureBadge renders the exact deterministic count.
+```
+
+### Example 4: Failure Mode & Fix — `useRef(false)` Guard Anti-Pattern
+
+```tsx
+// BAD: Suppressing StrictMode's second effect run breaks <Activity> and Fast Refresh remounts
+// const ran = useRef(false);
+// useEffect(() => { if (ran.current) return; ran.current = true; subscribe(); }, []);
+
+// GOOD: Make setup + cleanup symmetric so remounting always works
+import { useEffect } from 'react';
+
+export function useSubscription(subscribe: () => () => void) {
+  useEffect(() => {
+    const unsubscribe = subscribe();
+    return () => unsubscribe();
+  }, [subscribe]);
+}
+```
+
+Output:
+
+```text
+Symmetric setup/cleanup works identically under StrictMode, <Activity mode="hidden">, and Fast Refresh.
+```
+
+### Example 5: Layered `ui/` + `model/` Separation Under StrictMode (Modern React 19)
+
+```tsx
+// src/features/users/ui/UserBadgeView.tsx (ui/ layer: pure props, zero side effects)
+export interface UserBadgeViewProps {
+  name: string | null;
+  error: string | null;
+}
+
+export function UserBadgeView({ name, error }: UserBadgeViewProps) {
+  if (error) return <p role="alert">{error}</p>;
   return <div>User: {name ?? 'Loading...'}</div>;
 }
 ```
+
 Output:
-```
-// In StrictMode: First request aborted instantly; second request completes cleanly.
-```
 
-### Example 3: Impure Render Mutation Caught by Double Invocation
-```tsx
-// BAD: Mutating external array during render
-const globalLogs: string[] = [];
-
-export function ImpureComponent({ message }: { message: string }) {
-  globalLogs.push(message); // BUG: Side-effect in render!
-  return <div>Logs Count: {globalLogs.length}</div>;
-}
-```
-Output in Dev:
-```
-Logs Count: 2  <-- Double invocation exposes that render pushed twice!
-```
-
-### Example 4: Verifying Production Mode Bypasses StrictMode
-```tsx
-import React, { StrictMode } from 'react';
-
-let renderCount = 0;
-
-export function CountingComponent() {
-  renderCount++;
-  console.log(`Render count: ${renderCount}`);
-  return <div>Rendered</div>;
-}
-
-export function App() {
-  return (
-    <StrictMode>
-      <CountingComponent />
-    </StrictMode>
-  );
-}
-```
-Console in Dev:
-```
-Render count: 1
-Render count: 2
-```
-Console in Production (`npm run build && npm run preview`):
-```
-Render count: 1
-```
-
-### Example 5: StrictMode and Non-Idempotent Storage Updates
-```tsx
-import { useState } from 'react';
-
-// BAD: Side effect inside useState initializer!
-export function BadStorageInit() {
-  const [token] = useState(() => {
-    // Side effect: writing to localStorage in an initializer function!
-    const t = Math.random().toString();
-    localStorage.setItem('auth_token', t);
-    return t;
-  });
-  return <div>Token: {token}</div>;
-}
+```text
+UserBadgeView is 100% pure and idempotent under StrictMode double-renders.
 ```
 
 ---
@@ -197,55 +187,68 @@ export function BadStorageInit() {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Deleting `<StrictMode>` because "useEffect is running twice" | Hides latent subscription leaks, race conditions, and impurity bugs | Fix the missing cleanup function or adopt TanStack Query |
-| Using `useRef(false)` to prevent useEffect running twice | Anti-pattern that actively breaks future remounting and offscreen tabs | Implement proper cleanup functions (`abort()`, `removeEventListener`) |
-| Performing DOM mutations or API requests directly in render | Violates React component purity invariants | Move all side effects into `useEffect` or React 19 Actions |
-| Mutating state objects directly in reducers: `state.items.push(x)` | StrictMode invokes reducers twice; in-place mutations result in duplicate items | Return new immutable copies (`[...state.items, x]`) or use Immer |
-| Forgetting to clear timers: `setTimeout` without `clearTimeout` | Leaks timer callbacks after component unmounts | Return `() => clearTimeout(timer)` from effect |
-| Assuming StrictMode slows down production performance | StrictMode is stripped completely in production builds | Keep StrictMode enabled across all development environments |
+| Deleting `<StrictMode>` from `main.tsx` | Hides memory leaks, race conditions, and impure renders until production | Keep `<StrictMode>` enabled and fix the underlying cleanup or impurity |
+| Using `const didRun = useRef(false)` to skip the 2nd effect | Breaks `<Activity>` hidden-to-visible remounts and Fast Refresh | Implement symmetric `return () => cleanup()` |
+| Mutating state arrays in `useReducer` (`state.items.push(x)`) | Reducer runs twice in StrictMode, duplicating items | Return immutable copies (`[...state.items, x]`) |
+| Firing one-off `POST` mutations inside `useEffect` | Effect runs twice in StrictMode, sending duplicate mutations | Trigger mutations from event handlers or React 19 Actions |
+| Putting `fetch()` or `localStorage.setItem` inside `ui/` render | Violates both render purity and `ui/` layer boundaries | Move data access to `api/` and orchestration to `model/` |
+| Ignoring `AbortError` in effect catch blocks | Aborted StrictMode first-pass requests falsely trigger error UI | Ignore `err.name === 'AbortError'` in cleanup-aborted fetches |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Double Invocation Mechanism in the Fiber Reconciler
-When `workInProgress.mode & ConcurrentMode` and `workInProgress.mode & StrictLegacyMode` (or `StrictExtendedMode`) are enabled:
-1. In `beginWork()`, React executes the functional component body once to construct child fibers.
-2. If in development, React discards the newly created child fibers and **immediately invokes the component function a second time**, reconciling from the second invocation.
-3. This guarantees that if a component contains impure side effects (e.g. `state.count++`), the state divergence becomes immediately obvious.
+### Fiber Reconciler Double-Invocation
+When a Fiber carries `StrictLegacyMode` / `ConcurrentMode` flags in `__DEV__`:
+1. **`beginWork()`** invokes the component function once, then discards its child fibers and invokes it a **second time** before reconciling the returned React elements.
+2. **`commitPassiveUnmountEffects()` / `commitPassiveMountEffects()`** runs the component's `useEffect` cleanup immediately after initial mount and re-runs the setup function, verifying that `setup -> cleanup -> setup` leaves the external system in a clean state.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Production Cost**: In production (`process.env.NODE_ENV === "production"`), `<StrictMode>` evaluates to a simple fragment (`return props.children`), incurring zero DOM nodes and zero overhead.
-- **Compiler Compatibility**: The React Compiler relies on component purity. StrictMode serves as the first line of defense to verify your code follows the Rules of React before the compiler processes it.
+- **Zero Production Overhead**: Production builds strip dev-only double-invocation branches via dead-code elimination (`import.meta.env.DEV === false`).
+- **React Compiler 1.0 Synergy**: React Compiler assumes every component and hook follows the Rules of React (pure renders, immutable props/state). StrictMode is the runtime companion that catches violations during development.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Focus Restoration**: StrictMode remount simulations verify that focus traps (in modals or dropdowns) properly release document focus when unmounted and re-acquire it when remounted.
+- **Focus Trap Symmetry**: StrictMode's simulated unmount/remount immediately verifies that modal/drawer focus traps restore focus on cleanup and re-acquire focus cleanly on remount.
+- **Live Region Stability**: Pure renders ensure `aria-live` / `role="alert"` regions do not announce duplicate messages during double-renders.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
 ```tsx
-import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
 import { StrictMode } from 'react';
-import { CorrectWindowListener } from './CorrectWindowListener';
+import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
+import { useSubscription } from './useSubscription';
 
-describe('StrictMode Verification', () => {
-  it('mounts cleanly under StrictMode without throwing', () => {
-    render(
+function Harness({ subscribe }: { subscribe: () => () => void }) {
+  useSubscription(subscribe);
+  return <div>Active</div>;
+}
+
+describe('StrictMode cleanup symmetry', () => {
+  it('calls cleanup before re-subscribing in StrictMode', () => {
+    const unsubscribe = vi.fn();
+    const subscribe = vi.fn(() => unsubscribe);
+
+    const { unmount } = render(
       <StrictMode>
-        <CorrectWindowListener />
+        <Harness subscribe={subscribe} />
       </StrictMode>
     );
 
-    expect(screen.getByText(/Width:/)).toBeInTheDocument();
+    expect(subscribe).toHaveBeenCalledTimes(2);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Active')).toBeInTheDocument();
+
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(2);
   });
 });
 ```
@@ -254,73 +257,66 @@ describe('StrictMode Verification', () => {
 
 ## 9. Version History & Migration
 
-| React Version | StrictMode Changes |
-| :--- | :--- |
-| **React 16.3** | StrictMode introduced (warns on legacy lifecycle methods, string refs) |
-| **React 18** | Added intentional effect unmount/remount (`Mount -> Cleanup -> Remount`) |
-| **React 19** | StrictMode double-invokes Action handlers and verifies Action idempotency |
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 16.3–17** | Double-invoked render & legacy lifecycle warnings | Wrap root or subtrees in `<StrictMode>`. |
+| **React 18** | Added `Mount -> Cleanup -> Remount` for effects | Add `AbortController` and symmetric cleanups to all `useEffect` hooks. |
+| **React 19.0–19.3** | Verifies Action idempotency, `<Activity>` remounts, and `useEffectEvent` | Use TanStack Query in `model/` for server state and Actions for mutations. |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Preventing Stale Auth Listeners**: Failing to clean up authentication listeners (`supabase.auth.onAuthStateChange`, `firebase.onAuthStateChanged`) leaves listeners attached to unmounted components, creating memory leaks and unauthorized state leaks.
+- **Auth Listener Leaks**: Failing to return `unsubscribe()` from auth or WebSocket effects leaves zombie listeners attached after logout/unmount, risking cross-session data leaks. StrictMode catches missing unsubscribes immediately.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Diagnosing a Duplicate Chat Message Bug
-A developer reported that sending a message in a chat widget caused two identical messages to be sent to the backend during development.
-- **Root Cause**: The developer had put `sendMessageApi(text)` directly inside a `useEffect` with an empty dependency array without an AbortController.
-- **Resolution**: StrictMode caught the bug immediately. The developer realized that data mutations belong in user event handlers (or React 19 Actions), not `useEffect`. Moving the call to `onClick` resolved the issue permanently.
+A team building a live support chat noticed duplicate WebSocket messages in dev and initially blamed React by deleting `<StrictMode>`. After restoring `<StrictMode>`, they discovered their `useChatSocket` hook in `model/` never called `socket.close()` in its `useEffect` cleanup. Adding `return () => socket.close()` fixed both the StrictMode duplicate and a production memory leak when switching tickets.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why does React StrictMode run effects twice in development?</summary>
-In modern React, components can be mounted, unmounted, and remounted without losing state (e.g. during Fast Refresh, tab switching with Activity, or offscreen caching). StrictMode simulates this exact cycle (Mount -> Cleanup -> Remount) in development to expose missing cleanup functions, dangling subscriptions, and unhandled race conditions early.
+<summary>1. Why does StrictMode run useEffect twice in development?</summary>
+To simulate unmount-and-remount lifecycles (such as Fast Refresh, back/forward cache, and React 19 <code>&lt;Activity&gt;</code>) and catch missing cleanup functions, leaked event listeners, and un-aborted fetches early.
 </details>
 
 <details>
-<summary>2. Does StrictMode affect production builds?</summary>
-No. StrictMode is strictly a development-time tool. In production, it does not double-invoke components or effects, adds no extra DOM wrappers, and has zero impact on bundle size or runtime performance.
+<summary>2. Does StrictMode slow down production apps?</summary>
+No. Double-invocation and deprecation checks only run in development builds; in production, <code>&lt;StrictMode&gt;</code> has zero runtime or bundle-size cost.
 </details>
 
 <details>
-<summary>3. Why is using useRef to prevent an effect from running twice an anti-pattern?</summary>
-Using <code>const isMounted = useRef(false)</code> to stop the second run defeats the entire purpose of StrictMode. It guarantees that when your component is legitimately remounted in production (such as navigating back to a cached tab), your effect will fail to run, breaking subscriptions and data loading.
+<summary>3. Why is using a useRef(false) flag to block the second effect run an anti-pattern?</summary>
+It masks missing cleanups and breaks real remounts in production (for example, when <code>&lt;Activity&gt;</code> toggles from <code>hidden</code> back to <code>visible</code>).
 </details>
 
 <details>
-<summary>4. What parts of a component are double-invoked in StrictMode?</summary>
-1. Function component bodies.
-2. <code>useState</code> initializer functions.
-3. <code>useReducer</code> reducer functions.
-4. <code>useMemo</code> calculation functions.
-5. <code>useEffect</code> and <code>useLayoutEffect</code> lifecycles (mount, cleanup, remount).
+<summary>4. Which functions are double-invoked by StrictMode?</summary>
+Function component bodies, <code>useState</code> initializer functions, <code>useReducer</code> reducers, <code>useMemo</code> callbacks, and <code>useEffect</code> / <code>useLayoutEffect</code> setup + cleanup cycles.
 </details>
 
 <details>
-<summary>5. How should data fetching inside useEffect handle StrictMode remounts?</summary>
-Effects performing fetch operations should use an <code>AbortController</code> to cancel the in-flight network request during the cleanup phase, or use a boolean flag (<code>let ignore = false; ... return () => { ignore = true; }</code>) to prevent setting state on aborted fetches.
+<summary>5. How should fetch calls inside useEffect handle StrictMode?</summary>
+Pass an <code>AbortController</code> signal to <code>fetch</code> (or your <code>ApiClient</code>), call <code>controller.abort()</code> in the cleanup function, and ignore <code>AbortError</code> in the catch block—or better yet, use TanStack Query in <code>model/</code>.
 </details>
 
 <details>
-<summary>6. How does StrictMode help the React Compiler?</summary>
-The React Compiler assumes that component render functions are strictly pure. By double-invoking components in development, StrictMode immediately highlights mutations and impurities that would otherwise cause the compiler to produce incorrect memoized code.
+<summary>6. How does StrictMode help React Compiler 1.0?</summary>
+React Compiler relies on render purity and immutability. StrictMode's double-invocation surfaces render-time mutations during development before they can cause subtle memoization bugs.
 </details>
 
 <details>
-<summary>7. Why does console.log appear twice in the browser dev tools?</summary>
-Because the component function runs twice in development under StrictMode. Modern React DevTools automatically dim the second set of logs in the console to indicate that they originated from a StrictMode re-invocation.
+<summary>7. Can StrictMode be enabled incrementally in a legacy app?</summary>
+Yes. You can wrap individual feature subtrees in <code>&lt;StrictMode&gt;</code> while migrating legacy code gradually.
 </details>
 
 <details>
-<summary>8. Can you apply StrictMode to only a small part of your app?</summary>
-Yes. <code>&lt;StrictMode&gt;</code> can be wrapped around any component subtree (e.g. <code>&lt;StrictMode&gt;&lt;NewFeature /&gt;&lt;/StrictMode&gt;</code>) to audit legacy applications incrementally.
+<summary>8. Why do mutations belong in event handlers or Actions instead of useEffect?</summary>
+Effects are for synchronizing with external systems and must be safe to re-run. User-triggered mutations (like creating an order) are not idempotent synchronization and belong in event handlers or React 19 Actions.
 </details>
 
 ---
@@ -328,19 +324,17 @@ Yes. <code>&lt;StrictMode&gt;</code> can be wrapped around any component subtree
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Event Listener Cleanup Guard</summary>
-
-**Specification**: Write a custom hook `useDocumentTitle(title)` that safely updates `document.title` and restores the previous title on unmount.
+<summary>Exercise 1 (Easy): Symmetric Document Title Hook</summary>
 
 ```tsx
 import { useEffect } from 'react';
 
 export function useDocumentTitle(title: string) {
   useEffect(() => {
-    const previousTitle = document.title;
+    const prev = document.title;
     document.title = title;
     return () => {
-      document.title = previousTitle;
+      document.title = prev;
     };
   }, [title]);
 }
@@ -350,54 +344,41 @@ export function useDocumentTitle(title: string) {
 <details>
 <summary>Exercise 2 (Easy): Safe Interval Hook</summary>
 
-**Specification**: Write a `useInterval(callback, delay)` hook that cleans up its `setInterval` timer on unmount.
-
 ```tsx
-import { useEffect, useRef } from 'react';
+import { useEffect, useEffectEvent } from 'react';
 
-export function useInterval(callback: () => void, delay: number | null) {
-  const savedCallback = useRef(callback);
-
-  useEffect(() => {
-    savedCallback.current = callback;
-  }, [callback]);
+export function useInterval(callback: () => void, delayMs: number | null) {
+  const onTick = useEffectEvent(callback);
 
   useEffect(() => {
-    if (delay === null) return;
-    const id = setInterval(() => savedCallback.current(), delay);
-    return () => clearInterval(id);
-  }, [delay]);
+    if (delayMs === null) return;
+    const id = window.setInterval(() => onTick(), delayMs);
+    return () => window.clearInterval(id);
+  }, [delayMs]);
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): StrictMode-Proof Abortable Fetch</summary>
-
-**Specification**: Build an effect hook that fetches data using `AbortController` and ensures state is not set if unmounted during flight.
+<summary>Exercise 3 (Medium): StrictMode-Safe Abortable Fetch Hook</summary>
 
 ```tsx
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
-export function useAbortableFetch<T>(url: string) {
+export function useAbortableJson<T>(url: string) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-
     fetch(url, { signal: controller.signal })
-      .then((res) => res.json())
-      .then((json) => setData(json))
-      .catch((err) => {
-        if (err.name !== 'AbortError') {
-          setError(err.message);
-        }
+      .then((r) => r.json() as Promise<T>)
+      .then(setData)
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setError(err instanceof Error ? err.message : 'Request failed');
       });
-
-    return () => {
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [url]);
 
   return { data, error };
@@ -406,69 +387,69 @@ export function useAbortableFetch<T>(url: string) {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): WebSocket Subscription Lifecycle</summary>
+<summary>Exercise 4 (Medium): Immutable Reducer Safe Under Double-Invocation</summary>
 
-**Specification**: Write a hook `useMockSocket(url, onMessage)` that opens a mock connection on mount, closes it on cleanup, and logs mount/unmount events.
+```ts
+type Action = { type: 'add'; item: string };
 
-```tsx
+export function itemsReducer(state: string[], action: Action): string[] {
+  switch (action.type) {
+    case 'add':
+      return [...state, action.item]; // Never state.push(action.item)
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Realtime Subscription Hook Behind Interface</summary>
+
+```ts
 import { useEffect } from 'react';
 
-export function useMockSocket(url: string, onMessage: (msg: string) => void) {
+export interface RealtimeChannel {
+  subscribe(onMessage: (msg: string) => void): () => void;
+}
+
+export function useRealtimeMessages(channel: RealtimeChannel, onMessage: (msg: string) => void) {
   useEffect(() => {
-    console.log(`Connecting to socket: ${url}`);
-    let active = true;
-
-    const timer = setInterval(() => {
-      if (active) onMessage(`Ping from ${url}`);
-    }, 1000);
-
-    return () => {
-      console.log(`Disconnecting socket: ${url}`);
-      active = false;
-      clearInterval(timer);
-    };
-  }, [url, onMessage]);
+    const unsubscribe = channel.subscribe(onMessage);
+    return () => unsubscribe();
+  }, [channel, onMessage]);
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): State Mutation Detector in Dev</summary>
-
-**Specification**: Implement an experimental higher-order component `withImmutabilityCheck(Component)` that freezes props and state in dev mode using `Object.freeze()`.
+<summary>Exercise 6 (Hard): StrictMode Cleanup Vitest Assertion</summary>
 
 ```tsx
-import React from 'react';
+import { StrictMode, useEffect } from 'react';
+import { render } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
 
-export function withImmutabilityCheck<P extends object>(WrappedComponent: React.ComponentType<P>) {
-  return function GuardedComponent(props: P) {
-    if (process.env.NODE_ENV !== 'production') {
-      Object.freeze(props);
-    }
-    return <WrappedComponent {...props} />;
-  };
-}
-```
-</details>
-
-<details>
-<summary>Exercise 6 (Hard): Custom Replay Hook Verifier</summary>
-
-**Specification**: Build a test harness hook `useRenderAudit(componentName)` that counts render executions and asserts whether the component is running under StrictMode.
-
-```tsx
-import { useRef, useEffect } from 'react';
-
-export function useRenderAudit(name: string) {
-  const renders = useRef(0);
-  renders.current++;
-
+function Probe({ onMount, onCleanup }: { onMount: () => void; onCleanup: () => void }) {
   useEffect(() => {
-    // In StrictMode dev, renders.current will be 2 on first mount!
-    console.log(`[${name}] Initial mount completed with ${renders.current} render passes.`);
-  }, [name]);
-
-  return renders.current;
+    onMount();
+    return onCleanup;
+  }, [onMount, onCleanup]);
+  return null;
 }
+
+it('verifies mount -> cleanup -> mount sequence', () => {
+  const onMount = vi.fn();
+  const onCleanup = vi.fn();
+  render(
+    <StrictMode>
+      <Probe onMount={onMount} onCleanup={onCleanup} />
+    </StrictMode>
+  );
+  expect(onMount).toHaveBeenCalledTimes(2);
+  expect(onCleanup).toHaveBeenCalledTimes(1);
+});
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Bundlers Compared: Vite, Rspack, Turbopack](./07-bundlers-compared-vite-rspack-turbopack.md) | [Module Index](./README.md) | [Next: Monorepo Setup for React →](./09-monorepo-setup-for-react.md)

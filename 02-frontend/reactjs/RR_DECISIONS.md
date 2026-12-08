@@ -1,0 +1,9 @@
+# React Rewrite Decisions Log (`RR_DECISIONS.md`)
+
+| # | Decision | Rationale | Alternative Considered |
+| :-: | :--- | :--- | :--- |
+| 1 | Use `RR_*` prefix for new rewrite tracking docs (`RR_FACTS.md`, `RR_AUDIT.md`, `RR_SCORES.md`, `RR_PLAN.md`, `RR_PROGRESS.md`, `RR_DECISIONS.md`, `RR_CHANGELOG.md`, `RR_FINAL_REPORT.md`) and leave existing `REACT_*.md` untouched except adding a pointer. | Preserves prior pass history as requested while cleanly tracking the layered architecture rewrite. | Overwriting `REACT_*.md` in place. |
+| 2 | Model `motion` (`motion/react`, v15) as the canonical animation library in `21-specializations/animation/` and `_libraries/motion.md`, while keeping `framer-motion` noted as legacy alias. | Matches late-2026 official package name and import path (`motion/react`). | Keeping `framer-motion` as primary name. |
+| 3 | Mark `socket.io-react-hook` as stale/caution in `_libraries/` and teach `socket.io-client` behind a `RealtimeClient` interface + `useSyncExternalStore` hook. | `socket.io-react-hook` is community-only/infrequently updated and couples components directly to socket state. | Dropping the note silently without warning. |
+| 4 | Keep `react-helmet-async` in `_libraries/` as maintained React 19 compatible, while recommending React 19 native `<title>`/`<meta>`/`<link>` first for SPAs. | Covers both modern React 19 native hoisting and legacy SSR head-management migrations. | Removing `react-helmet-async` completely. |
+| 5 | Place scratch verification workspace at `E:\Learning\rr-scratch-workspace\` (outside git repo) with ESLint 10 flat config + `dependency-cruiser` + Vitest + Playwright. | Guarantees zero non-markdown files pollute `02-frontend/reactjs/` while providing real, reproducible compiler/test/lint outputs. | Putting `package.json` inside `02-frontend/reactjs/`. |

@@ -1,140 +1,122 @@
 # Component Purity and Side Effects
 
 - **Topic**: `01-fundamentals`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Component purity is the foundational contract required by the React Compiler and Concurrent Mode.
+- **React version**: React 19+ (StrictMode double-render, Concurrent rendering, React Compiler 1.0)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Component purity is the foundational contract required by React Compiler 1.0; purity violations are flagged by `eslint-plugin-react-hooks` (`^7.1.1`).
 
 ---
 
 ## 1. Concept Overview
 
-In React, the core formula of rendering is:
+In React, rendering follows the mathematical contract:
+
 $$\text{UI} = f(\text{State}, \text{Props})$$
 
-A **pure component** is a mathematical function that adheres strictly to two rules:
-1. **Same Inputs, Same Outputs**: Given the exact same props, state, and context, the component must always return the exact same JSX output.
-2. **Mind Its Own Business (Zero Side Effects During Render)**: The component must **never mutate** any object, variable, or external state that existed before the render call was initiated.
+A **pure component** obeys two strict rules:
+1. **Same inputs, same output**: Given identical props, state, and context, it always returns the same JSX.
+2. **No external mutations during render**: It never modifies objects, arrays, module variables, or DOM state that existed before render started.
 
-Rendering can happen at any time, in any order, and can even be aborted or restarted by React's Concurrent Scheduler. If a component introduces side effects (e.g. modifying global variables, firing API requests, or altering the DOM) directly inside its render body, your application will suffer from erratic UI glitches, duplicate network traffic, and desynchronized state.
+Because React's Concurrent Scheduler can pause, abort, or re-run a render at any time, side effects (HTTP calls, analytics, `document.title`, storage writes) must **never** run in the render body. They belong in **event handlers / React 19 Actions** or **`useEffect`** (after commit).
 
-Side effects in React belong strictly in two places:
-1. **Event Handlers & Actions**: Triggered by explicit user interactions (clicks, form submits, key presses).
-2. **`useEffect`**: Executed after the render and commit phases have completed.
-
+```mermaid
+flowchart LR
+  Render["Render Phase (ui/ & pure domain/)"] -- "Pure JSX only" --> Commit["Commit Phase (DOM Updated)"]
+  Commit --> Effects["useEffect / External Sync (model/)"]
+  User["User Interaction"] --> Handlers["Event Handlers / Actions (model/ -> api/)"]
 ```
-Impure Component (Dangerous):
-Render Function ────> Modifies Global Array / Triggers Fetch
-                     (Causes bugs in StrictMode, Concurrent Mode & Compiler)
 
-Pure Component (Idiomatic React):
-Render Function ────> Returns Pure JSX Description
-                           │
-                           ▼
-              DOM Committed to Screen
-                           │
-                           ▼
-          Side Effects Run Safely in useEffect / Event Handlers
-```
+In our layered architecture:
+- **`domain/`** is 100% pure TypeScript (zero side effects, zero DOM).
+- **`ui/`** is pure JSX rendering (`props` in, events out).
+- **`model/`** isolates side effects inside event handlers, React 19 Actions, and `useEffect`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Permitted vs Forbidden Actions During Render
+### Permitted vs Forbidden Actions
 
 | Action | Inside Render Body | Inside Event Handler / Action | Inside `useEffect` |
 | :--- | :---: | :---: | :---: |
-| Calculating derived data from props | **Allowed (Pure)** | Allowed | Anti-pattern (causes extra render) |
-| Mutating an object created *inside* that same render | **Allowed (Local mutation)** | Allowed | Allowed |
-| Mutating props or parent state | **FORBIDDEN (Crash / Glitch)** | Allowed (via `setState`) | Allowed (via `setState`) |
-| Modifying global / module-level variables | **FORBIDDEN** | Allowed | Allowed |
-| Firing an HTTP network request | **FORBIDDEN** | **Allowed (Idiomatic)** | Allowed (for subscriptions/sync) |
-| Modifying the browser DOM directly (`document.title = ...`) | **FORBIDDEN** | Allowed | **Allowed (Idiomatic)** |
-| Reading current time (`Date.now()`) or `Math.random()` | **FORBIDDEN (Impure)** | Allowed | Allowed |
+| Calculating derived data from props | **Allowed (Pure)** | Allowed | Anti-pattern (extra render) |
+| Mutating an array/object created *in* that render | **Allowed (Local mutation)** | Allowed | Allowed |
+| Mutating props, parent state, or module globals | **Forbidden** | Allowed (via `setState`) | Allowed (via `setState`) |
+| Calling `api/` (`fetch`) or writing `localStorage` | **Forbidden** | **Allowed (Idiomatic)** | Allowed (subscriptions/sync) |
+| Mutating browser DOM (`document.title = ...`) | **Forbidden** | Allowed | **Allowed (Idiomatic)** |
+| Reading `Date.now()` or `Math.random()` | **Forbidden (Impure)** | Allowed | Allowed |
 
-### Local Mutation is Pure!
-Mutating an object created *locally within the current render execution* is 100% pure because no other component or previous render can observe that mutation:
-```tsx
-// This is completely PURE!
-function CupList({ count }: { count: number }) {
-  const cups = []; // Created freshly in this render
-  for (let i = 1; i <= count; i++) {
-    cups.push(<span key={i}>Cup #{i} </span>); // Local mutation is fine!
-  }
-  return <div>{cups}</div>;
-}
-```
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Render must be pure; side effects execute in Event Phase or Post-Commit (`useEffect`) |
+| **Batching Semantics** | Pure derived calculations run once per batched render; `useEffect` derived state triggers an extra render |
+| **StrictMode Behavior** | Intentionally double-invokes component render functions in dev to expose impure mutations |
+| **React Compiler Impact** | Compiler 1.0 relies on purity to auto-memoize values/JSX; impure renders break cached memo slots |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Impure Render Bug vs Pure Fix
+### Example 1: Impure Render Bug vs Pure Props (`ui/`)
 ```tsx
-// BAD: Mutates external variable; StrictMode double-rendering renders 2, 4, 6...
+// BAD: Mutates module-level variable; StrictMode renders Guest #2, Guest #4!
 let guestCount = 0;
 
 export function BadCup() {
-  guestCount = guestCount + 1; // IMPURE MUTATION!
+  guestCount = guestCount + 1;
   return <h2>Tea cup for guest #{guestCount}</h2>;
 }
 
-// GOOD: Passes data down as pure props; outputs 1, 2, 3 reliably!
+// GOOD: Deterministic pure component
 export function GoodCup({ guestNumber }: { guestNumber: number }) {
   return <h2>Tea cup for guest #{guestNumber}</h2>;
 }
 ```
-Output in StrictMode Development:
-```
-// BadCup renders: Guest #2, Guest #4
-// GoodCup renders: Guest #1, Guest #2 (Deterministic!)
+Output in StrictMode development:
+```text
+BadCup:  Guest #2, Guest #4 (non-deterministic!)
+GoodCup: Guest #1, Guest #2 (deterministic)
 ```
 
-### Example 2: In-Place Prop Mutation Bug
+### Example 2: Local Mutation Is Pure vs Prop Mutation Bug
 ```tsx
-interface ProfileProps {
-  user: { name: string; roles: string[] };
+// PURE: `cups` is created and mutated strictly within this single render call
+export function CupList({ count }: { count: number }) {
+  const cups = [];
+  for (let i = 1; i <= count; i++) {
+    cups.push(<span key={i}>Cup #{i} </span>);
+  }
+  return <div>{cups}</div>;
 }
 
-// BAD: Mutating props directly corrupts parent state and memoization!
-export function BadProfile({ user }: ProfileProps) {
-  user.roles.push('viewer'); // MUTATION BUG!
-  return <div>Roles: {user.roles.join(', ')}</div>;
-}
-
-// GOOD: Immutably derive new data
-export function GoodProfile({ user }: ProfileProps) {
-  const allRoles = [...user.roles, 'viewer']; // Pure copy!
+// BAD vs GOOD prop handling
+export function GoodProfile({ user }: { user: { name: string; roles: readonly string[] } }) {
+  // Never call user.roles.push('viewer') — derive a new array instead
+  const allRoles = [...user.roles, 'viewer'];
   return <div>Roles: {allRoles.join(', ')}</div>;
 }
 ```
-Output:
-```
-// BadProfile permanently mutates the parent's user object on every re-render!
-// GoodProfile leaves parent object untouched.
-```
 
-### Example 3: Pure Derived State vs Redundant Effects
+### Example 3: Pure Derived State vs Redundant `useEffect`
 ```tsx
 import { useState } from 'react';
 
-// ANTI-PATTERN: Using useEffect to sync derived state (triggers 2 renders!)
-export function SlowFilter({ items }: { items: string[] }) {
+// IDIOMATIC: Compute filtered items synchronously during render (1 render pass, 0 effects)
+export function FastFilter({ items }: { items: readonly string[] }) {
   const [query, setQuery] = useState('');
-  const [filtered, setFiltered] = useState<string[]>([]);
-
-  // BAD: Redundant effect causes extra render pass!
-  // useEffect(() => {
-  //   setFiltered(items.filter(i => i.includes(query)));
-  // }, [items, query]);
-
-  // IDIOMATIC: Calculate pure derived state directly during render (1 render!)
-  const filteredItems = items.filter((i) => i.toLowerCase().includes(query.toLowerCase()));
+  const filteredItems = items.filter((item) =>
+    item.toLowerCase().includes(query.toLowerCase()),
+  );
 
   return (
     <div>
-      <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search..." />
+      <input
+        aria-label="Filter items"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
       <ul>
         {filteredItems.map((item) => (
           <li key={item}>{item}</li>
@@ -144,43 +126,92 @@ export function SlowFilter({ items }: { items: string[] }) {
   );
 }
 ```
-Output:
-```
-// Renders filtered results in a single render pass without unnecessary effect cascades
-```
 
-### Example 4: Deep Copying with Structured Clone
-```tsx
-export function cloneStateTree<T>(state: T): T {
-  // Fast, native deep clone ensuring pure state transformations
-  return structuredClone(state);
+### Example 4: Layered Event-Driven Side Effect (`domain/` + `api/` + `model/` + `ui/`)
+```ts
+// src/features/cart/domain/pricingRules.ts (Pure TS)
+export function calculateDiscountedTotal(price: number, discountApplied: boolean): number {
+  return discountApplied ? price * 0.9 : price;
 }
 ```
 
-### Example 5: Pure Event-Driven Side Effect
-```tsx
+```ts
+// src/features/cart/api/analyticsApi.ts (Interface + Fake)
+export interface AnalyticsClient {
+  trackCouponApplied(newTotal: number): void;
+}
+
+export const fakeAnalyticsClient: AnalyticsClient = {
+  trackCouponApplied(newTotal) {
+    console.log(`Coupon tracked. New total: $${newTotal.toFixed(2)}`);
+  },
+};
+```
+
+```ts
+// src/features/cart/model/useCartSummaryModel.ts
 import { useState } from 'react';
+import { calculateDiscountedTotal } from '../domain/pricingRules';
+import type { AnalyticsClient } from '../api/analyticsApi';
 
-export function CartSummary({ price }: { price: number }) {
+export function useCartSummaryModel(price: number, analytics: AnalyticsClient) {
   const [discountApplied, setDiscountApplied] = useState(false);
+  const finalPrice = calculateDiscountedTotal(price, discountApplied);
 
-  // Pure derived calculation
-  const finalPrice = discountApplied ? price * 0.9 : price;
-
-  // Side effects belong in the event handler!
-  const handleApplyDiscount = () => {
+  function handleApplyDiscount() {
     setDiscountApplied(true);
-    console.log(`Discount applied. New total: $${price * 0.9}`);
-  };
+    analytics.trackCouponApplied(calculateDiscountedTotal(price, true));
+  }
 
+  return {
+    finalPrice,
+    discountApplied,
+    onApplyDiscount: handleApplyDiscount,
+  };
+}
+```
+
+```tsx
+// src/features/cart/ui/CartSummaryView.tsx (Pure UI — zero side effects, zero domain/api imports)
+interface CartSummaryViewProps {
+  finalPrice: number;
+  discountApplied: boolean;
+  onApplyDiscount: () => void;
+}
+
+export function CartSummaryView({
+  finalPrice,
+  discountApplied,
+  onApplyDiscount,
+}: CartSummaryViewProps) {
   return (
     <div>
       <p>Total: ${finalPrice.toFixed(2)}</p>
-      <button onClick={handleApplyDiscount} className="border px-2 py-1">
-        Apply 10% Coupon
+      <button type="button" disabled={discountApplied} onClick={onApplyDiscount}>
+        {discountApplied ? '10% Coupon Applied' : 'Apply 10% Coupon'}
       </button>
     </div>
   );
+}
+```
+Output when clicking "Apply 10% Coupon" on a `$100` cart:
+```text
+Coupon tracked. New total: $90.00
+UI updates: Total: $90.00
+```
+
+### Example 5: Failure Mode & Fix — Unconditional `setState` in Render
+```tsx
+// BAD: Unconditional setState during render causes "Too many re-renders" crash
+// function BadSync({ value }: { value: number }) {
+//   const [cached, setCached] = useState(0);
+//   if (cached !== value) setCached(value);
+//   return <span>{cached}</span>;
+// }
+
+// GOOD: Derive directly from props — zero state needed
+export function GoodSync({ value }: { value: number }) {
+  return <span>{value}</span>;
 }
 ```
 
@@ -190,128 +221,141 @@ export function CartSummary({ price }: { price: number }) {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Writing `Math.random()` or `Date.now()` inside render | Returns different values on each render pass, breaking hydration and reconciliation | Pass generated IDs/timestamps as props, or use `useId()` |
-| Mutating an existing state array: `items.sort()` | `Array.prototype.sort()` mutates the array in-place, bypassing React change detection | Use `[...items].sort()` or `items.toSorted()` |
-| Calling `fetch()` or `axios()` directly in the component body | Triggers an endless network loop on every render pass | Fetch inside `useEffect`, React 19 Actions, or TanStack Query |
-| Writing to `localStorage` or `document.title` inside render | Side effects inside render execute prematurely before commit | Place DOM and storage side effects in `useEffect` |
-| Calling `setState` unconditionally in render: `if (x) setX(y)` | Triggers immediate re-render, resulting in `Too many re-renders` crash | Move state updates into event handlers or effects |
-| Using global caches without subscription synchronization | Causes tearing and stale UI in Concurrent React | Use `useSyncExternalStore` |
+| Calling `Math.random()` or `Date.now()` in render | Non-deterministic output breaks SSR hydration and Compiler caching | Pass IDs/timestamps via props or use `useId()` |
+| Mutating arrays in-place (`items.sort()`, `items.reverse()`) | Mutates props/state directly, bypassing reference equality checks | Use `items.toSorted()` / `items.toReversed()` or spread copy `[...items]` |
+| Calling `fetch()` directly in component body | Fires unbounded network requests on every render pass | Fetch via `api/` in React 19 Actions, `useEffect`, or TanStack Query in `model/` |
+| Writing `document.title` or `localStorage` during render | Executes before commit and fails under concurrent/SSR rendering | Move DOM/storage writes into `useEffect` or event handlers |
+| Syncing props into state via `useEffect` | Causes an extra stale render pass before the effect updates state | Derive values synchronously during render or use `domain/` helpers |
+| Calling `analytics.track()` or `api.post()` inside `ui/` render | Layer violation & render impurity | Inject `ApiClient` into `model/` and trigger in event handlers/actions |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Why the React Compiler Requires Pure Components
-The React Compiler operates by performing static analysis on your code to determine when values, JSX elements, and function callbacks can be safely memoized.
-- If a component mutates an external variable during render, the compiler's memoization boundary will cache the return value, **preventing the mutation from running on subsequent renders**.
-- This desynchronizes the application's internal state. Adhering strictly to component purity guarantees that build-time compiler optimizations produce 100% correct code.
+### Why React Compiler 1.0 Requires Purity
+React Compiler 1.0 performs static data-flow and mutability analysis (via High-Level Intermediate Representation, HIR) to insert fine-grained memoization slots automatically.
+- If a component mutates a module variable or prop during render, the compiler's memoization check skips re-running that block when inputs appear unchanged—**silently dropping the side effect**.
+- `eslint-plugin-react-hooks` (`^7.1.1`) includes the compiler's purity rules directly, flagging impure render mutations at lint time.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Memoization Overhead**: When components are pure, the React Compiler automatically memoizes heavy computations without requiring developers to write boilerplate `useMemo` hooks.
+- **Zero manual `useMemo` boilerplate**: Pure derived calculations (`calculateDiscountedTotal`, `items.filter(...)`) are automatically memoized by React Compiler 1.0 when needed.
+- **Single-pass rendering**: Eliminating `useEffect`-based derived state cuts render passes in half.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Deterministic Screen Reader Text**: Impure components that return varying labels on re-renders cause screen readers to announce fluctuating, confusing text to visually impaired users. Pure components guarantee stable accessibility announcements.
+- **Deterministic screen reader announcements**: Impure renders that generate random IDs or fluctuating labels break `aria-labelledby` / `aria-describedby` associations and confuse assistive technology. Use `useId()` for stable, hydration-safe IDs.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-```tsx
-import { render, screen } from '@testing-library/react';
+```ts
+// domain/pricingRules.test.ts (Zero React, zero DOM)
 import { describe, it, expect } from 'vitest';
-import { GoodCup } from './GoodCup';
+import { calculateDiscountedTotal } from './pricingRules';
 
-describe('Component Purity Verification', () => {
-  it('renders deterministically with identical props', () => {
-    const { rerender } = render(<GoodCup guestNumber={1} />);
-    expect(screen.getByText('Tea cup for guest #1')).toBeInTheDocument();
+describe('calculateDiscountedTotal', () => {
+  it('applies 10% discount only when enabled', () => {
+    expect(calculateDiscountedTotal(100, false)).toBe(100);
+    expect(calculateDiscountedTotal(100, true)).toBe(90);
+  });
+});
+```
 
-    // Rerender with same props must yield exact same output
-    rerender(<GoodCup guestNumber={1} />);
-    expect(screen.getByText('Tea cup for guest #1')).toBeInTheDocument();
+```tsx
+// ui/CartSummaryView.test.tsx (Props-only determinism check)
+import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
+import { CartSummaryView } from './CartSummaryView';
+
+describe('CartSummaryView', () => {
+  it('renders deterministically across identical re-renders', () => {
+    const props = {
+      finalPrice: 90,
+      discountApplied: true,
+      onApplyDiscount: vi.fn(),
+    };
+    const { rerender } = render(<CartSummaryView {...props} />);
+    expect(screen.getByText('Total: $90.00')).toBeInTheDocument();
+
+    rerender(<CartSummaryView {...props} />);
+    expect(screen.getByText('Total: $90.00')).toBeInTheDocument();
   });
 });
 ```
 
 ---
 
-## 9. Version History & Migration
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | Purity Enforcement |
-| :--- | :--- |
-| **React 16** | StrictMode introduced double-calling component renders |
-| **React 18** | Concurrent rendering interruptions introduced; purity became mandatory to prevent race conditions |
-| **React 19** | React Compiler enforces purity at build time; Action transitions isolate mutation lifecycles |
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | StrictMode double-invokes class/function renders in dev | Ensure render bodies have zero side effects |
+| **React 18** | Concurrent rendering can abort/restart renders; `useId()` introduced | Replace `Math.random()` DOM IDs with `useId()`; keep renders pure |
+| **React 19** | React Compiler 1.0 & `eslint-plugin-react-hooks` enforce purity statically; `<StrictMode>` highlights render impurities | Use `toSorted()`/`toReversed()`, isolate effects in `model/`, and fix compiler lint diagnostics |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Avoiding State Leaks Between Requests in SSR**: In Server-Side Rendering (SSR), impure module-level variables (e.g. `const currentSession = {}`) are shared across all incoming user requests, creating critical security vulnerabilities where User A sees User B's session data! Keep state strictly inside component scopes.
+- **Preventing Cross-Request Data Leaks in SSR**: In Server-Side Rendering, module-level variables (`let currentUser = null`) are shared across all concurrent requests. Mutating module state during render can leak User A's private data into User B's HTML response. Keep all request/session state scoped to React props, context, or per-request stores.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Fixing a Multi-Tenant Data Leak in Server-Rendered React
-A fintech dashboard rendered customer balances. A developer created a module-level variable `let cachedBalance = 0;` to store values during render.
-- Under high concurrent traffic in SSR, Request A wrote Account A's balance to the module-level variable right before Request B finished rendering.
-- Request B sent Account A's balance to User B's browser!
-- **Fix**: The team audited the codebase for render impurities, moved balance storage strictly into component state, and added ESLint rules to disallow module-level variable reassignments.
+### Fixing a Multi-Tenant SSR Data Leak Caused by Module-Level Render State
+A fintech dashboard stored `let activeAccountBalance = 0` at module scope and updated it during component render.
+- **Incident**: Under concurrent SSR load, Request A wrote Account A's balance right before Request B serialized its HTML, exposing Account A's balance to User B.
+- **Fix**: Removed all module-level mutable variables, moved balance formatting into pure `domain/accountFormatters.ts`, passed account data strictly via props/request-scoped Context, and enabled `eslint-plugin-react-hooks` purity checks in CI.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What makes a React component function "pure"?</summary>
-A React component is pure if:
-1. It is deterministic: Given the same inputs (props, state, context), it always returns the same output JSX.
-2. It produces zero side effects during render: It does not modify variables, arrays, DOM nodes, or state that existed before the component was invoked.
+<summary>1. What makes a React component pure?</summary>
+A component is pure if it is deterministic (same props, state, and context always produce the same JSX) and performs zero external side effects or mutations during render.
 </details>
 
 <details>
-<summary>2. Is mutating a variable created inside the render function considered impure?</summary>
-No. Local mutation is completely pure. For example, creating an empty array <code>const items = []</code> inside the component body and pushing items into it using a for-loop does not affect any external state outside that single render execution.
+<summary>2. Is mutating a variable created inside the render function impure?</summary>
+No. Local mutation—creating a fresh array or object inside render and pushing to it before returning JSX—is completely pure because nothing outside that render invocation can observe it.
 </details>
 
 <details>
-<summary>3. Why is calling Math.random() or Date.now() inside a component render an anti-pattern?</summary>
-Both functions return different values every time they are called. This violates the deterministic invariant of React components, causes hydration mismatch errors between server-rendered HTML and client hydration, and confuses the React Compiler's memoization caches.
+<summary>3. Why is calling Math.random() or Date.now() during render problematic?</summary>
+It produces different output on every render, breaking SSR hydration matching, StrictMode determinism, and React Compiler memoization. Use <code>useId()</code> for IDs or pass timestamps in as props/state.
 </details>
 
 <details>
-<summary>4. What happens when an impure component runs in Concurrent React?</summary>
-In Concurrent React, React can pause rendering a component, abandon an in-progress render to handle an urgent click event, and restart the render from scratch later. If the component performed side effects during render (like pushing to a list or calling an API), those side effects will execute multiple times, corrupting data.
+<summary>4. How does Concurrent React break impure components?</summary>
+Concurrent React can pause an in-progress render, discard it when a higher-priority event arrives, and restart it later. Any side effect in render (like mutating a global array or firing a fetch) will run multiple times or with stale data.
 </details>
 
 <details>
-<summary>5. Where should side effects live in a React application?</summary>
-Side effects belong in:
-1. Event handlers (e.g. <code>onClick</code>, <code>onChange</code>) and React 19 Actions.
-2. <code>useEffect</code> (for synchronizing with external systems after commit).
-They must never live directly in the component render body.
+<summary>5. Where do side effects belong in React?</summary>
+Side effects belong in event handlers / React 19 Actions (triggered by user interaction) or inside <code>useEffect</code> (for synchronizing with external systems after commit)—never in the render body.
 </details>
 
 <details>
-<summary>6. Why shouldn't you use useEffect to calculate derived state from props?</summary>
-Using <code>useEffect</code> to update state based on props causes an unnecessary second render pass: React renders with stale state, commits to the DOM, fires the effect, updates state, and renders a second time. Calculating derived state directly in the render body is synchronous, pure, and completes in a single render pass.
+<summary>6. Why is using useEffect to compute derived state an anti-pattern?</summary>
+It forces a wasted render with stale state, commits to the DOM, runs the effect, calls <code>setState</code>, and renders a second time. Calculating derived values directly during render is synchronous and completes in one pass.
 </details>
 
 <details>
-<summary>7. How does Array.prototype.toSorted() help maintain purity?</summary>
-Introduced in ECMAScript 2023, <code>toSorted()</code> returns a brand new sorted array copy without mutating the original array, whereas <code>sort()</code> mutates the source array in-place.
+<summary>7. How do Array.prototype.toSorted() and structuredClone() help purity?</summary>
+<code>toSorted()</code> (ES2023) returns a new sorted array without mutating the original array in-place, and <code>structuredClone()</code> creates a deep copy when transforming nested objects immutably.
 </details>
 
 <details>
-<summary>8. How does React StrictMode detect impure components?</summary>
-StrictMode intentionally executes component render functions twice in development. If a component contains an impure mutation (such as <code>counter++</code>), the displayed value will diverge between the first and second render, alerting the developer immediately.
+<summary>8. How do StrictMode and React Compiler 1.0 relate to purity?</summary>
+StrictMode double-renders components in development to surface impure mutations at runtime, while React Compiler 1.0 statically analyzes purity at build time and relies on it to safely cache JSX and computed values.
 </details>
 
 ---
@@ -319,15 +363,13 @@ StrictMode intentionally executes component render functions twice in developmen
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Refactoring Array Mutation</summary>
+<summary>Exercise 1 (Easy): Fix In-Place Array Reversal</summary>
 
-**Specification**: Refactor an impure component using `items.reverse()` to use pure immutable array copying.
+Refactor a component that calls `items.reverse()` during render so it never mutates props.
 
 ```tsx
-// PURE SOLUTION:
-export function ReversedList({ items }: { items: string[] }) {
-  // Use toReversed() or [...items].reverse()
-  const reversed = [...items].reverse();
+export function ReversedList({ items }: { items: readonly string[] }) {
+  const reversed = items.toReversed();
 
   return (
     <ul>
@@ -341,20 +383,20 @@ export function ReversedList({ items }: { items: string[] }) {
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Deterministic ID Generation</summary>
+<summary>Exercise 2 (Easy): Replace `Math.random()` IDs with `useId()`</summary>
 
-**Specification**: Replace impure `Math.random()` ID generation in a form input with React's native `useId()` hook.
+Replace impure random ID generation in a form field with `useId()`.
 
 ```tsx
 import { useId } from 'react';
 
-export function FormField({ label }: { label: string }) {
+export function PureFormField({ label }: { label: string }) {
   const id = useId();
 
   return (
     <div>
       <label htmlFor={id}>{label}</label>
-      <input id={id} type="text" className="border ml-2" />
+      <input id={id} type="text" />
     </div>
   );
 }
@@ -362,28 +404,41 @@ export function FormField({ label }: { label: string }) {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Pure Derived Cart Calculations</summary>
+<summary>Exercise 3 (Medium): Pure Derived Cart Totals in `domain/`</summary>
 
-**Specification**: Build a shopping cart summary component that calculates subtotal, tax, and total directly in render without `useState` or `useEffect`.
+Move subtotal, tax, and total calculations into a pure `domain/` helper and render them in `ui/` with zero `useEffect`.
+
+```ts
+// domain/cartTotals.ts
+export interface CartItem {
+  readonly id: string;
+  readonly price: number;
+  readonly quantity: number;
+}
+
+export function computeCartTotals(items: readonly CartItem[]) {
+  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const tax = subtotal * 0.08;
+  return { subtotal, tax, total: subtotal + tax };
+}
+```
 
 ```tsx
-interface CartItem {
-  id: string;
-  price: number;
-  quantity: number;
-}
-
-export function CartCalculator({ items }: { items: CartItem[] }) {
-  // Pure synchronous derived calculations
-  const subtotal = items.reduce((acc, item) => acc + item.price * item.quantity, 0);
-  const tax = subtotal * 0.08;
-  const total = subtotal + tax;
-
+// ui/CartTotalsView.tsx
+export function CartTotalsView({
+  subtotal,
+  tax,
+  total,
+}: {
+  subtotal: number;
+  tax: number;
+  total: number;
+}) {
   return (
-    <div className="border p-4 rounded">
+    <div>
       <p>Subtotal: ${subtotal.toFixed(2)}</p>
       <p>Tax (8%): ${tax.toFixed(2)}</p>
-      <p className="font-bold">Total: ${total.toFixed(2)}</p>
+      <p>Total: ${total.toFixed(2)}</p>
     </div>
   );
 }
@@ -391,41 +446,43 @@ export function CartCalculator({ items }: { items: CartItem[] }) {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Isolating Document Title Side Effect</summary>
+<summary>Exercise 4 (Medium): Isolate `document.title` Sync in `model/`</summary>
 
-**Specification**: Refactor an impure component that writes `document.title = ...` directly in render into a clean `useEffect` hook.
+Move an impure `document.title = ...` assignment out of render into a `useEffect` hook.
 
 ```tsx
 import { useEffect } from 'react';
 
-export function PageHeading({ title }: { title: string }) {
+export function useDocumentTitle(title: string) {
   useEffect(() => {
     document.title = `${title} — Portal`;
   }, [title]);
+}
 
-  return <h1 className="text-2xl font-bold">{title}</h1>;
+export function PageHeading({ title }: { title: string }) {
+  return <h1>{title}</h1>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Pure Infinite Tree Node Renderer</summary>
+<summary>Exercise 5 (Hard): Pure Recursive Folder Tree</summary>
 
-**Specification**: Implement a recursive tree component that cleanly renders nested folders without mutating the input tree structure.
+Render a nested folder tree recursively without mutating any node or `children` array.
 
 ```tsx
-interface TreeNode {
-  id: string;
-  name: string;
-  children?: TreeNode[];
+export interface TreeNode {
+  readonly id: string;
+  readonly name: string;
+  readonly children?: readonly TreeNode[];
 }
 
 export function FolderTree({ node }: { node: TreeNode }) {
   return (
-    <div className="pl-4 border-l">
-      <span>📁 {node.name}</span>
+    <div className="pl-4">
+      <span>{node.name}</span>
       {node.children && node.children.length > 0 && (
-        <div className="space-y-1 mt-1">
+        <div>
           {node.children.map((child) => (
             <FolderTree key={child.id} node={child} />
           ))}
@@ -438,20 +495,21 @@ export function FolderTree({ node }: { node: TreeNode }) {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Component Purity Lint Rule Simulation</summary>
+<summary>Exercise 6 (Hard): Props Immutability Test Helper</summary>
 
-**Specification**: Write a test utility that detects if a component mutates its received props object during execution.
+Write a Vitest helper that verifies a pure `domain/` or `ui/` function does not mutate its input props.
 
-```tsx
-export function assertPropsImmutable<P extends object>(Component: React.ComponentType<P>, props: P) {
-  const initialSnapshot = JSON.stringify(props);
-  // Execute component
-  Component(props);
-  const afterSnapshot = JSON.stringify(props);
-
-  if (initialSnapshot !== afterSnapshot) {
-    throw new Error('Component impurity detected: Component mutated its props!');
+```ts
+export function assertInputsUnchanged<T>(fn: (input: T) => unknown, input: T): void {
+  const before = structuredClone(input);
+  fn(input);
+  if (JSON.stringify(before) !== JSON.stringify(input)) {
+    throw new Error('Impurity detected: input object was mutated!');
   }
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: JSX Transform and Compilation](./08-jsx-transform-and-compilation.md) | [Module Index](./README.md) | Next: —
