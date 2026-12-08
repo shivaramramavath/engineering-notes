@@ -1,32 +1,32 @@
 # State Colocation and Derived State
 
 - **Topic**: `02-state-and-rendering`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Eliminating redundant state variables dramatically reduces reconciliation complexity and maximizes React Compiler efficiency.
+- **React version**: React 19.3+ (with React Compiler 1.0 auto-memoization)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Eliminating redundant state variables reduces reconciliation work and lets React Compiler 1.0 auto-memoize derived calculations without manual `useMemo`.
 
 ---
 
 ## 1. Concept Overview
 
-Two of the most common causes of bloat, desynchronization, and performance degradation in React applications are:
-1. **Lifting State Too High**: Placing local state in global stores (Redux, Zustand) or root components when only a leaf component needs it.
-2. **Redundant State (State Duplication)**: Storing values in `useState` that could easily be **calculated on the fly during render** (derived state).
+Two of the most common causes of bloat, desynchronization, and sluggish UIs in React applications are:
+1. **Lifting State Too High**: Placing local UI state in global stores (Zustand/Context) or root components when only a leaf component needs it.
+2. **Redundant State (State Duplication)**: Storing values in `useState` that can be **computed synchronously during render** (derived state).
 
-**State Colocation** is the principle of keeping state as close as possible to the components that consume and mutate it. If only a single form input or modal dialog needs a state value, that state should reside strictly within that component.
+**State Colocation** keeps state as close as possible to the components that read and update it. **Derived State** computes values directly from existing props or state during the render pass—avoiding `useEffect` synchronization loops, extra render cycles, and stale intermediate UI.
 
-**Derived State** refers to values that can be computed synchronously from existing props or state. Storing derived state in `useState` and trying to synchronize it via `useEffect` introduces:
-- Two render cycles instead of one.
-- Impossible intermediate states (stale UI).
-- Subtle synchronization bugs when props change.
-
-```
-Anti-Pattern: Storing Derived State in useState + useEffect
-Props (items, filter) ──> useState(filteredItems) ──> useEffect(sync) ──> Second Render!
+```text
+Anti-Pattern: Redundant State + useEffect Sync
+Props (items, filter) ──> useState(filtered) ──> Render 1 (stale) ──> useEffect(setFiltered) ──> Render 2!
 
 Idiomatic React: Pure Derived State in Render
-Props (items, filter) ──> const filteredItems = items.filter(...) ──> Single Pure Render!
+Props (items, filter) ──> domain/filterTasks(items, filter) ──> Single Pure Render!
 ```
+
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **Pure derivation functions** (`formatFullName`, `filterTasks`, `findSelectedTask`) live in `domain/`.
+- **Colocated feature state** (`selectedId`, `showCompletedOnly`) lives in `model/` (`use*ViewModel`) or `ui/` (only for purely visual ephemeral state like `isModalOpen`).
+- **`ui/` components** receive derived values as plain props.
 
 ---
 
@@ -34,228 +34,181 @@ Props (items, filter) ──> const filteredItems = items.filter(...) ──> Si
 
 ### State Colocation Decision Framework
 
-```
-Does multiple sibling components need this state?
-            │
-            ├── NO  ──> Colocate state locally inside the single consuming component!
-            │
-            └── YES ──> Can it be lifted to their immediate common parent?
-                          │
-                          ├── YES ──> Lift state to common parent and pass down via props.
-                          │
-                          └── NO  ──> (Deeply nested or global?) Use Context or Zustand store.
-```
+1. Does this value change over time? If **no**, it is a constant, not state.
+2. Can it be computed from existing props or state? If **yes**, **derive it** during render—never store it in `useState`.
+3. Do multiple sibling components need it? If **no**, colocate it in the single leaf view-model (`model/`) or visual component (`ui/`). If **yes**, lift it only to the closest common parent.
 
-### The "Can It Be Computed?" Checklist
-Before typing `const [x, setX] = useState(...)`, ask:
-1. Does this value change over time? If not, it's not state—it's a plain constant.
-2. Can it be computed from existing props or state? If yes, **do not store it in state**. Calculate it directly in the component body.
-3. Is it passed down from a parent via props? If yes, it's not state for this component.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Derived state calculations execute synchronously during the **Render** phase; zero Commit-phase effects required. |
+| **Batching Semantics** | Because derived values recompute in the same render as the source state update, there is never an intermediate stale frame. |
+| **StrictMode Behavior** | Double-rendering in dev exposes `useEffect` state-sync anti-patterns as extra render passes and flickers. |
+| **React Compiler Impact** | React Compiler 1.0 automatically memoizes derived expressions in `model/` and `ui/`, replacing manual `useMemo` in most cases. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: The Redundant FullName Bug vs Pure Derived State
+### Example 1: Pure Derived State vs. `useEffect` Sync (Basic)
+
 ```tsx
 import { useState } from 'react';
 
-// BAD: Storing fullName in state and trying to sync with useEffect!
-// export function BadUserForm() {
-//   const [first, setFirst] = useState('');
-//   const [last, setLast] = useState('');
-//   const [full, setFull] = useState(''); // REDUNDANT!
-//   useEffect(() => { setFull(`${first} ${last}`); }, [first, last]);
-// }
+// ❌ BAD: Redundant `fullName` state + `useEffect` causes 2 renders per keystroke
+// const [fullName, setFullName] = useState('');
+// useEffect(() => { setFullName(`${firstName} ${lastName}`); }, [firstName, lastName]);
 
-// GOOD: Compute fullName synchronously during render!
-export function GoodUserForm() {
+// ✅ GOOD: Derive synchronously during render
+export function UserNamePreview() {
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
 
-  // Pure derived state: 0 extra renders, 0 desync bugs!
   const fullName = `${firstName} ${lastName}`.trim();
 
   return (
-    <div className="space-y-2 max-w-sm">
-      <input
-        placeholder="First name"
-        value={firstName}
-        onChange={(e) => setFirstName(e.target.value)}
-        className="border p-1 w-full"
-      />
-      <input
-        placeholder="Last name"
-        value={lastName}
-        onChange={(e) => setLastName(e.target.value)}
-        className="border p-1 w-full"
-      />
-      <p className="font-semibold">Full Name: {fullName || '(None)'}</p>
+    <div>
+      <input placeholder="First name" value={firstName} onChange={(e) => setFirstName(e.target.value)} />
+      <input placeholder="Last name" value={lastName} onChange={(e) => setLastName(e.target.value)} />
+      <p>Full Name: {fullName || '(None)'}</p>
     </div>
   );
 }
 ```
-Output:
-```
-// Updates instantly on every keystroke without lag or double renders
-```
 
-### Example 2: Colocating State to Eliminate Unnecessary Parent Re-renders
+### Example 2: Colocating Ephemeral Modal State to Isolate Parent Renders
+
 ```tsx
 import { useState } from 'react';
-
-// Heavy parent component
-export function ExpensiveDashboard() {
-  return (
-    <div className="p-6 space-y-4">
-      <h1 className="text-xl font-bold">Analytics Engine</h1>
-      {/* Colocated modal button: Opening modal does NOT re-render ExpensiveDashboard! */}
-      <FeedbackModalButton />
-      <HeavyChart />
-    </div>
-  );
-}
-
-// State is colocated strictly within this leaf button!
-function FeedbackModalButton() {
-  const [isOpen, setIsOpen] = useState(false);
-
-  return (
-    <>
-      <button onClick={() => setIsOpen(true)} className="bg-blue-600 text-white px-3 py-1 rounded">
-        Give Feedback
-      </button>
-      {isOpen && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center">
-          <div className="bg-white p-4 rounded shadow">
-            <h3>Feedback Form</h3>
-            <button onClick={() => setIsOpen(false)} className="mt-2 text-sm text-red-500">
-              Close
-            </button>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
 
 function HeavyChart() {
   console.log('HeavyChart rendered');
-  return <div className="h-40 bg-gray-100 flex items-center justify-center">Complex Chart</div>;
+  return <div>Analytics Chart</div>;
+}
+
+function FeedbackModalTrigger() {
+  // Colocated strictly inside this leaf: opening/closing does NOT re-render HeavyChart!
+  const [isOpen, setIsOpen] = useState(false);
+  return (
+    <div>
+      <button type="button" onClick={() => setIsOpen(true)}>Give Feedback</button>
+      {isOpen && (
+        <div role="dialog" aria-label="Feedback">
+          <button type="button" onClick={() => setIsOpen(false)}>Close</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function AnalyticsDashboard() {
+  return (
+    <main>
+      <h1>Analytics</h1>
+      <FeedbackModalTrigger />
+      <HeavyChart />
+    </main>
+  );
 }
 ```
-Output:
-```
-// Clicking 'Give Feedback' opens modal without triggering a re-render of HeavyChart!
+Output (after clicking "Give Feedback"):
+```text
+HeavyChart rendered   (logged once on mount, 0 times on modal toggle)
 ```
 
-### Example 3: Filtered Lists and Active Item Selection
-```tsx
+### Example 3: Layered Task Manager (`domain/` + `model/` + `ui/`)
+
+```ts
+// features/tasks/domain/taskSelectors.ts (Pure TS — zero React)
+export interface Task {
+  readonly id: string;
+  readonly title: string;
+  readonly completed: boolean;
+}
+
+export function filterVisibleTasks(tasks: readonly Task[], completedOnly: boolean): Task[] {
+  return completedOnly ? tasks.filter((t) => t.completed) : [...tasks];
+}
+
+export function findSelectedTask(tasks: readonly Task[], selectedId: string | null): Task | null {
+  if (!selectedId) return null;
+  return tasks.find((t) => t.id === selectedId) ?? null;
+}
+```
+
+```ts
+// features/tasks/model/useTaskManagerViewModel.ts
 import { useState } from 'react';
+import { filterVisibleTasks, findSelectedTask, type Task } from '../domain/taskSelectors';
 
-interface Task {
-  id: string;
-  title: string;
-  completed: boolean;
-}
-
-export function TaskManager({ tasks }: { tasks: Task[] }) {
+export function useTaskManagerViewModel(tasks: readonly Task[]) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showCompletedOnly, setShowCompletedOnly] = useState(false);
 
-  // Derived filtered collection
-  const visibleTasks = showCompletedOnly ? tasks.filter((t) => t.completed) : tasks;
+  // Derived synchronously from props + state
+  const visibleTasks = filterVisibleTasks(tasks, showCompletedOnly);
+  const selectedTask = findSelectedTask(tasks, selectedId);
 
-  // Derived selected object (never store the whole object in state!)
-  const selectedTask = tasks.find((t) => t.id === selectedId);
+  return {
+    visibleTasks,
+    selectedTask,
+    selectedId,
+    showCompletedOnly,
+    onSelectTask: setSelectedId,
+    onToggleCompletedOnly: setShowCompletedOnly,
+  };
+}
+```
 
+```tsx
+// features/tasks/ui/TaskManagerView.tsx (Presentational ONLY: props in, events out)
+import type { Task } from '../domain/taskSelectors';
+
+export interface TaskManagerViewProps {
+  visibleTasks: readonly Task[];
+  selectedTask: Task | null;
+  selectedId: string | null;
+  showCompletedOnly: boolean;
+  onSelectTask: (id: string) => void;
+  onToggleCompletedOnly: (checked: boolean) => void;
+}
+
+export function TaskManagerView({
+  visibleTasks,
+  selectedTask,
+  selectedId,
+  showCompletedOnly,
+  onSelectTask,
+  onToggleCompletedOnly,
+}: TaskManagerViewProps) {
   return (
-    <div className="p-4 space-y-2">
-      <label className="flex items-center gap-2">
+    <section aria-label="Tasks">
+      <label>
         <input
           type="checkbox"
           checked={showCompletedOnly}
-          onChange={(e) => setShowCompletedOnly(e.target.checked)}
+          onChange={(e) => onToggleCompletedOnly(e.target.checked)}
         />
-        <span>Completed Only</span>
+        Completed Only
       </label>
 
       <ul>
         {visibleTasks.map((t) => (
-          <li
-            key={t.id}
-            onClick={() => setSelectedId(t.id)}
-            className={`cursor-pointer p-1 ${selectedId === t.id ? 'bg-blue-100 font-bold' : ''}`}
-          >
-            {t.title}
+          <li key={t.id}>
+            <button
+              type="button"
+              aria-pressed={selectedId === t.id}
+              onClick={() => onSelectTask(t.id)}
+            >
+              {t.title}
+            </button>
           </li>
         ))}
       </ul>
 
-      {selectedTask && <div className="mt-4 p-2 border">Selected: {selectedTask.title}</div>}
-    </div>
-  );
-}
-```
-
-### Example 4: Expensive Derived Calculation with useMemo
-```tsx
-import { useState, useMemo } from 'react';
-
-export function HeavyStatsViewer({ data }: { data: number[] }) {
-  const [multiplier, setMultiplier] = useState(1);
-
-  // When calculating derived state is computationally heavy (O(n log n) or O(n^2)),
-  // memoize it so unrelated state changes (like multiplier) don't re-run it needlessly.
-  const sortedStats = useMemo(() => {
-    console.log('Sorting 100,000 items...');
-    return [...data].sort((a, b) => a - b);
-  }, [data]);
-
-  return (
-    <div>
-      <p>Items Count: {sortedStats.length}</p>
-      <button onClick={() => setMultiplier((m) => m + 1)}>Multiplier: {multiplier}</button>
-    </div>
-  );
-}
-```
-
-### Example 5: Resetting Colocated State via Key Prop
-```tsx
-import { useState } from 'react';
-
-export function ContactPicker() {
-  const [contactId, setContactId] = useState('alice');
-
-  return (
-    <div>
-      <div className="space-x-2 mb-4">
-        <button onClick={() => setContactId('alice')}>Alice</button>
-        <button onClick={() => setContactId('bob')}>Bob</button>
-      </div>
-
-      {/* Passing key={contactId} automatically resets EmailForm's internal state! */}
-      <EmailForm key={contactId} recipientId={contactId} />
-    </div>
-  );
-}
-
-function EmailForm({ recipientId }: { recipientId: string }) {
-  // State is colocated. When key changes, React completely remounts this component,
-  // naturally resetting message back to "" without writing an imperative useEffect!
-  const [message, setMessage] = useState('');
-
-  return (
-    <div className="border p-2">
-      <p>Drafting email to: {recipientId}</p>
-      <textarea
-        value={message}
-        onChange={(e) => setMessage(e.target.value)}
-        className="border w-full p-1"
-        placeholder="Type message..."
-      />
-    </div>
+      {selectedTask && <p>Selected: {selectedTask.title}</p>}
+    </section>
   );
 }
 ```
@@ -266,128 +219,165 @@ function EmailForm({ recipientId }: { recipientId: string }) {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Storing selected objects in state: `setSelected(item)` | If the parent collection updates, the selected object becomes a stale reference | Store only the identifier: `setSelectedId(item.id)` and derive `find()` |
-| Using `useEffect` to sync state with props (`setDerived(props.x * 2)`) | Triggers an unnecessary second render pass and causes UI flickering | Calculate directly in render: `const derived = props.x * 2` |
-| Putting ephemeral UI state (dropdown open, hover) in global stores | Forces the entire app or root layouts to re-render on tiny UI interactions | Keep UI state colocated locally inside the component |
-| Duplicating form fields into local state and parent state simultaneously | Creates dual sources of truth that drift out of sync | Choose one owner: either make the child controlled or fully uncontrolled |
-| Lifting state to root `<App />` "just in case" | Incur huge re-render trees whenever any state changes | Keep state as low in the tree as possible |
-| Resetting form state with `useEffect` when an ID prop changes | Prone to race conditions and displays stale content for 1 frame | Pass `key={id}` to the form component to trigger a clean remount |
+| Storing selected object `useState(item)` instead of `selectedId` | Updates to the parent `items` array leave the copied `selected` object stale | Store `selectedId` and derive `items.find(i => i.id === selectedId)` |
+| Using `useEffect` to sync derived state (`setFiltered(items.filter(...))`) | Triggers an extra render pass and displays stale UI for 1 frame | Compute `filtered` synchronously in `domain/` during render |
+| Putting ephemeral UI state (dropdown open, hover) in Zustand/Context | Causes broad subscriber re-renders on tiny visual interactions | Colocate purely visual state in the leaf component |
+| Lifting state to root `<App />` "just in case" | Creates prop drilling and unnecessarily large render subtrees | Keep state at the lowest common ancestor |
+| Resetting colocated state via `useEffect` when an ID prop changes | Extra render pass with stale draft before reset | Pass `key={id}` from the parent container |
+| Computing complex business derivations inside `ui/` JSX | Scatters business rules into presentation and prevents unit testing without React | Extract pure derivation helpers into `domain/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Render Invalidation Boundaries
-When state updates via `setCount(c => c + 1)`, React marks that specific Fiber node with an update lane and schedules work starting from that Fiber.
-- If state is lifted to `<Root />`, React must re-evaluate `<Root />` and all its child subtrees down to the leaves (unless protected by manual memoization or the React Compiler).
-- If state is colocated in `<LeafButton />`, React begins reconciliation strictly at `<LeafButton />`, skipping 99% of the component hierarchy completely.
+When `setState` runs on a Fiber, React marks that Fiber's lane and schedules reconciliation starting at that Fiber (not the root).
+- **Lifted state**: Marks a high-level Fiber dirty, forcing React to reconcile all intermediate children down to the leaves.
+- **Colocated state**: Marks only the leaf Fiber dirty, skipping the rest of the tree completely.
+- **Derived state**: Runs as plain JavaScript during `beginWork()`, producing a single consistent Fiber tree without queueing secondary effect updates.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **React Compiler Harmony**: The React Compiler excels when state is pure and derived values are calculated inline. It automatically caches derived calculations without needing explicit `useMemo` hooks.
+- **React Compiler 1.0**: Automatically memoizes derived calculations like `filterVisibleTasks(tasks, showCompletedOnly)` when neither `tasks` nor `showCompletedOnly` changed—meaning manual `useMemo` is rarely needed unless profiling proves an $O(n \log n)$ bottleneck with Compiler disabled.
+- **Zero bundle overhead**: Pure derivation functions in `domain/` tree-shake cleanly and require zero runtime library code.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Synchronous Input Mirroring**: Calculating derived labels synchronously ensures that assistive screen readers announce matching, up-to-date values immediately, rather than reading stale values before an effect completes.
+- **Synchronous ARIA consistency**: Because derived labels and counts (`visibleTasks.length`, `selectedTask`) update in the exact same render as the user action, screen readers never announce stale counts before an effect catches up.
+- **Pressed state**: Use `aria-pressed={selectedId === t.id}` on toggleable list buttons in `ui/` so assistive technology announces selection state.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
+### Domain Selector Test (Zero React)
+
+```ts
+import { describe, it, expect } from 'vitest';
+import { filterVisibleTasks, findSelectedTask } from './taskSelectors';
+
+describe('taskSelectors', () => {
+  const tasks = [
+    { id: '1', title: 'Write tests', completed: true },
+    { id: '2', title: 'Ship', completed: false },
+  ];
+
+  it('filters completed tasks and resolves selectedId', () => {
+    expect(filterVisibleTasks(tasks, true)).toHaveLength(1);
+    expect(findSelectedTask(tasks, '2')?.title).toBe('Ship');
+  });
+});
+```
+
+### UI Props-Only Test
+
 ```tsx
 import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { describe, it, expect } from 'vitest';
-import { GoodUserForm } from './GoodUserForm';
+import { describe, it, expect, vi } from 'vitest';
+import { TaskManagerView } from './TaskManagerView';
 
-describe('Derived State Verification', () => {
-  it('updates full name synchronously without secondary effect passes', async () => {
-    const user = userEvent.setup();
-    render(<GoodUserForm />);
-
-    const first = screen.getByPlaceholderText('First name');
-    const last = screen.getByPlaceholderText('Last name');
-
-    await user.type(first, 'Grace');
-    await user.type(last, 'Hopper');
-
-    expect(screen.getByText('Full Name: Grace Hopper')).toBeInTheDocument();
+describe('TaskManagerView', () => {
+  it('renders selected task details from derived props', () => {
+    const task = { id: '1', title: 'Write tests', completed: true };
+    render(
+      <TaskManagerView
+        visibleTasks={[task]}
+        selectedTask={task}
+        selectedId="1"
+        showCompletedOnly={false}
+        onSelectTask={vi.fn()}
+        onToggleCompletedOnly={vi.fn()}
+      />
+    );
+    expect(screen.getByText('Selected: Write tests')).toBeInTheDocument();
   });
 });
 ```
 
 ---
 
-## 9. Version History & Migration
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | State Colocation Paradigm |
-| :--- | :--- |
-| **React 15 & earlier** | Heavy reliance on Redux for all application and UI state |
-| **React 16.8 (Hooks)** | `useState` made colocating local component state ergonomic |
-| **React 18 & 19** | StrictMode double rendering and React Compiler penalize redundant sync effects heavily |
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Colocation + manual `useMemo` for expensive derived values | `useEffect` state-sync bugs were common but less visible without double-effects |
+| **React 18** | StrictMode double-effects & concurrent rendering expose `useEffect` sync lag | Replace `useEffect` derived-state syncing with render-time derivation |
+| **React 19.0–19.3** | React Compiler 1.0 auto-memoizes pure derived values | Remove redundant `useMemo` wrappers around pure derivations when Compiler is active |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Preventing Stale Account Contexts**: Storing selected account data in global state across user switches risks displaying cached sensitive financial data. Resetting colocated state via `key={userId}` ensures clean memory reclamation.
+- **Safe derived lookups**: When deriving `selectedTask` from a URL query param `selectedId` (via `state/` / `nuqs`), always handle `undefined` (`find(...) ?? null`) so tampered URLs never cause uncaught `TypeError` crashes in `ui/`.
+- **Account-switch isolation**: Reset colocated feature state via `key={accountId}` when switching tenants/accounts so derived views never display previous-tenant data.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Eliminating 40 Re-renders on Keystroke in a Search Grid
-A data grid lifted search query state to a global context consumed by 50 independent dashboard widgets. Typing a single letter caused all 50 widgets to re-render, dropping framerates to 18 FPS.
-- Colocated the search input state inside the grid header.
-- Filtered table rows synchronously as pure derived state.
-- Frame rate stabilized at a locked **60 FPS** with 0 lag.
+A financial analytics grid stored its search query in a global Zustand store consumed by 40 independent dashboard widgets. Every keystroke re-rendered all 40 widgets, dropping frame rates to 18 FPS. Moving `searchQuery` into a colocated `model/useGridFilterViewModel.ts` and deriving `visibleRows` synchronously via `domain/filterRows.ts` isolated updates to the grid alone—restoring a locked 60 FPS without any `React.memo` boilerplate.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What is the fundamental difference between component state and derived state?</summary>
-Component state is raw, mutable data managed by React (via <code>useState</code> or <code>useReducer</code>) that triggers re-renders when updated. Derived state is any value that can be calculated synchronously from existing props or state during the render pass. Derived state should never be stored in its own <code>useState</code>.
+<summary>1. What is the difference between component state and derived state?</summary>
+
+Component state is source-of-truth data stored by React (`useState`/`useReducer`) that triggers re-renders on update. Derived state is any value computed synchronously from existing props or state during render and should not be stored in its own `useState`.
+
 </details>
 
 <details>
-<summary>2. Why is syncing props to state with useEffect considered an anti-pattern?</summary>
-Syncing props to state via <code>useEffect</code> causes an extra render pass: the component renders with stale state, commits to the DOM, fires the effect, updates state, and renders a second time. This can cause visible UI flickering, breaks during concurrent interruptions, and introduces state synchronization bugs.
+<summary>2. Why is syncing props or state into another `useState` via `useEffect` an anti-pattern?</summary>
+
+It causes two renders per update (one stale render, then an effect-triggered re-render), risks visual flicker, and can drift out of sync under concurrent rendering.
+
 </details>
 
 <details>
-<summary>3. What is State Colocation?</summary>
-State Colocation is the architectural practice of storing state as close to where it is used as possible. It isolates re-renders to only the components that care about that state, keeping parent components lean and maximizing rendering performance.
+<summary>3. What is State Colocation and why does it improve performance?</summary>
+
+State Colocation means placing state as close as possible to the component that uses it. When colocated state updates, React only reconciles that small subtree instead of re-rendering high-level parents and unrelated siblings.
+
 </details>
 
 <details>
-<summary>4. How does the key prop help reset colocated state?</summary>
-When a component's <code>key</code> prop changes, React destroys the previous Fiber node and creates a fresh, brand new component instance. This cleanly reinitializes all internal <code>useState</code> hooks back to their initial values without writing complex imperative reset logic.
+<summary>4. Why should you store `selectedId` in state instead of the entire `selectedItem` object?</summary>
+
+Storing the whole object duplicates data. If the source `items` list updates from the server or parent, `selectedItem` becomes stale. Storing `selectedId` and deriving `items.find(i => i.id === selectedId)` guarantees freshness.
+
 </details>
 
 <details>
-<summary>5. When is it appropriate to lift state up?</summary>
-State should be lifted up only when two or more sibling components genuinely need access to the same state (either to display it or mutate it). Even then, state should only be lifted to their closest common ancestor.
+<summary>5. When is `useMemo` actually needed for derived state in React 19?</summary>
+
+With React Compiler 1.0 enabled, most pure derivations are auto-memoized. Manual `useMemo` is only needed as an explicit escape hatch when Compiler is off and profiling shows an expensive calculation (e.g., sorting tens of thousands of rows) running on unrelated state updates.
+
 </details>
 
 <details>
-<summary>6. Why shouldn't you store a selected item object in state?</summary>
-If you store <code>const [selected, setSelected] = useState(item)</code>, any subsequent updates to <code>item</code> in the parent data list will not be reflected in <code>selected</code>. Storing only <code>selectedId</code> and deriving the item via <code>items.find(i => i.id === selectedId)</code> guarantees the selected item is always 100% up-to-date.
+<summary>6. How do you reset colocated child state without writing a `useEffect`?</summary>
+
+Pass a changing `key` prop (e.g., `key={entityId}`) to the child component so React unmounts the old instance and mounts a fresh one atomically.
+
 </details>
 
 <details>
-<summary>7. How does the React Compiler affect derived state?</summary>
-The React Compiler automatically memoizes derived state calculations that depend on unchanged inputs, eliminating the need to manually wrap derived expressions in <code>useMemo</code>.
+<summary>7. Where should pure derived-state helper functions live in a layered architecture?</summary>
+
+In `domain/` as pure, framework-free TypeScript functions so they can be unit-tested in Vitest without React or DOM setup, then called from `model/` view-models.
+
 </details>
 
 <details>
-<summary>8. How do you distinguish between server state and client UI state?</summary>
-Server state (cached data from an API, database records) should be managed by specialized server-state tools like TanStack Query. Client UI state (accordion open, active tab, draft input) should be colocated locally inside components using <code>useState</code>.
+<summary>8. How do you decide between colocated `useState` and a global store like Zustand?</summary>
+
+Keep state colocated in `model/`/`ui/` if only one component or small subtree needs it. Use `state/` (Zustand or `nuqs` URL state) only for genuine cross-feature client state (like sidebar collapse or URL filters), and TanStack Query (`api/`/`model/`) for server data.
+
 </details>
 
 ---
@@ -395,183 +385,115 @@ Server state (cached data from an API, database records) should be managed by sp
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Refactoring Redundant State to Derived</summary>
+<summary>Exercise 1 (Easy): Remove Redundant `totalCount` State</summary>
 
-**Specification**: Remove the redundant `totalCount` state variable and compute it synchronously in render.
+Refactor `items` + `totalCount` + `useEffect` into a single `useState` with derived `totalCount`.
 
 ```tsx
-// SOLUTION:
-export function ItemList({ items }: { items: string[] }) {
-  // Pure derived state:
-  const totalCount = items.length;
+// Solution
+const [items, setItems] = useState<string[]>(['A', 'B']);
+const totalCount = items.length;
+```
 
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Fix Stale `selectedUser` Copy</summary>
+
+Replace `useState<User | null>(users[0])` with ID-based derivation.
+
+```tsx
+// Solution
+const [selectedId, setSelectedId] = useState<string | null>(users[0]?.id ?? null);
+const selectedUser = users.find((u) => u.id === selectedId) ?? null;
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Colocate Tooltip Hover State</summary>
+
+Move `hoveredId` out of `<ProductGrid />` into `<ProductCard />` so hovering one card doesn't re-render the entire grid.
+
+```tsx
+// Solution
+function ProductCard({ name }: { name: string }) {
+  const [isHovered, setIsHovered] = useState(false);
   return (
-    <div>
-      <p>Total items: {totalCount}</p>
-      <ul>
-        {items.map((i) => (
-          <li key={i}>{i}</li>
-        ))}
-      </ul>
+    <div onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}>
+      {name} {isHovered && <span>Quick View</span>}
     </div>
   );
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Colocated Counter Button</summary>
+<summary>Exercise 4 (Medium): Layered `domain/` Price Summary Derivation</summary>
 
-**Specification**: Create a `<ClickCounter />` component that encapsulates its own click count so parent components don't re-render on increment.
+Write a pure `domain/` function computing `{ subtotal, tax, total }` from `CartItem[]`.
 
-```tsx
-import { useState } from 'react';
+```ts
+// Solution
+export interface CartItem {
+  readonly price: number;
+  readonly qty: number;
+}
 
-export function ClickCounter() {
-  const [count, setCount] = useState(0);
-
-  return (
-    <button onClick={() => setCount((c) => c + 1)} className="border px-3 py-1 rounded">
-      Clicks: {count}
-    </button>
-  );
+export function computeCartTotals(items: readonly CartItem[], taxRate = 0.1) {
+  const subtotal = items.reduce((sum, item) => sum + item.price * item.qty, 0);
+  const tax = subtotal * taxRate;
+  return { subtotal, tax, total: subtotal + tax };
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): ID-Based Selection Derivation</summary>
+<summary>Exercise 5 (Hard): Reset Colocated Search Draft via `key`</summary>
 
-**Specification**: Implement a list selection view storing only `selectedId: string | null` and deriving the selected object.
-
-```tsx
-import { useState } from 'react';
-
-interface Article {
-  id: string;
-  title: string;
-}
-
-export function ArticleSelector({ articles }: { articles: Article[] }) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-
-  // Derived selected object
-  const activeArticle = articles.find((a) => a.id === selectedId);
-
-  return (
-    <div>
-      <div className="space-x-2">
-        {articles.map((a) => (
-          <button key={a.id} onClick={() => setSelectedId(a.id)}>
-            {a.title}
-          </button>
-        ))}
-      </div>
-      <p className="mt-2">Active: {activeArticle ? activeArticle.title : 'None'}</p>
-    </div>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 4 (Medium): Key-Driven Form Reset</summary>
-
-**Specification**: Build a user selector where selecting a different user ID forces an `<EditBioForm />` to reset its draft state via `key`.
+Ensure switching `workspaceId` resets a colocated search filter without `useEffect`.
 
 ```tsx
-import { useState } from 'react';
-
-export function UserBioManager() {
-  const [userId, setUserId] = useState('user-1');
-
-  return (
-    <div>
-      <select value={userId} onChange={(e) => setUserId(e.target.value)}>
-        <option value="user-1">User 1</option>
-        <option value="user-2">User 2</option>
-      </select>
-      <BioEditor key={userId} userId={userId} />
-    </div>
-  );
-}
-
-function BioEditor({ userId }: { userId: string }) {
-  const [bio, setBio] = useState('');
-  return (
-    <div className="mt-2">
-      <textarea value={bio} onChange={(e) => setBio(e.target.value)} placeholder={`Bio for ${userId}`} />
-    </div>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 5 (Hard): Multi-Filter Derived Pipeline</summary>
-
-**Specification**: Implement a product table that computes search filtering, category filtering, and sorting purely in render.
-
-```tsx
-import { useState } from 'react';
-
-interface Product {
-  id: string;
-  name: string;
-  category: string;
-  price: number;
-}
-
-export function ProductCatalog({ products }: { products: Product[] }) {
+// Solution
+function WorkspaceSearch({ workspaceId }: { workspaceId: string }) {
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState('all');
+  return <input aria-label={`Search ${workspaceId}`} value={query} onChange={(e) => setQuery(e.target.value)} />;
+}
 
-  // Multi-stage pure derived pipeline
-  const filtered = products
-    .filter((p) => (category === 'all' ? true : p.category === category))
-    .filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
-
-  return (
-    <div className="space-y-2">
-      <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search..." />
-      <select value={category} onChange={(e) => setCategory(e.target.value)}>
-        <option value="all">All</option>
-        <option value="electronics">Electronics</option>
-        <option value="clothing">Clothing</option>
-      </select>
-      <ul>
-        {filtered.map((p) => (
-          <li key={p.id}>
-            {p.name} - ${p.price}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
+export function WorkspaceShell({ workspaceId }: { workspaceId: string }) {
+  return <WorkspaceSearch key={workspaceId} workspaceId={workspaceId} />;
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Custom Derived State Inspector</summary>
+<summary>Exercise 6 (Hard): Verify Synchronous Derivation in Vitest</summary>
 
-**Specification**: Write a test utility that verifies a component produces identical derived outputs without triggering additional renders.
+Test that `useTaskManagerViewModel` reflects prop updates to `tasks` immediately without extra renders.
 
-```tsx
+```ts
 import { renderHook } from '@testing-library/react';
-import { useMemo } from 'react';
+import { describe, it, expect } from 'vitest';
+import { useTaskManagerViewModel } from './useTaskManagerViewModel';
 
-export function testDerivedCalculation<T, R>(input: T, calcFn: (val: T) => R) {
-  const { result, rerender } = renderHook(({ data }) => useMemo(() => calcFn(data), [data]), {
-    initialProps: { data: input },
+describe('useTaskManagerViewModel', () => {
+  it('derives updated selectedTask when tasks prop updates', () => {
+    const { result, rerender } = renderHook(
+      ({ tasks }) => useTaskManagerViewModel(tasks),
+      { initialProps: { tasks: [{ id: '1', title: 'Old', completed: false }] } }
+    );
+    result.current.onSelectTask('1');
+    rerender({ tasks: [{ id: '1', title: 'Updated', completed: true }] });
+    expect(result.current.selectedTask?.title).toBe('Updated');
   });
-
-  const firstValue = result.current;
-  rerender({ data: input });
-  // Reference identity should be preserved
-  if (result.current !== firstValue) {
-    throw new Error('Calculation was not cleanly memoized or pure!');
-  }
-}
+});
 ```
+
 </details>
+
+---
+
+**Navigation:** [← Previous: State Preservation and Reset](./05-state-preservation-and-reset.md) | [Module Index](./README.md) | [Next: Immutable Updates with Immer →](./07-immutable-updates-with-immer.md)

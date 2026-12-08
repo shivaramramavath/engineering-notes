@@ -1,236 +1,593 @@
 # Typing Events
 
-Event handlers receive an event object whose type depends on the event and the element. Getting those types right gives you accurate autocomplete for `e.target.value`, `e.key`, and friends, and catches mistakes like reading `.value` from a button. In most code you won't write event types at all — inference does it — but you need them the moment a handler is defined separately from the element.
-
-## Prerequisites
-
-[`00-typing-components-and-props.md`](./00-typing-components-and-props.md) and [`../01-fundamentals/06-events.md`](../01-fundamentals/06-events.md)
-
----
-
-## Inline handlers are inferred
-
-When you write the handler inline, TypeScript knows the event type from the element and event name:
-
-```tsx
-<input onChange={(e) => console.log(e.target.value)} />   // e: ChangeEvent<HTMLInputElement>
-<button onClick={(e) => e.currentTarget.blur()} />        // e: MouseEvent<HTMLButtonElement>
-```
-
-No annotation needed. This is the easiest way to get correct types.
+- **Topic**: `04-typescript-with-react`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Event type annotations are erased at compile time; React 19 delegates events at the root container via `SyntheticEvent` wrappers.
 
 ---
 
-## Annotating extracted handlers
+## 1. Concept Overview
 
-Once you pull the handler out into its own function, there's no context to infer from, so annotate the parameter with React's event types:
+React wraps browser events in `SyntheticEvent<T>` objects so event properties behave consistently across browsers. When you write an event handler **inline** in JSX, TypeScript infers the exact event type from the element and attribute name. When you **extract** a handler or define a callback prop, you annotate it explicitly.
 
-```tsx
-import type { ChangeEvent, MouseEvent, FormEvent, KeyboardEvent } from "react";
+In a layered architecture, `ui/` components act as **event translators**—converting low-level DOM events (`ChangeEvent<HTMLInputElement>`) into clean domain/UI callbacks (`(query: string) => void`) for `model/`:
 
-function handleChange(e: ChangeEvent<HTMLInputElement>) {
-  setName(e.target.value);
-}
-
-function handleClick(e: MouseEvent<HTMLButtonElement>) {
-  console.log(e.currentTarget.name);
-}
-
-function handleSubmit(e: FormEvent<HTMLFormElement>) {
-  e.preventDefault();
-  // ...
-}
-
-function handleKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-  if (e.key === "Enter") submit();
-}
-```
-
-The pattern is always `XxxEvent<ElementType>`:
-
-| Event | Type |
-|-------|------|
-| `onClick`, `onMouseEnter`… | `React.MouseEvent<HTMLButtonElement>` (use the element's type) |
-| `onChange` on `<input>` | `React.ChangeEvent<HTMLInputElement>` |
-| `onChange` on `<textarea>` | `React.ChangeEvent<HTMLTextAreaElement>` |
-| `onChange` on `<select>` | `React.ChangeEvent<HTMLSelectElement>` |
-| `onSubmit` | `React.FormEvent<HTMLFormElement>` (or `SubmitEvent`) |
-| `onKeyDown`, `onKeyUp` | `React.KeyboardEvent<HTMLInputElement>` |
-| `onFocus`, `onBlur` | `React.FocusEvent<HTMLInputElement>` |
-| `onDrag`, `onDrop` | `React.DragEvent<HTMLDivElement>` |
-| `onPointerDown`… | `React.PointerEvent<HTMLElement>` |
-| `onCopy`, `onPaste` | `React.ClipboardEvent<HTMLInputElement>` |
-| `onScroll` | `React.UIEvent<HTMLDivElement>` |
-
-Not sure which type? **Hover over the `e` in an inline handler** in your editor — it shows the exact type to copy.
-
-### Handler type aliases
-
-Each event type has a matching handler alias, useful for typing a whole function or a prop:
-
-```tsx
-import type { ChangeEventHandler, MouseEventHandler } from "react";
-
-const handleChange: ChangeEventHandler<HTMLInputElement> = (e) => {
-  setName(e.target.value);    // e is inferred here
-};
-
-type ButtonProps = {
-  onClick: MouseEventHandler<HTMLButtonElement>;
-};
-```
-
-Use whichever style reads better; they're equivalent.
-
----
-
-## `target` vs `currentTarget`
-
-The two have different types, and the difference trips people up:
-
-- **`e.currentTarget`** — the element the handler is **attached to**. Fully typed as the element you specified (`HTMLInputElement`).
-- **`e.target`** — the element that **triggered** the event, which could be a descendant. Typed as the broader `EventTarget` on generic events.
-
-On `ChangeEvent<HTMLInputElement>`, React types `e.target` as the input, so `e.target.value` works. On mouse and other events, prefer `e.currentTarget` for anything element-specific:
-
-```tsx
-function handleClick(e: MouseEvent<HTMLButtonElement>) {
-  e.currentTarget.disabled = true;    // ✅ typed as HTMLButtonElement
-  // e.target.disabled                // ❌ EventTarget has no "disabled"
-}
-```
-
-If you really need `target` as a specific element (event delegation on a parent), narrow it:
-
-```tsx
-if (e.target instanceof HTMLButtonElement) {
-  console.log(e.target.name);
-}
+```text
+DOM <input onChange> ─▶ ui/SearchBox (ChangeEvent<HTMLInputElement>)
+                              │ extracts e.target.value
+                              ▼
+                        onQueryChange(value: string) ─▶ model/useSearchViewModel
 ```
 
 ---
 
-## Form handling
+## 2. Key Mechanics & Architecture
 
-### Reading the value from a change event
+### Synthetic Event Types vs Handler Aliases
 
-Different controls expose different properties:
+| Event Attribute | Event Object Type | Handler Prop / Function Alias |
+| :--- | :--- | :--- |
+| `onChange` (`<input>`) | `ChangeEvent<HTMLInputElement>` | `ChangeEventHandler<HTMLInputElement>` |
+| `onChange` (`<select>`) | `ChangeEvent<HTMLSelectElement>` | `ChangeEventHandler<HTMLSelectElement>` |
+| `onClick` (`<button>`) | `MouseEvent<HTMLButtonElement>` | `MouseEventHandler<HTMLButtonElement>` |
+| `onSubmit` (`<form>`) | `FormEvent<HTMLFormElement>` | `FormEventHandler<HTMLFormElement>` |
+| `onKeyDown` | `KeyboardEvent<HTMLInputElement>` | `KeyboardEventHandler<HTMLInputElement>` |
+| `onFocus` / `onBlur` | `FocusEvent<HTMLInputElement>` | `FocusEventHandler<HTMLInputElement>` |
 
-```tsx
-// text input / textarea / select
-(e: ChangeEvent<HTMLInputElement>) => setValue(e.target.value);
+### `currentTarget` vs `target`
 
-// checkbox
-(e: ChangeEvent<HTMLInputElement>) => setChecked(e.target.checked);
+- **`e.currentTarget`**: The element the handler is **attached to**. Strictly typed as `T` (e.g., `HTMLButtonElement`).
+- **`e.target`**: The element that **originated** the event (could be a child `<span>` inside a `<button>`). Typed as `EventTarget` on most events, so narrow with `instanceof` before reading element-specific properties.
 
-// number input — value is still a string
-(e: ChangeEvent<HTMLInputElement>) => setAge(Number(e.target.value));
-```
+### Technical Characteristics Table
 
-### One handler for many inputs
-
-```tsx
-type FormState = { name: string; email: string; role: "user" | "admin" };
-
-function handleChange(
-  e: ChangeEvent<HTMLInputElement | HTMLSelectElement>
-) {
-  const { name, value } = e.target;
-  setForm((prev) => ({ ...prev, [name]: value }));
-}
-```
-
-Computed keys lose some type safety (`name` is just `string`). For stricter code, use separate handlers or a form library ([`../06-forms/02-react-hook-form.md`](../06-forms/02-react-hook-form.md)).
-
-### Submit and `FormData`
-
-```tsx
-function handleSubmit(e: FormEvent<HTMLFormElement>) {
-  e.preventDefault();
-  const data = new FormData(e.currentTarget);
-  const email = data.get("email");               // FormDataEntryValue | null
-  if (typeof email !== "string") return;         // narrow before using
-  save({ email });
-}
-```
-
-`FormData.get` returns `string | File | null`, so narrow it. Use `e.currentTarget` (the form), not `e.target`.
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Event handlers execute during commit-triggered user interaction (outside render) |
+| **Batching Semantics** | All state updates inside React event handlers (and async promises within them) are automatically batched in React 19 |
+| **StrictMode Behavior** | Event handlers are **not** double-invoked by StrictMode (only render/effect/updater functions are) |
+| **React Compiler Impact** | React Compiler 1.0 auto-memoizes inline and extracted event callbacks when dependencies are stable |
 
 ---
 
-## Passing values instead of events
+## 3. Real-World Code Examples
 
-Components usually shouldn't leak DOM events into their public API. Prefer callbacks that receive the **value**:
+### 3.1 Basic: Inline Inference vs Extracted Handlers
 
 ```tsx
-type SearchBarProps = {
-  value: string;
-  onValueChange: (value: string) => void;
-};
+import type { ChangeEvent, ChangeEventHandler, KeyboardEvent } from "react";
 
-function SearchBar({ value, onValueChange }: SearchBarProps) {
-  return <input value={value} onChange={(e) => onValueChange(e.target.value)} />;
+export function QuickFilter({ onApply }: { onApply: (text: string) => void }) {
+  // Extracted with explicit event parameter
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      onApply(e.currentTarget.value);
+    }
+  };
+
+  // Extracted with Handler type alias (parameter `e` is inferred)
+  const handleChange: ChangeEventHandler<HTMLInputElement> = (e) => {
+    if (e.target.value === "") onApply("");
+  };
+
+  return (
+    <input
+      type="search"
+      onChange={handleChange}
+      onKeyDown={handleKeyDown}
+      // Inline handler: `e` is inferred as FocusEvent<HTMLInputElement>
+      onBlur={(e) => onApply(e.currentTarget.value)}
+    />
+  );
 }
 ```
 
-The parent doesn't need to know how the value was produced, and the component is easier to test and reuse. Reserve event-typed props for wrappers that intentionally mirror native elements (for example, `ComponentProps<"input">` already includes `onChange`).
+### 3.2 Realistic (Layered): `domain/` -> `api/` -> `model/` -> `ui/`
 
----
+Here `ui/SearchToolbar.tsx` converts `ChangeEvent<HTMLInputElement>` and `FormEvent<HTMLFormElement>` into pure value callbacks for `model/`:
 
-## Custom events and generic handlers
+```ts
+// domain/catalog.ts
+export interface CatalogItem {
+  id: string;
+  name: string;
+}
+```
 
-For your own events, define the payload type:
+```ts
+// api/catalogApi.ts
+import type { CatalogItem } from "../domain/catalog";
 
-```tsx
-type TabChange = { index: number; label: string };
+export interface CatalogApiClient {
+  search(query: string): Promise<CatalogItem[]>;
+}
 
-type TabsProps = {
-  onTabChange: (change: TabChange) => void;
+export const fakeCatalogApi: CatalogApiClient = {
+  async search(query) {
+    const items: CatalogItem[] = [
+      { id: "1", name: "Mechanical Keyboard" },
+      { id: "2", name: "USB-C Hub" },
+    ];
+    return items.filter((i) => i.name.toLowerCase().includes(query.toLowerCase()));
+  },
 };
 ```
 
-A handler shared across element types can use the broad base types: `React.SyntheticEvent` (any React event) and `React.UIEvent`.
+```ts
+// model/useCatalogSearchViewModel.ts
+import { useState } from "react";
+import type { CatalogApiClient } from "../api/catalogApi";
+import type { CatalogItem } from "../domain/catalog";
 
----
+export type CatalogSearchViewModel = {
+  query: string;
+  results: CatalogItem[];
+  onQueryChange: (nextQuery: string) => void;
+  onSubmitSearch: () => Promise<void>;
+};
 
-## Native DOM events in effects
+export function useCatalogSearchViewModel(
+  api: CatalogApiClient
+): CatalogSearchViewModel {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<CatalogItem[]>([]);
 
-Listeners added with `addEventListener` use the **DOM** event types, not React's:
+  return {
+    query,
+    results,
+    onQueryChange: setQuery,
+    onSubmitSearch: async () => {
+      const data = await api.search(query);
+      setResults(data);
+    },
+  };
+}
+```
 
 ```tsx
-useEffect(() => {
-  function onKey(e: KeyboardEvent) {   // global DOM KeyboardEvent (not React's)
-    if (e.key === "Escape") close();
+// ui/SearchToolbar.tsx (Props in, value callbacks out — zero DOM event leakage)
+import type { FormEvent } from "react";
+
+export type SearchToolbarProps = {
+  query: string;
+  onQueryChange: (nextQuery: string) => void;
+  onSubmitSearch: () => void;
+};
+
+export function SearchToolbar({
+  query,
+  onQueryChange,
+  onSubmitSearch,
+}: SearchToolbarProps) {
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    onSubmitSearch();
   }
-  window.addEventListener("keydown", onKey);
-  return () => window.removeEventListener("keydown", onKey);
-}, []);
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+        aria-label="Search catalog"
+      />
+      <button type="submit">Search</button>
+    </form>
+  );
+}
 ```
 
-Watch the name clash: `KeyboardEvent` without importing from React is the DOM type; `React.KeyboardEvent<T>` is the React one. Import React's types with `import type { KeyboardEvent } from "react"` only when you want those.
+### 3.3 Edge Case: Event Delegation & `target` Narrowing
+
+```tsx
+import type { MouseEvent } from "react";
+
+export function ActionList({ onSelectId }: { onSelectId: (id: string) => void }) {
+  function handleClick(e: MouseEvent<HTMLUListElement>) {
+    // e.target may be a child element inside <ul>; narrow before reading dataset
+    if (e.target instanceof HTMLElement) {
+      const btn = e.target.closest("button[data-item-id]");
+      if (btn instanceof HTMLButtonElement && btn.dataset.itemId) {
+        onSelectId(btn.dataset.itemId);
+      }
+    }
+  }
+
+  return (
+    <ul onClick={handleClick}>
+      <li>
+        <button type="button" data-item-id="item-1">Select Item 1</button>
+      </li>
+    </ul>
+  );
+}
+```
+
+### 3.4 Failure Mode & Fix: `FormData.get()` and DOM vs React Event Clash
+
+```tsx
+import { useEffect, type FormEvent } from "react";
+
+// ❌ BAD: Treating FormData.get() as string without narrowing (can be File | null)
+// const email = formData.get("email").trim();
+
+// ✅ GOOD: Narrow FormDataEntryValue and separate React vs DOM KeyboardEvent
+export function InviteForm({ onInvite }: { onInvite: (email: string) => void }) {
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const formData = new FormData(e.currentTarget);
+    const rawEmail = formData.get("email");
+    if (typeof rawEmail === "string" && rawEmail.trim() !== "") {
+      onInvite(rawEmail.trim());
+    }
+  }
+
+  useEffect(() => {
+    // Global window listener uses DOM KeyboardEvent (NOT React.KeyboardEvent)
+    const onGlobalKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") console.debug("Escape pressed");
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input name="email" type="email" required />
+      <button type="submit">Invite</button>
+    </form>
+  );
+}
+```
+
+### 3.5 Modern React 19: Typed `<form action>` Handler
+
+React 19 natively types `<form action={fn}>` with `(formData: FormData) => void | Promise<void>`:
+
+```tsx
+export function QuickNoteForm({ onSave }: { onSave: (note: string) => Promise<void> }) {
+  async function submitNote(formData: FormData) {
+    const note = formData.get("note");
+    if (typeof note === "string" && note.trim()) {
+      await onSave(note.trim());
+    }
+  }
+
+  return (
+    <form action={submitNote}>
+      <input name="note" aria-label="Note" />
+      <button type="submit">Save</button>
+    </form>
+  );
+}
+```
 
 ---
 
-## Common mistakes
+## 4. Common Anti-Patterns & Gotchas
 
-- **Annotating inline handlers** — unnecessary; they're inferred.
-- **Using `any` for `e`** — you lose `target`/`key` checking; use the right event type.
-- **Reading `e.target.value` on non-input events** — use `ChangeEvent<HTMLInputElement>`, or `currentTarget`.
-- **Using `e.target` where `currentTarget` is meant** — gives the wrong (broader) type.
-- **Using the wrong element type** (`HTMLElement`) — you lose properties like `value`.
-- **Treating `FormData.get()` results as strings** — it can be `File` or `null`; narrow first.
-- **Mixing up DOM and React event types** in `addEventListener` callbacks.
-- **Exposing raw DOM events in component props** — pass values when the parent doesn't need the event.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Typing `e: any` on extracted handlers | Disables target/key checks and hides bugs | Use `ChangeEvent<HTMLInputElement>`, `MouseEvent<HTMLButtonElement>`, etc. |
+| Exposing `ChangeEvent` in `ui/` callback props | Leaks DOM implementation details into `model/` | Translate in `ui/` and pass `(value: string) => void` |
+| Reading `e.target.disabled` on `MouseEvent` | `e.target` is `EventTarget`, not `HTMLButtonElement` | Use `e.currentTarget.disabled` or narrow `e.target instanceof HTMLButtonElement` |
+| Mixing `React.KeyboardEvent` with `window.addEventListener` | DOM listeners emit native `KeyboardEvent`, not `SyntheticEvent` | Import React types explicitly or use `globalThis.KeyboardEvent` |
+| Assuming `FormData.get()` returns `string` | Returns `FormDataEntryValue \| null` (`string \| File \| null`) | Check `typeof val === "string"` before calling string methods |
+| Annotating inline handlers redundantly | Adds noise when TypeScript already infers `e` from JSX | Let inline handlers infer `e`; annotate only extracted handlers |
 
-## Quick summary
+---
 
-- Inline handlers need no annotations; extracted ones use `XxxEvent<HTMLElementType>`
-- Hover an inline `e` to discover the right type
-- `currentTarget` is the handler's element (well typed); `target` may be a descendant
-- Read `value`, `checked`, or `FormData` from the right place and narrow where needed
-- Prefer `(value: T) => void` callbacks over event props for component APIs
-- DOM listeners in effects use the DOM event types
+## 5. React Internals: Beneath the Abstraction
 
-## Next
+- **Root Event Delegation**: React 19 attaches listeners at the root DOM container (`createRoot`), not on individual DOM nodes. When a native event bubbles to the root, React constructs or reuses a `SyntheticEvent` wrapper (`nativeEvent` holds the underlying browser event).
+- **TypeScript Lookup**: In `@types/react`, `DOMAttributes<T>` maps `onChange` to `ChangeEventHandler<T>` and `onClick` to `MouseEventHandler<T>`, where `T` is bound to the intrinsic element's DOM interface (`HTMLInputElement`, `HTMLButtonElement`).
+- **No Event Pooling**: Since React 17+, `SyntheticEvent` objects are not pooled, so reading `e.currentTarget` asynchronously after `await` is safe (though extracting needed values synchronously before `await` remains best practice).
 
-**[`02-typing-hooks.md`](./02-typing-hooks.md)** covers typing `useState`, `useReducer`, `useRef`, `useContext`, and custom hooks.
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero Type Overhead**: Event type imports (`import type { ChangeEvent } from "react"`) emit zero JavaScript in Vite 8.4.
+- **Event Delegation**: Attaching a single `onClick` handler on a parent `<ul>` with `e.target` narrowing avoids allocating hundreds of closure functions in large lists.
+- **React Compiler 1.0**: Inline handlers like `onChange={(e) => onQueryChange(e.target.value)}` are automatically memoized by React Compiler when `onQueryChange` is stable.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Keyboard Parity**: Never attach `onClick` to a `<div>` or `<span>`. Use `<button type="button">` or `<a href>` so `Enter` and `Space` key events fire natively and `MouseEvent<HTMLButtonElement>` stays accurate.
+- **Keyboard Shortcuts**: Type `KeyboardEvent<HTMLElement>` handlers to handle `Enter`, `Escape`, and arrow keys (`e.key`) for roving tabindex menus and dialogs (WCAG 2.2 Keyboard Accessible).
+- **Form Labels**: Associate `<label htmlFor={id}>` or `aria-label` with every typed `<input>` so screen readers announce controls clearly.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { SearchToolbar } from "./SearchToolbar";
+
+describe("SearchToolbar", () => {
+  it("passes typed query values and submits without leaking DOM events", async () => {
+    const onQueryChange = vi.fn();
+    const onSubmitSearch = vi.fn();
+    render(
+      <SearchToolbar
+        query=""
+        onQueryChange={onQueryChange}
+        onSubmitSearch={onSubmitSearch}
+      />
+    );
+
+    await userEvent.type(screen.getByRole("searchbox"), "key");
+    expect(onQueryChange).toHaveBeenCalledWith("k");
+
+    await userEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(onSubmitSearch).toHaveBeenCalledTimes(1);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Removed event pooling; moved root delegation from `document` to root container | `e.persist()` no longer needed |
+| **React 18** | Automatic batching extended to async callbacks inside event handlers | Multiple `setState` calls after `await` in `onClick` batch into one render |
+| **React 19** | `<form action={fn}>` and `button formAction` natively typed for `FormData` | Prefer `action={(formData: FormData) => ...}` over `onSubmit` + `preventDefault` for form mutations |
+
+---
+
+## 10. Security & Hardening
+
+- **Narrow `FormDataEntryValue` before processing**: A malicious client can submit a `File` where a `string` is expected; always check `typeof entry === "string"` and validate with Zod in `domain/`/`api/`.
+- **Prevent Double-Submit**: Combine `isPending` from `useActionState` or `model/` loading state with `disabled={isPending}` on submit `<button>`s.
+- **Sanitize `e.target.closest()` lookups**: Verify `instanceof HTMLElement` and validate `dataset` IDs before passing them to `api/` calls.
+
+---
+
+## 11. Real-World Case Study
+
+In an enterprise order-entry table, every row previously passed `onRowClick={(e: React.MouseEvent) => ...}` into a shared `ui/OrderRow` component, coupling `model/` tests to synthetic `MouseEvent` mocks. Refactoring:
+1. `ui/OrderRow.tsx` handles `onClick` and `onKeyDown` internally and invokes `onSelectOrder(orderId: string)`.
+2. `model/useOrderTableViewModel.ts` exposes `onSelectOrder: (id: string) => void` with zero React event imports.
+3. Unit tests for `useOrderTableViewModel` call `result.current.onSelectOrder("ord-42")` directly without constructing fake DOM events.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the difference between e.target and e.currentTarget in React TypeScript events?</summary>
+
+`e.currentTarget` is the element the event handler is attached to and is strictly typed as the generic parameter `T` (e.g., `HTMLButtonElement`). `e.target` is the element that triggered the event (which could be a nested child) and is typed as `EventTarget` on most events, requiring an `instanceof` check before accessing element properties.
+</details>
+
+<details>
+<summary>2. When should you use ChangeEvent&lt;HTMLInputElement&gt; vs ChangeEventHandler&lt;HTMLInputElement&gt;?</summary>
+
+`ChangeEvent<HTMLInputElement>` types the event parameter in a function declaration (`function handleChange(e: ChangeEvent<HTMLInputElement>)`). `ChangeEventHandler<HTMLInputElement>` types the entire function expression or component prop (`onChange: ChangeEventHandler<HTMLInputElement>`), allowing `e` to be inferred.
+</details>
+
+<details>
+<summary>3. Why should presentational ui/ components usually accept value callbacks instead of raw event props?</summary>
+
+Passing `(value: string) => void` decouples `model/` view-models and tests from DOM event objects. Reserve raw event props (`onChange?: ChangeEventHandler<HTMLInputElement>`) only for low-level `shared/ui` wrappers that mirror native HTML elements via `ComponentProps<"input">`.
+</details>
+
+<details>
+<summary>4. Why does window.addEventListener("keydown", handler) fail if handler uses React.KeyboardEvent?</summary>
+
+`window.addEventListener` dispatches native DOM `KeyboardEvent` objects, whereas `React.KeyboardEvent` is a `SyntheticEvent` wrapper with extra React-specific properties (`nativeEvent`, `isDefaultPrevented`). Use the global DOM `KeyboardEvent` type for `addEventListener`.
+</details>
+
+<details>
+<summary>5. How do you safely type FormData.get("email") in TypeScript?</summary>
+
+`FormData.get()` returns `FormDataEntryValue | null` (`string | File | null`). Narrow it with `if (typeof value === "string")` before calling string methods or passing it to a `domain/` validator.
+</details>
+
+<details>
+<summary>6. How do you find the exact event type for an unfamiliar JSX event like onPointerMove?</summary>
+
+Write an inline arrow function `onPointerMove={(e) => {}}` in your editor and hover over `e`. TypeScript displays the exact contextual type (e.g., `React.PointerEvent<HTMLDivElement>`), which you can copy to an extracted handler.
+</details>
+
+<details>
+<summary>7. How does React 19 type &lt;form action={...}&gt;?</summary>
+
+React 19 types the `action` prop on `<form>` as `string | ((formData: FormData) => void | Promise<void>)`, eliminating the need to type `FormEvent<HTMLFormElement>` and call `e.preventDefault()` for standard form actions.
+</details>
+
+<details>
+<summary>8. Are React event handlers double-invoked in StrictMode?</summary>
+
+No. StrictMode double-invokes render functions, state updater callbacks, and effects in development to detect impurities, but it does not double-invoke user-triggered event handlers.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Extracted Select Change Handler</summary>
+
+Create a `SortSelect` component with an extracted `ChangeEventHandler<HTMLSelectElement>` that calls `onSortChange(sortBy: "asc" | "desc")`.
+
+```tsx
+import type { ChangeEventHandler } from "react";
+
+type SortOrder = "asc" | "desc";
+
+export function SortSelect({
+  value,
+  onSortChange,
+}: {
+  value: SortOrder;
+  onSortChange: (order: SortOrder) => void;
+}) {
+  const handleChange: ChangeEventHandler<HTMLSelectElement> = (e) => {
+    const next = e.target.value;
+    if (next === "asc" || next === "desc") {
+      onSortChange(next);
+    }
+  };
+
+  return (
+    <select aria-label="Sort order" value={value} onChange={handleChange}>
+      <option value="asc">Ascending</option>
+      <option value="desc">Descending</option>
+    </select>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Keyboard Escape Handler</summary>
+
+Write a `FilterInput` component that clears the input when `Escape` is pressed using `KeyboardEvent<HTMLInputElement>`.
+
+```tsx
+import type { KeyboardEvent } from "react";
+
+export function FilterInput({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  function handleKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Escape") {
+      onChange("");
+    }
+  }
+
+  return (
+    <input
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={handleKeyDown}
+      aria-label="Filter"
+    />
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Event Delegation with Narrowing</summary>
+
+Build a `TagBar` that attaches a single `onClick` handler to a `<div>` and extracts `data-tag` safely using `instanceof`.
+
+```tsx
+import type { MouseEvent } from "react";
+
+export function TagBar({
+  tags,
+  onRemove,
+}: {
+  tags: string[];
+  onRemove: (tag: string) => void;
+}) {
+  function handleClick(e: MouseEvent<HTMLDivElement>) {
+    if (e.target instanceof HTMLButtonElement && e.target.dataset.tag) {
+      onRemove(e.target.dataset.tag);
+    }
+  }
+
+  return (
+    <div onClick={handleClick}>
+      {tags.map((tag) => (
+        <button key={tag} type="button" data-tag={tag}>
+          {tag} ×
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Multi-Input FormData Extractor</summary>
+
+Implement a `LoginForm` using React 19 `<form action={...}>` that safely narrows both `email` and `password` from `FormData`.
+
+```tsx
+export function LoginForm({
+  onLogin,
+}: {
+  onLogin: (creds: { email: string; password: string }) => void;
+}) {
+  function handleAction(formData: FormData) {
+    const email = formData.get("email");
+    const password = formData.get("password");
+    if (typeof email === "string" && typeof password === "string") {
+      onLogin({ email, password });
+    }
+  }
+
+  return (
+    <form action={handleAction}>
+      <input name="email" type="email" required />
+      <input name="password" type="password" required />
+      <button type="submit">Sign In</button>
+    </form>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Window Resize & Escape Listener Hook</summary>
+
+Write a `shared/dom-hooks/useEscapeKey.ts` hook using native DOM `KeyboardEvent` without colliding with `React.KeyboardEvent`.
+
+```ts
+import { useEffect } from "react";
+
+export function useEscapeKey(onEscape: () => void) {
+  useEffect(() => {
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") onEscape();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onEscape]);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Layered Event Translation Test</summary>
+
+Write a Vitest test for `TagBar` verifying that clicking a tag button invokes `onRemove` with the exact string tag.
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { TagBar } from "./TagBar";
+
+describe("TagBar", () => {
+  it("delegates click and emits the tag name", async () => {
+    const onRemove = vi.fn();
+    render(<TagBar tags={["react", "ts"]} onRemove={onRemove} />);
+    await userEvent.click(screen.getByRole("button", { name: "ts ×" }));
+    expect(onRemove).toHaveBeenCalledWith("ts");
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Typing Components and Props](./00-typing-components-and-props.md) | [Module Index](./README.md) | [Next: Typing Hooks →](./02-typing-hooks.md)

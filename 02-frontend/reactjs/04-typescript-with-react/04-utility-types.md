@@ -1,267 +1,451 @@
 # Utility Types
 
-Utility types build **new types from existing ones**, so you describe your data once and derive everything else. That keeps types in sync automatically: change `User` and every derived type follows. This file covers TypeScript's built-in utilities most useful in React code, plus React's own helper types.
-
-## Prerequisites
-
-[`03-generics.md`](./03-generics.md) — utility types are generic types you apply to your own.
+- **Topic**: `04-typescript-with-react`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Utility types, `as const` assertions, and `satisfies` checks are purely compile-time constructs (except `as const` runtime objects); Zod v4 schemas live in `domain/` for boundary validation.
 
 ---
 
-## The principle: derive, don't duplicate
+## 1. Concept Overview
 
-```tsx
-type User = { id: string; name: string; email: string; role: "user" | "admin" };
+Utility types derive **new types from a single source of truth** instead of duplicating object definitions across files. When a `domain/` entity changes, every derived `api/` payload, `model/` view-model, and `ui/` prop contract updates automatically—or fails `tsc --noEmit` immediately if a consumer is out of sync.
 
-// ❌ Copies that drift out of sync
-type UserPreview = { id: string; name: string };
-type NewUser = { name: string; email: string; role: "user" | "admin" };
-
-// ✅ Derived from the single source of truth
-type UserPreview = Pick<User, "id" | "name">;
-type NewUser = Omit<User, "id">;
+```text
+domain/ (User + userSchema)
+   ├──▶ Pick / Omit ──────────▶ api/ (CreateUserDto, UpdateUserDto)
+   ├──▶ ReturnType / Awaited ─▶ model/ (useUserViewModel return contract)
+   └──▶ ComponentProps / Omit ▶ ui/ (ButtonProps, TextFieldProps)
 ```
 
 ---
 
-## Object-shaping utilities
+## 2. Key Mechanics & Architecture
 
-| Utility | Result | Typical React use |
-|---------|--------|-------------------|
-| `Partial<T>` | All properties optional | Update payloads, form state before completion |
-| `Required<T>` | All properties required | Config after defaults are applied |
-| `Readonly<T>` | All properties `readonly` | Immutable props and state shapes |
-| `Pick<T, K>` | Only keys `K` | Components that need a few fields |
-| `Omit<T, K>` | Everything except `K` | "Create" payloads without the `id`; overriding native props |
-| `Record<K, V>` | An object with keys `K` and values `V` | Lookup maps, id → entity |
+### Core TypeScript & React Utility Types
 
-```tsx
-// Update payload: any subset of fields
-function updateUser(id: string, changes: Partial<Omit<User, "id">>) { /* ... */ }
+| Utility | Effect | Primary Layer & Use Case |
+| :--- | :--- | :--- |
+| `Pick<T, K>` / `Omit<T, K>` | Selects or removes keys `K` | `domain/` DTOs; `Omit<ComponentProps<"input">, "size">` in `ui/` |
+| `Partial<T>` / `Required<T>` | Makes all keys optional / required | `api/` PATCH payloads (`Partial<Omit<User, "id">>`) |
+| `Record<K, V>` | Exhaustive key-value map | `ui/` variant-to-class lookup tables (`Record<Variant, string>`) |
+| `Exclude<T, U>` / `Extract<T, U>` | Filters union members | Narrowing `"idle" \| "loading" \| "error"` states |
+| `NonNullable<T>` | Strips `null` and `undefined` | Narrowing optional `domain/` fields |
+| `Awaited<ReturnType<typeof fn>>` | Resolved return type of async fn | Deriving types from `api/` client methods |
+| `ComponentProps<T>` | Props of a tag or component (with React 19 `ref`) | Wrapping native elements or third-party components in `ui/` |
 
-// Keyed lookup
-type UsersById = Record<string, User>;
+### Technical Characteristics Table
 
-// Exhaustive map: TypeScript errors if you miss a role
-const roleLabels: Record<User["role"], string> = {
-  user: "Member",
-  admin: "Administrator",
-};
-```
-
-Props that need only part of a model:
-
-```tsx
-function UserAvatar({ user }: { user: Pick<User, "name" | "id"> }) { /* ... */ }
-```
-
-This makes the component easier to test and reuse: it only demands the fields it uses.
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Compile-time type transformation (`tsgo`); zero runtime execution |
+| **Batching Semantics** | N/A |
+| **StrictMode Behavior** | N/A |
+| **React Compiler Impact** | `as const` and `satisfies` give React Compiler 1.0 immutable literal shapes for better constant propagation |
 
 ---
 
-## Union-shaping utilities
+## 3. Real-World Code Examples
 
-| Utility | Result |
-|---------|--------|
-| `Exclude<T, U>` | Removes members of `T` assignable to `U` |
-| `Extract<T, U>` | Keeps only members of `T` assignable to `U` |
-| `NonNullable<T>` | Removes `null` and `undefined` |
+### 3.1 Basic: Deriving DTOs & Variant Maps
 
 ```tsx
-type Status = "idle" | "loading" | "success" | "error";
-type Settled = Exclude<Status, "idle" | "loading">;     // "success" | "error"
-type MaybeUser = User | null | undefined;
-type DefiniteUser = NonNullable<MaybeUser>;             // User
-```
-
----
-
-## Function-derived types
-
-| Utility | Result |
-|---------|--------|
-| `ReturnType<typeof fn>` | The function's return type |
-| `Parameters<typeof fn>` | A tuple of its parameter types |
-| `Awaited<T>` | The resolved type of a promise |
-
-```tsx
-async function fetchUsers() {
-  const res = await fetch("/api/users");
-  return (await res.json()) as User[];
-}
-
-type FetchResult = Awaited<ReturnType<typeof fetchUsers>>;   // User[]
-```
-
-Handy when a function is the source of truth (for example, a selector or API function) and you want its result type without restating it.
-
----
-
-## React-specific types
-
-React ships helper types for describing components and elements. Import them as types:
-
-```tsx
-import type {
-  ComponentProps,
-  ComponentPropsWithoutRef,
-  ReactNode,
-  ReactElement,
-  ElementType,
-  CSSProperties,
-  PropsWithChildren,
-} from "react";
-```
-
-| Type | Meaning |
-|------|---------|
-| `ReactNode` | Anything renderable (the type for `children`) |
-| `ReactElement` | A single JSX element |
-| `ElementType` | A tag name or component (`"div"`, `Link`) — used for `as` props |
-| `ComponentProps<T>` | All props of a tag or component, including `ref` |
-| `ComponentPropsWithoutRef<T>` | Same, without `ref` |
-| `CSSProperties` | An inline `style` object |
-| `PropsWithChildren<P>` | `P & { children?: ReactNode }` |
-
-### Wrapping native elements
-
-```tsx
-type ButtonProps = ComponentProps<"button"> & { variant?: "primary" | "ghost" };
-```
-
-### Reusing another component's props
-
-```tsx
-import { Dialog } from "./Dialog";
-
-type ConfirmDialogProps = ComponentProps<typeof Dialog> & {
-  onConfirm: () => void;
-};
-```
-
-You don't need to export the original `DialogProps`: `ComponentProps<typeof Dialog>` extracts them.
-
-### Overriding native props: `Omit` first
-
-If your prop has the same name as a native prop but a different type, **omit the native one**, otherwise the intersection yields an impossible type:
-
-```tsx
-// ❌ native size is number | undefined; yours is "sm" | "lg" → intersection collapses to never
-type InputProps = ComponentProps<"input"> & { size?: "sm" | "lg" };
-
-// ✅
-type InputProps = Omit<ComponentProps<"input">, "size"> & {
-  size?: "sm" | "lg";
-};
-```
-
-Related patterns: [`00-typing-components-and-props.md`](./00-typing-components-and-props.md).
-
----
-
-## Deriving types from values
-
-Sometimes a **value** is the source of truth — a constants object or a config — and you derive the type from it.
-
-### `typeof` and `as const`
-
-```tsx
-const VARIANTS = {
+const VARIANT_CLASSES = {
   primary: "bg-blue-600 text-white",
-  secondary: "bg-gray-200 text-gray-900",
+  secondary: "bg-zinc-200 text-zinc-900",
   danger: "bg-red-600 text-white",
 } as const;
 
-type Variant = keyof typeof VARIANTS;     // "primary" | "secondary" | "danger"
+type Variant = keyof typeof VARIANT_CLASSES; // "primary" | "secondary" | "danger"
 
-function Button({ variant }: { variant: Variant }) {
-  return <button className={VARIANTS[variant]} />;
+export function ActionButton({
+  variant = "primary",
+  label,
+}: {
+  variant?: Variant;
+  label: string;
+}) {
+  return (
+    <button type="button" className={VARIANT_CLASSES[variant]}>
+      {label}
+    </button>
+  );
 }
 ```
 
-Add a variant to the object and the type, autocomplete, and every usage update. `as const` keeps the literal values instead of widening them to `string`. This is how variant libraries work ([`../09-ui-components/01-component-variants.md`](../09-ui-components/01-component-variants.md)).
+### 3.2 Realistic (Layered): Zod Schema + `Omit`/`Pick` + `ApiClient` + `ComponentProps`
 
-### Arrays to unions
-
-```tsx
-const ROLES = ["user", "editor", "admin"] as const;
-type Role = (typeof ROLES)[number];       // "user" | "editor" | "admin"
-```
-
-You get a runtime list (for rendering options, validation) **and** a type from one declaration.
-
-### `satisfies`
-
-`satisfies` checks that a value matches a type **without widening it**:
-
-```tsx
-const routes = {
-  home: "/",
-  profile: "/profile",
-} satisfies Record<string, string>;
-
-routes.home;   // type is the literal "/" (not just string)
-```
-
-Use it for config objects where you want validation plus precise inferred types.
-
----
-
-## Deriving types from schemas
-
-For data that crosses a boundary (forms, API responses), define a **runtime schema** and derive the type from it, so validation and typing can't disagree:
-
-```tsx
+```ts
+// domain/member.ts (Pure TS + Zod v4 — single source of truth)
 import { z } from "zod";
 
-const userSchema = z.object({
+export const memberSchema = z.object({
+  id: z.string(),
   name: z.string().min(1),
   email: z.string().email(),
+  role: z.enum(["member", "admin"]),
 });
 
-type UserInput = z.infer<typeof userSchema>;   // { name: string; email: string }
+export type Member = z.infer<typeof memberSchema>;
+export type CreateMemberInput = Omit<Member, "id">;
+export type UpdateMemberPatch = Partial<Omit<Member, "id">>;
 ```
 
-Used with forms in [`../06-forms/01-form-validation.md`](../06-forms/01-form-validation.md) and for API typing in [`05-advanced-typing-patterns.md`](./05-advanced-typing-patterns.md).
+```ts
+// api/memberApi.ts
+import type { CreateMemberInput, Member, UpdateMemberPatch } from "../domain/member";
 
----
+export interface MemberApiClient {
+  create(input: CreateMemberInput): Promise<Member>;
+  update(id: string, patch: UpdateMemberPatch): Promise<Member>;
+}
 
-## Mapped types and `keyof`
+export type CreateMemberResult = Awaited<ReturnType<MemberApiClient["create"]>>;
+```
 
-You can build your own utilities when the built-ins don't fit:
+```ts
+// model/useMemberEditorViewModel.ts
+import { useState } from "react";
+import type { MemberApiClient } from "../api/memberApi";
+import type { Member } from "../domain/member";
+
+export type MemberEditorViewModel = {
+  name: string;
+  role: Member["role"];
+  isSaving: boolean;
+  onNameChange: (name: string) => void;
+  onSave: () => Promise<void>;
+};
+
+export function useMemberEditorViewModel(
+  initial: Pick<Member, "id" | "name" | "role">,
+  api: MemberApiClient
+): MemberEditorViewModel {
+  const [name, setName] = useState(initial.name);
+  const [isSaving, setIsSaving] = useState(false);
+
+  return {
+    name,
+    role: initial.role,
+    isSaving,
+    onNameChange: setName,
+    onSave: async () => {
+      setIsSaving(true);
+      try {
+        await api.update(initial.id, { name });
+      } finally {
+        setIsSaving(false);
+      }
+    },
+  };
+}
+```
 
 ```tsx
-// Make specific keys optional
-type WithOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
-type UserDraft = WithOptional<User, "id" | "role">;
+// ui/MemberNameField.tsx (Uses Omit<ComponentProps<"input">, "size"> — zero domain/ imports)
+import type { ComponentProps } from "react";
 
-// All fields as a form's string values
-type FormValues<T> = { [K in keyof T]: string };
+export type MemberNameFieldProps = Omit<ComponentProps<"input">, "size" | "onChange"> & {
+  label: string;
+  size?: "sm" | "md";
+  onValueChange: (value: string) => void;
+};
+
+export function MemberNameField({
+  label,
+  size = "md",
+  onValueChange,
+  id,
+  ...rest
+}: MemberNameFieldProps) {
+  return (
+    <label htmlFor={id}>
+      <span>{label}</span>
+      <input
+        id={id}
+        data-size={size}
+        onChange={(e) => onValueChange(e.target.value)}
+        {...rest}
+      />
+    </label>
+  );
+}
 ```
 
-Keep these small and named for what they mean. If a type takes more than a few seconds to read, simplify it.
+### 3.3 Edge Case: `satisfies` for Configs & Arrays-to-Unions
+
+```ts
+const ROLES = ["viewer", "editor", "admin"] as const;
+export type Role = (typeof ROLES)[number]; // "viewer" | "editor" | "admin"
+
+export const ROLE_ROUTES = {
+  viewer: "/dashboard",
+  editor: "/studio",
+  admin: "/admin",
+} satisfies Record<Role, `/${string}`>;
+
+// ROLE_ROUTES.admin has exact literal type "/admin", not widened to string!
+```
+
+### 3.4 Failure Mode & Fix: `Omit` on Union Types
+
+```ts
+// ❌ BAD: `Omit` distributes over unions and flattens discriminated branches
+type BadModal = Omit<
+  { mode: "create"; draft: string } | { mode: "edit"; id: string; draft: string },
+  "draft"
+>; // Result loses discriminated structure in some compositions
+
+// ✅ GOOD: Distributive Omit preserves union branches
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type GoodModal = DistributiveOmit<
+  { mode: "create"; draft: string } | { mode: "edit"; id: string; draft: string },
+  "draft"
+>;
+```
+
+### 3.5 Modern React 19: Extracting Props with `ComponentProps<typeof Comp>`
+
+```tsx
+import type { ComponentProps } from "react";
+import { MemberNameField } from "./MemberNameField";
+
+// Automatically inherits React 19 `ref` and all custom props without re-exporting
+type RequiredNameFieldProps = Omit<ComponentProps<typeof MemberNameField>, "required">;
+
+export function RequiredNameField(props: RequiredNameFieldProps) {
+  return <MemberNameField required {...props} />;
+}
+```
 
 ---
 
-## Common mistakes
+## 4. Common Anti-Patterns & Gotchas
 
-- **Copy-pasting types** instead of deriving them — they drift apart.
-- **`ComponentProps<"input"> & { size: … }` without `Omit`** — creates `never` for conflicting props.
-- **Forgetting `as const`** — values widen to `string`, so unions can't be derived.
-- **Using `Partial` for everything** — makes all fields optional, hiding required data; prefer `Pick` or a precise type.
-- **Using `Omit` on union types** — it collapses the union; use distributive helpers or restructure.
-- **Overusing clever mapped types** — unreadable types cost more than they save.
-- **Declaring a type and a schema separately** — derive the type with `z.infer`.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Copy-pasting `CreateUser` and `User` types | Types drift apart when fields are added or renamed | Derive with `Omit<User, "id">` or `Pick<User, ...>` |
+| `ComponentProps<"input"> & { size: "sm" }` | Native `size?: number` collides with `"sm"` -> `never` | Use `Omit<ComponentProps<"input">, "size"> & { size?: "sm" }` |
+| Forgetting `as const` on lookup objects | Values widen to `string`, preventing literal union derivation | Add `as const` or `satisfies Record<...>` |
+| Overusing `Partial<T>` for component props | Makes required props optional and hides missing-data bugs | Use `Pick<T, K>` or explicit optional keys |
+| Maintaining separate TS type & Zod schema | Runtime validation and compile-time types diverge | Define Zod schema in `domain/` and derive `z.infer<typeof schema>` |
+| Deeply nested custom mapped types | Slows IDE type-checking and produces unreadable errors | Keep custom helpers (`WithOptional<T, K>`) small and named |
 
-## Quick summary
+---
 
-- Derive types: `Pick`, `Omit`, `Partial`, `Record`, `Exclude`, `NonNullable`, `ReturnType`, `Awaited`
-- `ComponentProps<"tag">` or `ComponentProps<typeof Component>` reuses existing props; `Omit` before overriding
-- `typeof` + `as const` + `keyof` turn constant objects and arrays into unions
-- `satisfies` validates a value while keeping its precise type
-- Derive types from runtime schemas so validation and types never disagree
-- Keep custom mapped types small and readable
+## 5. React Internals: Beneath the Abstraction
 
-## Next
+- **How `ComponentProps<T>` Works in `@types/react` 19**: `ComponentProps<T extends ElementType>` checks if `T` is a JSX intrinsic tag (`keyof JSX.IntrinsicElements`) or a component function `(props: infer P) => any`. In React 19, `JSX.IntrinsicElements["input"]` includes `ref?: Ref<HTMLInputElement>`, so `ComponentProps<"input">` automatically carries `ref`.
+- **Zod v4 + TypeScript 7.0**: `z.infer<typeof schema>` extracts the TypeScript output type from Zod v4's compiled validator without duplicating interfaces.
 
-**[`05-advanced-typing-patterns.md`](./05-advanced-typing-patterns.md)** covers discriminated unions, polymorphic components, and other patterns that make invalid states impossible.
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Tree-Shaking**: `import type` and TS utility types emit zero bytes in Vite 8.4.
+- **Runtime `as const` Objects**: `VARIANT_CLASSES` is a tiny static object; React Compiler 1.0 treats module-level `as const` records as constant values that never trigger re-renders.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Using `Record<Severity, { role: "status" | "alert"; label: string }>` guarantees every severity variant has a valid ARIA live-region role (`status` vs `alert`) at compile time (WCAG 2.2 Status Messages).
+- Extending `ComponentProps<"button">` preserves native `aria-*` and `disabled` attributes.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+import { describe, expect, it } from "vitest";
+import { memberSchema } from "../domain/member";
+
+describe("memberSchema", () => {
+  it("validates member payload and rejects invalid email", () => {
+    const valid = memberSchema.safeParse({
+      id: "m1",
+      name: "Grace",
+      email: "grace@example.com",
+      role: "admin",
+    });
+    expect(valid.success).toBe(true);
+
+    const invalid = memberSchema.safeParse({
+      id: "m2",
+      name: "Grace",
+      email: "not-an-email",
+      role: "admin",
+    });
+    expect(invalid.success).toBe(false);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `ComponentPropsWithoutRef` vs `ComponentPropsWithRef` split | `PropsWithChildren` included implicit `children` |
+| **React 18** | `PropsWithChildren<P>` still adds `children?: ReactNode`; `ElementRef` used for refs | Explicit `children: ReactNode` preferred |
+| **React 19** | `ComponentProps<"tag">` includes `ref`; `ElementRef` deprecated in favor of `ComponentRef` | Prefer `ComponentProps<"button">` and `ComponentRef<"button">` |
+
+---
+
+## 10. Security & Hardening
+
+- **Zod `domain/` Schemas vs `Partial` Casts**: Never cast partial user input `as Member`; use `memberSchema.partial().parse(patch)` in `domain/`/`api/` to reject unexpected keys or malformed strings.
+- **Route Map `satisfies`**: Typing route tables with ``satisfies Record<Role, `/${string}`>`` prevents accidental `javascript:` or external open-redirect strings in navigation configs.
+
+---
+
+## 11. Real-World Case Study
+
+A SaaS user-management module had 5 hand-written interfaces (`User`, `UserSummary`, `CreateUserBody`, `EditUserBody`, `UserRowProps`) that repeatedly drifted out of sync during API updates. Refactoring:
+1. Made `userSchema` in `domain/user.ts` the single source of truth (`type User = z.infer<typeof userSchema>`).
+2. Derived `CreateUserDto = Omit<User, "id">` and `UpdateUserDto = Partial<CreateUserDto>` for `UserApiClient`.
+3. Derived `UserRowProps = Pick<User, "id" | "name" | "role"> & { onEdit: (id: string) => void }` for `ui/UserRow.tsx`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When should you use `Pick` vs `Omit`?</summary>
+
+Use `Pick<T, K>` when you want a small, explicit subset of fields (e.g., `Pick<User, "id" | "name">` for an avatar) so newly added sensitive fields on `User` don't leak in. Use `Omit<T, K>` when removing a few known keys like `"id"` for creation payloads or overriding a native HTML prop.
+</details>
+
+<details>
+<summary>2. What is the difference between `as const` and `satisfies`?</summary>
+
+`as const` narrows an object or array to deep `readonly` literal types without checking it against a target type. `satisfies Type` validates that a value conforms to `Type` **while preserving** its narrowest inferred literal types.
+</details>
+
+<details>
+<summary>3. Why did React 19 deprecate `ElementRef` in favor of `ComponentRef`?</summary>
+
+`ElementRef<T>` was an older helper tied to `forwardRef` and class/host element extraction. `ComponentRef<T>` (e.g., `ComponentRef<"input">`) is the modern, consistent counterpart to `ComponentProps<T>` in `@types/react` 19.
+</details>
+
+<details>
+<summary>4. How do you derive a union type from a runtime array of options?</summary>
+
+Declare the array with `as const` and index it with `[number]`: `const TABS = ["all", "active"] as const; type Tab = (typeof TABS)[number];`.
+</details>
+
+<details>
+<summary>5. How does `Awaited&lt;ReturnType&lt;typeof fn&gt;&gt;` help in the `api/` layer?</summary>
+
+If an API function returns `Promise<User[]>`, `ReturnType<typeof fn>` is `Promise<User[]>`, and `Awaited<...>` unwraps the promise to `User[]`, keeping callers in sync with the function's return type.
+</details>
+
+<details>
+<summary>6. Why is `Omit&lt;UnionType, K&gt;` a common pitfall?</summary>
+
+Standard `Omit` is not distributive over unions, so it merges keys across union members and erases the discriminant structure. Use a distributive helper `T extends unknown ? Omit<T, K> : never` when omitting from a union.
+</details>
+
+<details>
+<summary>7. Why should `z.infer` live in `domain/` instead of `ui/`?</summary>
+
+Zod schemas encode business validation rules and DTO contracts. Keeping them in `domain/` ensures `ui/` stays framework- and validation-library-free while `model/` and `api/` share the validated types.
+</details>
+
+<details>
+<summary>8. How do you make only specific keys of an interface optional?</summary>
+
+Combine `Omit` and `Partial<Pick>`: `type WithOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;`.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Derive Create & Patch DTOs</summary>
+
+Given `type Product = { id: string; title: string; priceCents: number; inStock: boolean }`, derive `CreateProduct` (no `id`) and `PatchProduct` (partial without `id`).
+
+```ts
+type Product = { id: string; title: string; priceCents: number; inStock: boolean };
+type CreateProduct = Omit<Product, "id">;
+type PatchProduct = Partial<CreateProduct>;
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Exhaustive `Record` Lookup</summary>
+
+Create a `Record<Status, string>` mapping `"idle" | "saving" | "saved"` to button labels.
+
+```ts
+type Status = "idle" | "saving" | "saved";
+const STATUS_LABELS: Record<Status, string> = {
+  idle: "Save",
+  saving: "Saving...",
+  saved: "Saved",
+};
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Array `as const` + `satisfies`</summary>
+
+Define `const SIZES = ["sm", "md", "lg"] as const`, derive `Size`, and build `SIZE_PX` using `satisfies Record<Size, number>`.
+
+```ts
+const SIZES = ["sm", "md", "lg"] as const;
+type Size = (typeof SIZES)[number];
+const SIZE_PX = { sm: 12, md: 16, lg: 20 } satisfies Record<Size, number>;
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Override Native `color` Prop on `ComponentProps&lt;"button"&gt;`</summary>
+
+Create `ToneButtonProps` overriding any conflicting `color` prop with `"neutral" | "accent"`.
+
+```tsx
+import type { ComponentProps } from "react";
+
+type ToneButtonProps = Omit<ComponentProps<"button">, "color"> & {
+  color?: "neutral" | "accent";
+};
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): `WithOptional&lt;T, K&gt;` Helper</summary>
+
+Implement `WithOptional<T, K extends keyof T>` and apply it to `Product` so `inStock` becomes optional.
+
+```ts
+type WithOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+type DraftProduct = WithOptional<{ id: string; title: string; inStock: boolean }, "inStock">;
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Zod Schema -> `ApiClient` Return Type</summary>
+
+Define a Zod `invoiceSchema`, derive `Invoice`, and extract `FetchedInvoice` via `Awaited<ReturnType<InvoiceApi["get"]>>`.
+
+```ts
+import { z } from "zod";
+
+const invoiceSchema = z.object({ id: z.string(), totalCents: z.number().int() });
+type Invoice = z.infer<typeof invoiceSchema>;
+
+interface InvoiceApi {
+  get(id: string): Promise<Invoice>;
+}
+
+type FetchedInvoice = Awaited<ReturnType<InvoiceApi["get"]>>;
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Generics](./03-generics.md) | [Module Index](./README.md) | [Next: Advanced Typing Patterns →](./05-advanced-typing-patterns.md)

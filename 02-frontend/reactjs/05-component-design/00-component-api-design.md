@@ -1,201 +1,97 @@
 # Component API Design
 
-A component's props are its public API. A good API makes correct usage obvious and incorrect usage hard; a bad one grows a new boolean for every edge case until nobody remembers what combinations work. This file covers **when to build a reusable component at all**, how to design its props, and how to support both controlled and uncontrolled use.
-
-## Prerequisites
-
-[`../01-fundamentals/02-components-and-props.md`](../01-fundamentals/02-components-and-props.md), [`../04-typescript-with-react/00-typing-components-and-props.md`](../04-typescript-with-react/00-typing-components-and-props.md), and [`../02-state-and-rendering/02-state-structure-and-lifting.md`](../02-state-and-rendering/02-state-structure-and-lifting.md) (controlled vs uncontrolled basics)
-
----
-
-## 1. Should this be reusable yet?
-
-Abstraction has a cost: every shared component couples its callers together, and a wrong abstraction is harder to fix than duplication.
-
-Practical rules:
-
-- **Duplicate once, abstract on the third use** ("rule of three"). Two similar pieces may differ in ways you can't predict yet.
-- **Abstract what's the same, not what looks similar.** Two forms that share markup but have different validation, data, and behavior are different components.
-- **Start specific, generalize on evidence.** Build `UserCard`, then extract `Card` when real variations appear.
-- **If a "reusable" component keeps gaining props for one caller's needs**, the abstraction is wrong. Split it, or switch to composition (below).
-
-Good candidates for reuse: buttons, inputs, modals, layout shells, tabs — things with **stable behavior** and **many callers**.
+- **Topic**: `05-component-design`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 auto-memoizes prop objects and callbacks; `ref` is a regular prop in React 19 (no `forwardRef` wrapper overhead).
 
 ---
 
-## 2. Design the API from the caller's side
+## 1. Concept Overview
 
-Write the usage code *first*, then implement it:
+A component's props are its public API. A well-designed API makes valid usage obvious and invalid usage a compile-time error; a poorly designed one accumulates boolean flags for every edge case until callers cannot predict which combinations work.
 
-```tsx
-// What do I want to write?
-<Button variant="danger" size="sm" onClick={handleDelete}>Delete</Button>
+In a layered React architecture, reusable primitives live in `shared/ui/` or a feature's `ui/` folder. They are **strictly presentational** (props in, events out) and never import `api/`, `state/`, `model/`, or `domain/` business rules.
 
-// Not:
-<Button isDanger isSmall isNotRounded hasIcon iconPosition="left" onClick={handleDelete} />
+```text
+Caller / Model Layer (model/)
+  │  Passes typed props + event callbacks
+  ▼
+Presentational Component (ui/ or shared/ui/)
+  ├─ Simple values: variant, size, disabled (props)
+  ├─ Structure & content: children / slots (composition)
+  └─ Native element contract: ComponentProps<'button'> + ref + className
 ```
 
-Questions to ask:
-
-- Is the common case a one-liner?
-- Can someone use it correctly without reading the implementation?
-- What happens with the wrong combination — a compile error, or a silent bug?
-
----
-
-## 3. Keep the prop list small and meaningful
-
-| Guideline | Why |
-|-----------|-----|
-| Few required props, sensible defaults for the rest | Common usage stays short |
-| Name props for **what they mean**, not how they're implemented | `variant="danger"`, not `redBackground` |
-| One prop, one concern | Avoid props that interact in surprising ways |
-| Prefer **string-literal unions** to booleans for anything with more than two states | `size: "sm" \| "md" \| "lg"`, not `isSmall` and `isLarge` |
-| Boolean props default to `false` and read naturally | `disabled`, `loading`, `fullWidth` — never `isNotDisabled` |
-| More than ~6–8 props is a smell | Often several components in one |
-
-### Replace boolean explosions with variants
-
-```tsx
-// ❌ 2⁴ = 16 combinations, several of them nonsense
-type ButtonProps = {
-  isPrimary?: boolean;
-  isDanger?: boolean;
-  isSmall?: boolean;
-  isLarge?: boolean;
-};
-
-// ✅ Each prop has exactly the valid values
-type ButtonProps = {
-  variant?: "primary" | "secondary" | "danger";
-  size?: "sm" | "md" | "lg";
-};
-```
-
-Implementing variants cleanly (class maps, `cva`): [`../09-ui-components/01-component-variants.md`](../09-ui-components/01-component-variants.md).
-
-### Props that depend on each other
-
-When one prop only makes sense with another, encode it in the type with a discriminated union rather than documenting it ([`../04-typescript-with-react/05-advanced-typing-patterns.md`](../04-typescript-with-react/05-advanced-typing-patterns.md)):
-
-```tsx
-type AlertProps =
-  | { dismissible?: false }
-  | { dismissible: true; onDismiss: () => void };
-```
-
-### Pass values, not DOM events
-
-Expose `onChange: (value: string) => void` rather than the raw event unless the caller truly needs it ([`../04-typescript-with-react/01-typing-events.md`](../04-typescript-with-react/01-typing-events.md)).
+### When to Abstract
+- **Rule of three**: Duplicate once, abstract on the third distinct use. Two similar cards may diverge in validation, layout, or data shape.
+- **Abstract shared behavior, not coincidental markup**: Two forms with identical CSS but different domain rules are separate components.
+- **Candidates for `shared/ui/`**: Buttons, inputs, dialogs, tabs, badges—primitives with stable interaction contracts and many callers.
 
 ---
 
-## 4. Prefer composition over configuration
+## 2. Key Mechanics & Architecture
 
-When a component needs different **content or structure** in different places, don't add props for each part — accept elements:
+### Designing from the Caller Side
+Write the JSX call site before implementing the component:
+1. **Few required props, safe defaults**: `type="button"` on `<button>` prevents accidental `<form>` submissions.
+2. **Semantic naming**: `variant="danger"`, not `redBackground`.
+3. **String-literal unions over booleans**: `size?: 'sm' | 'md' | 'lg'` eliminates invalid states like `isSmall && isLarge`.
+4. **Discriminated unions for coupled props**: Enforce `{ dismissible: true; onDismiss: () => void } | { dismissible?: false }` at compile time.
+5. **Emit domain-meaningful values**: Prefer `onValueChange: (value: string) => void` over raw `ChangeEvent` when callers only need the value.
 
-```tsx
-// ❌ Configuration: every new need adds a prop
-<Dialog
-  title="Delete item"
-  titleIcon={<TrashIcon />}
-  description="This cannot be undone."
-  showCloseButton
-  confirmLabel="Delete"
-  cancelLabel="Cancel"
-  onConfirm={...}
-  footerAlign="right"
-/>
+### Technical Characteristics Table
 
-// ✅ Composition: structure is the caller's call
-<Dialog>
-  <Dialog.Header>
-    <TrashIcon /> Delete item
-  </Dialog.Header>
-  <Dialog.Body>This cannot be undone.</Dialog.Body>
-  <Dialog.Footer>
-    <Button variant="ghost">Cancel</Button>
-    <Button variant="danger" onClick={onConfirm}>Delete</Button>
-  </Dialog.Footer>
-</Dialog>
-```
-
-The composed API has fewer props, no decision about footer alignment or labels baked in, and never needs changing to accommodate a new layout. Techniques are in [`01-composition-patterns.md`](./01-composition-patterns.md) and [`02-compound-components.md`](./02-compound-components.md).
-
-**Rule of thumb:** configure for *simple values* (size, variant, disabled); compose for *content and structure*.
+| Property / Feature | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Prop destructuring, default assignment, and union narrowing run during Render. |
+| **Batching Semantics** | `useControllableState` state updates batch automatically in React 19 events, timeouts, and promises. |
+| **StrictMode Behavior** | Double-invokes component body and state initializers; pure prop mapping must be idempotent. |
+| **React Compiler Impact** | Auto-memoizes derived `className` strings and inline event callbacks passed to children. |
 
 ---
 
-## 5. Forward the rest: native props, `className`, `ref`
+## 3. Real-World Code Examples
 
-A reusable UI component should behave like the element it wraps. Accept the element's native props, merge `className`, and let callers set `id`, `aria-*`, `data-*`, and event handlers:
+### Example 1: Basic Native-Forwarding `Button` (`shared/ui/Button.tsx`)
 
 ```tsx
-import type { ComponentProps } from "react";
-import { cn } from "@/lib/cn";   // class-merging helper, e.g. clsx + tailwind-merge
+import type { ComponentProps } from 'react';
 
-type ButtonProps = ComponentProps<"button"> & {
-  variant?: "primary" | "secondary" | "danger";
-  size?: "sm" | "md" | "lg";
-};
+export interface ButtonProps extends ComponentProps<'button'> {
+  variant?: 'primary' | 'secondary' | 'danger';
+  size?: 'sm' | 'md' | 'lg';
+}
 
-function Button({
-  variant = "primary",
-  size = "md",
+export function Button({
+  variant = 'primary',
+  size = 'md',
   className,
-  type = "button",     // safe default: don't accidentally submit forms
+  type = 'button',
   ...rest
 }: ButtonProps) {
-  return (
-    <button
-      type={type}
-      className={cn("btn", `btn-${variant}`, `btn-${size}`, className)}
-      {...rest}
-    />
-  );
+  const classes = ['btn', `btn-${variant}`, `btn-${size}`, className].filter(Boolean).join(' ');
+  return <button type={type} className={classes} {...rest} />;
 }
 ```
 
-Details:
+### Example 2: Dual-Mode `useControllableState` (`model/`) & `Toggle` (`ui/`)
 
-- **`...rest` last** so callers can override behavior intentionally. Put the props you *don't* want overridden after it.
-- **Merge `className`**, don't replace it ([`../07-styling/05-styling-approaches-compared.md`](../07-styling/05-styling-approaches-compared.md)).
-- **`ref` is an ordinary prop in React 19**, and `ComponentProps<"button">` includes it. Earlier versions need `forwardRef` ([`../16-advanced-react/01-refs-and-imperative-handles.md`](../16-advanced-react/01-refs-and-imperative-handles.md)).
-- Default `type="button"`: a `<button>` inside a form submits it unless told otherwise.
-
-Don't spread unknown props onto custom (non-DOM) components blindly, and avoid passing your own non-DOM props down to a DOM element, which produces React warnings about unknown attributes.
-
----
-
-## 6. Controlled and uncontrolled component APIs
-
-Interactive components (inputs, tabs, accordions, dialogs, selects) often need **both** modes:
-
-| Mode | Who owns the state | Props |
-|------|--------------------|-------|
-| **Uncontrolled** | The component | `defaultValue` (initial) + optional `onChange` for notifications |
-| **Controlled** | The parent | `value` + `onChange` |
-
-Offering both lets simple usage stay simple while advanced usage can drive the component. The same convention as native `<input>` makes the API familiar. Naming convention: `value` / `defaultValue` / `onValueChange` (or `open` / `defaultOpen` / `onOpenChange`).
-
-### A reusable hook
-
-Write the dual-mode logic once and reuse it across components:
+Interactive widgets (`Toggle`, `Tabs`, `Dialog`) support both **uncontrolled** (`defaultPressed`) and **controlled** (`pressed` + `onPressedChange`) modes:
 
 ```tsx
-import { useState, useCallback } from "react";
-
-type Options<T> = {
-  value?: T;
-  defaultValue: T;
-  onChange?: (value: T) => void;
-};
+// model/useControllableState.ts
+import { useCallback, useState } from 'react';
 
 export function useControllableState<T>({
   value,
   defaultValue,
   onChange,
-}: Options<T>) {
+}: {
+  value?: T;
+  defaultValue: T;
+  onChange?: (next: T) => void;
+}) {
   const [internal, setInternal] = useState<T>(defaultValue);
   const isControlled = value !== undefined;
   const current = isControlled ? (value as T) : internal;
@@ -213,100 +109,419 @@ export function useControllableState<T>({
 ```
 
 ```tsx
-type ToggleProps = {
-  pressed?: boolean;
-  defaultPressed?: boolean;
-  onPressedChange?: (pressed: boolean) => void;
+// ui/Toggle.tsx (purely presentational: receives resolved state or uses local visual hook)
+import type { ReactNode } from 'react';
+
+export interface ToggleViewProps {
+  pressed: boolean;
+  onToggle: () => void;
   children: ReactNode;
-};
+}
 
-function Toggle({ pressed, defaultPressed = false, onPressedChange, children }: ToggleProps) {
-  const [isPressed, setPressed] = useControllableState({
-    value: pressed,
-    defaultValue: defaultPressed,
-    onChange: onPressedChange,
-  });
-
+export function ToggleView({ pressed, onToggle, children }: ToggleViewProps) {
   return (
-    <button aria-pressed={isPressed} onClick={() => setPressed(!isPressed)}>
+    <button type="button" aria-pressed={pressed} onClick={onToggle}>
       {children}
     </button>
   );
 }
-
-<Toggle defaultPressed>Bold</Toggle>                                // uncontrolled
-<Toggle pressed={isBold} onPressedChange={setIsBold}>Bold</Toggle>  // controlled
 ```
 
-Rules:
+### Example 3: Edge Case — Discriminated Union for Icon-Only Accessibility
 
-- **Don't switch modes during a component's life.** Going from `value={undefined}` to a defined value (or back) is the same bug as the native input warning; document it, and in development warn.
-- `undefined` means "uncontrolled", so a controlled value that legitimately needs "empty" should use `null` or `""`.
-- Always call `onChange`, even when uncontrolled — callers may want to observe changes.
+```tsx
+import type { ComponentProps, ReactNode } from 'react';
 
-Controlled vs uncontrolled *form inputs* in depth: [`../06-forms/00-controlled-and-uncontrolled-inputs.md`](../06-forms/00-controlled-and-uncontrolled-inputs.md). State-ownership background: [`../02-state-and-rendering/02-state-structure-and-lifting.md`](../02-state-and-rendering/02-state-structure-and-lifting.md).
+type IconButtonBase = Omit<ComponentProps<'button'>, 'children'>;
+
+export type IconButtonProps = IconButtonBase &
+  (
+    | { children: ReactNode; 'aria-label'?: string }
+    | { children?: undefined; 'aria-label': string }
+  );
+
+export function IconButton({ type = 'button', ...props }: IconButtonProps) {
+  return <button type={type} {...props} />;
+}
+```
+
+### Example 4: Failure Mode & Fix — Fat Component vs. Layered API
+
+```tsx
+// ❌ Failure Mode: Fat component mixing API fetch, store, and prop explosion
+function LegacyUserAction({ userId, isDanger, isSmall, showConfirm }: any) {
+  // Calls fetch(), reads Zustand, hardcodes business rules inside JSX
+  return <button className={isDanger ? 'red' : 'blue'}>Delete {userId}</button>;
+}
+
+// ✅ Fix: Pure domain rule + view-model hook + presentational UI
+// domain/userRules.ts
+export function canDeleteUser(role: 'admin' | 'member'): boolean {
+  return role === 'admin';
+}
+
+// ui/DeleteUserButton.tsx
+export function DeleteUserButton({
+  disabled,
+  pending,
+  onDelete,
+}: {
+  disabled: boolean;
+  pending: boolean;
+  onDelete: () => void;
+}) {
+  return (
+    <Button variant="danger" size="sm" disabled={disabled || pending} onClick={onDelete}>
+      {pending ? 'Deleting...' : 'Delete'}
+    </Button>
+  );
+}
+```
+
+### Example 5: Modern React 19 — Direct `ref` Prop Without `forwardRef`
+
+In React 19, `ref` is a standard prop included in `ComponentProps<'input'>`:
+
+```tsx
+import type { ComponentProps } from 'react';
+
+export interface TextFieldProps extends ComponentProps<'input'> {
+  label: string;
+  error?: string;
+}
+
+export function TextField({ label, error, id, className, ref, ...rest }: TextFieldProps) {
+  const inputId = id ?? label.toLowerCase().replace(/\s+/g, '-');
+  return (
+    <div className="field">
+      <label htmlFor={inputId}>{label}</label>
+      <input
+        id={inputId}
+        ref={ref}
+        aria-invalid={Boolean(error)}
+        className={['input', className].filter(Boolean).join(' ')}
+        {...rest}
+      />
+      {error && <span role="alert">{error}</span>}
+    </div>
+  );
+}
+```
 
 ---
 
-## 7. Build in accessibility
+## 4. Common Anti-Patterns & Gotchas
 
-An API that makes the accessible path the default is better than documentation asking people to remember:
-
-- Render the right semantic element by default (`<button>`, not `<div role="button">`).
-- Require what accessibility requires: an `aria-label` when there's no visible text, an `alt` for images, an association between label and input.
-- Manage focus where users expect it (dialogs trap and restore focus).
-- Make the keyboard behavior part of the component, not left to callers.
-
-A type can enforce this: for an icon-only button, require `aria-label` when `children` is absent. See [`../08-accessibility/`](../08-accessibility/README.md).
-
----
-
-## 8. Defaults, errors, and evolution
-
-- **Safe defaults.** The unconfigured component should do the harmless, expected thing.
-- **Fail loudly in development.** Throw or `console.error` for impossible usage (a compound child outside its parent) with a helpful message.
-- **Avoid breaking changes.** Adding an optional prop is safe; renaming or changing a default isn't. Deprecate first (keep the old prop, warn, remove later).
-- **Don't expose internals** (state setters, internal ids, DOM nodes) unless you want to support them forever.
-- **Document by example.** A Storybook story or a short usage block per variant ([`../09-ui-components/09-design-system.md`](../09-ui-components/09-design-system.md)).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Boolean prop explosion** (`isPrimary`, `isDanger`, `isSmall`) | $2^n$ states allow impossible combinations. | Use string-literal unions (`variant`, `size`). |
+| **Importing `useQuery` or Zustand inside `shared/ui/`** | Violates `ui/` boundary; couples design system to app state. | Pass data and callbacks as props from `model/`. |
+| **Wrapping every UI component in `forwardRef`** | Unnecessary boilerplate in React 19. | Accept `ref` directly via `ComponentProps<'tag'>`. |
+| **Overriding `className` instead of merging** | `{...rest}` or hardcoded `className` clobbers caller styles. | Merge base classes + `className` and spread `...rest` last. |
+| **Switching controlled ↔ uncontrolled** | Passing `undefined` then a string triggers state desync. | Keep `value` consistently defined or `undefined`; use `""`/`null` for empty. |
+| **Default `<button>` without `type="button"`** | Native HTML defaults `<button>` inside `<form>` to `submit`. | Default `type = 'button'` in `Button`. |
 
 ---
 
-## 9. Signs of a bad component API
+## 5. React Internals: Beneath the Abstraction
 
-| Smell | Likely fix |
-|-------|-----------|
-| Many boolean props | Variants or composition |
-| Props that are mutually exclusive but both optional | Discriminated union, or split components |
-| A prop that takes a config object of JSX (`columns={[{ render: … }]}`) used for everything | Accept children/composition |
-| Callers pass `className` hacks to undo internal styling | Expose the right variants or slots |
-| `if (props.mode === …)` branches covering unrelated behavior | Two components |
-| Props passed through several layers unchanged | Composition or context |
-| Same component, three unrelated uses with prop overrides | The abstraction is wrong; duplicate or split |
+When React reconciles `<Button variant="danger" ref={btnRef} />`:
+1. **React 19 `ref` Handling**: Prior to React 19, `ref` was stripped from `props` during element creation (`jsx()`) and handled specially, requiring `forwardRef`. In React 19, `ref` is passed inside `pendingProps` on the Fiber node just like any other prop, simplifying Fiber reconciliation and TypeScript types.
+2. **Prop Spreading & Reference Stability**: Spreading `{...rest}` creates a new props object at each call site. React's reconciler compares individual prop keys shallowly on host fibers (`button`, `input`), updating only changed DOM attributes during the commit phase.
 
 ---
 
-## Common mistakes
+## 6. Performance, Bundling & React Compiler
 
-- **Abstracting too early** — premature shared components that every caller bends.
-- **Boolean flags for variations** — combinatorial explosion; use unions.
-- **Configuring content through props** (`titleIcon`, `footerAlign`…) instead of accepting elements.
-- **Not forwarding native props, `className`, and `ref`** — callers must fork the component for basic needs.
-- **Overriding `className` instead of merging** — breaks caller styling.
-- **Switching a component between controlled and uncontrolled** — causes lost state and warnings.
-- **Omitting `onChange` in uncontrolled mode** — callers can't observe changes.
-- **Defaulting `<button>` type to `submit`** — accidental form submissions.
-- **Leaking DOM events or internals into the public API.**
+- **React Compiler 1.0**: Automatically memoizes derived class strings and inline callbacks (`onClick={() => onDelete(id)}`), removing the need for manual `useCallback` wrappers in most UI components.
+- **Tree-Shaking**: Named exports (`export function Button`) allow Vite 8 / Rolldown to drop unused variants or sibling primitives cleanly.
+- **Prop Serialization**: Avoid passing huge inline config objects when simple JSX `children` suffice; JSX elements are lightweight immutable descriptors.
 
-## Quick summary
+---
 
-- Abstract on the third repeat, and only what's genuinely the same
-- Design the usage first; keep props few, named for meaning, with safe defaults
-- Variants over booleans; unions or composition for dependent options
-- Configure simple values with props; compose content and structure
-- Forward native props, merge `className`, and expose `ref`
-- Support `value`/`defaultValue`/`onValueChange` with one shared hook
-- Make the accessible path the default and fail loudly on misuse
+## 7. Accessibility (a11y) & Usability
 
-## Next
+- **Semantic HTML First**: Render `<button>` for actions and `<a href>` for navigation—never `<div onClick>` without keyboard/role parity.
+- **Type-Enforced Labels**: Require `aria-label` when an icon button omits `children`.
+- **Error Association**: Connect inputs to error messages using `aria-invalid` and `aria-describedby` or `role="alert"`.
+- **WCAG 2.2 Focus Visible**: Never strip `:focus-visible` outlines in `shared/ui/` base styles.
 
-**[`01-composition-patterns.md`](./01-composition-patterns.md)** covers the techniques behind "compose, don't configure": slots, headless components, and polymorphism.
+---
+
+## 8. Testing & Verification Patterns
+
+Test `ui/` components with **props only** (zero providers, zero stores, zero network mocks):
+
+```tsx
+// ui/Button.test.tsx
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { Button } from './Button';
+
+describe('Button (props-only)', () => {
+  it('merges variant, size, and custom className', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    render(
+      <Button variant="danger" size="sm" className="extra" onClick={onClick}>
+        Delete
+      </Button>
+    );
+    const btn = screen.getByRole('button', { name: 'Delete' });
+    expect(btn).toHaveAttribute('type', 'button');
+    expect(btn.className).toContain('btn-danger btn-sm extra');
+    await user.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `forwardRef` required; `defaultProps` and `propTypes` common on functions. | Legacy patterns; `forwardRef` wraps components with extra Fiber nodes. |
+| **React 18** | Automatic batching across async boundaries; `useId` introduced for accessible IDs. | Replace manual ID generators with `useId` in form field APIs. |
+| **React 19** | `ref` is a regular prop; `propTypes` and `defaultProps` on functions removed. | Remove `forwardRef` wrappers; use TypeScript + ES6 parameter defaults. |
+
+---
+
+## 10. Security & Hardening
+
+- **Safe Prop Spreading**: Never spread untrusted JSON from an API directly into `<div {...apiData} />`—an attacker-controlled payload could inject `dangerouslySetInnerHTML` or unexpected event handlers. Pick or validate allowed props explicitly.
+- **URL Props**: If a component accepts `href`, validate protocols (`https:`, `mailto:`, relative `/`) in `domain/` or `shared/utils/` to block `javascript:` XSS URIs.
+
+---
+
+## 11. Real-World Case Study
+
+An e-commerce checkout team replaced a 14-boolean `<ActionButton isPrimary isOutline isLoading isFullWidth iconLeft={...} />` with a layered design:
+- `domain/checkoutRules.ts` computes `canSubmitOrder(cart, paymentMethod)`.
+- `model/useCheckoutViewModel.ts` coordinates TanStack Query mutation state and returns `{ canSubmit, isPending, submitOrder }`.
+- `ui/CheckoutActions.tsx` renders `<Button variant="primary" size="lg" disabled={!canSubmit || isPending} onClick={submitOrder}>Place Order</Button>`.
+
+Result: zero impossible button states, 100% props-only UI tests, and instant reuse across desktop and mobile drawers.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When should you extract a shared reusable component?</summary>
+
+Follow the **rule of three**: duplicate once, abstract on the third distinct use. Premature abstraction couples unrelated features and causes prop bloat when callers diverge.
+
+</details>
+
+<details>
+<summary>2. Why prefer string-literal unions over multiple boolean props?</summary>
+
+Four booleans create $2^4 = 16$ combinations, many invalid (e.g., `isSmall` and `isLarge` both `true`). A union (`size?: 'sm' | 'md' | 'lg'`) makes invalid states unrepresentable at compile time.
+
+</details>
+
+<details>
+<summary>3. How does React 19 change ref forwarding in component APIs?</summary>
+
+In React 19, `ref` is passed as a regular prop and included in `ComponentProps<'button'>`. You no longer need `React.forwardRef`, which removes wrapper boilerplate and cleans up DevTools trees.
+
+</details>
+
+<details>
+<summary>4. What is the difference between controlled and uncontrolled component APIs?</summary>
+
+Uncontrolled components own their state internally via `defaultValue` and notify parents optionally via `onChange`. Controlled components defer state ownership to the parent via `value` + `onChange`.
+
+</details>
+
+<details>
+<summary>5. Why should `Button` default `type="button"`?</summary>
+
+HTML `<button>` defaults to `type="submit"` inside a `<form>`. Defaulting `type="button"` prevents accidental form submissions when buttons trigger modals, toggles, or secondary actions.
+
+</details>
+
+<details>
+<summary>6. Why must `ui/` components avoid importing TanStack Query or Zustand?</summary>
+
+Importing data or store hooks into `ui/` couples presentation to infrastructure, forces test suites to mount providers, and blocks reuse across contexts. Keep `ui/` strictly props-in, events-out.
+
+</details>
+
+<details>
+<summary>7. How can TypeScript enforce accessibility in a component API?</summary>
+
+Use discriminated unions—for example, requiring `'aria-label': string` whenever `children` is omitted on an `IconButton`, turning missing accessible names into compile errors.
+
+</details>
+
+<details>
+<summary>8. Why is spreading raw API objects onto DOM elements dangerous?</summary>
+
+An untrusted object spread via `{...data}` can inject `dangerouslySetInnerHTML`, `onClick`, or arbitrary attributes. Always destructure known props or sanitize inputs before rendering.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Replace Boolean Explosion with Variants</summary>
+
+Refactor a `Badge` component from `isSuccess`, `isWarning`, `isError` booleans into a `variant` union with `ComponentProps<'span'>` forwarding.
+
+```tsx
+import type { ComponentProps } from 'react';
+
+export interface BadgeProps extends ComponentProps<'span'> {
+  variant?: 'neutral' | 'success' | 'warning' | 'error';
+}
+
+export function Badge({ variant = 'neutral', className, ...rest }: BadgeProps) {
+  const classes = ['badge', `badge-${variant}`, className].filter(Boolean).join(' ');
+  return <span className={classes} {...rest} />;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Accessible IconButton Union</summary>
+
+Create an `IconButton` that compiles only if `children` or `aria-label` is provided.
+
+```tsx
+import type { ComponentProps, ReactNode } from 'react';
+
+type Props = Omit<ComponentProps<'button'>, 'children'> &
+  ({ children: ReactNode; 'aria-label'?: string } | { children?: undefined; 'aria-label': string });
+
+export function IconButton({ type = 'button', ...props }: Props) {
+  return <button type={type} {...props} />;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Dual-Mode `AccordionItem` Using `useControllableState`</summary>
+
+Build an `AccordionItem` supporting both `defaultOpen` and `open` + `onOpenChange`.
+
+```tsx
+import { useId, type ReactNode } from 'react';
+import { useControllableState } from '../model/useControllableState';
+
+export function AccordionItem({
+  title,
+  open,
+  defaultOpen = false,
+  onOpenChange,
+  children,
+}: {
+  title: string;
+  open?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactNode;
+}) {
+  const [isOpen, setIsOpen] = useControllableState({
+    value: open,
+    defaultValue: defaultOpen,
+    onChange: onOpenChange,
+  });
+  const panelId = useId();
+
+  return (
+    <div>
+      <button type="button" aria-expanded={isOpen} aria-controls={panelId} onClick={() => setIsOpen(!isOpen)}>
+        {title}
+      </button>
+      <div id={panelId} hidden={!isOpen}>
+        {children}
+      </div>
+    </div>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Refactor a Fat Component into `domain/` + `ui/`</summary>
+
+Extract discount calculation out of a fat `PriceTag` component into `domain/pricing.ts` and a pure `ui/PriceTagView.tsx`.
+
+```ts
+// domain/pricing.ts
+export function formatDiscountedPrice(cents: number, discountPct: number): string {
+  const finalCents = Math.round(cents * (1 - discountPct / 100));
+  return `$${(finalCents / 100).toFixed(2)}`;
+}
+```
+
+```tsx
+// ui/PriceTagView.tsx
+export function PriceTagView({ formattedPrice, hasDiscount }: { formattedPrice: string; hasDiscount: boolean }) {
+  return (
+    <span className={hasDiscount ? 'text-emerald-600 font-semibold' : 'text-zinc-900'}>
+      {formattedPrice}
+    </span>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Safe Prop Whitelisting Wrapper</summary>
+
+Write a `SafeAnchor` component that rejects `javascript:` URLs while forwarding `ComponentProps<'a'>`.
+
+```tsx
+import type { ComponentProps } from 'react';
+
+function isSafeHref(href?: string): boolean {
+  if (!href) return false;
+  return href.startsWith('/') || href.startsWith('https://') || href.startsWith('mailto:');
+}
+
+export function SafeAnchor({ href, rel, target, ...rest }: ComponentProps<'a'>) {
+  const safeHref = isSafeHref(href) ? href : '#';
+  const safeRel = target === '_blank' ? rel ?? 'noopener noreferrer' : rel;
+  return <a href={safeHref} target={target} rel={safeRel} {...rest} />;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Props-Only + `ref` Verification Test in Vitest</summary>
+
+Verify with Vitest and `@testing-library/react` that `TextField` forwards its React 19 `ref` prop directly to `<input>` without `forwardRef`.
+
+```tsx
+import { createRef } from 'react';
+import { render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { TextField } from './TextField';
+
+describe('TextField ref forwarding', () => {
+  it('attaches ref directly to the native input element', () => {
+    const ref = createRef<HTMLInputElement>();
+    render(<TextField label="Email" ref={ref} />);
+    expect(ref.current).toBe(screen.getByLabelText('Email'));
+    expect(ref.current?.tagName).toBe('INPUT');
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** ← Previous: — | [Module Index](./README.md) | [Next: Composition Patterns →](./01-composition-patterns.md)

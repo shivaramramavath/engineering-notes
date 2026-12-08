@@ -1,241 +1,478 @@
 # Legacy Component Patterns
 
-Before hooks (React 16.8), sharing logic between components required three patterns: **render props**, **higher-order components (HOCs)**, and **container/presentational** splits. Hooks and composition replaced most of their uses, but you'll still meet them in older codebases, in some libraries, and in interviews. This file explains each, shows how to migrate it to modern code, and notes the few cases where it's still the right tool.
-
-## Prerequisites
-
-[`../03-hooks/09-custom-hooks.md`](../03-hooks/09-custom-hooks.md), [`01-composition-patterns.md`](./01-composition-patterns.md), and [`../04-typescript-with-react/03-generics.md`](../04-typescript-with-react/03-generics.md) (for the typed HOC example)
+- **Topic**: `05-component-design`
+- **React version**: React 19+ (Migration from React 16.x–17.x patterns)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Custom hooks and layered `ui/` + `model/` + `domain/` modules eliminate HOC wrapper trees and render-prop pyramids, enabling clean React Compiler 1.0 optimization.
 
 ---
 
-## 1. Render props
+## 1. Concept Overview
 
-A component takes a **function** (as a prop, usually `children` or `render`) and calls it with data to decide what to render. The component owns the logic; the caller owns the UI.
+Before React Hooks (React 16.8), sharing stateful logic across components required three patterns:
+1. **Render Props**: Passing a function (`children` or `render`) that receives state and returns JSX.
+2. **Higher-Order Components (HOCs)**: Functions `withAuth(Component)` returning an enhanced wrapper component.
+3. **Rigid Container / Presentational Split**: A `UserListContainer` class/component fetching data via `useEffect` and rendering `UserListView`.
 
-```tsx
-type MouseTrackerProps = {
-  children: (position: { x: number; y: number }) => ReactNode;
-};
+Modern React replaces most HOCs and logic-sharing render props with **custom hooks in `model/`**, while keeping the *spirit* of Container/Presentational in our **strict `ui/` vs. `model/` + `domain/`** architecture.
 
-function MouseTracker({ children }: MouseTrackerProps) {
-  const [position, setPosition] = useState({ x: 0, y: 0 });
+```text
+Legacy Fat / HOC / Render-Prop Pyramid:
+withRouter(withAuth(withTheme(Component)))  ──► Wrapper hell, prop collisions, lost refs
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => setPosition({ x: e.clientX, y: e.clientY });
-    window.addEventListener("mousemove", onMove);
-    return () => window.removeEventListener("mousemove", onMove);
-  }, []);
-
-  return <>{children(position)}</>;
-}
-
-<MouseTracker>
-  {({ x, y }) => <p>Mouse at {x}, {y}</p>}
-</MouseTracker>
+Modern Layered Architecture:
+domain/   (pure TS business rules)
+  ▲
+model/    (useAuthViewModel, useUsersQuery — custom hooks)
+  ▲
+Container (thin 3-line wiring: const vm = useFeatureViewModel(); return <FeatureView {...vm} />)
+  │
+  ▼
+ui/       (strictly presentational: props in, events out)
 ```
 
-### Modern replacement: a custom hook
+### When Legacy Patterns Still Appear
+- **Render props** remain idiomatic for **per-item UI rendering** (`renderItem` in TanStack Virtual, React Hook Form `<Controller render={...}>`).
+- **HOCs** remain in `React.memo` and legacy library wrappers (`withErrorBoundary`), though Error Boundaries themselves can use `react-error-boundary`.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Why HOCs Fell Out of Favor
+- **Wrapper hell**: Deep DevTools trees (`WithAuth(WithTheme(WithData(Page)))`).
+- **Prop collisions**: Two HOCs injecting the same prop name silently overwrite each other.
+- **Implicit dependencies**: Components receive "magic" props from nowhere, complicating TypeScript types.
+- **Ref & static loss**: Before React 19, HOCs needed `forwardRef` and `hoist-non-react-statics`.
+- **Creating a HOC inside render**: Generates a new component identity every render, destroying child state.
+
+### Technical Characteristics Table
+
+| Property / Feature | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Custom hooks execute directly inside the caller's Render phase; HOCs add extra Fiber layers. |
+| **Batching Semantics** | Hook state updates batch identically to component state in React 19. |
+| **StrictMode Behavior** | Double-invokes hook bodies and effects to surface impure subscriptions. |
+| **React Compiler Impact** | Compiler optimizes flat custom hooks easily; dynamic HOCs and `cloneElement` resist static analysis. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Migrating a Render Prop to a Custom Hook (`model/`)
 
 ```tsx
-function useMousePosition() {
-  const [position, setPosition] = useState({ x: 0, y: 0 });
+// ❌ Legacy Render Prop: nesting pyramids when combining multiple behaviors
+function MouseTracker({ children }: { children: (pos: { x: number; y: number }) => React.ReactNode }) {
+  const [pos, setPos] = useState({ x: 0, y: 0 });
   useEffect(() => {
-    const onMove = (e: MouseEvent) => setPosition({ x: e.clientX, y: e.clientY });
-    window.addEventListener("mousemove", onMove);
-    return () => window.removeEventListener("mousemove", onMove);
+    const onMove = (e: MouseEvent) => setPos({ x: e.clientX, y: e.clientY });
+    window.addEventListener('mousemove', onMove);
+    return () => window.removeEventListener('mousemove', onMove);
   }, []);
-  return position;
+  return <>{children(pos)}</>;
+}
+```
+
+```tsx
+// ✅ Modern: Neutral DOM hook in shared/dom-hooks/ + pure ui/ component
+// shared/dom-hooks/useMousePosition.ts
+import { useEffect, useState } from 'react';
+
+export function useMousePosition() {
+  const [pos, setPos] = useState({ x: 0, y: 0 });
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => setPos({ x: e.clientX, y: e.clientY });
+    window.addEventListener('mousemove', onMove);
+    return () => window.removeEventListener('mousemove', onMove);
+  }, []);
+  return pos;
 }
 
-function Cursor() {
-  const { x, y } = useMousePosition();
+// ui/CursorBadgeView.tsx (props in, events out)
+export function CursorBadgeView({ x, y }: { x: number; y: number }) {
   return <p>Mouse at {x}, {y}</p>;
 }
 ```
 
-No extra component, no nesting, and several hooks combine without "callback pyramids":
+### Example 2: Migrating a HOC (`withLoading`) to Layered `model/` + `ui/`
 
 ```tsx
-// Render props nest
-<Mouse>{(pos) => <Theme>{(theme) => <User>{(user) => /* … */}</User>}</Theme>}</Mouse>
-
-// Hooks stay flat
-const pos = useMousePosition();
-const theme = useTheme();
-const user = useUser();
-```
-
-### Where render props are still used
-
-- **Libraries that must render per-item content**, giving data for each item: virtualized lists (`renderItem`), Downshift, Formik's `<Field>`, React Hook Form's `<Controller render={...}>`, Table cell renderers.
-- **Passing data from parent to children in the JSX tree** when a hook can't (the data exists only inside a component, such as per-row state).
-- **Legacy class components** that can't call hooks.
-
-A function passed as `children` is called **"function as children"**; it's the same pattern.
-
----
-
-## 2. Higher-order components (HOCs)
-
-A HOC is a **function that takes a component and returns a new, enhanced component**:
-
-```tsx
-function withLoading<P extends object>(
-  Component: React.ComponentType<P>
-) {
-  return function WithLoading({
-    isLoading,
-    ...props
-  }: P & { isLoading: boolean }) {
-    if (isLoading) return <Spinner />;
+// ❌ Legacy HOC: wrapper hell + generic type gymnastics
+function withLoading<P extends object>(Component: React.ComponentType<P>) {
+  return function WithLoading({ isLoading, ...props }: P & { isLoading: boolean }) {
+    if (isLoading) return <span>Loading...</span>;
     return <Component {...(props as P)} />;
   };
 }
-
-const UserListWithLoading = withLoading(UserList);
-
-<UserListWithLoading isLoading={loading} users={users} />
 ```
 
-Typical HOC uses: injecting props (`connect` from older Redux, `withRouter`), authorization guards (`withAuth`), logging and analytics wrappers, theming, and adding a loading state as above.
-
-### Modern replacement
-
-- **Injecting data or behavior** → a custom hook inside the component.
-- **Guards** → a wrapper component or route guard ([`../10-routing/04-route-protection.md`](../10-routing/04-route-protection.md)).
-
 ```tsx
-// HOC: withAuth(Dashboard)
-// Modern: a guard component
-function RequireAuth({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
-  if (!user) return <Navigate to="/login" replace />;
-  return <>{children}</>;
+// ✅ Modern: Guard/loading state handled cleanly in model/ + pure ui/
+// ui/UserListView.tsx
+export interface UserSummary {
+  id: string;
+  name: string;
 }
 
-<RequireAuth><Dashboard /></RequireAuth>
-```
-
-### Why HOCs fell out of favor
-
-| Problem | Explanation |
-|---------|-------------|
-| **Wrapper hell** | Many HOCs stack into deep trees: `withA(withB(withC(Component)))`, which clutters DevTools |
-| **Prop collisions** | Two HOCs may inject a prop of the same name; one silently overwrites the other |
-| **Implicit dependencies** | The wrapped component relies on props that appear "from nowhere", hard to see and to type |
-| **Static members and refs lost** | Static properties and `ref` don't pass through without extra work (`hoist-non-react-statics`, `forwardRef`) |
-| **Defined in render = bug** | Creating a HOC inside a component makes a new component type every render, resetting state ([`../02-state-and-rendering/05-state-preservation-and-reset.md`](../02-state-and-rendering/05-state-preservation-and-reset.md)) |
-| **Typing is painful** | Generic wrapper types are verbose and error-prone |
-
-Rules if you must write one: **apply HOCs outside components** (at module level), **pass unrelated props through**, **set a `displayName`** for DevTools, and don't mutate the wrapped component.
-
-### Where HOCs are still used
-
-- Wrapping with `React.memo` — technically a HOC ([`../14-performance/02-memoization.md`](../14-performance/02-memoization.md)).
-- Library APIs (`connect`, `withTranslation`, `withProfiler`, `withErrorBoundary`) that predate hooks and remain for compatibility.
-- **Error boundaries**, which still require a class component or a wrapper around one ([`../15-concurrent-and-modern-react/04-error-boundaries.md`](../15-concurrent-and-modern-react/04-error-boundaries.md)).
-
----
-
-## 3. Container / presentational components
-
-An older guideline for separating **data and behavior** from **display**:
-
-- **Container (smart):** fetches data, manages state, passes it down. Little or no markup.
-- **Presentational (dumb):** receives props and renders UI. No data fetching, no state beyond UI details.
-
-```tsx
-// Presentational: pure UI, easy to test and reuse
-function UserListView({ users, onSelect }: { users: User[]; onSelect: (id: string) => void }) {
+export function UserListView({
+  users,
+  isLoading,
+  onSelect,
+}: {
+  users: readonly UserSummary[];
+  isLoading: boolean;
+  onSelect: (id: string) => void;
+}) {
+  if (isLoading) return <p role="status">Loading users...</p>;
   return (
     <ul>
       {users.map((u) => (
-        <li key={u.id} onClick={() => onSelect(u.id)}>{u.name}</li>
+        <li key={u.id}>
+          <button type="button" onClick={() => onSelect(u.id)}>{u.name}</button>
+        </li>
       ))}
     </ul>
   );
 }
-
-// Container: owns data and behavior
-function UserListContainer() {
-  const [users, setUsers] = useState<User[]>([]);
-  useEffect(() => { fetchUsers().then(setUsers); }, []);
-  return <UserListView users={users} onSelect={navigateToUser} />;
-}
 ```
 
-### Modern replacement: hooks
+### Example 3: Edge Case — Where Render Props Are Still Idiomatic
 
-Hooks let one component use logic **without a separate container component**:
+Per-item rendering in virtualized lists or form controllers still uses render props because the parent owns per-row state/layout:
 
 ```tsx
-function UserList() {
-  const { users } = useUsers();     // data logic in a hook
-  const navigate = useNavigate();
-  return <UserListView users={users} onSelect={(id) => navigate(`/users/${id}`)} />;
+// ui/VirtualRowList.tsx (generic list shell accepting renderItem)
+import type { ReactNode } from 'react';
+
+export function SimpleList<T extends { id: string }>({
+  items,
+  renderItem,
+}: {
+  items: readonly T[];
+  renderItem: (item: T) => ReactNode;
+}) {
+  return <ul>{items.map((item) => <li key={item.id}>{renderItem(item)}</li>)}</ul>;
 }
 ```
 
-The *idea* — keep display logic separate from data logic, so UI is easy to test and preview — survives. The *rigid two-component split* usually doesn't. Its descendants:
+### Example 4: Failure Mode & Fix — Defining a HOC Inside Render
 
-- **Hooks** for logic, **components** for UI.
-- **Presentational components in a design system or Storybook**, fed by data from the feature code ([`../09-ui-components/09-design-system.md`](../09-ui-components/09-design-system.md)).
-- **Data libraries** (TanStack Query) replacing hand-written containers ([`../12-server-state/03-tanstack-query.md`](../12-server-state/03-tanstack-query.md)).
+```tsx
+// ❌ Failure Mode: Calling withBorder(Input) inside render creates a brand-new component type every render!
+function BadForm() {
+  const EnhancedInput = withLoading(UserListView); // State resets on every parent re-render!
+  return <EnhancedInput isLoading={false} users={[]} onSelect={() => {}} />;
+}
 
-The original author of the pattern has since said it's no longer recommended as a rule. Use the split when it genuinely helps, not as dogma.
+// ✅ Fix: Never create components/HOCs inside render; compose hooks in model/ and pass props to ui/
+```
 
----
+### Example 5: Modern React 19 — Thin Container Replacing Legacy `Container` Classes
 
-## 4. Migration cheat sheet
+```tsx
+// model/UserListContainer.tsx
+import { useUsersViewModel } from './useUsersViewModel';
+import { UserListView } from '../ui/UserListView';
 
-| Legacy | Modern |
-|--------|--------|
-| Render prop component that only shares logic | Custom hook |
-| Render prop that supplies per-item UI (list renderers, form fields) | Keep it (still idiomatic) |
-| HOC injecting props | Custom hook |
-| HOC guarding access | Guard component or route-level guard |
-| HOC wrapping for memoization | `React.memo` (or the React Compiler — [`../15-concurrent-and-modern-react/06-react-compiler.md`](../15-concurrent-and-modern-react/06-react-compiler.md)) |
-| Container component fetching data | Hook or data library |
-| Class component lifecycle logic | Function component with effects ([`../02-state-and-rendering/04-component-lifecycle.md`](../02-state-and-rendering/04-component-lifecycle.md)) |
-| `cloneElement` to inject props | Context (compound components) |
-
----
-
-## 5. Reading legacy code
-
-When you meet these patterns in a codebase:
-
-1. **Don't rewrite them for fun.** Working code isn't a bug. Migrate when you're changing that code anyway.
-2. **Migrate leaf-first.** Convert a HOC to a hook, keep a thin HOC wrapper for existing callers, then remove callers one by one.
-3. **Check the TypeScript types** of HOCs carefully; they often hide `any`.
-4. **Watch for class components**: hooks can't be used in them, so a render prop or HOC may be the only bridge until the class is converted.
+export function UserListContainer() {
+  const vm = useUsersViewModel();
+  return <UserListView users={vm.users} isLoading={vm.isLoading} onSelect={vm.selectUser} />;
+}
+```
 
 ---
 
-## Interview angle
+## 4. Common Anti-Patterns & Gotchas
 
-Common questions: *What are HOCs and what problems do they have? When would you use a render prop instead of a hook? How do hooks replace container/presentational?* Answers are summarized in [`../23-interview/01-hooks.md`](../23-interview/01-hooks.md) and [`../23-interview/00-react-fundamentals.md`](../23-interview/00-react-fundamentals.md).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Writing new HOCs for data/auth injection** | Creates wrapper hell, prop collisions, and opaque types. | Extract a custom hook in `model/` or a route guard. |
+| **Calling a HOC inside a component body** | Generates a new component function reference every render, unmounting state. | Define components at module scope; better yet, use hooks. |
+| **Nesting 3+ render-prop components** | Callback pyramid obscures control flow. | Flatten with custom hooks (`const a = useA(); const b = useB()`). |
+| **Rewriting working legacy code for fun** | Introduces regressions without business value. | Migrate leaf-first only when modifying that feature. |
+| **Legacy Container fetching via raw `useEffect` + `fetch`** | Lacks caching, cancellation, and layer separation. | Use `api/` `ApiClient` + TanStack Query in `model/`. |
+| **Putting `useAuth()` directly inside `ui/` after removing a HOC** | Trades HOC coupling for direct `ui/` layer violation. | Call `useAuth()` in `model/` and pass `user` props to `ui/`. |
 
 ---
 
-## Common mistakes
+## 5. React Internals: Beneath the Abstraction
 
-- **Writing new HOCs for logic reuse** — a custom hook is simpler, more composable, and easier to type.
-- **Creating a HOC inside a component body** — makes a new component type every render and resets state.
-- **Not passing unrelated props through** in a HOC — breaks the wrapped component.
-- **Nesting many render props** — use hooks to flatten.
-- **Treating container/presentational as a mandatory rule** — split when it helps testing or reuse, not by default.
-- **Rewriting working legacy code wholesale** — migrate incrementally while touching it.
-- **Losing `ref`s and static properties** through HOCs — forward refs and hoist statics, or avoid the HOC.
+1. **Fiber Tree Depth**: Each HOC adds an extra function-component Fiber node (`WithAuth` → `WithTheme` → `UserList`). Custom hooks flatten this into a single Fiber node with a linked list of `memoizedState` hook cells, reducing reconciliation overhead.
+2. **Component Identity & Reconciliation**: React compares `element.type` by reference (`===`). A HOC invoked inside render produces a new function reference each pass, forcing React to unmount the old Fiber subtree and mount a fresh one.
 
-## Quick summary
+---
 
-- Render props pass a function as `children`/`render`; HOCs wrap a component to enhance it; container/presentational splits logic from UI
-- Custom hooks replace most uses: they're flatter, easier to compose, and easier to type
-- Render props remain idiomatic for per-item rendering (virtualized lists, form fields); HOCs survive in `memo`, error boundaries, and older libraries
-- HOC pitfalls: wrapper hell, prop collisions, lost refs and statics, defining them inside render
-- Migrate incrementally, leaf-first, while you're already changing the code
+## 6. Performance, Bundling & React Compiler
 
-## Next
+- **Flatter Trees**: Replacing 4 stacked HOCs with 4 hooks removes 4 Fiber allocations per instance.
+- **React Compiler 1.0**: Analyzes hook calls inside `model/` and `ui/` statically; dynamic HOC factories with `props as P` casts are harder for static analysis to optimize.
+- **Bundle Size**: Removing `hoist-non-react-statics` and legacy `recompose`-style HOC utilities trims runtime bundle weight.
 
-You've finished component design. Continue to **[`../06-forms/README.md`](../06-forms/README.md)** to apply these patterns to forms, the most common reusable component family. For how Radix/shadcn put them into practice, see [`../09-ui-components/00-shadcn-ui.md`](../09-ui-components/00-shadcn-ui.md).
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Loading & Status Announcements**: When migrating `withLoading` to `UserListView`, render `<p role="status">Loading users...</p>` so screen readers announce async transitions politely.
+- **Ref Preservation**: Legacy HOCs frequently dropped `ref`s, breaking focus management (e.g., auto-focusing an input on modal open). Passing `ref` as a regular prop in React 19 `ui/` components restores reliable focus control.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Migrating from a HOC to `model/` + `ui/` lets you test business logic with `renderHook` and UI with plain props:
+
+```tsx
+import { render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { UserListView } from './UserListView';
+
+describe('UserListView (migrated from withLoading HOC)', () => {
+  it('renders loading status without any HOC wrapper', () => {
+    render(<UserListView users={[]} isLoading={true} onSelect={vi.fn()} />);
+    expect(screen.getByRole('status')).toHaveTextContent('Loading users...');
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Class components, HOCs (`connect`), and render props widespread in legacy apps. | Introduce custom hooks leaf-first when touching files. |
+| **React 18** | StrictMode double-invokes effects, exposing unsafe legacy lifecycle/HOC side effects. | Move subscriptions into clean `useEffect` hooks in `model/`. |
+| **React 19** | `ref` prop eliminates `forwardRef` in remaining wrappers; `use()` simplifies context/promises. | Strip `forwardRef` from legacy wrappers; prefer `ui/` + `model/`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Prop Injection via HOCs**: Legacy HOCs that blindly spread `{...props}` can accidentally forward sensitive internal props (`apiKey`, `rawToken`) down to DOM elements or untrusted children. Explicit view-model return shapes in `model/` prevent accidental prop leakage.
+- **Auth Guards**: When replacing `withAuth` HOCs, enforce authorization in `model/` / route loaders AND on the backend—never rely on hiding a `ui/` button alone.
+
+---
+
+## 11. Real-World Case Study
+
+A legacy enterprise portal wrapped its `<InvoiceTable>` in `withRouter(withPermissions(withToast(withLoading(InvoiceTable))))`. Debugging prop collisions (`isLoading` vs `loading`) took hours.
+The team migrated leaf-first:
+1. Extracted `useInvoiceTableViewModel` in `model/` (combining router params, permissions, and TanStack Query).
+2. Left a thin temporary `InvoiceTable` container for legacy callers.
+3. Simplified `ui/InvoiceTableView.tsx` to pure props (`rows`, `isLoading`, `canExport`, `onExport`).
+
+Result: 4 HOC wrappers deleted, `ref` forwarding bugs vanished, and UI unit tests ran in <5ms with zero router/auth providers.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What are the main drawbacks of Higher-Order Components (HOCs)?</summary>
+
+Wrapper hell in DevTools, silent prop-name collisions, implicit "magic" props, lost `ref`s/static properties without extra boilerplate, and painful TypeScript generics.
+
+</details>
+
+<details>
+<summary>2. Why does defining a HOC inside a component's render function cause bugs?</summary>
+
+It creates a new component function reference on every render. React sees a different `element.type`, unmounts the entire subtree, and destroys all child state and DOM focus.
+
+</details>
+
+<details>
+<summary>3. When are render props still the right tool in modern React?</summary>
+
+When a component must delegate **per-item UI rendering** while supplying per-item data—such as virtualized list rows (`renderItem`), table cells, or React Hook Form's `<Controller render={...}>`.
+
+</details>
+
+<details>
+<summary>4. How do custom hooks replace logic-sharing render props?</summary>
+
+A custom hook returns values directly inside the caller's render scope (`const pos = useMousePosition()`), eliminating JSX nesting pyramids and extra wrapper Fibers.
+
+</details>
+
+<details>
+<summary>5. How does the legacy Container/Presentational pattern map to our modern 6-layer architecture?</summary>
+
+The core insight—separating data/behavior from display—survives: `model/` view-model hooks + thin containers replace fat smart containers, while `ui/` remains strictly presentational (props in, events out).
+
+</details>
+
+<details>
+<summary>6. What is the safest way to migrate a large legacy HOC codebase?</summary>
+
+Migrate **leaf-first** when you are already modifying a feature: extract logic into a `model/` hook, keep a thin compatibility wrapper if needed, and update callers incrementally.
+
+</details>
+
+<details>
+<summary>7. Which HOCs are still idiomatic today?</summary>
+
+`React.memo` (when React Compiler isn't enabled) and Error Boundary wrappers (`withErrorBoundary` from `react-error-boundary`) because Error Boundaries still require class lifecycle methods internally.
+
+</details>
+
+<details>
+<summary>8. How does React 19 improve any remaining wrapper components?</summary>
+
+React 19 treats `ref` as a regular prop, so wrapper components no longer lose `ref`s or require `React.forwardRef` boilerplate.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Convert a `WindowWidth` Render Prop to a Hook</summary>
+
+Rewrite `<WindowWidth>{(w) => <p>{w}</p>}</WindowWidth>` as a `shared/dom-hooks/useWindowWidth.ts` hook + `ui/` view.
+
+```tsx
+import { useEffect, useState } from 'react';
+
+export function useWindowWidth() {
+  const [width, setWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 0));
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  return width;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Replace `withTimestamp` HOC with a Pure Helper</summary>
+
+Instead of a `withTimestamp(Component)` HOC, inject `formattedDate` from `domain/` / `model/` as a plain prop to `ui/`.
+
+```ts
+// domain/dateFormat.ts
+export function formatIsoDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Flatten a 3-Level Render Prop Pyramid</summary>
+
+Refactor nested `<Auth>{(u) => <Theme>{(t) => <Cart>{(c) => ...}</Cart>}</Theme>}</Auth>` into a flat `model/` view-model hook.
+
+```tsx
+// model/useCheckoutSummaryViewModel.ts
+export function useCheckoutSummaryViewModel(
+  useAuth: () => { userName: string },
+  useTheme: () => { dark: boolean },
+  useCart: () => { count: number }
+) {
+  const { userName } = useAuth();
+  const { dark } = useTheme();
+  const { count } = useCart();
+  return { userName, dark, count };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Migrate `withAuth` HOC to a `RequireAuth` Guard</summary>
+
+Replace `withAuth(Dashboard)` with a composable `<RequireAuth>` guard component.
+
+```tsx
+import type { ReactNode } from 'react';
+
+export function RequireAuth({
+  isAuthenticated,
+  fallback,
+  children,
+}: {
+  isAuthenticated: boolean;
+  fallback: ReactNode;
+  children: ReactNode;
+}) {
+  return isAuthenticated ? <>{children}</> : <>{fallback}</>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Incremental Leaf-First Migration Wrapper</summary>
+
+Create a `useDocumentTitle(title)` hook and keep a thin deprecated `withDocumentTitle` wrapper for legacy class components.
+
+```tsx
+import { useEffect, type ComponentType } from 'react';
+
+export function useDocumentTitle(title: string) {
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
+}
+
+/** @deprecated Use useDocumentTitle hook in function components. */
+export function withDocumentTitle<P extends object>(Component: ComponentType<P>, title: string) {
+  function WithDocumentTitle(props: P) {
+    useDocumentTitle(title);
+    return <Component {...props} />;
+  }
+  WithDocumentTitle.displayName = `withDocumentTitle(${Component.displayName ?? Component.name ?? 'Component'})`;
+  return WithDocumentTitle;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify State Preservation When Avoiding Inline HOCs</summary>
+
+Write a Vitest test showing that module-level components preserve input state across parent re-renders.
+
+```tsx
+import { useState } from 'react';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+
+function StableChild() {
+  const [text, setText] = useState('');
+  return <input aria-label="note" value={text} onChange={(e) => setText(e.target.value)} />;
+}
+
+function Parent() {
+  const [tick, setTick] = useState(0);
+  return (
+    <div>
+      <button type="button" onClick={() => setTick((t) => t + 1)}>Tick {tick}</button>
+      <StableChild />
+    </div>
+  );
+}
+
+describe('Stable component identity', () => {
+  it('preserves child input value across parent re-renders', async () => {
+    const user = userEvent.setup();
+    render(<Parent />);
+    await user.type(screen.getByLabelText('note'), 'hello');
+    await user.click(screen.getByRole('button', { name: /Tick/ }));
+    expect(screen.getByLabelText('note')).toHaveValue('hello');
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: Compound Components](./02-compound-components.md) | [Module Index](./README.md) | [Next: Headless Architecture & Render Props →](./04-headless-and-render-props.md)

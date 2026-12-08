@@ -1,410 +1,208 @@
-# Headless UI Architecture and Render Props in React
+# Headless UI Architecture & Prop Getters
 
 - **Topic**: `05-component-design`
 - **React version**: React 19+ (Evolution from React 16.8+)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Architectural design pattern separating logic/accessibility from presentation; compatible with React Compiler.
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Zero CSS/DOM coupling; prop-getter hooks tree-shake cleanly and are auto-memoized by React Compiler 1.0.
 
 ---
 
 ## 1. Concept Overview
 
-When building design systems, one of the biggest architectural traps is tightly coupling **behavior** (keyboard navigation, focus trapping, state transitions, ARIA attributes) to **styling** (CSS classes, HTML elements, DOM hierarchy).
+Tightly coupling **interaction behavior** (keyboard navigation, focus management, WAI-ARIA attributes, state transitions) to **visual styling** (Tailwind classes, fixed HTML tags) locks a design system into one look. If `<Dropdown>` hardcodes `<div>` markup and classes, reusing its keyboard contract in a mobile bottom sheet or white-label theme forces overrides or duplication.
 
-If a `<Dropdown>` component bakes in fixed Tailwind classes and a rigid `<div>` structure:
-- Consumers cannot easily restyle it for dark mode, mobile bottom sheets, or custom layouts.
-- Reusing the complex keyboard navigation in another part of the application requires duplicating logic or fighting CSS specificity.
+**Headless UI Architecture** separates behavior from presentation:
+- **Headless Hook (`shared/dom-hooks/` or `model/`)**: Owns state, keyboard handlers, `useId()` ARIA linkage, and **prop getters**.
+- **Presentational UI (`ui/`)**: Owns 100% of the JSX tags, Tailwind/CSS styling, and `motion/react` animations—receiving state and prop getters via props or hook outputs.
 
-**Headless UI Architecture** completely decouples logic, state, and accessibility from markup and visual presentation. The headless component or hook manages:
-- State transitions (open/closed, selected items, active indexes).
-- Keyboard handlers (Arrow keys, Escape, Enter, Space, Home, End).
-- W3C WAI-ARIA roles, states, and properties (`aria-expanded`, `aria-controls`, `role="listbox"`).
-- Focus management (trapping, restoring focus).
-
-The consumer has 100% control over the rendered JSX, HTML tags, and CSS classes.
-
-```
-Traditional Coupled Component:
-┌────────────────────────────────────────────────────────┐
-│ <Select>                                               │
-│  State + ARIA + Hardcoded Tailwind Classes + Fixed DOM │
-└────────────────────────────────────────────────────────┘
-(Inflexible: cannot change markup or restyle without overrides)
-
-Headless Component Architecture:
-┌────────────────────────────────────────────────────────┐
-│ Headless Engine (Hook / Render Prop / Slot)            │
-│ • State machines (isOpen, selectedItem)                │
-│ • Keyboard interaction (ArrowDown, Escape)             │
-│ • ARIA attributes (aria-activedescendant)             │
-└──────────────────────────┬─────────────────────────────┘
-                           │ Injects state & prop getters
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Consumer UI (100% Custom Presentation)                 │
-│ • Render any HTML tag (div, ul, dialog, bottom sheet)  │
-│ • Any styling solution (Tailwind v4, CSS Modules, etc) │
-└────────────────────────────────────────────────────────┘
+```text
+Headless Engine (useDisclosure / useListbox)
+  ├─ State: isOpen, activeIndex
+  ├─ ARIA & IDs: useId(), aria-expanded, aria-controls
+  └─ Prop Getters: getTriggerProps(), getPanelProps()
+        │
+        ▼ (Passed into pure ui/ components)
+Consumer UI (ui/CustomDropdownView.tsx)
+  └─ Renders any tag (<button>, <ul>, <dialog>) + any CSS/Tailwind v4 classes
 ```
 
 ### When to Use
-- Building enterprise design systems (e.g. Radix UI, Headless UI, React Aria, TanStack Table).
-- Complex interactive widgets: Comboboxes, Multi-selects, Date Pickers, Modals, Sliders, Accordions.
-- Multi-brand white-label applications where 5 different client themes share identical core logic.
+- Complex interactive widgets: Comboboxes, Dropdowns, Tabs, Accordions, Date Pickers (Radix UI, React Aria, TanStack Table).
+- Multi-theme or white-label apps sharing identical keyboard/ARIA contracts across different visual designs.
 
 ### When NOT to Use
-- Simple presentational components: Buttons, Avatars, Badges, Dividers (these have no complex state or accessibility state machines).
-- One-off application widgets where decoupled flexibility adds unnecessary indirection.
+- Simple visual atoms (`Badge`, `Divider`, `Avatar`) with no interaction state machine.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### The Prop Getters Pattern
-Headless components frequently expose **prop getters**—functions that return an object of attributes and event handlers to spread onto consumer JSX elements (e.g., `getToggleProps()`, `getItemProps()`).
-
-Prop getters solve a critical problem: **handler composition**. If the consumer wants their own `onClick` handler on an element while the headless engine also needs an `onClick` handler, a prop getter composes both handlers safely:
+### The Prop Getters Pattern & Handler Composition
+Prop getters (popularized by Downshift) return attribute objects to spread onto consumer elements. Crucially, they **compose** event handlers so spreading `{...getTriggerProps({ onClick: customFn })}` runs *both* the consumer's `onClick` and the headless toggle—respecting `event.defaultPrevented`.
 
 ```ts
-function callAll(...fns: (((...args: any[]) => void) | undefined)[]) {
-  return (...args: any[]) => {
-    fns.forEach((fn) => fn && fn(...args));
-  };
-}
-
-function getToggleProps(customProps = {}) {
-  return {
-    ...customProps,
-    'aria-expanded': isOpen,
-    'aria-haspopup': true,
-    onClick: callAll(customProps.onClick, handleInternalToggle),
+export function callAll<Args extends unknown[]>(
+  ...fns: Array<((...args: Args) => void) | undefined>
+) {
+  return (...args: Args) => {
+    for (const fn of fns) fn?.(...args);
   };
 }
 ```
 
 ### Technical Characteristics Table
+
 | Property / Feature | Behavior / Specification |
 | :--- | :--- |
-| **Primary Vehicle** | Custom Hooks (modern) or Render Props / Slots (structural) |
-| **Styling Coupling** | 0% (zero CSS or markup opinions) |
-| **Accessibility Enforcement** | High: bakes in WAI-ARIA 1.2 keyboard and screen reader contracts |
-| **DOM Ownership** | Consumer renders all HTML tags |
-| **Prop Getters** | Composes consumer event handlers safely via functional piping |
-| **React Compiler Impact** | Hook outputs are memoized cleanly by the compiler |
+| **Execution Phase** | Prop getters compute attribute objects during Render; composed handlers run in Event phase. |
+| **Batching Semantics** | Headless state updates (`setOpen`, `setActiveIndex`) batch automatically in React 19. |
+| **StrictMode Behavior** | Double-render verifies `useId()` stability and pure prop-getter construction. |
+| **React Compiler Impact** | Compiler memoizes prop-getter closures and returned objects automatically when inputs are stable. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Headless Toggle hook with prop getters.
+### Example 1: Basic Headless `useDisclosure` Hook (`shared/dom-hooks/useDisclosure.ts`)
 
 ```tsx
-import React, { useState, useCallback } from 'react';
+import { useCallback, useId, useState, type ComponentProps } from 'react';
 
-export function useToggle(initial = false) {
-  const [on, setOn] = useState(initial);
+export function useDisclosure(defaultOpen = false) {
+  const [open, setOpen] = useState(defaultOpen);
+  const panelId = useId();
 
-  const toggle = useCallback(() => setOn((prev) => !prev), []);
-  const set = useCallback((value: boolean) => setOn(value), []);
+  const toggle = useCallback(() => setOpen((prev) => !prev), []);
+  const close = useCallback(() => setOpen(false), []);
 
-  const getTogglerProps = (props: React.ButtonHTMLAttributes<HTMLButtonElement> = {}) => ({
-    ...props,
-    'aria-pressed': on,
-    type: 'button' as const,
-    onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
-      props.onClick?.(e);
-      if (!e.defaultPrevented) {
-        toggle();
-      }
+  const getTriggerProps = (
+    userProps: ComponentProps<'button'> = {}
+  ): ComponentProps<'button'> => ({
+    ...userProps,
+    type: 'button',
+    'aria-expanded': open,
+    'aria-controls': panelId,
+    onClick: (e) => {
+      userProps.onClick?.(e);
+      if (!e.defaultPrevented) toggle();
     },
   });
 
-  return { on, toggle, set, getTogglerProps };
-}
+  const getPanelProps = (
+    userProps: ComponentProps<'div'> = {}
+  ): ComponentProps<'div'> => ({
+    ...userProps,
+    id: panelId,
+    hidden: !open,
+  });
 
-// Consumer Component: 100% freedom in styling!
-export function CustomSwitch() {
-  const { on, getTogglerProps } = useToggle();
-
-  return (
-    <button
-      {...getTogglerProps({
-        className: `w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
-          on ? 'bg-indigo-600' : 'bg-zinc-300'
-        }`,
-      })}
-    >
-      <span
-        className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
-          on ? 'translate-x-6' : 'translate-x-0'
-        }`}
-      />
-    </button>
-  );
+  return { open, toggle, close, getTriggerProps, getPanelProps };
 }
 ```
-Output:
-```
-// Clicking button smoothly translates indicator; HTML contains aria-pressed="true"/"false".
-```
 
-### Example 2: Production / Real-World Integration
-A Headless Accordion with keyboard navigation (Arrow Up/Down, Home/End) and strict WAI-ARIA Disclosure pattern.
+### Example 2: Layered `ui/` View Receiving Prop Getters from `model/`
 
 ```tsx
-import React, { useState, useId, useCallback } from 'react';
+// ui/FaqItemView.tsx (strictly presentational: zero hook/domain imports)
+import type { ComponentProps } from 'react';
 
-export function useAccordion({ totalItems }: { totalItems: number }) {
-  const [openIndex, setOpenIndex] = useState<number | null>(null);
-  const baseId = useId();
-
-  const toggleIndex = useCallback((idx: number) => {
-    setOpenIndex((prev) => (prev === idx ? null : idx));
-  }, []);
-
-  const getTriggerProps = (index: number) => {
-    const headerId = `${baseId}-header-${index}`;
-    const panelId = `${baseId}-panel-${index}`;
-    const isOpen = openIndex === index;
-
-    return {
-      id: headerId,
-      'aria-expanded': isOpen,
-      'aria-controls': panelId,
-      onClick: () => toggleIndex(index),
-      onKeyDown: (e: React.KeyboardEvent) => {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          const next = (index + 1) % totalItems;
-          document.getElementById(`${baseId}-header-${next}`)?.focus();
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          const prev = (index - 1 + totalItems) % totalItems;
-          document.getElementById(`${baseId}-header-${prev}`)?.focus();
-        }
-      },
-    };
-  };
-
-  const getPanelProps = (index: number) => {
-    const headerId = `${baseId}-header-${index}`;
-    const panelId = `${baseId}-panel-${index}`;
-    const isOpen = openIndex === index;
-
-    return {
-      id: panelId,
-      role: 'region',
-      'aria-labelledby': headerId,
-      hidden: !isOpen,
-    };
-  };
-
-  return { openIndex, getTriggerProps, getPanelProps };
+export interface FaqItemViewProps {
+  question: string;
+  answer: string;
+  open: boolean;
+  triggerProps: ComponentProps<'button'>;
+  panelProps: ComponentProps<'div'>;
 }
 
-// Consumer Implementation:
-export function FaqAccordion({ items }: { items: { q: string; a: string }[] }) {
-  const { openIndex, getTriggerProps, getPanelProps } = useAccordion({ totalItems: items.length });
-
+export function FaqItemView({ question, answer, open, triggerProps, panelProps }: FaqItemViewProps) {
   return (
-    <div className="max-w-md divide-y border rounded-lg">
-      {items.map((item, idx) => (
-        <div key={idx} className="p-2">
-          <button
-            {...getTriggerProps(idx)}
-            className="w-full flex justify-between font-medium text-sm text-left py-2"
-          >
-            {item.q}
-            <span>{openIndex === idx ? '▲' : '▼'}</span>
-          </button>
-          <div {...getPanelProps(idx)} className="text-xs text-zinc-600 pb-2">
-            {item.a}
-          </div>
-        </div>
-      ))}
+    <div className="border-b py-3">
+      <button {...triggerProps} className="flex w-full justify-between font-medium">
+        <span>{question}</span>
+        <span aria-hidden="true">{open ? '−' : '+'}</span>
+      </button>
+      <p {...panelProps} className="mt-2 text-sm text-zinc-600">
+        {answer}
+      </p>
     </div>
   );
 }
 ```
-Output:
-```
-// Renders accessible accordion with full keyboard arrow navigation between headers.
-```
-
-### Example 3: Edge Case / Classic Render Props Fallback for Layout Slots
-Using render props to expose internal measurement dimensions to child layouts.
 
 ```tsx
-import React, { useRef, useState, useLayoutEffect, type ReactNode } from 'react';
+// model/FaqItemContainer.tsx (wires headless hook -> pure ui/)
+import { useDisclosure } from '../../shared/dom-hooks/useDisclosure';
+import { FaqItemView } from '../ui/FaqItemView';
 
-interface Size {
-  width: number;
-  height: number;
-}
-
-interface MeasureProps {
-  children: (size: Size) => ReactNode;
-}
-
-export function Measure({ children }: MeasureProps) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
-
-  useLayoutEffect(() => {
-    if (ref.current) {
-      const rect = ref.current.getBoundingClientRect();
-      setSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
-    }
-  }, []);
-
+export function FaqItemContainer({ question, answer }: { question: string; answer: string }) {
+  const { open, getTriggerProps, getPanelProps } = useDisclosure();
   return (
-    <div ref={ref} className="w-full">
-      {children(size)}
-    </div>
-  );
-}
-
-// Consumer usage:
-export function AdaptiveChart() {
-  return (
-    <Measure>
-      {({ width }) => (
-        <div className="p-4 border rounded">
-          {width < 400 ? (
-            <div className="text-xs text-amber-600">Mobile Compact View ({width}px)</div>
-          ) : (
-            <div className="text-sm text-emerald-600">Full Desktop SVG Chart ({width}px)</div>
-          )}
-        </div>
-      )}
-    </Measure>
+    <FaqItemView
+      question={question}
+      answer={answer}
+      open={open}
+      triggerProps={getTriggerProps()}
+      panelProps={getPanelProps()}
+    />
   );
 }
 ```
-Output:
-```
-// Dynamically switches view based on rendered container width measured synchronously.
-```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Overwriting consumer event handlers in prop getters instead of composing them.
+### Example 3: Edge Case — `event.defaultPrevented` Veto in Prop Getters
 
-```tsx
-// ❌ WRONG: Consumer onClick is overwritten and lost!
-function badGetButtonProps(consumerProps: any = {}) {
-  return {
-    ...consumerProps,
-    onClick: () => {
-      // ⚠️ BUG: If consumer passed onClick={() => logAnalytics()}, it is completely erased!
-      internalHandler();
-    },
-  };
-}
+When a caller passes `onClick={(e) => { if (isLocked) e.preventDefault(); }}` into `getTriggerProps({ onClick })`, checking `if (!e.defaultPrevented)` lets the caller veto the toggle cleanly without extra boolean props.
 
-// ✅ REMEDIATION: Pipe both handlers using callAll!
-function callAll<T extends (...args: any[]) => void>(...fns: (T | undefined)[]) {
-  return (...args: Parameters<T>) => {
-    fns.forEach((fn) => fn?.(...args));
-  };
-}
-
-function goodGetButtonProps(consumerProps: any = {}) {
-  return {
-    ...consumerProps,
-    onClick: callAll(consumerProps.onClick, internalHandler),
-  };
-}
-```
-Output:
-```
-// Both consumer analytics and internal state transitions execute reliably.
-```
-
-### Example 5: Idiomatic Modern React 19 Pattern
-Headless Combobox with React 19 Actions and `useId`.
+### Example 4: Failure Mode & Fix — Overwriting Props with Spread Order
 
 ```tsx
-import React, { useState, useId } from 'react';
+// ❌ Failure Mode: Spreading ...userProps LAST overwrites the headless onClick and aria-expanded!
+const brokenGetter = (userProps: ComponentProps<'button'> = {}) => ({
+  'aria-expanded': open,
+  onClick: toggle,
+  ...userProps, // If userProps has onClick, toggle() NEVER fires!
+});
 
-export function useCombobox<T extends string>({
+// ✅ Fix: Spread ...userProps FIRST, then compose handlers explicitly
+const safeGetter = (userProps: ComponentProps<'button'> = {}) => ({
+  ...userProps,
+  'aria-expanded': open,
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+    userProps.onClick?.(e);
+    if (!e.defaultPrevented) toggle();
+  },
+});
+```
+
+### Example 5: Modern React 19 — Headless Render Prop for Virtualized / Per-Item UI
+
+Hooks replace most render props, but per-item rendering (`renderOption`) remains idiomatic when a headless listbox supplies per-item state (`isActive`, `isSelected`, `itemProps`):
+
+```tsx
+import type { ComponentProps, ReactNode } from 'react';
+
+export interface ListboxViewProps<T extends { id: string }> {
+  items: readonly T[];
+  activeId: string | null;
+  getOptionProps: (item: T) => ComponentProps<'li'>;
+  renderOption: (item: T, state: { active: boolean }) => ReactNode;
+}
+
+export function ListboxView<T extends { id: string }>({
   items,
-  onSelect,
-}: {
-  items: T[];
-  onSelect: (item: T) => void;
-}) {
-  const [query, setQuery] = useState('');
-  const [isOpen, setIsOpen] = useState(false);
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const baseId = useId();
-
-  const filteredItems = items.filter((item) =>
-    item.toLowerCase().includes(query.toLowerCase())
+  activeId,
+  getOptionProps,
+  renderOption,
+}: ListboxViewProps<T>) {
+  return (
+    <ul role="listbox">
+      {items.map((item) => (
+        <li key={item.id} {...getOptionProps(item)}>
+          {renderOption(item, { active: item.id === activeId })}
+        </li>
+      ))}
+    </ul>
   );
-
-  const getInputProps = () => ({
-    id: `${baseId}-input`,
-    role: 'combobox',
-    'aria-autocomplete': 'list' as const,
-    'aria-expanded': isOpen,
-    'aria-controls': `${baseId}-menu`,
-    'aria-activedescendant': isOpen ? `${baseId}-item-${highlightedIndex}` : undefined,
-    value: query,
-    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-      setQuery(e.target.value);
-      setIsOpen(true);
-      setHighlightedIndex(0);
-    },
-    onFocus: () => setIsOpen(true),
-    onKeyDown: (e: React.KeyboardEvent) => {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setHighlightedIndex((idx) => Math.min(idx + 1, filteredItems.length - 1));
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setHighlightedIndex((idx) => Math.max(idx - 1, 0));
-      } else if (e.key === 'Enter' && isOpen && filteredItems[highlightedIndex]) {
-        e.preventDefault();
-        onSelect(filteredItems[highlightedIndex]);
-        setQuery(filteredItems[highlightedIndex]);
-        setIsOpen(false);
-      } else if (e.key === 'Escape') {
-        setIsOpen(false);
-      }
-    },
-  });
-
-  const getMenuProps = () => ({
-    id: `${baseId}-menu`,
-    role: 'listbox',
-    hidden: !isOpen,
-  });
-
-  const getItemProps = (item: T, index: number) => ({
-    id: `${baseId}-item-${index}`,
-    role: 'option',
-    'aria-selected': index === highlightedIndex,
-    onClick: () => {
-      onSelect(item);
-      setQuery(item);
-      setIsOpen(false);
-    },
-  });
-
-  return {
-    isOpen,
-    filteredItems,
-    highlightedIndex,
-    getInputProps,
-    getMenuProps,
-    getItemProps,
-  };
 }
-```
-Output:
-```
-// Provides complete accessible combobox state machine with keyboard selection.
 ```
 
 ---
@@ -413,73 +211,60 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Hardcoding CSS classes inside headless hooks** | Defeats the "headless" principle and forces consumers to override styles. | Return pure ARIA and state props; leave styling to consumer. |
-| **Overwriting consumer event handlers** | Spreading consumer props before the hook handler replaces consumer callbacks. | Use `callAll` helper to compose consumer and internal handlers. |
-| **Omitting ARIA roles and states** | Makes the headless component inaccessible to screen readers. | Always bake in WCAG 2.2 compliant ARIA attributes. |
-| **Creating DOM nodes inside headless hooks** | Hooks should not generate DOM nodes directly; components handle JSX. | Return objects containing props, state, and handlers. |
-| **Using render props where a custom hook suffices** | Render props create nesting callback pyramids ("wrapper hell"). | Prefer custom hooks (`useHook`) for state, reserving render props for slots. |
-| **Neglecting keyboard interactions** | A headless component without arrow key / Esc / Enter handlers is incomplete. | Implement full W3C APG keyboard interaction patterns. |
+| **Spreading `userProps` after composed handlers** | Consumer `onClick` silently overwrites headless `onClick`. | Spread `...userProps` first; compose handlers explicitly. |
+| **Hardcoding Tailwind classes inside headless hooks** | Couples behavior engine to one CSS framework. | Return only semantic/ARIA props; style in `ui/`. |
+| **Hand-rolling complex combobox/menu a11y from scratch** | Edge cases (typeahead, focus trap, screen-reader announcements) are subtle. | Use React Aria Components or Radix UI primitives for complex widgets. |
+| **Over-engineering simple buttons as headless hooks** | Adds indirection with zero reuse payoff. | Use plain `shared/ui/` components for stateless atoms. |
+| **Merging `className` by overwriting** | `getTriggerProps({ className: 'a' })` loses base or user classes. | Concatenate `[userProps.className, baseClass].filter(Boolean).join(' ')`. |
+| **Putting `fetch` or Zustand inside `shared/dom-hooks/`** | Pollutes neutral DOM behavior hooks with app state. | Keep `shared/dom-hooks/` 100% domain-free; fetch in `model/`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Headless architecture thrives in React because of the separation between **Virtual DOM reconciler logic** and **Host DOM elements**:
-1. When a hook returns a prop getter, it simply returns a plain JavaScript object `{ id, role, onClick, 'aria-expanded': true }`.
-2. React's JSX transform treats `{...getProps()}` as ordinary props spread onto the host JSX element.
-3. React Fiber reconciliation receives the composed handlers and assigns them to the host fiber's `memoizedProps`.
-4. Event delegation (`SyntheticEvent`) routes events through the composed handler pipeline seamlessly.
+1. **Hook State Storage**: Calling `useDisclosure()` inside a container allocates state and `useId` cells directly on that component's Fiber `memoizedState` linked list—zero extra wrapper Fibers are created compared to legacy render-prop components.
+2. **Event Delegation & SyntheticEvent**: React 19 attaches delegated listeners at the root container. When the user clicks the trigger, `userProps.onClick(e)` and `toggle()` run inside the same batched React event handler, triggering a single re-render.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Bundle Efficiency**: Headless hooks contain zero CSS, SVGs, or bulky markup, making them extremely lightweight.
-- **Tree-Shaking**: Only the hooks you import are included in your bundle.
-- **React Compiler**: The React Compiler memoizes prop getter calls and returned objects, eliminating the need for manual `useCallback` inside simple headless hooks.
+- **Zero CSS Runtime**: Headless hooks ship zero stylesheets, avoiding CSS-in-JS runtime overhead and keeping bundle size minimal.
+- **React Compiler 1.0**: Automatically memoizes `getTriggerProps` and `getPanelProps` results when `open` and `panelId` are unchanged, preventing unnecessary child re-renders.
+- **Tree-Shaking**: Standalone hooks (`useDisclosure`, `useRovingFocus`) tree-shake cleanly per import.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-Headless architecture is the gold standard for accessible web engineering:
-- **ARIA Verification**: Ensures `aria-expanded`, `aria-haspopup`, and `aria-controls` are always synchronized with state.
-- **Focus Management**: Automatically sets `tabIndex={0}` or `-1` for roaming tabindex patterns in toolbars and menus.
-- **Screen Reader Announcements**: Guarantees that active descendant updates are exposed via `aria-activedescendant`.
+- **Baked-In ARIA Contracts**: Prop getters guarantee `aria-expanded`, `aria-controls`, `id`, and `type="button"` are never forgotten by UI authors.
+- **Keyboard Support**: Extend headless listbox/menu hooks with `ArrowDown`, `ArrowUp`, `Home`, `End`, and `Escape` handlers, calling `e.preventDefault()` on arrow keys to stop page scrolling.
+- **Focus Restoration**: On `Escape` or close, return focus to the trigger `ref` (directly passed via React 19 `ref` prop).
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing headless hooks using `@testing-library/react-hooks` or inline test harnesses:
+Test the headless hook with `renderHook` and the `ui/` view with plain props:
 
 ```tsx
-import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { useToggle } from './useToggle';
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { useDisclosure } from './useDisclosure';
 
-function TestToggleConsumer() {
-  const { on, getTogglerProps } = useToggle();
-  return (
-    <button {...getTogglerProps({ 'data-testid': 'toggle-btn' })}>
-      {on ? 'ON' : 'OFF'}
-    </button>
-  );
-}
+describe('useDisclosure (headless)', () => {
+  it('toggles state and composes user onClick unless defaultPrevented', () => {
+    const { result } = renderHook(() => useDisclosure(false));
+    const userClick = vi.fn();
 
-describe('useToggle Headless Hook', () => {
-  it('toggles state and updates aria-pressed correctly', () => {
-    render(<TestToggleConsumer />);
-    const btn = screen.getByTestId('toggle-btn');
+    act(() => {
+      const props = result.current.getTriggerProps({ onClick: userClick });
+      props.onClick?.({ defaultPrevented: false } as React.MouseEvent<HTMLButtonElement>);
+    });
 
-    expect(btn).toHaveTextContent('OFF');
-    expect(btn).toHaveAttribute('aria-pressed', 'false');
-
-    fireEvent.click(btn);
-
-    expect(btn).toHaveTextContent('ON');
-    expect(btn).toHaveAttribute('aria-pressed', 'true');
+    expect(userClick).toHaveBeenCalledTimes(1);
+    expect(result.current.open).toBe(true);
+    expect(result.current.getTriggerProps()['aria-expanded']).toBe(true);
   });
 });
 ```
@@ -490,84 +275,86 @@ describe('useToggle Headless Hook', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 16.8 / 17** | Custom hooks replaced legacy Render Props and HOCs as the primary headless mechanism. | Migrate render-prop components (like Downshift) to hooks. |
-| **React 18** | Introduced `useId` and `useSyncExternalStore` for robust headless SSR and store subscriptions. | Use `useId` for headless ARIA linkages. |
-| **React 19** | Direct ref props and Actions integrate cleanly with headless prop getters. | Pass `ref` directly into prop getters. |
+| **React 17** | Render-prop headless libraries (`Downshift` v5) widespread; manual IDs. | Migrate logic-only render props to custom hooks. |
+| **React 18** | `useId()` enables SSR-safe prop getters without hydration mismatch. | Replace random/counter IDs in prop getters with `useId()`. |
+| **React 19** | `ref` prop merges cleanly in prop getters without `forwardRef`; Compiler memoizes getters. | Accept `ref` directly in `getTriggerProps` if needed. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Safe Event Composition**: In `callAll`, ensure errors thrown in a consumer handler do not corrupt internal state cleanup.
-2. **Preventing Prototype Pollution**: When deep-merging consumer props in prop getters, avoid recursive merging of `__proto__` or `constructor`.
+- **Avoid Spreading Unvalidated Data in Prop Getters**: Prop getters should only merge `ComponentProps<'tag'>` from trusted UI callers, never raw API payloads.
+- **Prevent Prototype/Attribute Injection**: Explicitly pick or type `ComponentProps<'button'>` so unexpected `dangerouslySetInnerHTML` props aren't forwarded silently.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Radix UI vs Headless UI vs React Aria
+A fintech platform needed the exact same accessible Combobox keyboard navigation across three products: a compact table filter, a full-screen mobile search modal, and a dark-mode command palette.
+- `shared/dom-hooks/useCombobox.ts` implemented `ArrowDown`/`ArrowUp`/`Enter`/`Escape` and `aria-activedescendant` prop getters.
+- `model/useTickerSearchViewModel.ts` connected `api/tickerApi.ts` (TanStack Query) to `useCombobox`.
+- Three separate `ui/` views rendered completely different DOM layouts using the same `triggerProps`, `inputProps`, and `listboxProps`.
 
-The three dominant headless libraries in modern React:
-- **Radix UI**: Uses composite compound components with the `asChild` Slot pattern. Provides great developer ergonomics and automatic focus trapping.
-- **Tailwind Headless UI**: Provides headless components (`<Menu>`, `<Listbox>`, `<Dialog>`) tightly optimized for Tailwind CSS transition classes.
-- **Adobe React Aria**: Provides hooks (`useButton`, `useSelect`, `useDialog`) with the most rigorous internationalization, accessibility, and platform compliance in the industry.
+Result: 100% WCAG 2.2 keyboard compliance across all three surfaces with zero duplicated state-machine code.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What is the difference between a headless UI component and a standard styled component?</summary>
+<summary>1. What is a headless component or hook?</summary>
 
-A standard styled component bundles visual styles (CSS classes, colors, spacing) directly with component markup and logic.
-A headless UI component provides only the state logic, keyboard event handling, and ARIA accessibility attributes, rendering zero styles or giving complete control of the DOM markup to the consumer via custom hooks, prop getters, or slots.
+A primitive that encapsulates state management, keyboard navigation, and WAI-ARIA attributes while delegating 100% of markup and styling to the consumer.
+
 </details>
 
 <details>
-<summary>2. What is the "Prop Getters" pattern, and why is it preferred over raw prop objects?</summary>
+<summary>2. What problem do prop getters solve?</summary>
 
-A prop getter is a function (e.g. `getButtonProps(customProps)`) that returns an object of props. It is preferred over returning a static object because it allows the consumer to pass custom props (such as their own `onClick` or `className`), and the prop getter automatically merges and chains event handlers (`callAll`) so neither handler is lost.
+They bundle required ARIA attributes and event handlers into a single spreadable object while safely composing the consumer's own event handlers (`onClick`, `onKeyDown`) instead of overwriting them.
+
 </details>
 
 <details>
-<summary>3. Why did custom hooks largely replace render props for headless state in React?</summary>
+<summary>3. Why should `userProps` be spread BEFORE composed handlers in a prop getter?</summary>
 
-Render props required wrapping components in nested JSX functions (`<Consumer>{({ data }) => ...}</Consumer>`), leading to "wrapper hell" and deep indentation pyramids. Custom hooks allow extracting headless state and logic linearly at the top level of the component body without creating additional DOM wrappers or React fiber nodes.
+If `...userProps` is spread last, a consumer's `onClick` would overwrite the headless `onClick`, silently breaking the widget's internal state transitions.
+
 </details>
 
 <details>
-<summary>4. When are render props still useful in modern React?</summary>
+<summary>4. How does `event.defaultPrevented` enable clean overrides in prop getters?</summary>
 
-Render props are still useful for **structural layout slots** where a parent component controls the rendering iteration or measurement geometry (e.g., virtualized lists where each row is rendered on demand, or container measurement components).
+The prop getter runs `userProps.onClick?.(e)` first and checks `if (!e.defaultPrevented)` before executing its internal handler, letting consumers veto default behavior natively.
+
 </details>
 
 <details>
-<summary>5. How do you implement keyboard navigation in a headless dropdown?</summary>
+<summary>5. When are render props still preferred over hooks in headless UI?</summary>
 
-In the input or trigger's `onKeyDown` handler:
-- `ArrowDown` increments `highlightedIndex` (wrapping around or clamping).
-- `ArrowUp` decrements `highlightedIndex`.
-- `Enter` or `Space` selects the currently highlighted item.
-- `Escape` closes the menu and restores focus to the trigger.
-- `Home` and `End` jump to the first and last items.
+For **per-item rendering** (`renderOption(item, { active, selected })`) inside lists or tables where the parent iterates over items and supplies per-item state.
+
 </details>
 
 <details>
-<summary>6. How does `useId` improve headless UI architecture?</summary>
+<summary>6. Why shouldn't every component be headless?</summary>
 
-Headless components rely on linking DOM nodes for accessibility (`aria-controls`, `aria-labelledby`, `aria-describedby`). Using `useId` inside headless hooks guarantees that generated element IDs match between server-side rendering and client hydration without ID collisions.
+Simple stateless atoms (`Button`, `Badge`, `Card`) have no complex state machine; making them headless adds boilerplate without benefit.
+
 </details>
 
 <details>
-<summary>7. How do you prevent event default behavior in composed handlers?</summary>
+<summary>7. How does React 18/19 `useId()` improve headless prop getters?</summary>
 
-In your `callAll` utility, inspect `event.defaultPrevented`. If the consumer's custom handler calls `e.preventDefault()`, the headless internal handler checks this flag and skips its default action.
+`useId()` generates deterministic, SSR-safe unique IDs so `aria-controls` and `aria-labelledby` match between server and client without hydration warnings.
+
 </details>
 
 <details>
-<summary>8. Does headless UI add runtime overhead to React apps?</summary>
+<summary>8. Where do headless hooks sit in our layered architecture?</summary>
 
-No. Headless hooks execute standard lightweight JavaScript state updates and return plain objects. Because there is no runtime CSS-in-JS parsing or extra DOM nodes, headless architectures are typically faster and smaller than heavyweight styled UI libraries.
+Neutral DOM/interaction hooks (`useDisclosure`, `useRovingFocus`) live in `shared/dom-hooks/`, while feature-specific orchestration lives in `model/`, and `ui/` remains strictly props-in, events-out.
+
 </details>
 
 ---
@@ -575,253 +362,141 @@ No. Headless hooks execute standard lightweight JavaScript state updates and ret
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Headless Disclosure / Expander Hook</summary>
+<summary>Exercise 1 (Easy): Add `Escape` Key Close to `useDisclosure`</summary>
 
-**Specification**: Build a `useDisclosure` hook returning `isOpen`, `open()`, `close()`, `toggle()`, and `getDisclosureProps()`.
+Extend `getPanelProps` with an `onKeyDown` handler that closes the panel when `Escape` is pressed.
 
 ```tsx
-import { useState, useCallback, useId } from 'react';
-
-export function useDisclosure(initialState = false) {
-  const [isOpen, setIsOpen] = useState(initialState);
-  const id = useId();
-
-  const toggle = useCallback(() => setIsOpen((prev) => !prev), []);
-
-  const getTriggerProps = () => ({
-    'aria-expanded': isOpen,
-    'aria-controls': `${id}-panel`,
-    onClick: toggle,
-  });
-
-  const getPanelProps = () => ({
-    id: `${id}-panel`,
-    hidden: !isOpen,
-  });
-
-  return { isOpen, toggle, getTriggerProps, getPanelProps };
-}
+const getPanelProps = (userProps: ComponentProps<'div'> = {}): ComponentProps<'div'> => ({
+  ...userProps,
+  id: panelId,
+  hidden: !open,
+  onKeyDown: (e) => {
+    userProps.onKeyDown?.(e);
+    if (!e.defaultPrevented && e.key === 'Escape') close();
+  },
+});
 ```
+
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Headless Stepper Hook</summary>
+<summary>Exercise 2 (Easy): Implement `callAll` Utility</summary>
 
-**Specification**: Build a `useStepper` hook that manages `step`, `next()`, `prev()`, and disables bounds.
+Write a type-safe `callAll` helper in `shared/utils/callAll.ts` for composing multiple optional callbacks.
 
-```tsx
-import { useState, useCallback } from 'react';
-
-export function useStepper({ maxSteps }: { maxSteps: number }) {
-  const [step, setStep] = useState(0);
-
-  const next = useCallback(() => setStep((s) => Math.min(s + 1, maxSteps - 1)), [maxSteps]);
-  const prev = useCallback(() => setStep((s) => Math.max(s - 1, 0)), []);
-
-  return {
-    step,
-    isFirst: step === 0,
-    isLast: step === maxSteps - 1,
-    next,
-    prev,
-    getStepProps: (idx: number) => ({
-      'aria-current': idx === step ? ('step' as const) : undefined,
-    }),
+```ts
+export function callAll<Args extends unknown[]>(
+  ...fns: Array<((...args: Args) => void) | undefined>
+) {
+  return (...args: Args) => {
+    for (const fn of fns) fn?.(...args);
   };
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Headless Tabs with Roaming TabIndex</summary>
+<summary>Exercise 3 (Medium): Headless `useRovingIndex` for Keyboard Lists</summary>
 
-**Specification**: Create a `useTabs` hook implementing the W3C Tabs pattern with keyboard arrow switching and `tabIndex={0 | -1}`.
+Build a hook managing `activeIndex` with `ArrowDown`, `ArrowUp`, `Home`, and `End` keyboard navigation.
 
 ```tsx
-import { useState, useId } from 'react';
+import { useState, type KeyboardEvent } from 'react';
 
-export function useTabs(tabCount: number) {
-  const [activeTab, setActiveTab] = useState(0);
-  const baseId = useId();
+export function useRovingIndex(itemCount: number) {
+  const [activeIndex, setActiveIndex] = useState(0);
 
-  const getTabProps = (index: number) => ({
-    id: `${baseId}-tab-${index}`,
-    role: 'tab' as const,
-    'aria-selected': activeTab === index,
-    'aria-controls': `${baseId}-panel-${index}`,
-    tabIndex: activeTab === index ? 0 : -1,
-    onClick: () => setActiveTab(index),
-    onKeyDown: (e: React.KeyboardEvent) => {
-      if (e.key === 'ArrowRight') {
-        const next = (index + 1) % tabCount;
-        setActiveTab(next);
-        document.getElementById(`${baseId}-tab-${next}`)?.focus();
-      } else if (e.key === 'ArrowLeft') {
-        const prev = (index - 1 + tabCount) % tabCount;
-        setActiveTab(prev);
-        document.getElementById(`${baseId}-tab-${prev}`)?.focus();
-      }
-    },
-  });
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (itemCount === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => (i + 1) % itemCount);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => (i - 1 + itemCount) % itemCount);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setActiveIndex(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setActiveIndex(itemCount - 1);
+    }
+  };
 
-  const getPanelProps = (index: number) => ({
-    id: `${baseId}-panel-${index}`,
-    role: 'tabpanel' as const,
-    'aria-labelledby': `${baseId}-tab-${index}`,
-    hidden: activeTab !== index,
-  });
-
-  return { activeTab, getTabProps, getPanelProps };
+  return { activeIndex, setActiveIndex, onKeyDown };
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Headless Tooltip with Hover & Focus Delays</summary>
+<summary>Exercise 4 (Medium): Render-Prop `DataList` with Empty State</summary>
 
-**Specification**: Implement a `useTooltip` hook that manages open/close timing on pointer hover and focus with accessible ARIA tags.
+Create a pure `ui/DataList.tsx` accepting `items`, `renderItem`, and `emptyFallback: ReactNode`.
 
 ```tsx
-import { useState, useRef, useId } from 'react';
+import type { ReactNode } from 'react';
 
-export function useTooltip(delayMs = 300) {
-  const [visible, setVisible] = useState(false);
-  const timerRef = useRef<any>(null);
-  const id = useId();
-
-  const show = () => {
-    timerRef.current = setTimeout(() => setVisible(true), delayMs);
-  };
-
-  const hide = () => {
-    clearTimeout(timerRef.current);
-    setVisible(false);
-  };
-
-  const getTriggerProps = () => ({
-    'aria-describedby': visible ? id : undefined,
-    onMouseEnter: show,
-    onMouseLeave: hide,
-    onFocus: show,
-    onBlur: hide,
-  });
-
-  const getTooltipProps = () => ({
-    id,
-    role: 'tooltip' as const,
-    hidden: !visible,
-  });
-
-  return { visible, getTriggerProps, getTooltipProps };
+export function DataList<T extends { id: string }>({
+  items,
+  renderItem,
+  emptyFallback,
+}: {
+  items: readonly T[];
+  renderItem: (item: T) => ReactNode;
+  emptyFallback: ReactNode;
+}) {
+  if (items.length === 0) return <>{emptyFallback}</>;
+  return <ul>{items.map((item) => <li key={item.id}>{renderItem(item)}</li>)}</ul>;
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Headless Focus Trap for Modal Dialogs</summary>
+<summary>Exercise 5 (Hard): Compose `className` Safely in Prop Getters</summary>
 
-**Specification**: Implement a `useFocusTrap` hook that traps Tab and Shift+Tab key navigation strictly within an active container DOM element.
+Update `getTriggerProps` to merge a headless class (`is-open`) with `userProps.className` without overwriting either.
 
 ```tsx
-import { useRef, useEffect } from 'react';
-
-export function useFocusTrap(active: boolean) {
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!active || !containerRef.current) return;
-
-    const el = containerRef.current;
-    const focusable = el.querySelectorAll<HTMLElement>(
-      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-    );
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-
-    first?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab') return;
-
-      if (e.shiftKey) {
-        if (document.activeElement === first) {
-          e.preventDefault();
-          last?.focus();
-        }
-      } else {
-        if (document.activeElement === last) {
-          e.preventDefault();
-          first?.focus();
-        }
-      }
-    };
-
-    el.addEventListener('keydown', handleKeyDown);
-    return () => el.removeEventListener('keydown', handleKeyDown);
-  }, [active]);
-
-  return containerRef;
-}
+const getTriggerProps = (userProps: ComponentProps<'button'> = {}): ComponentProps<'button'> => ({
+  ...userProps,
+  type: 'button',
+  'aria-expanded': open,
+  className: [open ? 'is-open' : '', userProps.className].filter(Boolean).join(' ') || undefined,
+});
 ```
+
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Complete Headless Multi-Select Dropdown with Chip Removal</summary>
+<summary>Exercise 6 (Hard): Test `defaultPrevented` Veto in Vitest</summary>
 
-**Specification**: Build a complete `useMultiSelect` hook that tracks selected items, exposes item tag removal props, and filters search queries.
+Write a Vitest test confirming that calling `e.preventDefault()` in a consumer `onClick` prevents `useDisclosure` from toggling.
 
 ```tsx
-import { useState, useId } from 'react';
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { useDisclosure } from './useDisclosure';
 
-export function useMultiSelect<T extends { id: string; label: string }>({ items }: { items: T[] }) {
-  const [selected, setSelected] = useState<T[]>([]);
-  const [query, setQuery] = useState('');
-  const [isOpen, setIsOpen] = useState(false);
-  const id = useId();
-
-  const toggleItem = (item: T) => {
-    setSelected((prev) =>
-      prev.some((i) => i.id === item.id) ? prev.filter((i) => i.id !== item.id) : [...prev, item]
-    );
-  };
-
-  const removeItem = (itemId: string) => {
-    setSelected((prev) => prev.filter((i) => i.id !== itemId));
-  };
-
-  const filteredItems = items.filter((item) =>
-    item.label.toLowerCase().includes(query.toLowerCase())
-  );
-
-  return {
-    selected,
-    isOpen,
-    filteredItems,
-    toggleItem,
-    removeItem,
-    getContainerProps: () => ({ id: `${id}-container` }),
-    getInputProps: () => ({
-      value: query,
-      onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-        setQuery(e.target.value);
-        setIsOpen(true);
-      },
-      onFocus: () => setIsOpen(true),
-    }),
-    getItemProps: (item: T) => ({
-      role: 'option' as const,
-      'aria-selected': selected.some((i) => i.id === item.id),
-      onClick: () => toggleItem(item),
-    }),
-    getRemoveButtonProps: (itemId: string) => ({
-      type: 'button' as const,
-      'aria-label': 'Remove item',
-      onClick: (e: React.MouseEvent) => {
-        e.stopPropagation();
-        removeItem(itemId);
-      },
-    }),
-  };
-}
+describe('useDisclosure veto', () => {
+  it('does not toggle when user handler calls preventDefault', () => {
+    const { result } = renderHook(() => useDisclosure(false));
+    act(() => {
+      const props = result.current.getTriggerProps({
+        onClick: (e) => e.preventDefault(),
+      });
+      props.onClick?.({ defaultPrevented: true } as React.MouseEvent<HTMLButtonElement>);
+    });
+    expect(result.current.open).toBe(false);
+  });
+});
 ```
+
 </details>
+
+---
+
+**Navigation:** [← Previous: Legacy Component Patterns](./03-legacy-component-patterns.md) | [Module Index](./README.md) | [Next: Slots & asChild Pattern →](./05-slots-and-asChild-pattern.md)

@@ -1,77 +1,66 @@
 # Immutable Updates with Immer
 
 - **Topic**: `02-state-and-rendering`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: Immer 10.x, React 19.0.0, Vite 6.0, TypeScript 5.7
-- **Bundle / compiler notes**: Uses ES6 Proxies to allow "mutative" syntax while producing deeply frozen, structurally shared immutable state.
+- **React version**: React 19.3+ (with Immer 10.x / `use-immer`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Immer 10.x
+- **Bundle / compiler notes**: Immer (~3.5 KB gzipped) uses ES6 Proxies to convert imperative draft mutations into structurally shared, frozen immutable state trees compatible with React Compiler 1.0.
 
 ---
 
 ## 1. Concept Overview
 
-React relies on **referential identity equality (`Object.is`)** to detect state changes and trigger component re-renders. If you mutate a state object or array in place (`state.user.name = "Bob"`), the object reference remains identical (`state === state`), causing React to ignore the update and skip re-rendering.
+React detects state changes via **referential identity (`Object.is`)**. Mutating an object or array in place (`user.profile.name = 'Ada'`) keeps the same object reference, causing React to skip re-rendering and corrupting previous snapshots. Updating deeply nested structures with manual spread operators (`{ ...prev, a: { ...prev.a, b: ... } }`) is verbose and error-prone.
 
-Consequently, React state must always be updated **immutably**: creating a new copy of every nested object and array along the mutation path.
+**Immer** solves this by wrapping the base state in an ES6 `Proxy` called a `draft`. You write natural, mutative-looking JavaScript inside a `produce(baseState, (draft) => { ... })` recipe, and Immer produces a brand-new immutable object with **structural sharing**—allocating copies only along the modified path while preserving unmodified branch references.
 
-As state trees grow deep, manual spread operators become unwieldy, verbose, and bug-prone:
-```tsx
-// Manual spread nightmare:
-setCompany((prev) => ({
-  ...prev,
-  departments: {
-    ...prev.departments,
-    engineering: {
-      ...prev.departments.engineering,
-      leads: [...prev.departments.engineering.leads, newLead],
-    },
-  },
-}));
+```text
+Base State (Immutable)
+   │
+   ▼ produce(base, draft => ...)
+Draft Proxy (Copy-on-Write) ──> draft.departments.eng.leads.push(newLead)
+   │
+   ▼ Finalize
+Next State (New Frozen Tree; unmodified siblings share original references)
 ```
 
-**Immer** solves this problem by using JavaScript `Proxy` objects. It allows you to write natural, mutable JavaScript code against a temporary "draft" object (`draft.departments.engineering.leads.push(newLead)`). When the draft function completes, Immer produces a brand new, frozen immutable state tree with **structural sharing**—copying only the modified nodes while preserving unchanged references.
-
-```
-Original State (Immutable)
-        │
-        ▼ (Immer wraps in ES6 Proxy)
-Draft State (Mutable Syntax) ──> draft.user.profile.age = 31
-        │
-        ▼ (Immer finalizes with structural sharing)
-Next State (New Immutable Object; unmodified branches share old references)
-```
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **Pure Immer `produce` recipes and curried reducers** live in `domain/` (zero React imports).
+- **State hooks (`useImmer` or `useReducer`)** live in `model/` (or Zustand `immer` middleware in `state/`).
+- **`ui/` components** remain pure presentational views receiving immutable snapshot props.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### How Immer Works Internally (Structural Sharing)
-1. **The Proxy Trap**: When you call `produce(baseState, recipe)`, Immer wraps `baseState` in an ES6 `Proxy`.
-2. **Copy-on-Write**: As your recipe code reads properties on `draft`, Immer returns proxy wrappers. The moment you **write** to a property (e.g. `draft.x = 1`), Immer creates a shallow copy of that specific node.
-3. **Finalization & Structural Sharing**: Unmodified siblings and parent branches that were never written to are preserved by reference. Only the modified path receives new object allocations.
-4. **Auto-Freezing**: In development mode, Immer calls `Object.freeze()` on the resulting state tree, preventing accidental downstream mutations.
+### How Immer Works Internally
 
-### Comparison Table: Manual Spread vs Immer
+1. **Proxy Trap**: `produce(base, recipe)` wraps `base` in a lazy ES6 `Proxy`.
+2. **Copy-on-Write**: Reading a property returns a nested proxy; writing a property creates a shallow clone of that node and marks it dirty.
+3. **Structural Sharing**: Unmodified branches are reused by reference (`next.unchanged === base.unchanged`).
+4. **Auto-Freezing**: In development, Immer recursively calls `Object.freeze()` on the output so accidental mutations outside `produce` throw immediately.
 
-| Dimension | Manual Spread Operators | Immer (`produce` / `use-immer`) |
-| :--- | :--- | :--- |
-| **Syntax Style** | Declarative but verbose (`...obj, ...arr`) | Imperative & intuitive (`draft.push()`, `draft.a = b`) |
-| **Cognitive Load on Nested Data** | High (easy to accidentally mutate nested references) | Low (treat state as standard mutable JS) |
-| **Performance Overhead** | Minimal (native shallow object copies) | Tiny Proxy overhead (negligible for UI state) |
-| **Structural Sharing** | Developer must ensure reference preservation | **Automatic** across all unmodified branches |
-| **Auto-Freeze Protection** | None (requires custom linters) | Native `Object.freeze()` in development |
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `produce` recipes and Immer reducers run during **Render** (if inside `useReducer`) or **Event Handlers** (before queueing `setState`). |
+| **Batching Semantics** | Updater recipes passed to `updateState(draft => ...)` compose cleanly in React's update queue and batch into a single render. |
+| **StrictMode Behavior** | Immer reducers passed to `useReducer` run **twice** in dev; because `produce` never mutates `baseState`, double invocation is 100% safe. |
+| **React Compiler Impact** | Structural sharing preserves unchanged object references, allowing React Compiler 1.0 to skip re-rendering unaffected child subtrees automatically. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Comparing Nested Mutation (Manual vs Immer)
-```tsx
+### Example 1: Manual Spread vs. Immer `produce` (Basic)
+
+```ts
 import { produce } from 'immer';
 
 interface UserProfile {
   name: string;
   preferences: {
-    theme: string;
+    theme: 'light' | 'dark';
     notifications: { email: boolean; sms: boolean };
   };
 }
@@ -84,168 +73,114 @@ const initialUser: UserProfile = {
   },
 };
 
-// 1. Manual Spread:
-const updatedManual = {
-  ...initialUser,
-  preferences: {
-    ...initialUser.preferences,
-    notifications: {
-      ...initialUser.preferences.notifications,
-      email: false,
-    },
-  },
-};
-
-// 2. Immer Produce:
 const updatedImmer = produce(initialUser, (draft) => {
   draft.preferences.notifications.email = false;
 });
 
-console.log('Equal result:', JSON.stringify(updatedManual) === JSON.stringify(updatedImmer));
-console.log('Unmodified branch shared:', initialUser.preferences.theme === updatedImmer.preferences.theme);
+console.log('Email changed:', updatedImmer.preferences.notifications.email);
+console.log('Original untouched:', initialUser.preferences.notifications.email);
 ```
 Output:
-```
-Equal result: true
-Unmodified branch shared: true
-```
-
-### Example 2: `useImmer` Hook in a React Component
-```tsx
-import { useImmer } from 'use-immer';
-
-interface Todo {
-  id: number;
-  text: string;
-  done: boolean;
-}
-
-export function TodoListApp() {
-  const [todos, updateTodos] = useImmer<Todo[]>([
-    { id: 1, text: 'Learn React 19', done: true },
-    { id: 2, text: 'Master Immer', done: false },
-  ]);
-
-  const toggleTodo = (id: number) => {
-    updateTodos((draft) => {
-      const target = draft.find((t) => t.id === id);
-      if (target) {
-        target.done = !target.done; // Mutate directly!
-      }
-    });
-  };
-
-  const addTodo = (text: string) => {
-    updateTodos((draft) => {
-      draft.push({ id: Date.now(), text, done: false }); // Native push!
-    });
-  };
-
-  return (
-    <div className="p-4 space-y-2">
-      <h3 className="font-bold">Tasks</h3>
-      <ul>
-        {todos.map((t) => (
-          <li key={t.id} onClick={() => toggleTodo(t.id)} className="cursor-pointer">
-            {t.done ? '✓' : '○'} {t.text}
-          </li>
-        ))}
-      </ul>
-      <button onClick={() => addTodo('New Task')} className="border px-2 py-1 text-sm">
-        Add Task
-      </button>
-    </div>
-  );
-}
+```text
+Email changed: false
+Original untouched: true
 ```
 
-### Example 3: Curried Reducers with Immer in `useReducer`
-```tsx
-import { useReducer } from 'react';
+### Example 2: Layered Curried Reducer (`domain/` + `model/` + `ui/`)
+
+```ts
+// features/roadmap/domain/roadmapReducer.ts (Pure TS — zero React)
 import { produce } from 'immer';
 
-interface State {
-  count: number;
-  history: number[];
+export interface Task {
+  readonly id: string;
+  readonly title: string;
+  readonly done: boolean;
 }
 
-type Action = { type: 'increment' } | { type: 'decrement' } | { type: 'reset' };
+export interface RoadmapState {
+  readonly tasks: readonly Task[];
+}
 
-// Immer curried producer: produce((draft, action) => ...)
-const counterReducer = produce((draft: State, action: Action) => {
+export type RoadmapAction =
+  | { type: 'add'; id: string; title: string }
+  | { type: 'toggle'; id: string }
+  | { type: 'remove'; id: string };
+
+export const roadmapReducer = produce((draft: RoadmapState, action: RoadmapAction) => {
   switch (action.type) {
-    case 'increment':
-      draft.count += 1;
-      draft.history.push(draft.count);
+    case 'add':
+      draft.tasks.push({ id: action.id, title: action.title, done: false });
       break;
-    case 'decrement':
-      draft.count -= 1;
-      draft.history.push(draft.count);
+    case 'toggle': {
+      const target = draft.tasks.find((t) => t.id === action.id);
+      if (target) target.done = !target.done;
       break;
-    case 'reset':
-      draft.count = 0;
-      draft.history = [];
+    }
+    case 'remove': {
+      const idx = draft.tasks.findIndex((t) => t.id === action.id);
+      if (idx !== -1) draft.tasks.splice(idx, 1);
       break;
+    }
   }
 });
+```
 
-export function CounterHistory() {
-  const [state, dispatch] = useReducer(counterReducer, { count: 0, history: [] });
+```ts
+// features/roadmap/model/useRoadmapViewModel.ts
+import { useReducer } from 'react';
+import { roadmapReducer, type Task } from '../domain/roadmapReducer';
 
+export function useRoadmapViewModel(initialTasks: Task[] = []) {
+  const [state, dispatch] = useReducer(roadmapReducer, { tasks: initialTasks });
+
+  return {
+    tasks: state.tasks,
+    onAdd: (title: string) => dispatch({ type: 'add', id: crypto.randomUUID(), title }),
+    onToggle: (id: string) => dispatch({ type: 'toggle', id }),
+    onRemove: (id: string) => dispatch({ type: 'remove', id }),
+  };
+}
+```
+
+```tsx
+// features/roadmap/ui/RoadmapView.tsx (Presentational ONLY: props in, events out)
+import type { Task } from '../domain/roadmapReducer';
+
+export interface RoadmapViewProps {
+  tasks: readonly Task[];
+  onToggle: (id: string) => void;
+  onRemove: (id: string) => void;
+}
+
+export function RoadmapView({ tasks, onToggle, onRemove }: RoadmapViewProps) {
   return (
-    <div className="p-4 space-y-2">
-      <p>Count: {state.count}</p>
-      <div className="space-x-2">
-        <button onClick={() => dispatch({ type: 'increment' })} className="border px-2">
-          +
-        </button>
-        <button onClick={() => dispatch({ type: 'decrement' })} className="border px-2">
-          -
-        </button>
-      </div>
-      <p className="text-sm text-gray-500">History: {state.history.join(', ')}</p>
-    </div>
+    <ul>
+      {tasks.map((task) => (
+        <li key={task.id}>
+          <label>
+            <input type="checkbox" checked={task.done} onChange={() => onToggle(task.id)} />
+            <span>{task.title}</span>
+          </label>
+          <button type="button" onClick={() => onRemove(task.id)}>
+            Remove
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 ```
 
-### Example 4: Array Deletions via `splice()` vs Filter
-```tsx
+### Example 3: Replacing Entire State with `return` (Edge Case)
+
+```ts
 import { produce } from 'immer';
 
-const initialItems = ['apple', 'banana', 'cherry'];
-
-// In Immer, you can use splice directly!
-const nextItems = produce(initialItems, (draft) => {
-  const index = draft.indexOf('banana');
-  if (index !== -1) {
-    draft.splice(index, 1); // Native deletion
-  }
-});
-
-console.log('Resulting items:', nextItems);
-```
-Output:
-```
-Resulting items: ['apple', 'cherry']
-```
-
-### Example 5: Replacing the Entire State vs Returning
-```tsx
-import { produce } from 'immer';
-
-// When you need to replace the entire state completely in Immer,
-// you must RETURN the new value rather than mutating the draft:
-const resetState = produce({ active: true, count: 5 }, (draft) => {
-  // If returning, do not mutate draft!
+// To replace the whole state, RETURN the new value and do NOT mutate draft
+const resetState = produce({ active: true, count: 5 }, () => {
   return { active: false, count: 0 };
 });
-
-console.log('Reset state:', resetState);
-```
-Output:
-```
-Reset state: { active: false, count: 0 }
 ```
 
 ---
@@ -254,130 +189,150 @@ Reset state: { active: false, count: 0 }
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Both mutating `draft` AND returning a new object | Ambiguity in Immer: cannot determine if draft mutation or return value takes priority | Either mutate `draft` OR return a new object—never both |
-| Returning `undefined` expecting state to clear | Returning `undefined` causes Immer to assume no return occurred (keeps draft) | Return `null` or the `nothing` sentinel from `immer` |
-| Calling `draft.slice()` thinking it mutates | `slice()` is non-mutating; changes are lost | Use `draft.splice()` to mutate arrays in-place |
-| Mutating state outside of `produce()` | Corrupts React change detection and raises `Cannot assign to read only property` | Ensure all mutations occur strictly inside `produce()` callbacks |
-| Storing non-serializable objects (DOM elements, sockets) in Immer | Proxy overhead and deep freezing cause crashes on non-plain objects | Store complex classes/instances outside of state or in refs |
-| Overusing Immer for simple primitive states (`useState(0)`) | Unnecessary abstraction overhead for numbers/strings | Use standard `useState` for primitives; reserve Immer for nested structures |
+| Both mutating `draft` AND returning a new object | Immer throws because the intended next state is ambiguous | Either mutate `draft` OR return a replacement—never both |
+| Returning `undefined` expecting state to become `undefined` | Immer treats `undefined` return as "no replacement, use draft" | Return `nothing` sentinel imported from `immer` (or `null`) |
+| Calling `draft.slice()` expecting an in-place removal | `slice()` returns a new array without mutating `draft` | Use `draft.splice(index, 1)` to mutate the draft array |
+| Mutating state outside `produce()` | Auto-frozen state throws `TypeError` in dev and breaks React `Object.is` in prod | Perform all mutations strictly inside `produce()` or `useImmer` callbacks |
+| Wrapping simple primitive states (`useState(0)`) in `useImmer` | Unnecessary Proxy overhead for flat primitives | Use plain `useState` for primitives and shallow objects; reserve Immer for nested trees |
+| Importing `useImmer` directly inside `ui/` presentational components | Couples UI markup to state management mechanics | Keep `useImmer` / `useReducer(produce(...))` in `model/` or `state/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Structural Sharing & Object Identity Verification
-When React's reconciler performs child diffing during the render phase:
-- It checks `oldProps.item === newProps.item`.
-- If an item in a list of 1,000 tasks was not mutated by Immer, its object pointer remains unchanged.
-- If the child component is memoized (`React.memo` or via React Compiler), React completely skips re-rendering that child, yielding massive performance gains over naive deep copying.
+During reconciliation, React checks `Object.is(prevProps.item, nextProps.item)` on list items and subtrees. Because Immer implements **structural sharing**, any item or branch in a 1,000-node tree that was *not* modified inside `produce` retains its exact memory reference. Memoized components (via React Compiler 1.0 or `React.memo`) see identical references and bail out in $O(1)$ time.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Bundle Size**: Immer is lightweight (~3.5 KB minified/gzipped) and tree-shakes cleanly.
-- **Redux Toolkit Standard**: Immer is the default engine powering Redux Toolkit's `createSlice`, meaning millions of production applications execute Immer mutations daily.
+- **Bundle size**: `immer` is ~3.5 KB minified + gzipped and tree-shakes cleanly.
+- **Zustand & Redux Toolkit**: Redux Toolkit bundles Immer in `createSlice`, and Zustand supports `immer` middleware in `state/` stores for complex client state.
+- **React Compiler 1.0**: Works seamlessly with Immer outputs because Immer returns standard immutable plain objects with preserved unmodified references.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Smooth Form Input**: By eliminating complex spread operations in multi-field nested forms, Immer avoids main-thread micro-stutters during typing, keeping UI responsive.
+- **Responsive nested form typing**: Avoiding $O(n)$ deep-cloning on every keystroke in large nested form schemas prevents input lag and keeps keyboard navigation smooth.
+- **Stable list keys**: Even when splicing or reordering items in a draft array, always render with stable domain `key={task.id}` so focus and screen-reader cursor positions stay attached to the right row.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-```typescript
+### Domain Immer Reducer & Structural Sharing Test (Zero React)
+
+```ts
 import { describe, it, expect } from 'vitest';
 import { produce } from 'immer';
+import { roadmapReducer } from './roadmapReducer';
 
-describe('Immer Invariant Verification', () => {
-  it('preserves unmodified object references', () => {
-    const base = {
-      nestedA: { val: 1 },
-      nestedB: { val: 2 },
+describe('roadmapReducer', () => {
+  it('toggles target task while preserving unmodified tasks by reference', () => {
+    const initial = {
+      tasks: [
+        { id: '1', title: 'First', done: false },
+        { id: '2', title: 'Second', done: false },
+      ],
     };
 
-    const next = produce(base, (draft) => {
-      draft.nestedA.val = 99;
-    });
+    const next = roadmapReducer(initial, { type: 'toggle', id: '1' });
+    expect(next.tasks[0].done).toBe(true);
+    expect(next.tasks[1]).toBe(initial.tasks[1]); // Structural sharing!
+  });
 
-    expect(next.nestedA.val).toBe(99);
-    expect(next.nestedA).not.toBe(base.nestedA);
-    // Unmodified branch reference is strictly preserved!
-    expect(next.nestedB).toBe(base.nestedB);
+  it('produces identical structural sharing with produce', () => {
+    const base = { a: { x: 1 }, b: { y: 2 } };
+    const next = produce(base, (draft) => {
+      draft.a.x = 99;
+    });
+    expect(next.b).toBe(base.b);
   });
 });
 ```
 
 ---
 
-## 9. Version History & Migration
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| Version | Milestone |
-| :--- | :--- |
-| **Immer 1–6** | Legacy ES5 fallback support for IE11 |
-| **Immer 7–9** | Dropped IE11, full modern Proxy engine, TS typing improvements |
-| **Immer 10.x** | Optimized structural sharing performance, native Map/Set support |
+| React / Immer Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + Immer 7–9** | Proxy-based immutability; `useImmer` / `produce` | Dropped IE11 ES5 fallback; full TS inference |
+| **React 18 + Immer 10** | StrictMode double-invocation + faster structural sharing | `enableMapSet()` for `Map`/`Set` drafts; safe under concurrent double-renders |
+| **React 19.0–19.3 + Immer 10** | Full compatibility with React Compiler 1.0 & `useActionState` | Combine curried `produce` reducers with `useReducer` or Zustand `immer` middleware in `model/`/`state/` |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Prototype Pollution Prevention**: Modern Immer automatically guards against prototype pollution attacks (ignoring attempts to set `__proto__` or `constructor` on draft objects).
+- **Prototype pollution protection**: Immer ignores `__proto__` and `constructor` property assignments on drafts, preventing prototype pollution when applying dynamic keys from user input.
+- **Auto-freeze guard**: Keeping Immer's default auto-freeze enabled in development catches accidental out-of-band mutations before they reach production.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Refactoring a Complex JSON Schema Editor
-An engineering team built a visual form schema editor with 6 levels of nested arrays and objects. Updating a single validation rule required 14 spread operators across 20 lines of code.
-- Frequent bugs occurred when developers accidentally shallow-copied only the top 2 layers, causing shared reference mutations.
-- Replaced manual spreads with `use-immer`. Code size dropped by **70%**, and all state desynchronization bugs were eliminated.
+A visual workflow builder managed a 6-level nested JSON graph (nodes, ports, edges, validation rules). Manual spread updates spanned 20+ lines per action and suffered frequent shallow-copy bugs where editing one node's port mutated another node's history snapshot. Migrating the graph reducer in `domain/workflowReducer.ts` to Immer's curried `produce` cut reducer code by 70% and preserved structural sharing across all unmodified nodes.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. How does Immer enable mutable syntax while producing immutable state?</summary>
-Immer wraps the base state in a JavaScript <code>Proxy</code>. When the recipe callback executes, the Proxy intercepts all reads and writes. On property writes, it creates a shallow copy of that specific path (copy-on-write). At finalization, it returns a new immutable state tree with structural sharing, leaving unmodified branches referencing their original objects.
+<summary>1. How does Immer allow mutable syntax while producing immutable state?</summary>
+
+Immer wraps the base state in an ES6 `Proxy` (a `draft`). Writes to the draft trigger copy-on-write shallow clones along the modified path, and when the recipe finishes, Immer finalizes and returns a new immutable tree while reusing unmodified branches.
+
 </details>
 
 <details>
-<summary>2. What is structural sharing?</summary>
-Structural sharing is an optimization technique used in immutable data structures where unchanged parts of a data tree are reused by reference in the new version, rather than duplicating the entire memory tree. This minimizes memory allocation and enables $O(1)$ reference equality checks (<code>prev.branch === next.branch</code>).
+<summary>2. What is structural sharing and why does React care about it?</summary>
+
+Structural sharing means unmodified subtrees in the new state reuse the exact same object references as the previous state. React and memoized children can then detect unchanged branches in $O(1)$ time via `Object.is` / `===`.
+
 </details>
 
 <details>
-<summary>3. What happens if you return a value from an Immer produce recipe?</summary>
-If you return a value from an Immer recipe, that returned value becomes the next state, completely replacing the draft. However, if you both mutate the draft and return a value, Immer throws an error because the intended state is ambiguous.
+<summary>3. What happens if you both mutate `draft` and return a new value in `produce`?</summary>
+
+Immer throws an error because it cannot tell whether you want the draft mutations or the returned replacement. You must do one or the other.
+
 </details>
 
 <details>
-<summary>4. How does Redux Toolkit utilize Immer?</summary>
-Redux Toolkit wraps reducer functions inside <code>createSlice</code> with Immer's <code>produce</code> automatically. This allows developers to write mutating logic (e.g. <code>state.push(action.payload)</code>) inside RTK slice reducers safely.
+<summary>4. How do you intentionally replace state with `undefined` in an Immer recipe?</summary>
+
+Import and return the `nothing` sentinel from `'immer'` (`return nothing;`), because returning plain `undefined` signals to Immer that no replacement was returned.
+
 </details>
 
 <details>
-<summary>5. Can you mutate JavaScript Maps and Sets with Immer?</summary>
-Yes. In modern Immer (v9+), support for native <code>Map</code> and <code>Set</code> objects is built in using the <code>enableMapSet()</code> plugin or natively in v10.
+<summary>5. Why does Immer freeze the returned state in development?</summary>
+
+Immer recursively calls `Object.freeze()` in dev mode so any accidental mutation of state outside `produce()` fails loudly with a `TypeError` instead of silently breaking React's change detection.
+
 </details>
 
 <details>
-<summary>6. Why does Immer freeze state objects in development?</summary>
-Immer automatically calls <code>Object.freeze()</code> recursively on the returned state tree in development to ensure developers do not accidentally mutate state outside of a <code>produce()</code> block.
+<summary>6. How do you use Immer with `useReducer` cleanly?</summary>
+
+Pass a curried `produce((draft, action) => { ... })` directly as the reducer function to `useReducer` in `model/`. Immer automatically passes `(state, action)` into the recipe.
+
 </details>
 
 <details>
-<summary>7. What is the use-immer package?</summary>
-<code>use-immer</code> is an open-source library that provides the <code>useImmer</code> and <code>useImmerReducer</code> hooks, combining the convenience of <code>useState</code> / <code>useReducer</code> with Immer's draft mutation syntax.
+<summary>7. Can Immer handle JavaScript `Map` and `Set`?</summary>
+
+Yes. Call `enableMapSet()` from `'immer'` once at app startup (in `main.tsx` or `domain/` setup) to enable draft mutations on `Map` and `Set`.
+
 </details>
 
 <details>
-<summary>8. How does Immer compare in performance to manual object spreading?</summary>
-Manual object spreading is slightly faster for flat objects with 1-2 properties because it avoids Proxy overhead. However, for deeply nested structures (3+ levels), Immer is often faster because developers rarely implement true structural sharing manually, and the Proxy overhead is negligible compared to React's rendering lifecycle.
+<summary>8. When should you skip Immer and use plain spread syntax?</summary>
+
+For flat objects with 1–3 properties or simple primitive states (`useState(0)`), plain object spread or `useState` is simpler and avoids Proxy allocation overhead.
+
 </details>
 
 ---
@@ -385,156 +340,128 @@ Manual object spreading is slightly faster for flat objects with 1-2 properties 
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Nested Preference Toggle</summary>
+<summary>Exercise 1 (Easy): Toggle Nested Preference with `produce`</summary>
 
-**Specification**: Write an Immer `produce` function that toggles `user.settings.darkMode` from `false` to `true`.
+Update `user.settings.darkMode` immutably using `produce`.
 
-```typescript
+```ts
+// Solution
 import { produce } from 'immer';
 
 const user = { id: 1, settings: { darkMode: false } };
-
-export const updatedUser = produce(user, (draft) => {
+export const nextUser = produce(user, (draft) => {
   draft.settings.darkMode = !draft.settings.darkMode;
 });
-
-// Assertion:
-// updatedUser.settings.darkMode === true
 ```
+
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Immutable Array Push</summary>
+<summary>Exercise 2 (Easy): Remove Array Item by ID in Immer</summary>
 
-**Specification**: Add a new tag to a post's tag array using Immer.
+Remove `{ id: 'b' }` from `draft.items` using `findIndex` + `splice`.
 
-```typescript
+```ts
+// Solution
 import { produce } from 'immer';
 
-const post = { id: 'p1', tags: ['react', 'vite'] };
-
-export const updatedPost = produce(post, (draft) => {
-  draft.tags.push('immer');
+const state = { items: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] };
+export const nextState = produce(state, (draft) => {
+  const idx = draft.items.findIndex((item) => item.id === 'b');
+  if (idx !== -1) draft.items.splice(idx, 1);
 });
-
-// Assertion:
-// updatedPost.tags === ['react', 'vite', 'immer']
 ```
+
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Delete Item by ID from Deeply Nested State</summary>
+<summary>Exercise 3 (Medium): Curried `useReducer` Shopping Cart</summary>
 
-**Specification**: Remove an attachment by ID from a message nested inside a chat channel.
+Write a curried `cartReducer` that increments quantity if the item exists, or pushes a new item.
 
-```typescript
+```ts
+// Solution
 import { produce } from 'immer';
 
-interface ChannelState {
-  id: string;
-  messages: Array<{
-    id: string;
-    attachments: Array<{ id: string; url: string }>;
-  }>;
+interface CartState {
+  items: { id: string; qty: number }[];
 }
+type CartAction = { type: 'add'; id: string };
 
-export function removeAttachment(state: ChannelState, messageId: string, attachmentId: string) {
-  return produce(state, (draft) => {
-    const msg = draft.messages.find((m) => m.id === messageId);
-    if (msg) {
-      const idx = msg.attachments.findIndex((a) => a.id === attachmentId);
-      if (idx !== -1) {
-        msg.attachments.splice(idx, 1);
-      }
+export const cartReducer = produce((draft: CartState, action: CartAction) => {
+  if (action.type === 'add') {
+    const existing = draft.items.find((i) => i.id === action.id);
+    if (existing) {
+      existing.qty += 1;
+    } else {
+      draft.items.push({ id: action.id, qty: 1 });
     }
-  });
-}
-```
-</details>
-
-<details>
-<summary>Exercise 4 (Medium): Curried Immer Reducer</summary>
-
-**Specification**: Create a curried Immer reducer handling `ADD_PRODUCT` and `REMOVE_PRODUCT`.
-
-```typescript
-import { produce } from 'immer';
-
-interface Product {
-  id: string;
-  name: string;
-}
-
-type Action =
-  | { type: 'ADD_PRODUCT'; product: Product }
-  | { type: 'REMOVE_PRODUCT'; id: string };
-
-export const productReducer = produce((draft: Product[], action: Action) => {
-  switch (action.type) {
-    case 'ADD_PRODUCT':
-      draft.push(action.product);
-      break;
-    case 'REMOVE_PRODUCT':
-      const index = draft.findIndex((p) => p.id === action.id);
-      if (index !== -1) draft.splice(index, 1);
-      break;
   }
 });
 ```
+
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Normalized Entity State Updater</summary>
+<summary>Exercise 4 (Medium): Fix the Ambiguous Return Bug</summary>
 
-**Specification**: Update an entity's attribute inside a normalized `{ byId: {}, allIds: [] }` store using Immer.
+Fix this broken recipe: `produce(obj, draft => { draft.count = 0; return { count: 0 }; })`.
 
-```typescript
-import { produce } from 'immer';
-
-interface UserEntity {
-  id: string;
-  name: string;
-  active: boolean;
-}
-
-interface NormalizedState {
-  byId: Record<string, UserEntity>;
-  allIds: string[];
-}
-
-export function toggleUserStatus(state: NormalizedState, userId: string) {
-  return produce(state, (draft) => {
-    const user = draft.byId[userId];
-    if (user) {
-      user.active = !user.active;
-    }
-  });
-}
+```ts
+// Solution: either mutate draft OR return replacement
+const fixed = produce({ count: 5 }, (draft) => {
+  draft.count = 0;
+});
 ```
+
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Structural Sharing Integrity Test</summary>
+<summary>Exercise 5 (Hard): Structural Sharing Verification Test</summary>
 
-**Specification**: Write a test verifying that updating one item in an Immer list leaves all other item references unchanged.
+Write a Vitest test proving that modifying `departments.sales` preserves the exact reference of `departments.engineering`.
 
-```typescript
+```ts
+import { describe, it, expect } from 'vitest';
 import { produce } from 'immer';
 
-export function verifyStructuralIntegrity() {
-  const initial = [
-    { id: 1, name: 'A' },
-    { id: 2, name: 'B' },
-  ];
-
-  const updated = produce(initial, (draft) => {
-    draft[0].name = 'Updated A';
+describe('Structural sharing', () => {
+  it('reuses unmodified department reference', () => {
+    const company = {
+      departments: {
+        engineering: { headcount: 20 },
+        sales: { headcount: 10 },
+      },
+    };
+    const next = produce(company, (draft) => {
+      draft.departments.sales.headcount = 12;
+    });
+    expect(next.departments.engineering).toBe(company.departments.engineering);
+    expect(next.departments.sales).not.toBe(company.departments.sales);
   });
-
-  // Target item was updated
-  if (updated[0] === initial[0]) throw new Error('Target was not cloned!');
-  // Sibling item reference MUST be identical!
-  if (updated[1] !== initial[1]) throw new Error('Structural sharing violated!');
-}
+});
 ```
+
 </details>
+
+<details>
+<summary>Exercise 6 (Hard): `Map` Draft Update with `enableMapSet`</summary>
+
+Use `enableMapSet()` to update a `Map<string, number>` inside `produce`.
+
+```ts
+import { enableMapSet, produce } from 'immer';
+
+enableMapSet();
+
+const scores = new Map([['ada', 10]]);
+export const nextScores = produce(scores, (draft) => {
+  draft.set('ada', (draft.get('ada') ?? 0) + 5);
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: State Colocation and Derived State](./06-state-colocation-and-derived-state.md) | [Module Index](./README.md) | [Next: Render Phases: Render vs Commit →](./08-render-phases-render-vs-commit.md)

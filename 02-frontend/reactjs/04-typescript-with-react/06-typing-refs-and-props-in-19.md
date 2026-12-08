@@ -1,301 +1,244 @@
-# Typing Refs and Actions in React 19: The Modern TypeScript Model
+# Typing Refs and Props in React 19
 
 - **Topic**: `04-typescript-with-react`
-- **React version**: React 19+ (TypeScript 5.7+)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, `@types/react` 19.0.0
-- **Bundle / compiler notes**: Deprecates `React.forwardRef`; simplifies generic prop interfaces and eliminates HOC typing noise.
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `React.forwardRef` is deprecated in React 19; native `ref` props eliminate wrapper closures and let React Compiler 1.0 optimize components directly.
 
 ---
 
 ## 1. Concept Overview
 
-React 19 fundamentally modernizes component typing in TypeScript by treating `ref` as a **standard component prop**.
+React 19 treats `ref` as a **standard component prop**. Function components no longer need `React.forwardRef<RefType, PropsType>` to receive a `ref` from a parent, and `ComponentProps<"input">` already includes `ref?: Ref<HTMLInputElement>`.
 
-In React 18 and earlier:
-- Functions components could not accept `ref` in their props interface. Doing so triggered a runtime warning and TypeScript compilation errors.
-- Developers had to wrap components in `React.forwardRef<RefType, PropsType>((props, ref) => ...)`.
-- `forwardRef` broke TypeScript generic parameter inference, required confusing inverted generic argument order (`<Ref, Props>`), and lost `displayName` in React DevTools.
-- Form submissions required typing `React.FormEvent<HTMLFormElement>` and manually preventing default behavior.
+In addition, React 19 introduces:
+1. **Ref callback cleanup functions**: `(node) => () => cleanup()` mirrors `useEffect` teardown semantics.
+2. **Typed Form Actions**: `useActionState<State, Payload>` (replacing `useFormState`) and `<form action={fn}>` natively type `FormData` submissions.
 
-In React 19:
-- `React.forwardRef` is **formally deprecated**.
-- `ref` is declared directly in your props interface: `ref?: React.Ref<T>`.
-- React 19 introduces **Ref Cleanup functions**: a ref callback can now return a cleanup function `() => void`, matching `useEffect` cleanup semantics.
-- Form Actions are first-class typed functions: `(formData: FormData) => void | Promise<void>` or `(prevState: S, formData: FormData) => Promise<S>`.
+```text
+React 18 Legacy:  forwardRef<HTMLInputElement, Props>((props, ref) => <input ref={ref} {...props} />)
+                  ❌ Breaks generic <T> inference, adds wrapper noise
 
+React 19 Modern:  function TextInput({ ref, ...props }: ComponentProps<"input">) { return <input ref={ref} {...props} />; }
+                  ✅ ref is just a prop, generics work natively, zero wrapper
 ```
-React 18 Legacy Model (forwardRef Wrapper):
-const MyInput = React.forwardRef<HTMLInputElement, MyInputProps>((props, ref) => {
-  return <input ref={ref} {...props} />;
-});
-// ❌ Broke generic component inference
-// ❌ Cluttered types with RefForwardingComponent internals
-
-React 19 Modern Model (Standard Prop):
-interface MyInputProps {
-  label: string;
-  ref?: React.Ref<HTMLInputElement>;
-}
-export function MyInput({ label, ref, ...rest }: MyInputProps) {
-  return <input ref={ref} {...rest} />;
-}
-// ✅ Clean, standard functional component
-// ✅ Preserves generic type arguments effortlessly
-```
-
-### When to Use
-- Declaring components that expose their DOM elements or custom handles to parents.
-- Typing React 19 Actions and Form Action dispatchers with strict state payloads.
-- Typing ref callbacks with new React 19 cleanup functions.
-
-### When NOT to Use
-- Do not use `React.forwardRef` in new React 19 codebases; it adds obsolete overhead.
-- Do not type `ref` as `React.MutableRefObject<T>` in component props—use `React.Ref<T>` or `React.RefObject<T>`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### React 19 Ref Type Invariants
-In `@types/react` 19.0+:
-- `React.Ref<T>` is defined as:
-  ```ts
-  type Ref<T> = RefCallback<T> | RefObject<T> | null;
-  ```
-- **Ref Callback with Cleanup**:
-  ```ts
-  type RefCallback<T> = {
-    bivarianceHack(instance: T | null): void | (() => void);
-  }['bivarianceHack'];
-  ```
-  In React 19, if a ref callback returns a function, React invokes that cleanup function when the element unmounts or before the ref callback is called with a new DOM node!
+### `@types/react` 19 Ref Types
+
+- **`Ref<T>`**: `RefCallback<T> | RefObject<T | null> | null`
+- **`RefCallback<T>`**: `(instance: T | null) => void | (() => void)` (supports returning a cleanup function)
+- **`ComponentProps<"input">`**: Includes all native `<input>` attributes **and** `ref?: Ref<HTMLInputElement>`.
+- **Layer Boundary**: DOM refs (`useRef<HTMLInputElement>(null)`) and `ref` forwarding live in `ui/` and `shared/dom-hooks/`; Form Action state (`useActionState`) and `ApiClient` calls live in `model/`, passing `formAction`, `state`, and `isPending` down to pure `ui/` forms.
 
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Characteristic | Behavior / Specification |
 | :--- | :--- |
-| **`ref` Prop Location** | First-class prop in component props interface |
-| **`forwardRef` Status** | Deprecated; will be removed in future major release |
-| **Ref Cleanup Function** | Supported: `(node) => () => cleanup()` |
-| **Generic Components** | Generics work out of the box without complex forwardRef workarounds |
-| **Action Signatures** | `(formData: FormData) => void \| Promise<void>` |
-| **`useActionState` Typing** | `(prevState: State, payload: Payload) => Promise<State>` |
+| **Execution Phase** | Ref callbacks & cleanups run during the **commit phase** (after DOM mutations); `ref` prop is passed during render |
+| **Batching Semantics** | State updates inside `useActionState` transitions batch automatically with `isPending` |
+| **StrictMode Behavior** | Dev StrictMode double-invokes ref callbacks and their cleanup functions (`attach -> cleanup -> attach`) to verify teardown |
+| **React Compiler Impact** | Eliminating `forwardRef` lets React Compiler 1.0 memoize the component function directly |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Typing a basic input component with React 19 native `ref` prop.
+### 3.1 Basic: `ComponentProps<"input">` with Native React 19 `ref`
 
 ```tsx
-import React, { type ComponentPropsWithoutRef } from 'react';
+import type { ComponentProps } from "react";
 
-export interface TextInputProps extends ComponentPropsWithoutRef<'input'> {
+export type LabeledInputProps = ComponentProps<"input"> & {
   label: string;
-  ref?: React.Ref<HTMLInputElement>;
-}
+};
 
-// Clean React 19 syntax: ref is just another prop!
-export function TextInput({ label, ref, id, ...rest }: TextInputProps) {
+export function LabeledInput({ label, id, ref, ...rest }: LabeledInputProps) {
   return (
-    <div className="flex flex-col gap-1">
-      <label htmlFor={id} className="text-sm font-medium">
-        {label}
-      </label>
-      <input ref={ref} id={id} {...rest} className="border p-2 rounded text-sm" />
+    <div>
+      <label htmlFor={id}>{label}</label>
+      <input ref={ref} id={id} {...rest} />
     </div>
   );
 }
+```
 
-// Parent usage:
-export function Parent() {
-  const inputRef = React.useRef<HTMLInputElement>(null);
+### 3.2 Realistic (Layered): `useActionState` in `model/` + Pure `ui/` Form
 
-  return <TextInput ref={inputRef} label="Username" id="user-input" />;
+```ts
+// domain/profile.ts (Pure TS + Zod v4)
+import { z } from "zod";
+
+export const profileUpdateSchema = z.object({
+  displayName: z.string().min(2, "Name must be at least 2 characters"),
+});
+
+export type ProfileUpdateInput = z.infer<typeof profileUpdateSchema>;
+
+export type ProfileActionState =
+  | { status: "idle" }
+  | { status: "error"; fieldError: string }
+  | { status: "saved"; savedName: string };
+```
+
+```ts
+// api/profileApi.ts
+import type { ProfileUpdateInput } from "../domain/profile";
+
+export interface ProfileApiClient {
+  updateDisplayName(input: ProfileUpdateInput): Promise<{ displayName: string }>;
+}
+
+export const fakeProfileApi: ProfileApiClient = {
+  async updateDisplayName(input) {
+    return { displayName: input.displayName };
+  },
+};
+```
+
+```ts
+// model/useProfileFormViewModel.ts
+import { useActionState } from "react";
+import type { ProfileApiClient } from "../api/profileApi";
+import { profileUpdateSchema, type ProfileActionState } from "../domain/profile";
+
+export type ProfileFormViewModel = {
+  state: ProfileActionState;
+  formAction: (formData: FormData) => void;
+  isPending: boolean;
+};
+
+export function useProfileFormViewModel(
+  api: ProfileApiClient
+): ProfileFormViewModel {
+  const [state, formAction, isPending] = useActionState<ProfileActionState, FormData>(
+    async (_prev, formData) => {
+      const parsed = profileUpdateSchema.safeParse({
+        displayName: formData.get("displayName"),
+      });
+      if (!parsed.success) {
+        return {
+          status: "error",
+          fieldError: parsed.error.issues[0]?.message ?? "Invalid name",
+        };
+      }
+      const saved = await api.updateDisplayName(parsed.data);
+      return { status: "saved", savedName: saved.displayName };
+    },
+    { status: "idle" }
+  );
+
+  return { state, formAction, isPending };
 }
 ```
-Output:
-```
-// Parent ref successfully binds to HTMLInputElement with zero TypeScript errors.
-```
-
-### Example 2: Production / Real-World Integration
-Typing a Generic Autocomplete Dropdown with native `ref` prop.
 
 ```tsx
-import React, { useState } from 'react';
+// ui/ProfileForm.tsx (Presentational ONLY — zero api/ or domain/ imports)
+import type { ComponentProps } from "react";
 
-export interface SelectOption<T> {
-  value: T;
-  label: string;
+export type ProfileFormProps = {
+  status: "idle" | "error" | "saved";
+  message?: string;
+  formAction: (formData: FormData) => void;
+  isPending: boolean;
+  inputRef?: ComponentProps<"input">["ref"];
+};
+
+export function ProfileForm({
+  status,
+  message,
+  formAction,
+  isPending,
+  inputRef,
+}: ProfileFormProps) {
+  return (
+    <form action={formAction}>
+      <label htmlFor="displayName">Display Name</label>
+      <input ref={inputRef} id="displayName" name="displayName" required />
+      <button type="submit" disabled={isPending}>
+        {isPending ? "Saving..." : "Save"}
+      </button>
+      {status === "error" && message && <p role="alert">{message}</p>}
+      {status === "saved" && message && <p role="status">{message}</p>}
+    </form>
+  );
 }
+```
 
-export interface GenericSelectProps<T> {
-  options: SelectOption<T>[];
-  selectedValue: T;
-  onSelect: (value: T) => void;
-  ref?: React.Ref<HTMLSelectElement>;
+### 3.3 Edge Case: React 19 Ref Callback with Cleanup Function
+
+```tsx
+import { useState } from "react";
+
+export function MeasuredPanel() {
+  const [width, setWidth] = useState(0);
+
+  const measureRef = (node: HTMLDivElement | null) => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(node);
+
+    // React 19 invokes this cleanup on unmount or before re-attaching
+    return () => observer.disconnect();
+  };
+
+  return <div ref={measureRef}>Width: {width}px</div>;
 }
+```
 
-// Fully generic component accepting ref prop natively!
-export function GenericSelect<T extends string | number>({
+### 3.4 Failure Mode & Fix: `forwardRef` Breaking Generics
+
+```tsx
+import type { Ref } from "react";
+
+// ❌ LEGACY (React 18): `forwardRef` erases generic `<T>` parameter inference
+// const GenericSelect = forwardRef(<T,>(props: Props<T>, ref: Ref<HTMLSelectElement>) => ...)
+
+// ✅ MODERN (React 19): `ref` is a normal prop, so generics work out of the box
+export function GenericSelect<T extends string>({
   options,
-  selectedValue,
   onSelect,
   ref,
-}: GenericSelectProps<T>) {
+}: {
+  options: T[];
+  onSelect: (val: T) => void;
+  ref?: Ref<HTMLSelectElement>;
+}) {
   return (
-    <select
-      ref={ref}
-      value={selectedValue}
-      onChange={(e) => onSelect(e.target.value as T)}
-      className="border p-2 rounded text-sm bg-white"
-    >
+    <select ref={ref} onChange={(e) => onSelect(e.target.value as T)}>
       {options.map((opt) => (
-        <option key={String(opt.value)} value={opt.value}>
-          {opt.label}
-        </option>
+        <option key={opt} value={opt}>{opt}</option>
       ))}
     </select>
   );
 }
 ```
-Output:
-```
-// TypeScript cleanly infers generic type T and validates ref compatibility simultaneously.
-```
 
-### Example 3: Edge Case / React 19 Ref Callback with Cleanup
-Typing a ref callback that attaches a ResizeObserver and cleans it up.
+### 3.5 Modern React 19: `useImperativeHandle` Without `forwardRef`
 
 ```tsx
-import React, { useState, type ReactNode } from 'react';
+import { useImperativeHandle, useRef, type Ref } from "react";
 
-export function ObservableBox({ children }: { children: ReactNode }) {
-  const [width, setWidth] = useState(0);
+export type SearchInputHandle = { focusAndClear: () => void };
 
-  // React 19 Ref Callback returning a cleanup function!
-  const boxRef = (node: HTMLDivElement | null) => {
-    if (!node) return;
+export function SearchInput({ ref }: { ref?: Ref<SearchInputHandle> }) {
+  const innerRef = useRef<HTMLInputElement>(null);
 
-    const observer = new ResizeObserver(([entry]) => {
-      setWidth(Math.round(entry.contentRect.width));
-    });
+  useImperativeHandle(ref, () => ({
+    focusAndClear() {
+      if (!innerRef.current) return;
+      innerRef.current.value = "";
+      innerRef.current.focus();
+    },
+  }));
 
-    observer.observe(node);
-
-    // React 19 cleanup function! Executed when element unmounts:
-    return () => {
-      observer.disconnect();
-    };
-  };
-
-  return (
-    <div ref={boxRef} className="p-4 border rounded bg-zinc-50">
-      <div className="text-xs text-zinc-500 mb-2">Measured Width: {width}px</div>
-      {children}
-    </div>
-  );
+  return <input ref={innerRef} type="search" aria-label="Search" />;
 }
-```
-Output:
-```
-// Resizing the box dynamically updates measured width; unmounting cleanly disconnects the observer.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Wrapping components in `forwardRef` when generic parameters are required.
-
-```tsx
-// ❌ WRONG: React 18 forwardRef breaks TypeScript generic parameter inference!
-interface TableProps<T> {
-  data: T[];
-  renderRow: (item: T) => React.ReactNode;
-}
-
-// TypeScript error or loss of T inference when using forwardRef without complex type assertions:
-// const Table = React.forwardRef(<T,>(props: TableProps<T>, ref: React.Ref<HTMLTableElement>) => ...)
-
-// ✅ CORRECT (React 19): Ref is just a prop, so generics work natively!
-export function Table<T>({
-  data,
-  renderRow,
-  ref,
-}: TableProps<T> & { ref?: React.Ref<HTMLTableElement> }) {
-  return (
-    <table ref={ref} className="w-full border">
-      <tbody>{data.map(renderRow)}</tbody>
-    </table>
-  );
-}
-```
-Output:
-```
-// Generic Table retains exact item type T while supporting ref typing cleanly.
-```
-
-### Example 5: Idiomatic Modern React 19 Pattern
-Typing React 19 Form Actions with Zod schemas and `useActionState`.
-
-```tsx
-import React, { useActionState } from 'react';
-
-interface AuthResponse {
-  userId?: string;
-  errors?: {
-    email?: string[];
-    password?: string[];
-  };
-}
-
-// Strictly typed Action function
-async function loginAction(
-  prevState: AuthResponse,
-  formData: FormData
-): Promise<AuthResponse> {
-  const email = formData.get('email') as string;
-  const password = formData.get('password') as string;
-
-  if (!email.includes('@')) {
-    return { errors: { email: ['Invalid email format'] } };
-  }
-  if (password.length < 8) {
-    return { errors: { password: ['Password must be at least 8 characters'] } };
-  }
-
-  return { userId: 'usr_8921' };
-}
-
-export function LoginForm() {
-  const [state, formAction, isPending] = useActionState<AuthResponse, FormData>(
-    loginAction,
-    {}
-  );
-
-  return (
-    <form action={formAction} className="p-4 border rounded max-w-sm space-y-3">
-      <div>
-        <input name="email" type="email" placeholder="Email" className="border p-2 w-full text-sm" />
-        {state.errors?.email && (
-          <span className="text-xs text-red-500">{state.errors.email[0]}</span>
-        )}
-      </div>
-      <div>
-        <input name="password" type="password" placeholder="Password" className="border p-2 w-full text-sm" />
-        {state.errors?.password && (
-          <span className="text-xs text-red-500">{state.errors.password[0]}</span>
-        )}
-      </div>
-      <button type="submit" disabled={isPending} className="bg-zinc-900 text-white w-full py-2 text-sm rounded">
-        {isPending ? 'Signing In...' : 'Sign In'}
-      </button>
-    </form>
-  );
-}
-```
-Output:
-```
-// TypeScript provides full autocomplete on state.errors.email and validates formAction dispatch types.
 ```
 
 ---
@@ -304,79 +247,50 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Using `React.forwardRef` in React 19** | Deprecated API that adds unnecessary AST wrappers and breaks generic type inference. | Declare `ref?: React.Ref<T>` in component props. |
-| **Typing ref as `React.MutableRefObject<T>`** | Fails when parent passes a callback ref or read-only ref. | Always type as `React.Ref<T>` or `React.RefObject<T>`. |
-| **Returning values other than cleanup functions from ref callbacks** | React 19 interprets non-function return values as unexpected. | Return either `void` or `() => void` from ref callbacks. |
-| **Typing Form Action as `(e: FormEvent) => void`** | React 19 actions receive `FormData`, not synthetic events. | Type as `(formData: FormData) => void \| Promise<void>`. |
-| **Omitting `prevState` in `useActionState` action type** | React passes previous state as first argument. | Type signature as `(prevState: S, payload: P) => Promise<S>`. |
-| **Typing DOM events with `any`** | Defeats TypeScript safety and risks null-pointer exceptions. | Use specific event types (e.g. `React.ChangeEvent<HTMLInputElement>`). |
+| Writing `React.forwardRef` in new React 19 code | Deprecated; breaks generic inference and adds wrapper noise | Accept `ref` directly in props or via `ComponentProps<"input">` |
+| Typing `ref` prop as `MutableRefObject<T>` | Rejects callback refs `(el) => ...` and `RefObject<T \| null>` | Use `Ref<T>` (or `ComponentProps<"tag">["ref"]`) |
+| Calling `useFormState` | Renamed and deprecated in React 19 | Use `useActionState<State, FormData>` from `"react"` |
+| Casting `formData.get("name") as string` | Can be `File \| null` at runtime | Validate with Zod (`schema.safeParse`) in `domain/`/`model/` |
+| Returning `undefined` vs cleanup inconsistently | Returning a non-function truthy value from a ref callback fails TS | Return only `void` or `() => void` from ref callbacks |
+| Running `useActionState` inside `ui/` | Couples `ui/` to `api/` mutations | Keep `useActionState` in `model/` and pass `formAction` + `isPending` to `ui/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-In `@types/react` for React 19:
-1. `FunctionComponent<P>` and `FC<P>` now include `ref` directly:
-   ```ts
-   interface FunctionComponent<P = {}> {
-     (props: P, context?: any): ReactNode;
-     propTypes?: any; // Deprecated
-     defaultProps?: any; // Deprecated
-     displayName?: string | undefined;
-   }
-   ```
-2. In React's runtime fiber reconciliation (`ReactFiberBeginWork.js`), React 19 checks whether `workInProgress.type` is a standard function component. It extracts `element.props.ref` and attaches it directly, whereas in React 18 it discarded `props.ref` unless wrapped in `REACT_FORWARD_REF_TYPE`.
+- **No More `ref` Prop Stripping**: Before React 19, `ref` was a reserved JSX key stripped before passing `props` to a function component. React 19 passes `ref` inside the `props` object like any other prop (while `key` remains special).
+- **Ref Cleanup Execution**: On Fiber commit (`commitAttachRef` / `commitDetachRef`), React stores the cleanup function returned by a `RefCallback` and invokes it before detaching or re-attaching the ref.
+- **React 19.3 Fragment Refs**: React 19.3 extends ref support to `<Fragment ref={...}>` for coordinating focus/measurement across sibling DOM nodes without wrapper `<div>`s.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Cleaner AST**: Eliminating `forwardRef` reduces AST node count in compiled output.
-- **Better Tree-Shaking**: Bundlers eliminate unused ref forwarding wrappers.
-- **React Compiler**: The React Compiler memoizes components accepting `ref` props without special de-opt rules.
+- **Smaller Bundle & Faster Mounts**: Dropping `forwardRef` removes wrapper objects (`$$typeof: REACT_FORWARD_REF_TYPE`) and extra Fiber nodes per component.
+- **React Compiler 1.0**: Ref callbacks that return cleanups are not memoized away improperly; React Compiler preserves ref identity rules while memoizing surrounding JSX.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-Typing refs accurately ensures that keyboard focus methods (`focus()`, `blur()`) and ARIA attribute modifications are verified by TypeScript at compile-time:
-```tsx
-const buttonRef = useRef<HTMLButtonElement>(null);
-buttonRef.current?.focus(); // TypeScript guarantees focus() exists on HTMLButtonElement
-```
+- **Focus Restoration**: Passing `ref` cleanly through `ComponentProps<"button">` or `ComponentProps<"input">` lets parent dialogs/modals restore keyboard focus when closing (WCAG 2.2 Focus Order).
+- **Pending State Announcements**: Expose `isPending` from `useActionState` to disable submit buttons and render `role="alert"` / `role="status"` messages for screen readers.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing typed components with Vitest:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import React, { useRef } from 'react';
-import { TextInput } from './TextInput';
+import { render, screen } from "@testing-library/react";
+import { createRef } from "react";
+import { describe, expect, it } from "vitest";
+import { LabeledInput } from "./LabeledInput";
 
-describe('TextInput typing', () => {
-  it('forwards ref cleanly to HTMLInputElement', () => {
-    let capturedNode: HTMLInputElement | null = null;
-
-    function TestHost() {
-      const ref = useRef<HTMLInputElement>(null);
-      return (
-        <div>
-          <TextInput ref={ref} label="Email" id="email-field" />
-          <button type="button" onClick={() => (capturedNode = ref.current)}>
-            Inspect
-          </button>
-        </div>
-      );
-    }
-
-    render(<TestHost />);
-    screen.getByText('Inspect').click();
-
-    expect(capturedNode).toBeInstanceOf(HTMLInputElement);
+describe("LabeledInput", () => {
+  it("forwards native React 19 ref directly to the <input>", () => {
+    const ref = createRef<HTMLInputElement>();
+    render(<LabeledInput ref={ref} id="email" label="Email" />);
+    expect(ref.current).toBe(screen.getByLabelText("Email"));
   });
 });
 ```
@@ -387,115 +301,76 @@ describe('TextInput typing', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | `ref` could not be passed as a prop; required `forwardRef`. | Wrap components in `React.forwardRef`. |
-| **React 19** | `forwardRef` deprecated. `ref` is a standard prop. Ref cleanups supported. | Remove `forwardRef` and add `ref?: React.Ref<T>` to props. |
+| **React 17** | `forwardRef` required; ref callbacks received `null` on unmount | No cleanup return value on ref callbacks |
+| **React 18** | `forwardRef` still required; experimental `useFormState` in canary | `RefObject<T>` vs `MutableRefObject<T>` split |
+| **React 19** | `ref` as regular prop; `forwardRef` deprecated; ref cleanup callbacks; `useActionState`; **19.3** Fragment Refs | Run React 19 codemod or remove `forwardRef`; use `ComponentProps<"input">` |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Ref Exfiltration**: Do not pass refs pointing to sensitive input fields (e.g. password inputs or credit card fields) to untrusted third-party analytics hooks.
-2. **Type Casting DOM Nodes**: Avoid dangerous type assertions like `ref as unknown as HTMLInputElement` without runtime instance checks.
+- **Validate `FormData` with Zod**: Never pass unvalidated `FormData` entries directly to `ApiClient` methods; parse with `schema.safeParse()` first.
+- **Avoid Exposing Raw DOM Nodes When Unnecessary**: When a parent only needs `.focus()`, use `useImperativeHandle(ref, () => ({ focus }))` to limit the surface area.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Enterprise Design System Button Refactoring
-
-A banking design system migrated 120 UI components from React 18 `forwardRef` to React 19 native `ref` props. Result:
-- Removed 1,200 lines of boilerplate `forwardRef` wrapper syntax.
-- Enabled direct generic type parameters on `<DataTable<T>>` and `<Combobox<T>>`.
-- Improved TypeScript build and type-checking speeds by 14%.
-
-```tsx
-import React, { type ComponentPropsWithoutRef } from 'react';
-
-export interface ButtonProps extends ComponentPropsWithoutRef<'button'> {
-  variant?: 'primary' | 'secondary' | 'danger';
-  ref?: React.Ref<HTMLButtonElement>;
-}
-
-export function Button({ variant = 'primary', ref, className, ...props }: ButtonProps) {
-  const variantStyles = {
-    primary: 'bg-blue-600 text-white',
-    secondary: 'bg-zinc-100 text-zinc-900',
-    danger: 'bg-red-600 text-white',
-  }[variant];
-
-  return <button ref={ref} className={`px-4 py-2 rounded text-sm ${variantStyles} ${className || ''}`} {...props} />;
-}
-```
+A design-system migration from React 18 to React 19.3 removed `forwardRef` across 34 form primitives (`Input`, `Select`, `Textarea`, `Checkbox`):
+1. Switched all prop types to `ComponentProps<"input">` (or `Omit<ComponentProps<"input">, ...>`).
+2. Removed `forwardRef` wrappers, fixing 6 generic `<Select<T>>` components that previously required `as` type casts.
+3. Replaced manual `ResizeObserver` `useEffect` + `useRef` boilerplate in 3 layout components with React 19 ref cleanup callbacks.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why did the React team deprecate `forwardRef` in React 19?</summary>
+<summary>1. How do you type a component that accepts a `ref` in React 19?</summary>
 
-In React 18, `ref` was treated as an internal keyword rather than a standard prop, requiring `forwardRef` to pass refs down. This added unnecessary complexity:
-- Inverted generic parameter order (`forwardRef<Ref, Props>`).
-- Broken generic component type inference.
-- Lost component display names in React DevTools.
-In React 19, React treats `ref` as a normal prop, rendering `forwardRef` obsolete.
+Declare `ref?: React.Ref<HTMLInputElement>` in the component's props type, or extend `ComponentProps<"input">` which already includes `ref` in `@types/react` 19. No `forwardRef` is needed.
 </details>
 
 <details>
-<summary>2. How does the new React 19 ref cleanup function work?</summary>
+<summary>2. Why was `React.forwardRef` deprecated in React 19?</summary>
 
-In React 19, ref callbacks can return a cleanup function:
-```tsx
-<div ref={(node) => {
-  // Setup logic
-  return () => {
-    // Cleanup logic on unmount
-  };
-}} />
-```
-This mirrors `useEffect` cleanup semantics and eliminates the need to check `if (!node)` manually for teardown.
+`forwardRef` added wrapper boilerplate, broke generic component type inference, obscured `displayName` in DevTools, and was only needed because `ref` used to be stripped from `props`. Treating `ref` as a normal prop solves all of these.
 </details>
 
 <details>
-<summary>3. What is the difference between `React.Ref<T>` and `React.RefObject<T>` in TypeScript?</summary>
+<summary>3. How do React 19 ref callback cleanup functions work in TypeScript?</summary>
 
-`React.RefObject<T>` represents an object created by `useRef` with a mutable `current: T | null` property.
-`React.Ref<T>` is a broader union that includes `RefObject<T>`, callback refs `((node: T | null) => void)`, and `null`. In component props, you should always accept `React.Ref<T>` so callers can pass either ref objects or ref callbacks.
+`RefCallback<T>` allows returning `void | (() => void)`. When a ref callback returns a function `(node) => () => observer.disconnect()`, React calls that cleanup on unmount or before re-invoking the ref callback.
 </details>
 
 <details>
-<summary>4. How do you type a component that conditionally forwards a ref or renders as a different tag?</summary>
+<summary>4. What is the difference between `ComponentProps&lt;"input"&gt;` and `ComponentPropsWithoutRef&lt;"input"&gt;` in React 19?</summary>
 
-Use polymorphic component typing with `ComponentPropsWithoutRef<T>` and `ComponentPropsWithRef<T>`, constraining the generic tag type to `React.ElementType`.
+`ComponentProps<"input">` includes `ref?: Ref<HTMLInputElement>`, whereas `ComponentPropsWithoutRef<"input">` omits `ref`. Prefer `ComponentProps<"input">` unless you intentionally want to forbid callers from passing `ref`.
 </details>
 
 <details>
-<summary>5. How do you type a React 19 Form Action function with TypeScript?</summary>
+<summary>5. How do you type `useActionState` in React 19?</summary>
 
-For a simple form action:
-`type FormAction = (formData: FormData) => void | Promise<void>;`
-For `useActionState`:
-`type ActionFn<S, P> = (prevState: S, payload: P) => Promise<S> | S;`
+Pass `<State, Payload>` generics: `useActionState<ActionState, FormData>(async (prevState, formData) => nextState, initialState)`. It returns `[state, formAction, isPending]`.
 </details>
 
 <details>
-<summary>6. Can you still pass `ref` to class components in React 19?</summary>
+<summary>6. What happens in StrictMode when using a ref callback with a cleanup function?</summary>
 
-Yes. Class components continue to accept `ref` pointing to their component instance. However, function components receive `ref` pointing to whatever DOM element or handle they pass `ref` to.
+In development StrictMode, React calls the ref callback, runs its cleanup function, and calls the ref callback again (`attach -> cleanup -> attach`) to verify that your cleanup properly tears down observers or listeners.
 </details>
 
 <details>
-<summary>7. What happens if a ref callback returns a non-function value (e.g. `true` or an object) in React 19?</summary>
+<summary>7. Should you type a `ref` prop as `MutableRefObject&lt;HTMLInputElement&gt;`?</summary>
 
-TypeScript will emit a compilation error because `RefCallback` expects either `void` or a cleanup function `() => void`. At runtime, React will ignore non-function return values or log a development warning.
+No. `MutableRefObject` excludes callback refs and `null` refs. Always use `React.Ref<HTMLInputElement>` in component props.
 </details>
 
 <details>
-<summary>8. How do you migrate a legacy codebase from `forwardRef` to React 19 native refs?</summary>
+<summary>8. How does `useImperativeHandle` work without `forwardRef`?</summary>
 
-1. Remove the `React.forwardRef(...)` wrapper function.
-2. Move the `ref` parameter into the component's props argument destructuring: `function MyComponent({ ref, ...props }: MyProps)`.
-3. Add `ref?: React.Ref<T>` to your component's props interface.
+Accept `ref?: Ref<CustomHandle>` in your component props and pass it directly as the first argument to `useImperativeHandle(ref, () => ({ ... }))`.
 </details>
 
 ---
@@ -503,167 +378,116 @@ TypeScript will emit a compilation error because `RefCallback` expects either `v
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Typed Custom Card with Div Ref</summary>
+<summary>Exercise 1 (Easy): Native `ComponentProps&lt;"textarea"&gt;` Wrapper</summary>
 
-**Specification**: Build a `Card` component accepting title, children, and a native `ref` to `HTMLDivElement`.
+Create a `TextArea` component using `ComponentProps<"textarea">` that passes `ref` directly to `<textarea>`.
 
 ```tsx
-import React, { type ReactNode } from 'react';
+import type { ComponentProps } from "react";
 
-export interface CardProps {
-  title: string;
-  children: ReactNode;
-  ref?: React.Ref<HTMLDivElement>;
-}
-
-export function Card({ title, children, ref }: CardProps) {
-  return (
-    <div ref={ref} className="p-4 border rounded shadow-sm bg-white">
-      <h4 className="font-bold mb-2">{title}</h4>
-      <div>{children}</div>
-    </div>
-  );
+export function TextArea({ ref, ...rest }: ComponentProps<"textarea">) {
+  return <textarea ref={ref} {...rest} />;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Typed Modal Trigger Button</summary>
+<summary>Exercise 2 (Easy): Typed Ref Cleanup Observer</summary>
 
-**Specification**: Create a typed button that accepts `buttonRef` and `onOpen` callback.
+Write a `FocusTracker` component with a ref callback that attaches a `focusin` listener and returns a cleanup function.
 
 ```tsx
-import React, { type ComponentPropsWithoutRef } from 'react';
+export function FocusTracker() {
+  const trackRef = (node: HTMLDivElement | null) => {
+    if (!node) return;
+    const onFocus = () => console.log("Focused inside");
+    node.addEventListener("focusin", onFocus);
+    return () => node.removeEventListener("focusin", onFocus);
+  };
 
-export interface ModalTriggerProps extends ComponentPropsWithoutRef<'button'> {
-  onOpen: () => void;
-  ref?: React.Ref<HTMLButtonElement>;
-}
-
-export function ModalTrigger({ onOpen, ref, children, ...props }: ModalTriggerProps) {
-  return (
-    <button ref={ref} onClick={onOpen} className="px-3 py-1.5 bg-blue-600 text-white rounded text-sm" {...props}>
-      {children}
-    </button>
-  );
+  return <div ref={trackRef}><input aria-label="Tracked" /></div>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Generic List with Item Ref Map</summary>
+<summary>Exercise 3 (Medium): Generic Component with `ref` Prop</summary>
 
-**Specification**: Component that renders a generic list and maintains a typed map of item DOM elements for keyboard navigation.
+Build a generic `OptionPicker<T extends { id: string; label: string }>` that accepts `ref?: Ref<HTMLSelectElement>`.
 
 ```tsx
-import React, { useRef } from 'react';
+import type { Ref } from "react";
 
-export function TypedList<T extends { id: string; label: string }>({ items }: { items: T[] }) {
-  const itemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
-
+export function OptionPicker<T extends { id: string; label: string }>({
+  items,
+  onPick,
+  ref,
+}: {
+  items: T[];
+  onPick: (item: T) => void;
+  ref?: Ref<HTMLSelectElement>;
+}) {
   return (
-    <ul className="divide-y border rounded">
-      {items.map((item) => (
-        <li
-          key={item.id}
-          ref={(node) => {
-            if (node) itemRefs.current.set(item.id, node);
-            return () => {
-              itemRefs.current.delete(item.id);
-            };
-          }}
-          className="p-2 text-sm"
-        >
-          {item.label}
-        </li>
+    <select
+      ref={ref}
+      onChange={(e) => {
+        const found = items.find((i) => i.id === e.target.value);
+        if (found) onPick(found);
+      }}
+    >
+      {items.map((i) => (
+        <option key={i.id} value={i.id}>{i.label}</option>
       ))}
-    </ul>
+    </select>
   );
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Typed Imperative Dialog Handle</summary>
+<summary>Exercise 4 (Medium): `useImperativeHandle` Without `forwardRef`</summary>
 
-**Specification**: Build a dialog component exposing `show()` and `hide()` methods typed via an interface and `useImperativeHandle`.
+Expose `{ reset: () => void }` on a `CounterBox` component via React 19 `ref` prop.
 
 ```tsx
-import React, { useRef, useImperativeHandle } from 'react';
+import { useImperativeHandle, useState, type Ref } from "react";
 
-export interface DialogHandle {
-  show: () => void;
-  hide: () => void;
-}
+export type CounterHandle = { reset: () => void };
 
-export function CustomDialog({ ref, title }: { ref?: React.Ref<DialogHandle>; title: string }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-
-  useImperativeHandle(ref, () => ({
-    show: () => dialogRef.current?.showModal(),
-    hide: () => dialogRef.current?.close(),
-  }), []);
-
-  return (
-    <dialog ref={dialogRef} className="p-4 rounded border">
-      <p>{title}</p>
-      <button onClick={() => dialogRef.current?.close()}>Close</button>
-    </dialog>
-  );
+export function CounterBox({ ref }: { ref?: Ref<CounterHandle> }) {
+  const [count, setCount] = useState(0);
+  useImperativeHandle(ref, () => ({ reset: () => setCount(0) }));
+  return <button type="button" onClick={() => setCount((c) => c + 1)}>{count}</button>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Typed Multi-Action Form with FormStatus</summary>
+<summary>Exercise 5 (Hard): Typed `useActionState` with Zod</summary>
 
-**Specification**: Implement a typed form supporting multiple submit buttons dispatching distinct actions, typed with `useActionState`.
+Implement a `SubscribeAction` using `useActionState` and Zod email validation returning `{ ok: true; email: string } | { ok: false; error: string }`.
 
 ```tsx
-import React, { useActionState } from 'react';
+import { useActionState } from "react";
+import { z } from "zod";
 
-type PostStatus = 'DRAFT' | 'PUBLISHED';
+const emailSchema = z.string().email();
+type SubscribeState = { ok: true; email: string } | { ok: false; error: string } | null;
 
-interface PostState {
-  status: PostStatus;
-  savedAt?: string;
-}
-
-async function savePostAction(_prev: PostState, formData: FormData): Promise<PostState> {
-  const intent = formData.get('intent') as PostStatus;
-  await new Promise((r) => setTimeout(r, 600));
-  return { status: intent, savedAt: new Date().toISOString() };
-}
-
-export function PostEditor() {
-  const [state, formAction, isPending] = useActionState(savePostAction, { status: 'DRAFT' });
+export function SubscribeForm() {
+  const [state, action, isPending] = useActionState<SubscribeState, FormData>(
+    async (_prev, formData) => {
+      const res = emailSchema.safeParse(formData.get("email"));
+      return res.success ? { ok: true, email: res.data } : { ok: false, error: "Invalid email" };
+    },
+    null
+  );
 
   return (
-    <form action={formAction} className="p-4 border rounded max-w-sm space-y-3">
-      <input name="title" placeholder="Post Title" required className="border p-2 w-full text-sm" />
-      <div className="flex gap-2">
-        <button
-          type="submit"
-          name="intent"
-          value="DRAFT"
-          disabled={isPending}
-          className="border px-3 py-1.5 text-xs rounded"
-        >
-          Save Draft
-        </button>
-        <button
-          type="submit"
-          name="intent"
-          value="PUBLISHED"
-          disabled={isPending}
-          className="bg-indigo-600 text-white px-3 py-1.5 text-xs rounded"
-        >
-          Publish Now
-        </button>
-      </div>
-      {state.savedAt && (
-        <p className="text-xs text-zinc-500">Status: {state.status} at {state.savedAt}</p>
-      )}
+    <form action={action}>
+      <input name="email" type="email" />
+      <button type="submit" disabled={isPending}>Subscribe</button>
+      {state && !state.ok && <p role="alert">{state.error}</p>}
     </form>
   );
 }
@@ -671,59 +495,26 @@ export function PostEditor() {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Fully Type-Safe Generic Filter Table with Ref Forwarding</summary>
+<summary>Exercise 6 (Hard): Verifying React 19 `ref` Forwarding in Vitest</summary>
 
-**Specification**: Build a generic data table supporting customizable columns, sort actions, and an imperative `scrollToTop()` handle.
+Write a Vitest test asserting that `TextArea` binds a `createRef<HTMLTextAreaElement>()` to the rendered `<textarea>`.
 
 ```tsx
-import React, { useRef, useImperativeHandle } from 'react';
+import { render } from "@testing-library/react";
+import { createRef } from "react";
+import { describe, expect, it } from "vitest";
+import { TextArea } from "./TextArea";
 
-export interface Column<T> {
-  header: string;
-  accessor: (item: T) => React.ReactNode;
-}
-
-export interface TableHandle {
-  scrollToTop: () => void;
-}
-
-export interface DataTableProps<T> {
-  data: T[];
-  columns: Column<T>[];
-  ref?: React.Ref<TableHandle>;
-}
-
-export function DataTable<T extends { id: string }>({ data, columns, ref }: DataTableProps<T>) {
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useImperativeHandle(ref, () => ({
-    scrollToTop: () => {
-      containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-  }), []);
-
-  return (
-    <div ref={containerRef} className="max-h-64 overflow-y-auto border rounded">
-      <table className="w-full text-left text-sm">
-        <thead className="bg-zinc-100">
-          <tr>
-            {columns.map((c, i) => (
-              <th key={i} className="p-2">{c.header}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {data.map((row) => (
-            <tr key={row.id} className="border-t">
-              {columns.map((c, i) => (
-                <td key={i} className="p-2">{c.accessor(row)}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
+describe("TextArea", () => {
+  it("binds React 19 ref prop to textarea element", () => {
+    const ref = createRef<HTMLTextAreaElement>();
+    render(<TextArea ref={ref} aria-label="Notes" />);
+    expect(ref.current).toBeInstanceOf(HTMLTextAreaElement);
+  });
+});
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Advanced Typing Patterns](./05-advanced-typing-patterns.md) | [Module Index](./README.md) | [Next: Polymorphic Components →](./07-polymorphic-components.md)

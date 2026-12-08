@@ -29,6 +29,12 @@ This module explores component architecture, design patterns, and engineering pr
 | 05 | [05-slots-and-asChild-pattern.md](./05-slots-and-asChild-pattern.md) | Radix UI / shadcn `<Slot>`, `asChild` convention, event & ref composition | Slot Composition |
 | 06 | [06-state-reducer-pattern.md](./06-state-reducer-pattern.md) | Inverting state control, action types, vetoing transitions, Downshift pattern | Inversion of Control |
 | 07 | [07-hooks-as-services.md](./07-hooks-as-services.md) | Domain logic encapsulation, Dependency Injection via Context, unit testability | Architecture & DI |
+| 08 | [08-ui-only-components.md](./08-ui-only-components.md) | Presentational rules, props-in/events-out, ESLint `no-restricted-imports`, Storybook isolation | UI Layer |
+| 09 | [09-view-model-hooks.md](./09-view-model-hooks.md) | Composing `state/` + `api/` + `domain/` into `{ state, actions }`, 3-line thin containers | Model Layer |
+| 10 | [10-refactoring-a-fat-component-step-by-step.md](./10-refactoring-a-fat-component-step-by-step.md) | Step-by-step extraction from fat component to layered architecture keeping tests green | Refactoring |
+| 11 | [11-dependency-inversion-for-api-and-stores.md](./11-dependency-inversion-for-api-and-stores.md) | `ApiClient`, `StoragePort`, `Clock`, `AuthStorePort` interfaces with real & in-memory fakes | Dependency Inversion |
+| 12 | [12-testing-each-layer.md](./12-testing-each-layer.md) | `domain/` plain Vitest, `model/` `renderHook` + fakes, `ui/` props-only + `axe`, container integration | Layered Testing |
+| 13 | [13-layer-anti-patterns.md](./13-layer-anti-patterns.md) | `useEffect` fetching, store access in leaf UI, business rules in JSX, mirroring server data in Zustand | Anti-Patterns |
 
 ---
 

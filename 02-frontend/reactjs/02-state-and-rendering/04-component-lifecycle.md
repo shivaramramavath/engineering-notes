@@ -1,136 +1,470 @@
 # Component Lifecycle
 
-Every component instance has a life: it's **mounted** (added to the screen), **updated** many times as props and state change, and finally **unmounted** (removed). Class components exposed this life through named methods. Function components don't have those methods, and that's deliberate: you describe **what to synchronize**, not **when something happened**.
-
-## Prerequisites
-
-[`03-rendering.md`](./03-rendering.md)
-
----
-
-## The three phases
-
-| Phase | What happens |
-|-------|--------------|
-| **Mount** | React creates the component instance, renders it for the first time, and adds its output to the DOM |
-| **Update** | State, props, or consumed context change; React re-renders and updates the DOM where output differs |
-| **Unmount** | The component is removed from the tree (its parent stopped rendering it, or its position/type changed); React discards its state and DOM |
-
-Mount and unmount happen once per instance. Updates happen any number of times. State lives from mount until unmount ([`05-state-preservation-and-reset.md`](./05-state-preservation-and-reset.md)).
+- **Topic**: `02-state-and-rendering`
+- **React version**: React 19.3+ (including React 19.2+ `useEffectEvent` and `<Activity>`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `useEffect` and `useEffectEvent` are core React hooks; React Compiler 1.0 automatically tracks reactive dependencies and warns on missing/extra effect dependencies via `eslint-plugin-react-hooks`.
 
 ---
 
-## Where lifecycle logic goes in function components
+## 1. Concept Overview
 
-You don't write "on mount" code directly in the body — the body runs on **every** render and must stay pure ([`03-rendering.md`](./03-rendering.md)). Instead, use `useEffect`, which runs **after** the commit:
+Every React component instance goes through three lifecycle phases:
+1. **Mount**: React creates the Fiber instance, renders it for the first time, and inserts its DOM nodes.
+2. **Update**: State, props, or consumed Context changes; React re-renders and commits minimal DOM diffs.
+3. **Unmount**: The component is removed from the tree (parent stops rendering it, its type changes, or its `key` changes); React discards its state and runs effect cleanups.
 
-```jsx
-useEffect(() => {
-  // setup: runs after the component is committed
-  const id = setInterval(tick, 1000);
+In legacy class components, you wrote imperative methods (`componentDidMount`, `componentDidUpdate`, `componentWillUnmount`). In modern function components, you do **not** think in lifecycle timestamps—you think in **synchronization**: *"What external system should this component stay synchronized with, and how do I start and stop that connection?"*
 
-  return () => {
-    // cleanup: runs before the next effect run, and on unmount
-    clearInterval(id);
-  };
-}, []); // dependency array controls when it re-runs
+```text
+Mount   ──> Render ──> Commit DOM ──> Effect Setup (connect)
+                                           │
+Update  ──> Render ──> Commit DOM ──> Cleanup(old) ──> Effect Setup(new)
+                                           │
+Unmount ────────────────────────────> Cleanup(final) ──> State & DOM Destroyed
 ```
 
-The dependency array decides which phase the effect is tied to:
-
-| Dependency array | Runs |
-|------------------|------|
-| `[]` | After mount; cleanup on unmount |
-| `[a, b]` | After mount, and after any render where `a` or `b` changed; cleanup before each re-run and on unmount |
-| *(omitted)* | After **every** render; cleanup before each re-run |
-
-Full API in [`../03-hooks/02-useEffect.md`](../03-hooks/02-useEffect.md).
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **External connections** (`WebSocket`, `RealtimeClient`, `IntersectionObserver`) are abstracted in `api/` or `shared/dom-hooks/`.
+- **Effect synchronization** lives in `model/` (`use*ViewModel`).
+- **`ui/` components** remain pure, stateless/presentational views with zero `useEffect` business logic.
 
 ---
 
-## Mapping from class lifecycle methods
+## 2. Key Mechanics & Architecture
 
-If you read older code or interview questions, here's the rough equivalence:
+### `useEffect` Dependency Semantics
 
-| Class method | Function component equivalent |
-|--------------|-------------------------------|
-| `constructor` | `useState` initializer / top of the function |
-| `render` | The function body (returning JSX) |
+| Dependency Array | When Setup Runs | When Cleanup Runs |
+| :--- | :--- | :--- |
+| `[]` | Once after initial Mount | Once on Unmount (and once extra in dev StrictMode) |
+| `[roomId]` | After Mount, and after any Commit where `roomId` changed (`Object.is`) | Before each re-run with stale `roomId`, and on Unmount |
+| *(omitted)* | After **every** Commit | Before every re-run, and on Unmount |
+
+### Mapping Legacy Class Lifecycles to Modern React
+
+| Class Method | Modern Function Equivalent |
+| :--- | :--- |
+| `constructor` | `useState(() => init)` lazy initializer |
+| `render` | Component function body returning JSX |
 | `componentDidMount` | `useEffect(() => { ... }, [])` |
 | `componentDidUpdate` | `useEffect(() => { ... }, [deps])` |
-| `componentWillUnmount` | The cleanup function returned from an effect |
-| `shouldComponentUpdate` | `React.memo` |
-| `getDerivedStateFromProps` | Compute during render (see [`02-state-structure-and-lifting.md`](./02-state-structure-and-lifting.md)) |
-| `componentDidCatch` | Error boundaries (still classes; see [`../15-concurrent-and-modern-react/04-error-boundaries.md`](../15-concurrent-and-modern-react/04-error-boundaries.md)) |
+| `componentWillUnmount` | Cleanup function returned from `useEffect` |
+| `shouldComponentUpdate` | React Compiler 1.0 auto-memoization (or `React.memo`) |
+| `getDerivedStateFromProps` | Compute synchronously during render |
+| `componentDidCatch` | Error Boundary (`react-error-boundary` or class boundary) |
 
-These are **approximate**. The mapping helps you read legacy code, but don't *think* in lifecycle terms when writing new code.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Component body runs in **Render**; `useLayoutEffect` runs synchronously in **Commit** (pre-paint); `useEffect` runs asynchronously **post-paint**. |
+| **Batching Semantics** | State updates inside `useEffect` are batched automatically; synchronous updates inside `useLayoutEffect` flush before paint. |
+| **StrictMode Behavior** | In development, React runs `setup -> cleanup -> setup` once on mount to verify cleanup symmetry. |
+| **React Compiler Impact** | React Compiler 1.0 stabilizes functions and values passed into dependency arrays, preventing spurious effect restarts. |
 
 ---
 
-## Think in synchronization, not lifecycle
+## 3. Real-World Code Examples
 
-Lifecycle thinking asks: "what should happen when this mounts, updates, and unmounts?" This leads to scattering related logic across several places.
+### Example 1: Synchronization Thinking (`ChatRoom` Connection)
 
-Effect thinking asks: "what external thing should this component stay **synchronized** with, and what does it need to do to start and stop?" You write one effect for one concern; React handles when to start, stop, and restart it.
+```tsx
+// features/chat/api/realtimeClient.ts (Interface + Fake)
+export interface RealtimeConnection {
+  connect: () => void;
+  disconnect: () => void;
+}
 
-```jsx
-function ChatRoom({ roomId }) {
-  useEffect(() => {
-    const connection = createConnection(roomId);
-    connection.connect();
-    return () => connection.disconnect();
-  }, [roomId]);
+export function createChatConnection(roomId: string, onMessage: (msg: string) => void): RealtimeConnection {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  return {
+    connect() {
+      console.log(`[Connected] room=${roomId}`);
+      timer = setInterval(() => onMessage(`Ping in ${roomId}`), 5000);
+    },
+    disconnect() {
+      if (timer) clearInterval(timer);
+      console.log(`[Disconnected] room=${roomId}`);
+    },
+  };
 }
 ```
 
-This single effect covers mounting (connect), changing rooms (disconnect from the old, connect to the new), and unmounting (disconnect) — without any "mount" or "update" branching.
+### Example 2: Layered Effect Lifecycle in `model/` + Pure `ui/`
 
-Not everything needs an effect. Derived values, event-driven logic, and data transformations belong elsewhere; see [`../03-hooks/03-you-might-not-need-an-effect.md`](../03-hooks/03-you-might-not-need-an-effect.md).
+```ts
+// features/chat/model/useChatRoomViewModel.ts
+import { useEffect, useEffectEvent, useState } from 'react';
+import { createChatConnection } from '../api/realtimeClient';
 
----
+export function useChatRoomViewModel(roomId: string, theme: 'light' | 'dark') {
+  const [messages, setMessages] = useState<string[]>([]);
 
-## StrictMode and the mount–unmount–mount check
+  // React 19.2+ useEffectEvent: reads latest `theme` without reconnecting the socket!
+  const onIncomingMessage = useEffectEvent((msg: string) => {
+    setMessages((prev) => [...prev, `[${theme}] ${msg}`]);
+  });
 
-In development, StrictMode (see [`03-rendering.md`](./03-rendering.md)) **mounts, unmounts, then mounts again** every component once, to confirm that your cleanup truly undoes your setup:
+  useEffect(() => {
+    const connection = createChatConnection(roomId, onIncomingMessage);
+    connection.connect();
+    return () => {
+      connection.disconnect();
+    };
+  }, [roomId]);
 
+  return { roomId, messages };
+}
 ```
-setup → cleanup → setup
+
+```tsx
+// features/chat/ui/ChatRoomView.tsx (Presentational ONLY)
+export interface ChatRoomViewProps {
+  roomId: string;
+  messages: readonly string[];
+}
+
+export function ChatRoomView({ roomId, messages }: ChatRoomViewProps) {
+  return (
+    <section aria-label={`Chat room ${roomId}`}>
+      <h2>Room: {roomId}</h2>
+      <ul>
+        {messages.map((m, idx) => (
+          <li key={idx}>{m}</li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 ```
 
-If an effect works correctly through that sequence, it will also survive real-world cases such as navigating away and back, or a component being remounted. If you see a subscription or request happen twice in development, it usually means your cleanup is missing or incomplete — not that React is buggy. This only happens in development.
+Console Output when switching `roomId` from `"general"` to `"engineering"` (in production):
+```text
+[Connected] room=general
+[Disconnected] room=general
+[Connected] room=engineering
+```
+
+### Example 3: StrictMode `setup -> cleanup -> setup` Verification
+
+In development under `<StrictMode>`, mounting `<ChatRoomContainer roomId="general" />` logs:
+```text
+[Connected] room=general
+[Disconnected] room=general
+[Connected] room=general
+```
+If `disconnect()` were missing, two intervals would run simultaneously—immediately exposing the leak.
 
 ---
 
-## What unmounting does
+## 4. Common Anti-Patterns & Gotchas
 
-When a component unmounts:
-
-- Its **state is destroyed** (not preserved anywhere).
-- Its **effects' cleanup functions run**.
-- Its DOM nodes are removed.
-
-A component unmounts when the parent stops rendering it (`{show && <Panel />}` becomes `false`), when it moves to a different position or type in the tree, or when its `key` changes.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Running subscriptions or `fetch` directly in the component body | Executes during Render phase (multiple times, interruptible) | Move external synchronization into `useEffect` (in `model/`) or TanStack Query (`api/` + `model/`) |
+| Missing cleanup return function in `useEffect` | Timers, listeners, and sockets leak after unmount or prop change | Always return a cleanup `() => { ... }` that mirrors setup |
+| Suppressing `exhaustive-deps` lint warnings with `// eslint-disable` | Causes stale closures over outdated props/state | Include all reactive values, or extract non-reactive reads with React 19.2 `useEffectEvent` |
+| Using `useEffect` for user-triggered actions (e.g., form submit) | Couples user events to render cycles and breaks on StrictMode remounts | Run user-initiated logic directly in event handlers (`onSubmit`, `onClick`) |
+| Writing `useEffect` to copy props into state (`setLocal(prop)`) | Causes double renders and synchronization lag | Derive the value during render or reset via `key` |
+| Placing `useEffect` data-fetching inside `ui/` components | Violates layer boundaries and prevents pure props-only UI testing | Keep `useEffect` / queries in `model/` and pass plain data props to `ui/` |
 
 ---
 
-## Common mistakes
+## 5. React Internals: Beneath the Abstraction
 
-- **Putting setup code in the component body** — it runs on every render and breaks purity.
-- **Missing cleanup** — leaked timers, listeners, and subscriptions after unmount.
-- **Wrong dependency array** — `[]` with values used inside leads to stale data; the lint rule `exhaustive-deps` exists to catch this ([`../00-setup/05-typescript-and-linting-setup.md`](../00-setup/05-typescript-and-linting-setup.md)).
-- **Treating effects as lifecycle hooks** — logic ends up split and out of sync; model each synchronization separately.
-- **Reading StrictMode double-effects as a bug** — it's a development-only test for missing cleanup.
-- **Using effects for things that belong in event handlers** — user-triggered actions (submitting a form) should run in the handler, not an effect.
+- **Passive Effect Queue**: During the Render phase, `useEffect` pushes an effect descriptor (`create`, `destroy`, `deps`) onto the Fiber's `updateQueue` tagged with `Passive`.
+- **Post-Paint Flush**: After the Commit phase mutates the DOM and the browser paints, React's Scheduler flushes passive effects asynchronously:
+  1. First, it runs all `destroy` (cleanup) functions from the **previous** render for effects whose dependencies changed or whose Fibers unmounted.
+  2. Next, it runs all `create` (setup) functions for the **new** render, storing their returned cleanup functions on `effect.destroy`.
+- **`useEffectEvent` (React 19.2+)**: Stores a mutable function reference updated during Commit so effects can invoke the latest closure without listing non-reactive values in `deps`.
 
-## Quick summary
+---
 
-- Components mount once, update many times, and unmount once
-- Use `useEffect` for work tied to those phases; the body must remain pure
-- `[]` runs after mount, `[deps]` after changes, and cleanup runs before re-runs and on unmount
-- Class lifecycle methods map only roughly onto effects; prefer synchronization thinking
-- StrictMode runs setup → cleanup → setup in development to verify your cleanup
-- Unmounting destroys state and runs cleanup
+## 6. Performance, Bundling & React Compiler
 
-## Next
+- **Separate unrelated effects**: One `useEffect` per external synchronization concern ensures changing `roomId` doesn't unnecessarily tear down an unrelated `window` resize listener.
+- **React Compiler 1.0**: Auto-memoizes objects and callbacks defined in the component body, preventing unnecessary effect re-runs when those references appear in dependency arrays.
+- **`useEffectEvent`**: Eliminates the classic dilemma between stale closures and over-reconnecting sockets/subscriptions when reading theme, locale, or logger callbacks.
 
-**[`05-state-preservation-and-reset.md`](./05-state-preservation-and-reset.md)** explains exactly when React keeps a component's state and when it throws it away.
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Clean up global keyboard/focus listeners**: If a `model/` or `shared/dom-hooks/` effect attaches a `keydown` (`Escape` to close modal) listener on `window`, its cleanup must remove it on unmount so closed modals don't hijack keyboard events.
+- **Focus restoration on unmount**: When a dialog unmounts, restore focus to the trigger button inside the cleanup or close handler so keyboard users aren't dropped back to `<body>`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### View-Model Lifecycle & Cleanup Test (`renderHook`)
+
+```ts
+import { renderHook } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
+import * as realtime from '../api/realtimeClient';
+import { useChatRoomViewModel } from './useChatRoomViewModel';
+
+describe('useChatRoomViewModel', () => {
+  it('disconnects old room and connects new room on roomId change', () => {
+    const connect = vi.fn();
+    const disconnect = vi.fn();
+    vi.spyOn(realtime, 'createChatConnection').mockReturnValue({ connect, disconnect });
+
+    const { rerender, unmount } = renderHook(
+      ({ roomId }) => useChatRoomViewModel(roomId, 'light'),
+      { initialProps: { roomId: 'general' } }
+    );
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    rerender({ roomId: 'random' });
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenCalledTimes(2);
+
+    unmount();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Effects ran once on mount in dev; cleanup ran asynchronously on unmount | Missing cleanups often went unnoticed until production navigation |
+| **React 18** | StrictMode double-invokes `setup -> cleanup -> setup` on mount in dev | Exposed missing `AbortController` / `disconnect()` cleanups across apps |
+| **React 19.2–19.3** | `useEffectEvent` stable (19.2); `<Activity>` hides subtrees & cleans up effects without destroying state | Use `useEffectEvent` instead of `eslint-disable` for non-reactive reads inside effects |
+
+---
+
+## 10. Security & Hardening
+
+- **Abort stale async requests**: Always pass an `AbortController.signal` to `fetch` inside `useEffect` (or use TanStack Query in `api/`/`model/`) so unmounted components or rapidly switched IDs never write stale responses into state.
+- **Teardown privileged listeners**: Always remove `postMessage`, WebSocket, and `storage` event listeners in cleanup to prevent cross-view data leaks after logout or route transitions.
+
+---
+
+## 11. Real-World Case Study
+
+In a collaborative whiteboard app, switching boards left phantom cursors from the previous board updating on screen. The root cause was a `useEffect` subscribing to a WebSocket channel without returning a cleanup `unsubscribe()` function, combined with a missing `roomId` dependency. Refactoring the subscription into `api/boardSocket.ts` and `model/useBoardSyncViewModel.ts` with symmetric `subscribe()` / `unsubscribe()` cleanup—and verifying under `<StrictMode>`—eliminated ghost cursors completely.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What are the three lifecycle phases of a React component?</summary>
+
+Mount (created and added to DOM), Update (re-rendered on state/props/context change), and Unmount (removed from tree, state destroyed, effect cleanups executed).
+
+</details>
+
+<details>
+<summary>2. Why does React encourage "synchronization thinking" over "lifecycle thinking"?</summary>
+
+Lifecycle thinking splits a single concern across `componentDidMount`, `componentDidUpdate`, and `componentWillUnmount`. Synchronization thinking groups setup and teardown for one external system inside a single `useEffect`, handling mount, prop changes, and unmount uniformly.
+
+</details>
+
+<details>
+<summary>3. When does a `useEffect` cleanup function execute?</summary>
+
+Before the effect re-runs (using the previous render's closure values) whenever dependencies change, and once when the component unmounts (plus once extra on mount in dev StrictMode).
+
+</details>
+
+<details>
+<summary>4. What is the difference between `useEffect` and `useLayoutEffect`?</summary>
+
+`useLayoutEffect` runs synchronously during the Commit phase *before* the browser paints (ideal for DOM measurements to avoid flicker). `useEffect` runs asynchronously *after* the browser paints so it doesn't block visual rendering.
+
+</details>
+
+<details>
+<summary>5. Why does StrictMode run `setup -> cleanup -> setup` on mount in development?</summary>
+
+To stress-test that your effect cleanup genuinely undoes your setup—ensuring resilience to React features like `<Activity>`, Fast Refresh, and offscreen pre-rendering.
+
+</details>
+
+<details>
+<summary>6. What problem does React 19.2's `useEffectEvent` solve?</summary>
+
+It lets you read the latest reactive props/state (like `theme` or `onMessage` callbacks) inside a `useEffect` without adding them to the dependency array and needlessly restarting the effect's connection.
+
+</details>
+
+<details>
+<summary>7. What happens to a component's state when it unmounts?</summary>
+
+React discards its Fiber node and all associated `useState`/`useReducer` state permanently. Remounting starts fresh from initial state (unless preserved via `<Activity>` or lifted state).
+
+</details>
+
+<details>
+<summary>8. Should you use `useEffect` to handle a form submission?</summary>
+
+No. Form submission is triggered by a user event, not by rendering. Handle it in the `onSubmit` event handler or a React 19 Form Action (`useActionState`).
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Add Missing Interval Cleanup</summary>
+
+Fix the memory leak in this timer hook:
+```tsx
+function useTicker() {
+  const [ticks, setTicks] = useState(0);
+  useEffect(() => {
+    setInterval(() => setTicks((t) => t + 1), 1000);
+  }, []);
+  return ticks;
+}
+```
+
+```tsx
+// Solution
+function useTicker() {
+  const [ticks, setTicks] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTicks((t) => t + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return ticks;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Map Class Lifecycle to Hook</summary>
+
+Convert `componentDidUpdate(prevProps) { if (prevProps.id !== this.props.id) trackView(this.props.id); }` into a modern hook.
+
+```tsx
+// Solution
+useEffect(() => {
+  trackView(id);
+}, [id]);
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Abortable Fetch in `model/`</summary>
+
+Write a `useUserProfileViewModel(userId, fetchUser)` hook that aborts in-flight requests when `userId` changes or the component unmounts.
+
+```ts
+// Solution
+import { useEffect, useState } from 'react';
+
+export function useUserProfileViewModel(
+  userId: string,
+  fetchUser: (id: string, signal: AbortSignal) => Promise<{ name: string }>
+) {
+  const [name, setName] = useState<string>('Loading...');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchUser(userId, controller.signal)
+      .then((u) => setName(u.name))
+      .catch((err) => {
+        if (err.name !== 'AbortError') setName('Error');
+      });
+    return () => controller.abort();
+  }, [userId, fetchUser]);
+
+  return { name };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Split Unrelated Effects</summary>
+
+Separate a single `useEffect` that both connects to `roomId` and sets `document.title = title` into two independent effects.
+
+```tsx
+// Solution
+useEffect(() => {
+  const conn = createChatConnection(roomId, onMsg);
+  conn.connect();
+  return () => conn.disconnect();
+}, [roomId]);
+
+useEffect(() => {
+  document.title = title;
+}, [title]);
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Non-Reactive Logging with `useEffectEvent`</summary>
+
+Use `useEffectEvent` so changing `userRole` doesn't reconnect the WebSocket when logging `Connected as ${userRole}`.
+
+```tsx
+// Solution
+import { useEffect, useEffectEvent } from 'react';
+
+export function useSocketLogger(url: string, userRole: string) {
+  const onConnected = useEffectEvent(() => {
+    console.log(`Connected to ${url} as ${userRole}`);
+  });
+
+  useEffect(() => {
+    const ws = new WebSocket(url);
+    ws.addEventListener('open', onConnected);
+    return () => ws.close();
+  }, [url]);
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify Cleanup Order in Vitest</summary>
+
+Write a Vitest test asserting that cleanup runs *before* the next setup when a dependency changes.
+
+```ts
+import { renderHook } from '@testing-library/react';
+import { useEffect } from 'react';
+import { describe, it, expect } from 'vitest';
+
+describe('Effect cleanup order', () => {
+  it('runs previous cleanup before next setup', () => {
+    const log: string[] = [];
+    const { rerender, unmount } = renderHook(
+      ({ id }: { id: string }) => {
+        useEffect(() => {
+          log.push(`setup:${id}`);
+          return () => log.push(`cleanup:${id}`);
+        }, [id]);
+      },
+      { initialProps: { id: '1' } }
+    );
+
+    rerender({ id: '2' });
+    unmount();
+
+    expect(log).toEqual(['setup:1', 'cleanup:1', 'setup:2', 'cleanup:2']);
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: Rendering](./03-rendering.md) | [Module Index](./README.md) | [Next: State Preservation and Reset →](./05-state-preservation-and-reset.md)

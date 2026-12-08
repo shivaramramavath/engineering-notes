@@ -1,208 +1,156 @@
 # Render Phases: Render vs Commit
 
 - **Topic**: `02-state-and-rendering`
-- **React version**: React 19+ (tested on React 19.0.0)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Understanding the two-phase pipeline is essential for debugging concurrent rendering, effect scheduling, and DOM layout measurements.
+- **React version**: React 19.3+ (Concurrent Fiber pipeline + React Compiler 1.0)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Understanding Render vs. Commit is essential for concurrent transitions (`useTransition`), DOM layout measurements (`useLayoutEffect`), and React Compiler purity guarantees.
 
 ---
 
 ## 1. Concept Overview
 
-In React, updating the user interface is not a single, monolithic operation. React separates rendering into two distinct, sequential phases:
-1. **The Render (Reconciliation) Phase**:
-   - React invokes your component functions to figure out what changed.
-   - It constructs the work-in-progress Fiber tree and compares (diffs) it against the current Fiber tree.
-   - **Characteristics**: **Asynchronous, concurrent, and interruptible**. React can pause, abandon, or restart the render phase without user-visible consequences.
-   - **Golden Rule**: Must be **100% pure with zero side effects**!
-2. **The Commit Phase**:
-   - React applies the computed changes to the real browser DOM.
-   - It synchronously mounts, updates, or deletes real DOM elements.
-   - It fires layout effects (`useLayoutEffect`), paints to the screen, and then schedules passive effects (`useEffect`).
-   - **Characteristics**: **Synchronous and non-interruptible**. Once the commit phase begins, it runs to completion to avoid rendering partially updated UI to users.
+Updating the UI in React is never a single monolithic step. React splits every update into two distinct sequential phases:
 
+1. **The Render (Reconciliation) Phase**:
+   - React invokes your component functions to compute JSX and constructs a **Work-in-Progress (WIP)** Fiber tree, diffing it against the **Current** Fiber tree.
+   - **Asynchronous, concurrent, and interruptible**: React can pause, yield to urgent user input, abandon, or restart a render pass.
+   - **Golden Rule**: Must be **100% pure with zero side effects**.
+2. **The Commit Phase**:
+   - React applies the computed diff to the real browser DOM synchronously.
+   - Executes `useInsertionEffect` (before DOM mutations), mutates DOM nodes, runs `useLayoutEffect` synchronously (pre-paint), lets the browser paint pixels, and schedules `useEffect` asynchronously (post-paint).
+   - **Synchronous and non-interruptible**: Runs atomically to completion so users never see half-updated UI.
+
+```text
+1. RENDER PHASE (Interruptible, Pure, Zero DOM Writes)
+   Component(props) ──> WIP Fiber Tree ──> Diff against Current Tree
+
+2. COMMIT PHASE (Synchronous, Atomic)
+   useInsertionEffect ──> DOM Mutations ──> useLayoutEffect ──> Browser Paint ──> useEffect (Async)
 ```
-+─────────────────────────────────────────────────────────────+
-│                       1. RENDER PHASE                       │
-│  • Calls Component(props)                                   │
-│  • Computes JSX elements                                    │
-│  • Reconciles & diffs Fiber nodes                           │
-│  • Can be interrupted, paused, or restarted!                │
-│  • STRICTLY PURE (NO DOM MUTATIONS, NO SIDE EFFECTS)        │
-+─────────────────────────────────────────────────────────────+
-                               │
-                               ▼
-+─────────────────────────────────────────────────────────────+
-│                       2. COMMIT PHASE                       │
-│  • Synchronously updates Real Browser DOM                   │
-│  • Runs useLayoutEffect() synchronously                     │
-│  • Browser paints pixels to screen                          │
-│  • Runs useEffect() asynchronously                          │
-│  • CANNOT BE INTERRUPTED (Runs to completion)               │
-+─────────────────────────────────────────────────────────────+
-```
+
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- `domain/` calculations and `ui/` JSX rendering execute in the **Render** phase and must stay pure.
+- `useLayoutEffect` DOM measurements live in neutral `shared/dom-hooks/` (e.g., `useElementHeight`), and `useEffect` external sync lives in `model/`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Phase Breakdown Table
+### Double-Buffering (`current` vs. `workInProgress`)
 
-| Dimension | Render Phase | Commit Phase (DOM Mutation) | Passive Effect Phase (`useEffect`) |
-| :--- | :--- | :--- | :--- |
-| **Execution Timing** | Background / Asynchronous | Synchronous (immediately before paint) | Asynchronous (immediately after paint) |
-| **Interruptible?** | **Yes** (in Concurrent React) | **No** (atomic transaction) | N/A (runs per effect) |
-| **DOM Access** | **Forbidden** (DOM does not reflect WIP) | Real DOM mutated and accessible | Real DOM rendered and visible |
-| **Relevant Hooks** | `useState`, `useReducer`, `useMemo` | `useLayoutEffect`, `useInsertionEffect` | `useEffect` |
-| **Can Trigger Re-render?** | Yes (bad: causes infinite loop) | Yes (sync: causes visual reflow) | Yes (async: standard state update) |
+React maintains two Fiber trees in memory:
+- **`current` tree**: Represents what is currently committed on screen.
+- **`workInProgress` (WIP) tree**: Constructed in memory during the Render phase.
 
-### Double-Buffering (Current vs Work-in-Progress)
-React maintains two Fiber trees in memory at all times (like graphics video cards):
-- **Current Tree**: Represents the UI currently painted on screen.
-- **Work-in-Progress (WIP) Tree**: Built during the Render phase.
-When the Commit phase completes, React swaps a single pointer (`root.current = workInProgress`), instantly promoting the newly committed tree to the active screen.
+Once DOM mutations finish in the Commit phase, React flips a single pointer (`root.current = workInProgress`), atomically promoting the WIP tree.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Component bodies, `useMemo`, and reducers run in **Render**; `useInsertionEffect`, DOM writes, and `useLayoutEffect` run synchronously in **Commit**; `useEffect` runs post-paint. |
+| **Batching Semantics** | Automatic batching coalesces multiple state updates into one Render pass followed by one atomic Commit pass. |
+| **StrictMode Behavior** | Dev StrictMode double-invokes Render-phase functions and runs `setup -> cleanup -> setup` on Commit effects. |
+| **React Compiler Impact** | React Compiler 1.0 hoists/memoizes pure Render-phase expressions; impure side effects during Render violate Compiler rules. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Observing Render vs Commit Order
+### Example 1: Observing Render vs. Layout Commit vs. Passive Post-Paint Order
+
 ```tsx
 import { useEffect, useLayoutEffect, useState } from 'react';
 
 export function PhaseTracer() {
   const [count, setCount] = useState(0);
 
-  // 1. Render Phase
-  console.log(`[Render Phase] Rendering component with count: ${count}`);
+  console.log(`[1. Render] count=${count}`);
 
-  // 2. Commit Phase: Layout Effect (Pre-paint)
   useLayoutEffect(() => {
-    console.log(`[Commit Phase - useLayoutEffect] Real DOM attached. count: ${count}`);
+    console.log(`[2. Commit - useLayoutEffect (pre-paint)] count=${count}`);
   }, [count]);
 
-  // 3. Post-Paint Phase: Passive Effect
   useEffect(() => {
-    console.log(`[Passive Phase - useEffect] Browser painted. count: ${count}`);
+    console.log(`[3. Passive - useEffect (post-paint)] count=${count}`);
   }, [count]);
 
   return (
-    <div className="p-4">
-      <p>Count: {count}</p>
-      <button onClick={() => setCount((c) => c + 1)} className="border px-2 py-1">
-        Increment
-      </button>
-    </div>
+    <button type="button" onClick={() => setCount((c) => c + 1)}>
+      Count: {count}
+    </button>
   );
 }
 ```
-Console Output on Initial Mount:
+Console Output on Initial Mount (production mode):
+```text
+[1. Render] count=0
+[2. Commit - useLayoutEffect (pre-paint)] count=0
+[3. Passive - useEffect (post-paint)] count=0
 ```
-[Render Phase] Rendering component with count: 0
-[Commit Phase - useLayoutEffect] Real DOM attached. count: 0
-[Passive Phase - useEffect] Browser painted. count: 0
-```
 
-### Example 2: DOM Measurement in `useLayoutEffect` (Pre-Paint)
-```tsx
-import { useState, useLayoutEffect, useRef } from 'react';
+### Example 2: Pre-Paint DOM Measurement (`shared/dom-hooks/` + `ui/`)
 
-export function Tooltip({ text }: { text: string }) {
-  const [tooltipHeight, setTooltipHeight] = useState(0);
-  const ref = useRef<HTMLDivElement>(null);
+```ts
+// shared/dom-hooks/useMeasuredHeight.ts (Neutral DOM hook — zero business logic)
+import { useLayoutEffect, useRef, useState } from 'react';
 
-  // useLayoutEffect runs in the Commit phase BEFORE the browser paints!
-  // Measuring and adjusting layout here prevents visible UI flicker.
+export function useMeasuredHeight<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [height, setHeight] = useState(0);
+
   useLayoutEffect(() => {
     if (ref.current) {
-      const { height } = ref.current.getBoundingClientRect();
-      setTooltipHeight(height);
+      setHeight(ref.current.getBoundingClientRect().height);
     }
-  }, [text]);
+  });
+
+  return { ref, height };
+}
+```
+
+```tsx
+// features/tooltip/ui/TooltipView.tsx (Presentational ONLY)
+import { useMeasuredHeight } from '../../../shared/dom-hooks/useMeasuredHeight';
+
+export function TooltipView({ text }: { text: string }) {
+  const { ref, height } = useMeasuredHeight<HTMLDivElement>();
 
   return (
-    <div ref={ref} className="border p-2 bg-yellow-50">
+    <div ref={ref} role="tooltip">
       <p>{text}</p>
-      <span className="text-xs text-gray-500">Measured Height: {tooltipHeight}px</span>
+      <span>Height: {Math.round(height)}px</span>
     </div>
   );
 }
 ```
-Output:
-```
-// Tooltip renders and measures its height without any visible visual jump or flicker!
-```
+Because `useLayoutEffect` runs synchronously before browser paint, the measured height updates without any visible flicker.
 
-### Example 3: Simulating Concurrent Interruptions (Render Aborted)
-```tsx
+### Example 3: Interruptible Concurrent Render with `useTransition` (`model/` + `ui/`)
+
+```ts
+// features/filter/model/useConcurrentFilterViewModel.ts
 import { useState, useTransition } from 'react';
 
-export function ConcurrentInterruptDemo() {
+export function useConcurrentFilterViewModel(items: readonly string[]) {
+  const [query, setQuery] = useState('');
+  const [deferredQuery, setDeferredQuery] = useState('');
   const [isPending, startTransition] = useTransition();
-  const [urgentInput, setUrgentInput] = useState('');
-  const [heavyData, setHeavyData] = useState<number[]>([]);
 
-  const handleInputChange = (val: string) => {
-    // High-priority urgent render: commits immediately!
-    setUrgentInput(val);
-
-    // Low-priority transition render: can be interrupted by next keystroke!
+  const onQueryChange = (next: string) => {
+    // Urgent Render: input stays responsive immediately
+    setQuery(next);
+    // Low-priority Render: interruptible if user types another character
     startTransition(() => {
-      const largeArray = Array.from({ length: 10000 }, (_, i) => i * val.length);
-      setHeavyData(largeArray);
+      setDeferredQuery(next);
     });
   };
 
-  return (
-    <div className="p-4 space-y-2">
-      <input
-        value={urgentInput}
-        onChange={(e) => handleInputChange(e.target.value)}
-        placeholder="Type rapidly..."
-        className="border p-1"
-      />
-      {isPending && <p className="text-sm text-blue-500">Rendering list in background...</p>}
-      <p>Data points generated: {heavyData.length}</p>
-    </div>
+  const filtered = items.filter((item) =>
+    item.toLowerCase().includes(deferredQuery.toLowerCase())
   );
-}
-```
 
-### Example 4: The Dangerous State Mutation in Render
-```tsx
-// DANGER: Calling setState directly in render causes an infinite render loop!
-export function BrokenLoop() {
-  const [val, setVal] = useState(0);
-
-  // if (val < 5) {
-  //   setVal(val + 1); // CRASH: Maximum update depth exceeded!
-  // }
-
-  return <div>Value: {val}</div>;
-}
-```
-
-### Example 5: Clean Passive Cleanup Execution
-```tsx
-import { useEffect, useState } from 'react';
-
-export function TimerTracker() {
-  const [seconds, setSeconds] = useState(0);
-
-  useEffect(() => {
-    console.log('[Commit] Setting up interval timer');
-    const interval = setInterval(() => {
-      setSeconds((s) => s + 1);
-    }, 1000);
-
-    // Cleanup executes in the commit phase of the next render or unmount!
-    return () => {
-      console.log('[Commit] Tearing down interval timer');
-      clearInterval(interval);
-    };
-  }, []);
-
-  return <div>Seconds: {seconds}</div>;
+  return { query, filtered, isPending, onQueryChange };
 }
 ```
 
@@ -212,130 +160,155 @@ export function TimerTracker() {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| Interacting with the real DOM during render (`ref.current.focus()`) | Ref is not attached yet during render; causes null pointers or stale DOM reads | Access and mutate DOM strictly inside `useEffect` or `useLayoutEffect` |
-| Using `useLayoutEffect` for standard data fetching | Blocks the browser from painting pixels to the screen, causing perceived freeze | Use `useEffect` for non-visual operations |
-| Mutating external variables inside render | Render phase can be paused or run multiple times (StrictMode), duplicating mutations | Keep render strictly pure; move mutations to effects or events |
-| Triggering synchronous re-renders inside `useLayoutEffect` unnecessarily | Forces the browser into an immediate second synchronous render pass before paint | Compute derived values during render or use asynchronous `useEffect` |
-| Assuming `useEffect` runs before the screen updates | `useEffect` is intentionally deferred until *after* the browser has completed painting | Use `useLayoutEffect` only when pre-paint layout measurement is mandatory |
-| Relying on render phase timing for performance metrics | Render phase is decoupled from real paint times | Use the `<Profiler>` component or Performance Timeline API |
+| Reading `ref.current.getBoundingClientRect()` during Render | DOM nodes are not created or updated until Commit | Measure DOM geometry inside `useLayoutEffect` (in `shared/dom-hooks/`) |
+| Using `useLayoutEffect` for network requests or analytics | Blocks browser paint synchronously until callback finishes | Use `useEffect` (post-paint) or event handlers |
+| Calling `setState` unconditionally inside Render | Triggers an infinite Render loop (`Too many re-renders`) | Update state only in event handlers, effects, or guarded derived patterns |
+| Mutating external variables during Render | Interruptible concurrent renders can pause and restart, duplicating mutations | Keep Render strictly pure |
+| Expecting `useEffect` to run before the user sees pixels | `useEffect` intentionally runs *after* browser paint | Use `useLayoutEffect` only when pre-paint layout adjustment is required |
+| Putting `useLayoutEffect` or `useEffect` data-fetching inside `ui/` | Violates layer boundaries | Keep DOM measurement in `shared/dom-hooks/` and data sync in `model/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-### Fiber Execution Flow Across Phases
 1. **Work Loop (`workLoopConcurrent`)**:
-   - `performUnitOfWork(wip)` iterates down the Fiber tree calling `beginWork()`.
-   - If time expires on the current browser frame (5ms deadline), React yields control back to the browser via MessageChannel / scheduler.
-   - When finished, `completeWork()` bubbles up, aggregating DOM mutation flags (`Placement`, `Update`, `Deletion`) into the effect list.
-2. **Commit Root (`commitRoot`)**:
-   - React enters `commitRootImpl()`.
-   - **Before Mutation Phase**: Calls `getSnapshotBeforeUpdate`.
-   - **Mutation Phase**: Traverses effect flags and calls DOM operations (`appendChild`, `removeChild`).
-   - **Layout Phase**: Calls `useLayoutEffect` callbacks synchronously.
-   - React releases the call stack; the browser paints.
-   - React fires scheduled `useEffect` passive effect queues via microtasks/macrotasks.
+   - `performUnitOfWork(wip)` runs `beginWork()` down the Fiber tree.
+   - Under concurrent lanes (`useTransition`), React checks `shouldYield()` every ~5ms and yields to high-priority browser events if needed.
+   - `completeWork()` bubbles up, collecting Fiber effect flags (`Placement`, `Update`, `Deletion`, `Passive`, `Layout`).
+2. **Commit Root (`commitRootImpl`)**:
+   - **Before Mutation**: Snapshots pre-mutation DOM state (`getSnapshotBeforeUpdate`).
+   - **Mutation**: Runs `useInsertionEffect` cleanups/setups, then mutates the DOM (`appendChild`, `removeChild`, attribute updates).
+   - **Layout**: Flips `root.current = finishedWork` and runs `useLayoutEffect` synchronously before yielding to browser paint.
+   - **Passive**: Schedules `useEffect` cleanups and setups asynchronously after paint.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Concurrent Time Slicing**: Because the Render phase is pure, React can slice a 200ms render into five 40ms chunks, giving the browser time to process user scrolls and clicks in between.
-- **Compiler Hoisting**: Static JSX nodes identified by the React Compiler bypass `beginWork()` comparisons entirely during the Render phase.
+- **Time slicing**: Because Render is pure and interruptible, `startTransition` lets React slice heavy list renders into ~5ms frames while keeping typing and clicks responsive.
+- **Avoid unnecessary `useLayoutEffect`**: Overusing `useLayoutEffect` forces synchronous layout recalculations (reflows) before paint; default to `useEffect` unless measuring/positioning DOM.
+- **React Compiler 1.0**: Reduces Render-phase work by caching unchanged subtrees so `beginWork()` skips them.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Preventing Layout Shifts (CLS)**: Measuring dynamic popover positions in `useLayoutEffect` guarantees that tooltips never render in the top-left corner for a split second before jumping to the target button.
+- **Zero CLS / visual jumping**: Positioning popovers or tooltips in `useLayoutEffect` prevents elements from flashing at `(0, 0)` before jumping into place, avoiding disorientation for low-vision and motion-sensitive users.
+- **Pending indicators**: Expose `isPending` from `useTransition` to `ui/` (e.g., `aria-busy={isPending}`) so screen readers know background filtering is in progress.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-```tsx
-import { render, screen, act } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import { PhaseTracer } from './PhaseTracer';
+### Testing Render & Commit Ordering
 
-describe('Render and Commit Cycle', () => {
-  it('executes render and commit phases cleanly without errors', () => {
-    render(<PhaseTracer />);
-    expect(screen.getByText('Count: 0')).toBeInTheDocument();
+```tsx
+import { render, screen } from '@testing-library/react';
+import { useEffect, useLayoutEffect } from 'react';
+import { describe, it, expect } from 'vitest';
+
+function OrderProbe({ log }: { log: string[] }) {
+  log.push('render');
+  useLayoutEffect(() => {
+    log.push('layout');
+  }, []);
+  useEffect(() => {
+    log.push('passive');
+  }, []);
+  return <span>Ready</span>;
+}
+
+describe('Render vs Commit order', () => {
+  it('executes render -> layout -> passive in order', () => {
+    const log: string[] = [];
+    render(<OrderProbe log={log} />);
+    expect(screen.getByText('Ready')).toBeInTheDocument();
+    expect(log).toEqual(['render', 'layout', 'passive']);
   });
 });
 ```
 
 ---
 
-## 9. Version History & Migration
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | Pipeline Architecture |
-| :--- | :--- |
-| **React 15** | Synchronous Stack Reconciler (Render and Commit were tightly intertwined) |
-| **React 16** | Fiber architecture decoupled Render phase from Commit phase |
-| **React 18 & 19** | Concurrent rendering enabled; Render phase is fully interruptible by default |
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Legacy synchronous Stack/Fiber rendering by default | Render phase blocked main thread until Commit finished |
+| **React 18** | Concurrent rendering (`createRoot`), `useTransition`, `useInsertionEffect` | Render phase became interruptible; `useLayoutEffect` warned on SSR |
+| **React 19.0–19.3** | Async Transitions & Actions (`useActionState`), React 19.2 Performance Tracks | Chrome DevTools Performance Tracks visualize Render vs. Commit lanes directly |
 
 ---
 
 ## 10. Security & Hardening
 
-- **Atomic DOM Mutations**: Because Commit is non-interruptible, the DOM is never left in a partially mutated, insecure state (e.g. rendering private user details before an authorization check completes).
+- **Atomic Commit prevents partial UI exposure**: Because Commit is synchronous and non-interruptible, React never leaves half-rendered authenticated and unauthenticated DOM nodes mixed on screen during a transition.
+- **Sanitize before Commit**: Validate/sanitize any untrusted URLs or text in `domain/` during or before Render so unsafe attributes never reach DOM mutations in Commit.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Fixing a Jittery Navigation Header
-A dashboard navigation bar measured the active tab's bounding box and animated an underline indicator.
-- **Initial Code**: Measured DOM in `useEffect`.
-- **Symptom**: On every page transition, the underline rendered at the previous tab for 1 frame, then visibly jumped to the new tab (Flicker).
-- **Fix**: Switched from `useEffect` to `useLayoutEffect`. The measurement and DOM adjustment occurred synchronously in the Commit phase before the browser painted, eliminating the visual jump completely.
+A dashboard navigation bar animated an underline beneath the active tab by measuring `tabEl.getBoundingClientRect()` inside `useEffect`. On every route change, the underline briefly rendered at the *old* tab's position for 1 frame before jumping to the new tab. Moving the measurement into a neutral `shared/dom-hooks/useTabIndicator.ts` hook backed by `useLayoutEffect` moved the measurement into the pre-paint Commit phase, eliminating the 1-frame flicker completely.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What are the key differences between the Render phase and the Commit phase in React?</summary>
-The <b>Render phase</b> executes component functions, calculates JSX, and builds the work-in-progress Fiber tree. It is asynchronous, pure, and can be paused, interrupted, or restarted by React. The <b>Commit phase</b> applies the calculated changes to the real browser DOM, runs <code>useLayoutEffect</code>, paints, and triggers <code>useEffect</code>. The Commit phase is synchronous and cannot be interrupted.
+<summary>1. What are the core differences between the Render phase and the Commit phase?</summary>
+
+The Render phase calls component functions, produces React elements, and builds/diffs the WIP Fiber tree—it is pure, asynchronous, and interruptible. The Commit phase applies DOM mutations, runs `useLayoutEffect`, allows browser paint, and schedules `useEffect`—it is synchronous and non-interruptible.
+
 </details>
 
 <details>
-<summary>2. Why must the Render phase be completely free of side effects?</summary>
-In Concurrent React, React may begin rendering a component, interrupt it to process an urgent user event, and restart the render from scratch later. If the component executes side effects (like API calls or DOM mutations) during render, those side effects will execute multiple times, leading to data corruption and memory leaks.
+<summary>2. Why must the Render phase be free of side effects?</summary>
+
+In Concurrent React, a render pass can be paused, interrupted by a higher-priority event, and restarted. Side effects during render would execute multiple times or for abandoned renders, causing leaks and corrupted state.
+
 </details>
 
 <details>
-<summary>3. What is the difference between useLayoutEffect and useEffect in relation to the Commit phase?</summary>
-Both hooks execute as part of the commit lifecycle:
-- <code>useLayoutEffect</code> executes <b>synchronously</b> immediately after DOM mutations, but <b>before</b> the browser paints to the screen. Ideal for layout measurements.
-- <code>useEffect</code> executes <b>asynchronously</b> <i>after</i> the browser has finished painting pixels to the screen. Ideal for data fetching and subscriptions.
+<summary>3. When does `useLayoutEffect` run compared to `useEffect`?</summary>
+
+`useLayoutEffect` runs synchronously in the Commit phase immediately after DOM mutations and *before* the browser paints. `useEffect` runs asynchronously *after* the browser paints.
+
 </details>
 
 <details>
-<summary>4. What is the Fiber double-buffering technique?</summary>
-React maintains two Fiber trees: the <code>current</code> tree (reflecting what is visible on screen) and the <code>workInProgress</code> tree (built in memory during the render phase). Once the commit phase completes, React updates a single root pointer to point to the work-in-progress tree, instantly swapping it to the active tree.
+<summary>4. What is Fiber double-buffering?</summary>
+
+React keeps a `current` tree (what is on screen) and builds a `workInProgress` tree during Render. Once Commit finishes mutating the DOM, React swaps `root.current = workInProgress` in one atomic pointer assignment.
+
 </details>
 
 <details>
-<summary>5. What happens if an error is thrown in the Render phase versus the Commit phase?</summary>
-Errors in the Render phase are caught by the nearest Error Boundary's <code>static getDerivedStateFromError()</code> to render a fallback UI. Errors in the Commit phase (e.g. inside <code>useEffect</code> or <code>useLayoutEffect</code>) trigger <code>componentDidCatch()</code> and unmount the failing tree if unhandled.
+<summary>5. What is `useInsertionEffect` used for?</summary>
+
+Introduced in React 18, `useInsertionEffect` runs synchronously *before* DOM mutations in Commit. It is meant specifically for CSS-in-JS libraries to inject `<style>` tags before `useLayoutEffect` reads layout geometry.
+
 </details>
 
 <details>
-<summary>6. Can the Commit phase ever be asynchronous?</summary>
-No. The commit phase must be strictly synchronous. If the commit phase were asynchronous, users would observe half-updated UI states (e.g. a header updated but body not yet rendered), creating severe visual tearing.
+<summary>6. Why can't the Commit phase be interrupted?</summary>
+
+If Commit yielded mid-update, the user would see a partially mutated DOM (visual tearing, broken layout, mismatched text and controls).
+
 </details>
 
 <details>
-<summary>7. What is useInsertionEffect and where does it fit in the Commit phase?</summary>
-Introduced in React 18, <code>useInsertionEffect</code> runs synchronously <i>before</i> any DOM mutations occur. It is designed specifically for CSS-in-JS libraries (like styled-components) to inject <code>&lt;style&gt;</code> tags before layout effects measure geometry.
+<summary>7. How does `useTransition` leverage the two-phase pipeline?</summary>
+
+`startTransition` marks updates as low-priority in the Render phase, allowing React to yield to urgent user inputs (typing, clicking) and restart the transition render with newer inputs before committing.
+
 </details>
 
 <details>
-<summary>8. How does React batch state updates across phases?</summary>
-In React 18 and 19, automatic batching groups multiple state updates (even across promises and timeouts) into a single Render phase pass followed by a single Commit phase, preventing unnecessary intermediate paints.
+<summary>8. Where should `useLayoutEffect` live in a layered architecture?</summary>
+
+Inside neutral DOM behavior hooks in `shared/dom-hooks/` (like `useMeasuredHeight`), keeping `ui/` components declarative and `domain/` framework-free.
+
 </details>
 
 ---
@@ -343,156 +316,134 @@ In React 18 and 19, automatic batching groups multiple state updates (even acros
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Refactoring DOM Measurement to useLayoutEffect</summary>
+<summary>Exercise 1 (Easy): Fix Flickering Box Width Measurement</summary>
 
-**Specification**: Fix a flickering box component by migrating its DOM height measurement to `useLayoutEffect`.
+Move a `useEffect` width measurement to `useLayoutEffect` so the width is known before first paint.
 
 ```tsx
+// Solution
 import { useLayoutEffect, useRef, useState } from 'react';
 
 export function NonFlickeringBox() {
   const [width, setWidth] = useState(0);
-  const boxRef = useRef<HTMLDivElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
-    if (boxRef.current) {
-      setWidth(boxRef.current.offsetWidth);
-    }
+    if (ref.current) setWidth(ref.current.offsetWidth);
   }, []);
 
-  return (
-    <div ref={boxRef} className="p-4 border">
-      Measured Width: {width}px
-    </div>
-  );
+  return <div ref={ref}>Width: {width}px</div>;
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Safe Timer Lifecycle</summary>
+<summary>Exercise 2 (Easy): Identify the Phase of Each Hook</summary>
 
-**Specification**: Implement an effect that logs when it commits and when it cleans up.
+Classify `useState` body execution, `useLayoutEffect`, and `useEffect` into Render, Pre-Paint Commit, or Post-Paint Passive.
 
-```tsx
-import { useEffect } from 'react';
+**Answer:** `useState` body = Render; `useLayoutEffect` = Pre-Paint Commit; `useEffect` = Post-Paint Passive.
 
-export function LifecycleLogger({ componentId }: { componentId: string }) {
-  useEffect(() => {
-    console.log(`[Commit] Mounted ${componentId}`);
-    return () => {
-      console.log(`[Commit] Cleaned up ${componentId}`);
-    };
-  }, [componentId]);
-
-  return <div>Component {componentId}</div>;
-}
-```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Scroll Position Restoration Before Paint</summary>
+<summary>Exercise 3 (Medium): Scroll Restoration Before Paint</summary>
 
-**Specification**: Use `useLayoutEffect` to restore a container's scroll position before the browser paints to prevent visual jumping.
+Restore `containerRef.current.scrollTop = savedOffset` before the browser paints when `viewId` changes.
 
 ```tsx
+// Solution
 import { useLayoutEffect, useRef } from 'react';
 
-export function PreservedScrollList({ scrollOffset }: { scrollOffset: number }) {
-  const containerRef = useRef<HTMLDivElement>(null);
+export function ScrollRestorer({ viewId, savedOffset }: { viewId: string; savedOffset: number }) {
+  const ref = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
-    if (containerRef.current) {
-      containerRef.current.scrollTop = scrollOffset;
-    }
-  }, [scrollOffset]);
+    if (ref.current) ref.current.scrollTop = savedOffset;
+  }, [viewId, savedOffset]);
 
-  return (
-    <div ref={containerRef} className="h-40 overflow-y-auto border">
-      <div className="h-96">Long Content List...</div>
-    </div>
-  );
+  return <div ref={ref}>Content for {viewId}</div>;
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Concurrent Render Transition Logger</summary>
+<summary>Exercise 4 (Medium): Concurrent Search with `useTransition`</summary>
 
-**Specification**: Build a component that uses `useTransition` and renders a pending indicator while processing a heavy list render.
+Keep an input responsive while filtering 5,000 items in a transition.
 
 ```tsx
+// Solution
 import { useState, useTransition } from 'react';
 
-export function HeavyTransition() {
+export function BigFilter({ items }: { items: readonly string[] }) {
+  const [input, setInput] = useState('');
+  const [filter, setFilter] = useState('');
   const [isPending, startTransition] = useTransition();
-  const [items, setItems] = useState<string[]>([]);
-
-  const loadItems = () => {
-    startTransition(() => {
-      const generated = Array.from({ length: 5000 }, (_, i) => `Item #${i}`);
-      setItems(generated);
-    });
-  };
 
   return (
     <div>
-      <button onClick={loadItems} disabled={isPending}>
-        {isPending ? 'Generating...' : 'Load 5000 Items'}
-      </button>
-      <p>Rendered items: {items.length}</p>
+      <input
+        value={input}
+        onChange={(e) => {
+          setInput(e.target.value);
+          startTransition(() => setFilter(e.target.value));
+        }}
+      />
+      {isPending && <span>Updating...</span>}
+      <p>Matches: {items.filter((i) => i.includes(filter)).length}</p>
     </div>
   );
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Dynamic Tooltip Positioning Hook</summary>
+<summary>Exercise 5 (Hard): Fix Infinite Render Loop</summary>
 
-**Specification**: Write a custom hook `useAnchorPosition(anchorRef)` that calculates coordinates in `useLayoutEffect` and repositions a popover synchronously.
+Why does `if (count < 3) setCount(count + 1);` inside the component body crash, and how do you fix it?
+
+**Answer:** Calling `setCount` unconditionally during Render queues a new render on every pass, causing an infinite loop (`Too many re-renders`). Move the update into an event handler or a guarded `useEffect` if synchronizing with an external system.
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify `useLayoutEffect` Runs Before `useEffect` in Vitest</summary>
+
+Write a Vitest test confirming cleanup & setup execution order between `useLayoutEffect` and `useEffect`.
 
 ```tsx
-import { useState, useLayoutEffect, RefObject } from 'react';
+import { render } from '@testing-library/react';
+import { useEffect, useLayoutEffect } from 'react';
+import { describe, it, expect } from 'vitest';
 
-export function useAnchorPosition(anchorRef: RefObject<HTMLElement | null>) {
-  const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-
+function Probe({ events }: { events: string[] }) {
   useLayoutEffect(() => {
-    if (anchorRef.current) {
-      const rect = anchorRef.current.getBoundingClientRect();
-      setCoords({
-        top: rect.bottom + window.scrollY,
-        left: rect.left + window.scrollX,
-      });
-    }
-  }, [anchorRef]);
-
-  return coords;
-}
-```
-</details>
-
-<details>
-<summary>Exercise 6 (Hard): Render Phase Execution Counter</summary>
-
-**Specification**: Write a debug hook `useRenderCounter(name)` that tracks how many times a component entered the Render phase vs how many times it reached the Commit phase.
-
-```tsx
-import { useRef, useEffect } from 'react';
-
-export function usePhaseAuditor(name: string) {
-  const renderPasses = useRef(0);
-  const commitPasses = useRef(0);
-
-  // Increments synchronously during the Render phase
-  renderPasses.current++;
-
+    events.push('layout-setup');
+    return () => events.push('layout-cleanup');
+  }, []);
   useEffect(() => {
-    // Increments asynchronously in the Commit phase
-    commitPasses.current++;
-    console.log(`[${name}] Renders: ${renderPasses.current}, Commits: ${commitPasses.current}`);
-  });
+    events.push('effect-setup');
+    return () => events.push('effect-cleanup');
+  }, []);
+  return null;
 }
+
+describe('Commit phase hook ordering', () => {
+  it('runs layout before passive on mount and unmount', () => {
+    const events: string[] = [];
+    const { unmount } = render(<Probe events={events} />);
+    unmount();
+    expect(events).toEqual(['layout-setup', 'effect-setup', 'layout-cleanup', 'effect-cleanup']);
+  });
+});
 ```
+
 </details>
+
+---
+
+**Navigation:** [← Previous: Immutable Updates with Immer](./07-immutable-updates-with-immer.md) | [Module Index](./README.md) | [Next: StrictMode Double-Rendering →](./09-strict-mode-double-rendering.md)

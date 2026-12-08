@@ -1,286 +1,561 @@
 # Typing Hooks
 
-Most built-in hooks infer their types from the arguments you pass. You only add annotations where inference can't know the answer — usually when the initial value doesn't represent every value the state will hold. This file covers each core hook, then typing your own.
-
-## Prerequisites
-
-[`00-typing-components-and-props.md`](./00-typing-components-and-props.md) and [`../03-hooks/`](../03-hooks/README.md)
+- **Topic**: `04-typescript-with-react`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Hook type arguments are erased at compile time; React Compiler 1.0 reduces manual `useMemo`/`useCallback` annotations while preserving custom hook return contracts.
 
 ---
 
-## `useState`
+## 1. Concept Overview
 
-TypeScript infers the type from the initial value:
+Most built-in React hooks infer their types automatically from the arguments you pass. You only add explicit generic parameters (`useState<User | null>(null)`) when the initial value is narrower than the full set of values the hook will hold over time.
 
-```tsx
-const [count, setCount] = useState(0);          // number
-const [name, setName] = useState("");           // string
-const [open, setOpen] = useState(false);        // boolean
+In a layered architecture, hooks are strictly partitioned by responsibility:
+
+```text
+domain/ (pure reducer & rules) ──▶ model/ (use*ViewModel, useReducer, useContext)
+                                         │
+shared/dom-hooks/ (useMediaQuery) ───────┴──▶ ui/ (local visual useState/useRef only)
 ```
 
-Annotate with a **generic** when the initial value is narrower than what you'll store:
+- **`ui/`**: May use local purely-visual hooks (`useState(false)` for dropdown open state, `useRef<HTMLInputElement>(null)` for focus) and neutral `shared/dom-hooks`.
+- **`model/`**: Composes `api/`, `state/`, and `domain/` inside `use*ViewModel` hooks returning a typed view-model contract.
+- **`domain/`**: Pure TypeScript reducers and state-machine transitions—zero React imports.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Built-in Hook Type Signatures
+
+| Hook | Inference Behavior | When to Annotate Explicitly |
+| :--- | :--- | :--- |
+| `useState(init)` | Inferred from `init` | `useState<User \| null>(null)`, `useState<string[]>([])`, discriminated unions |
+| `useReducer(fn, init)` | Inferred from `fn(state, action): State` | Annotate `state` and `action` (discriminated union) on the reducer function |
+| `useRef<T>(init)` | Requires initial argument in React 19 | `useRef<HTMLInputElement>(null)` -> `RefObject<HTMLInputElement \| null>` |
+| `useContext(Ctx)` | Inferred from `createContext<T \| null>(null)` | Wrap in a custom hook that throws if `null` to narrow to `T` |
+| `useMemo` / `useCallback` | `useMemo` infers return; `useCallback` needs param types | `(id: string) => void` inside `useCallback` |
+| `useEffect` | No generic parameter; expects `void \| (() => void)` | Never pass `async () => {}` directly (returns `Promise<void>`) |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Hook calls execute synchronously during render in fixed call-order; effect cleanups run post-commit |
+| **Batching Semantics** | Multiple `setState` / `dispatch` calls in events, timeouts, or promises batch into one render |
+| **StrictMode Behavior** | Double-invokes state initializer functions, reducer functions, and `useEffect` setup/cleanup in dev |
+| **React Compiler Impact** | Auto-memoizes hook dependencies and derived values; `as const` tuple returns remain intact |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 Basic: `useState` Narrowing & `useRef` in React 19
 
 ```tsx
-type User = { id: string; name: string };
+import { useRef, useState } from "react";
 
-const [user, setUser] = useState<User | null>(null);   // starts null, later a User
-const [tags, setTags] = useState<string[]>([]);        // [] alone is inferred as never[]
-const [selectedId, setSelectedId] = useState<string | undefined>();
-```
-
-Then narrow before use:
-
-```tsx
-if (user === null) return <p>No user</p>;
-return <p>{user.name}</p>;      // user: User here
-```
-
-### Mutually exclusive states
-
-Use a union, so impossible combinations don't type-check ([`../02-state-and-rendering/02-state-structure-and-lifting.md`](../02-state-and-rendering/02-state-structure-and-lifting.md)):
-
-```tsx
-type Status = "idle" | "loading" | "success" | "error";
-const [status, setStatus] = useState<Status>("idle");
-
-type FetchState =
+type LoadState =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "success"; data: User[] }
-  | { status: "error"; error: Error };
+  | { status: "error"; message: string };
 
-const [state, setState] = useState<FetchState>({ status: "idle" });
+export function QuickNote() {
+  const [notes, setNotes] = useState<string[]>([]);
+  const [loadState, setLoadState] = useState<LoadState>({ status: "idle" });
+  const inputRef = useRef<HTMLInputElement>(null);
 
-if (state.status === "success") {
-  state.data;   // User[] — only available when status is "success"
-}
-```
-
----
-
-## `useReducer`
-
-Type the state and the **actions as a discriminated union**. TypeScript then checks every `case` and narrows `action` automatically:
-
-```tsx
-type Todo = { id: number; text: string; done: boolean };
-
-type Action =
-  | { type: "added"; id: number; text: string }
-  | { type: "toggled"; id: number }
-  | { type: "deleted"; id: number };
-
-function todosReducer(todos: Todo[], action: Action): Todo[] {
-  switch (action.type) {
-    case "added":
-      return [...todos, { id: action.id, text: action.text, done: false }];
-    case "toggled":
-      return todos.map((t) => (t.id === action.id ? { ...t, done: !t.done } : t));
-    case "deleted":
-      return todos.filter((t) => t.id !== action.id);
+  function handleAdd() {
+    const value = inputRef.current?.value.trim() ?? "";
+    if (!value) {
+      setLoadState({ status: "error", message: "Note cannot be empty" });
+      inputRef.current?.focus();
+      return;
+    }
+    setNotes((prev) => [...prev, value]);
+    setLoadState({ status: "idle" });
   }
-}
-
-const [todos, dispatch] = useReducer(todosReducer, []);
-
-dispatch({ type: "added", id: 1, text: "Buy milk" });   // ✅
-dispatch({ type: "added", id: 1 });                     // ❌ text is missing
-dispatch({ type: "renamed" });                          // ❌ unknown action
-```
-
-With a return type annotation and a union that covers every case, TypeScript flags a missing `case`. For an explicit guarantee, see the exhaustiveness check in [`05-advanced-typing-patterns.md`](./05-advanced-typing-patterns.md).
-
----
-
-## `useRef`
-
-`useRef` has two typing modes, depending on what the ref holds.
-
-### DOM refs
-
-Pass the element type and `null`. In React 19's types the result is `RefObject<HTMLInputElement | null>`, so `current` can be `null` and needs a check:
-
-```tsx
-const inputRef = useRef<HTMLInputElement>(null);
-
-function focusInput() {
-  inputRef.current?.focus();      // optional chaining handles null
-}
-
-return <input ref={inputRef} />;
-```
-
-Use the **most specific element type** (`HTMLInputElement`, `HTMLDivElement`, `HTMLCanvasElement`) so you get the right methods and properties. Not sure which? Hover the element's `ref` prop.
-
-### Mutable value refs
-
-For values you manage yourself (timer ids, previous values), pass the value type and an initial value:
-
-```tsx
-const timerRef = useRef<number | undefined>(undefined);
-const countRef = useRef(0);                                // inferred number
-
-timerRef.current = window.setInterval(tick, 1000);
-```
-
-React 19's types require an initial argument (`useRef(undefined)` rather than `useRef()`). Details on when to use refs: [`../03-hooks/04-useRef.md`](../03-hooks/04-useRef.md).
-
----
-
-## `useContext`
-
-Contexts need a default value of the right type. A common pattern is `null` as the default, then a custom hook that **narrows it away** so consumers never handle `null`:
-
-```tsx
-import { createContext, useContext, useState, type ReactNode } from "react";
-
-type Theme = "light" | "dark";
-
-type ThemeContextValue = {
-  theme: Theme;
-  toggleTheme: () => void;
-};
-
-const ThemeContext = createContext<ThemeContextValue | null>(null);
-
-export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<Theme>("light");
-  const toggleTheme = () => setTheme((t) => (t === "light" ? "dark" : "light"));
 
   return (
-    <ThemeContext value={{ theme, toggleTheme }}>{children}</ThemeContext>
+    <div>
+      <input ref={inputRef} aria-label="New note" />
+      <button type="button" onClick={handleAdd}>Add ({notes.length})</button>
+      {loadState.status === "error" && <p role="alert">{loadState.message}</p>}
+    </div>
   );
 }
+```
 
-export function useTheme(): ThemeContextValue {
-  const ctx = useContext(ThemeContext);
-  if (ctx === null) {
-    throw new Error("useTheme must be used within a ThemeProvider");
+### 3.2 Realistic (Layered): Pure `domain/` Reducer + `model/` View-Model + `ui/` View
+
+```ts
+// domain/cartReducer.ts (Pure TypeScript — zero React)
+export interface CartItem {
+  id: string;
+  title: string;
+  qty: number;
+}
+
+export type CartAction =
+  | { type: "added"; item: CartItem }
+  | { type: "incremented"; id: string }
+  | { type: "removed"; id: string };
+
+export function cartReducer(items: CartItem[], action: CartAction): CartItem[] {
+  switch (action.type) {
+    case "added":
+      return [...items, action.item];
+    case "incremented":
+      return items.map((i) => (i.id === action.id ? { ...i, qty: i.qty + 1 } : i));
+    case "removed":
+      return items.filter((i) => i.id !== action.id);
   }
-  return ctx;   // narrowed to ThemeContextValue
 }
 ```
 
-This keeps the runtime safety from [`../03-hooks/05-useContext.md`](../03-hooks/05-useContext.md) and gives consumers a clean, non-nullable type. (Use `<ThemeContext.Provider value=…>` on React versions before 19.)
+```ts
+// api/cartApi.ts
+import type { CartItem } from "../domain/cartReducer";
 
----
-
-## `useMemo` and `useCallback`
-
-Both infer from what you return; annotate only when you need to:
-
-```tsx
-const total = useMemo(() => items.reduce((s, i) => s + i.price, 0), [items]);  // number
-
-const handleSelect = useCallback((id: string) => {
-  setSelectedId(id);
-}, []);
-// (id: string) => void — parameter types are NOT inferred, so annotate them
-```
-
-Parameters of a callback you write inside `useCallback` need explicit types, because there's no contextual type to infer from.
-
----
-
-## `useEffect` and `useLayoutEffect`
-
-Effects need no type arguments. The setup function returns `void` or a cleanup function; TypeScript checks that you don't return anything else (a common error is passing an `async` function directly):
-
-```tsx
-useEffect(() => {
-  const id = setTimeout(done, 1000);
-  return () => clearTimeout(id);
-}, []);
-```
-
----
-
-## Custom hooks
-
-Type parameters explicitly on **public** hooks, and let the return type be inferred or declared deliberately.
-
-### Return a tuple
-
-Array returns are inferred as arrays, not tuples, unless you say otherwise:
-
-```tsx
-// ❌ Inferred as (boolean | (() => void))[] — loses positional types
-function useToggle(initial = false) {
-  const [value, setValue] = useState(initial);
-  const toggle = () => setValue((v) => !v);
-  return [value, toggle];
+export interface CartApiClient {
+  fetchInitialCart(): Promise<CartItem[]>;
 }
 
-// ✅ Use `as const` to get a readonly tuple
-function useToggle(initial = false) {
-  const [value, setValue] = useState(initial);
-  const toggle = () => setValue((v) => !v);
-  return [value, toggle] as const;     // readonly [boolean, () => void]
-}
-
-// ✅ Or declare the return type
-function useToggle(initial = false): [boolean, () => void] { /* ... */ }
+export const fakeCartApi: CartApiClient = {
+  async fetchInitialCart() {
+    return [{ id: "sku-1", title: "TypeScript Handbook", qty: 1 }];
+  },
+};
 ```
 
-### Return an object
+```ts
+// model/useCartViewModel.ts
+import { useEffect, useReducer } from "react";
+import type { CartApiClient } from "../api/cartApi";
+import { cartReducer, type CartItem } from "../domain/cartReducer";
 
-Objects need no special handling and scale better as the hook grows:
+export type CartViewModel = {
+  items: CartItem[];
+  totalCount: number;
+  onIncrement: (id: string) => void;
+  onRemove: (id: string) => void;
+};
 
-```tsx
-function useOnlineStatus() {
-  const [isOnline, setIsOnline] = useState(true);
-  /* effect omitted */
-  return { isOnline };
+export function useCartViewModel(api: CartApiClient): CartViewModel {
+  const [items, dispatch] = useReducer(cartReducer, []);
+
+  useEffect(() => {
+    let active = true;
+    api.fetchInitialCart().then((loaded) => {
+      if (!active) return;
+      loaded.forEach((item) => dispatch({ type: "added", item }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  return {
+    items,
+    totalCount: items.reduce((sum, i) => sum + i.qty, 0),
+    onIncrement: (id) => dispatch({ type: "incremented", id }),
+    onRemove: (id) => dispatch({ type: "removed", id }),
+  };
 }
 ```
 
-### Generic hooks
-
-A hook that stores or returns arbitrary data takes a type parameter — see [`03-generics.md`](./03-generics.md):
-
 ```tsx
-function useLocalStorage<T>(key: string, initial: T) { /* ... */ }
-const [theme, setTheme] = useLocalStorage<Theme>("theme", "light");
+// ui/CartList.tsx (Presentational ONLY)
+export type CartListRow = {
+  id: string;
+  title: string;
+  qty: number;
+};
+
+export type CartListProps = {
+  items: CartListRow[];
+  totalCount: number;
+  onIncrement: (id: string) => void;
+  onRemove: (id: string) => void;
+};
+
+export function CartList({
+  items,
+  totalCount,
+  onIncrement,
+  onRemove,
+}: CartListProps) {
+  return (
+    <section>
+      <h2>Cart ({totalCount})</h2>
+      <ul>
+        {items.map((item) => (
+          <li key={item.id}>
+            <span>{item.title} × {item.qty}</span>
+            <button type="button" onClick={() => onIncrement(item.id)}>+</button>
+            <button type="button" onClick={() => onRemove(item.id)}>Remove</button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 ```
 
-Examples to type: [`../03-hooks/10-hook-recipes.md`](../03-hooks/10-hook-recipes.md).
+### 3.3 Edge Case: Tuple Return Types (`as const`) vs Object Returns
+
+```tsx
+import { useState } from "react";
+
+// Without `as const`, TypeScript infers (boolean | (() => void))[]
+export function useToggle(initial = false) {
+  const [open, setOpen] = useState(initial);
+  const toggle = () => setOpen((prev) => !prev);
+  return [open, toggle] as const; // readonly [boolean, () => void]
+}
+```
+
+### 3.4 Failure Mode & Fix: Context Default & Async `useEffect`
+
+```tsx
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+
+// ❌ BAD: `createContext({} as AuthCtx)` hides missing providers at runtime
+// ❌ BAD: `useEffect(async () => { ... }, [])` returns Promise instead of void | cleanup
+
+// ✅ GOOD: `null` default + narrowing hook
+type AuthContextValue = { userId: string };
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [userId, setUserId] = useState("usr_1");
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve("usr_1").then((id) => {
+      if (!cancelled) setUserId(id);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return <AuthContext value={{ userId }}>{children}</AuthContext>;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (ctx === null) throw new Error("useAuth must be used inside AuthProvider");
+  return ctx;
+}
+```
+
+### 3.5 Modern React 19: `useImperativeHandle` with Native `ref` Prop
+
+```tsx
+import { useImperativeHandle, useRef, type Ref } from "react";
+
+export type FocusableHandle = {
+  focusAndSelect: () => void;
+};
+
+export function CodeInput({ ref }: { ref?: Ref<FocusableHandle> }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useImperativeHandle(ref, () => ({
+    focusAndSelect() {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    },
+  }));
+
+  return <input ref={inputRef} aria-label="Verification code" />;
+}
+```
 
 ---
 
-## `useImperativeHandle`
+## 4. Common Anti-Patterns & Gotchas
 
-Type the exposed handle with an interface, and the ref as an ordinary prop (React 19) or via `forwardRef`:
-
-```tsx
-type FancyInputHandle = { focus: () => void };
-
-function FancyInput({ ref }: { ref: React.Ref<FancyInputHandle> }) { /* ... */ }
-```
-
-Full coverage in [`../16-advanced-react/01-refs-and-imperative-handles.md`](../16-advanced-react/01-refs-and-imperative-handles.md).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| `useState([])` without generic | Inferred as `never[]`; `.push` or `setItems(["a"])` fails | Use `useState<string[]>([])` |
+| `useRef()` with no arguments | React 19 `@types/react` requires an initial value argument | Pass `useRef<number \| undefined>(undefined)` or `useRef<HTMLDivElement>(null)` |
+| `createContext({} as Ctx)` | Silences compiler when provider is missing, causing runtime crashes | Use `createContext<Ctx \| null>(null)` + throwing `useCtx()` hook |
+| Returning `[val, fn]` without `as const` | Inferred as union array `(T \| Fn)[]`, breaking destructuring | Add `as const` or explicit tuple return type `[T, () => void]` |
+| Passing `async` callback to `useEffect` | Returns `Promise<void>` instead of `void \| (() => void)` | Define an inner `async` function and call it inside `useEffect` |
+| Importing `useQuery` in `ui/` hooks | Violates layer boundaries; `ui/` should only hold visual hooks | Keep server/data hooks in `model/` view-models |
 
 ---
 
-## Common mistakes
+## 5. React Internals: Beneath the Abstraction
 
-- **Letting `useState([])` infer `never[]`** — add a generic: `useState<Item[]>([])`.
-- **`useState(null)` without a union** — infers `null` only, so setting an object errors; use `useState<User | null>(null)`.
-- **Forgetting `null` handling on DOM refs** — `ref.current` is `null` until mounted; use `?.`.
-- **Typing a context default with a fake object** (`{} as Value`) — hides missing providers; use `null` plus a throwing hook.
-- **Returning arrays from custom hooks without `as const`** — callers lose tuple types.
-- **Leaving `useCallback` parameters untyped** — they're implicitly `any` under no inference; annotate them.
-- **Using `any` for reducer actions** — use a discriminated union so TypeScript validates each `dispatch`.
-- **Over-annotating** hooks that already infer correctly — noise with no benefit.
+- **Hook Linked List on Fiber**: React stores hooks in a singly linked list on `fiber.memoizedState`. Each `useState`, `useReducer`, or `useRef` node holds its own `memoizedState` and `next` pointer. TypeScript's type parameters do not exist in this linked list—they validate call-site usage at compile time.
+- **React 19 `RefObject<T>`**: In `@types/react` 19, `useRef<HTMLInputElement>(null)` returns `RefObject<HTMLInputElement | null>` (unified with `RefObject` and no longer needing `MutableRefObject` for nullable DOM refs).
+- **React 19 `<Context value={...}>`**: Context objects themselves can be rendered as JSX elements (`<AuthContext value={...}>`), typed via `Context<T>`'s `ProviderProps<T>`.
 
-## Quick summary
+---
 
-- Rely on inference; add `useState<T>` when the initial value doesn't cover every value
-- Model status and actions as discriminated unions
-- DOM refs: `useRef<HTMLElementType>(null)` and handle `null`; value refs: `useRef<T>(initial)`
-- Contexts: default `null` plus a custom hook that narrows and throws outside the provider
-- Annotate `useCallback` parameters; effects need no type arguments
-- Custom hooks: `as const` or an explicit tuple for array returns, objects for many values, generics for arbitrary data
+## 6. Performance, Bundling & React Compiler
 
-## Next
+- **React Compiler 1.0**: Automatically memoizes values inside custom view-model hooks (`useCartViewModel`) and callbacks passed to `ui/` components, removing the need for defensive `useMemo`/`useCallback` wrappers in most hooks.
+- **Stable Object vs Tuple Returns**: Object returns (`{ items, onRemove }`) scale cleanly as `model/` view-models grow without positional destructuring churn; React Compiler tracks individual property dependencies.
+- **Zero Bundle Cost**: `type CartAction` and `interface CartApiClient` are stripped completely during Vite 8.4 builds.
 
-**[`03-generics.md`](./03-generics.md)** shows how to write components and hooks that work with any data type.
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Focus Management Refs**: Typing `useRef<HTMLButtonElement>(null)` or `useRef<HTMLDialogElement>(null)` ensures `.focus()` and `.showModal()` are valid when restoring focus after modal close or validation errors (WCAG 2.2 Focus Appearance & Keyboard Navigation).
+- **Live Regions**: Model toast/error hook states as discriminated unions (`{ status: "error"; message: string }`) so `ui/` reliably renders `role="alert"` when an error state is active.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `domain/` reducers directly with zero React, and test `model/` view-models with `renderHook` + fake `ApiClient`:
+
+```tsx
+import { renderHook, waitFor, act } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { fakeCartApi } from "../api/cartApi";
+import { useCartViewModel } from "./useCartViewModel";
+
+describe("useCartViewModel", () => {
+  it("loads initial items and increments quantity", async () => {
+    const { result } = renderHook(() => useCartViewModel(fakeCartApi));
+
+    await waitFor(() => expect(result.current.totalCount).toBe(1));
+    act(() => result.current.onIncrement("sku-1"));
+    expect(result.current.totalCount).toBe(2);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `useRef<T>(null)` returned `RefObject<T>` (readonly `.current`) | Separate `MutableRefObject<T>` needed for mutable values |
+| **React 18** | StrictMode double-invoked effects; `useSyncExternalStore` introduced | Ensure `useEffect` cleanups are typed `() => void` |
+| **React 19** | `useRef()` requires an initial argument; `useActionState` replaces `useFormState`; `<Context value>` | Pass `useRef<T \| undefined>(undefined)`; use `ref` prop with `useImperativeHandle` |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate Persisted Hook State**: Hooks reading `localStorage` or `URLSearchParams` must parse with Zod in `domain/` rather than trusting `JSON.parse(...) as T`.
+- **Prevent Unhandled Promise Rejections in `useEffect`**: Always handle `.catch()` or `try/catch` inside async effect helpers and set typed error state (`{ status: "error"; message: string }`).
+- **Context Isolation**: Never put sensitive tokens in unguarded global contexts where third-party UI plugins can read them; inject narrow capability interfaces (`AuthApiClient`) into `model/`.
+
+---
+
+## 11. Real-World Case Study
+
+A notification center previously stored `isLoading`, `error`, and `items` in three separate `useState` calls inside a `NotificationBell` component, causing impossible UI states (`isLoading: true` while `error` remained visible). Refactoring:
+1. **`domain/notification.ts`**: Defined `NotificationState` as a discriminated union (`idle` | `loading` | `ready` | `error`) and a pure reducer.
+2. **`api/notificationApi.ts`**: Defined `NotificationApiClient` interface + in-memory fake.
+3. **`model/useNotificationsViewModel.ts`**: Exposed `NotificationViewModel` using `useReducer` + `useEffect` with `cancelled` cleanup.
+4. **`ui/NotificationPanel.tsx`**: Rendered purely from `NotificationViewModel` props.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does useState([]) cause TypeScript errors when you later add items?</summary>
+
+Without a type argument, `useState([])` infers `never[]`. Calling `setItems(["a"])` fails because `string` is not assignable to `never`. Always annotate empty arrays: `useState<string[]>([])`.
+</details>
+
+<details>
+<summary>2. What changed about useRef typing in React 19 (@types/react 19)?</summary>
+
+In React 19 types, `useRef` requires an initial argument (`useRef<number | undefined>(undefined)` instead of `useRef()`), and `useRef<HTMLInputElement>(null)` returns `RefObject<HTMLInputElement | null>`, making `null` handling explicit.
+</details>
+
+<details>
+<summary>3. How do you type a Context so consumers never have to check for null?</summary>
+
+Initialize `createContext<ThemeValue | null>(null)` and export a custom hook `useTheme(): ThemeValue` that checks `if (ctx === null) throw new Error(...)` and returns the narrowed non-null value.
+</details>
+
+<details>
+<summary>4. Why do custom hooks returning arrays need `as const`?</summary>
+
+TypeScript infers `[value, setValue]` as `(boolean | Dispatch<SetStateAction<boolean>>)[]` (an array of a union). Adding `as const` preserves positional types as a `readonly [boolean, ...]` tuple.
+</details>
+
+<details>
+<summary>5. Why does TypeScript reject useEffect(async () => { ... }, [])?</summary>
+
+`useEffect` expects a setup function returning `void` or a cleanup function `() => void`. An `async` function always returns a `Promise`, which React cannot invoke as a cleanup function.
+</details>
+
+<details>
+<summary>6. How do you get exhaustive checking in a useReducer switch statement?</summary>
+
+Type `action` as a discriminated union, specify the reducer's return type (`: State`), and add a `default: return assertNever(action)` helper where `assertNever(x: never): never`.
+</details>
+
+<details>
+<summary>7. Do useCallback parameters get inferred automatically?</summary>
+
+No, unless `useCallback` is passed directly to a contextually typed prop. When assigning `const fn = useCallback((id: string) => ..., [])`, annotate parameter types explicitly.
+</details>
+
+<details>
+<summary>8. How does useImperativeHandle work with React 19 ref props?</summary>
+
+Accept `ref?: Ref<MyHandle>` directly in the component's props and pass it as the first argument to `useImperativeHandle(ref, () => ({ ... }))`—no `forwardRef` wrapper needed.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Nullable User State</summary>
+
+Write a `useState` declaration for `user` that starts as `null` and later holds `{ id: string; email: string }`, plus a narrow guard before rendering `user.email`.
+
+```tsx
+import { useState } from "react";
+
+type User = { id: string; email: string };
+
+export function UserGreeting() {
+  const [user, setUser] = useState<User | null>(null);
+  if (user === null) {
+    return <button type="button" onClick={() => setUser({ id: "1", email: "a@b.com" })}>Load</button>;
+  }
+  return <p>{user.email}</p>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Tuple Hook with `as const`</summary>
+
+Create `useCounter(initial = 0)` returning `[count, increment, reset] as const`.
+
+```ts
+import { useState } from "react";
+
+export function useCounter(initial = 0) {
+  const [count, setCount] = useState(initial);
+  const increment = () => setCount((c) => c + 1);
+  const reset = () => setCount(initial);
+  return [count, increment, reset] as const;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Discriminated Union Reducer</summary>
+
+Implement a `domain/modalReducer.ts` with `"open"` (payload `itemId: string`) and `"close"` actions.
+
+```ts
+export type ModalState = { status: "closed" } | { status: "open"; itemId: string };
+export type ModalAction = { type: "open"; itemId: string } | { type: "close" };
+
+export function modalReducer(_state: ModalState, action: ModalAction): ModalState {
+  switch (action.type) {
+    case "open":
+      return { status: "open", itemId: action.itemId };
+    case "close":
+      return { status: "closed" };
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Safe Context Factory Hook</summary>
+
+Create a `LocaleContext` with `null` default, React 19 `<LocaleContext value={...}>`, and a throwing `useLocale()` hook.
+
+```tsx
+import { createContext, useContext, type ReactNode } from "react";
+
+type LocaleContextValue = { locale: "en" | "fr" };
+const LocaleContext = createContext<LocaleContextValue | null>(null);
+
+export function LocaleProvider({ locale, children }: LocaleContextValue & { children: ReactNode }) {
+  return <LocaleContext value={{ locale }}>{children}</LocaleContext>;
+}
+
+export function useLocale(): LocaleContextValue {
+  const ctx = useContext(LocaleContext);
+  if (!ctx) throw new Error("useLocale must be used inside LocaleProvider");
+  return ctx;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Async Effect with Cancellation Guard</summary>
+
+Write a `useSearchResults(query: string, api: { search(q: string): Promise<string[]> })` hook using a discriminated `FetchState` union and cancellation flag.
+
+```ts
+import { useEffect, useState } from "react";
+
+type FetchState =
+  | { status: "loading" }
+  | { status: "success"; items: string[] }
+  | { status: "error"; message: string };
+
+export function useSearchResults(
+  query: string,
+  api: { search(q: string): Promise<string[]> }
+): FetchState {
+  const [state, setState] = useState<FetchState>({ status: "loading" });
+
+  useEffect(() => {
+    let active = true;
+    api.search(query)
+      .then((items) => active && setState({ status: "success", items }))
+      .catch((err: unknown) =>
+        active && setState({ status: "error", message: err instanceof Error ? err.message : "Error" })
+      );
+    return () => {
+      active = false;
+    };
+  }, [query, api]);
+
+  return state;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): View-Model Hook Test with Fake ApiClient</summary>
+
+Write a Vitest `renderHook` test for `useSearchResults` using an in-memory fake API.
+
+```ts
+import { renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { useSearchResults } from "./useSearchResults";
+
+describe("useSearchResults", () => {
+  it("transitions to success with results", async () => {
+    const fakeApi = { search: async (q: string) => [`result:${q}`] };
+    const { result } = renderHook(() => useSearchResults("hooks", fakeApi));
+    await waitFor(() => expect(result.current.status).toBe("success"));
+    if (result.current.status === "success") {
+      expect(result.current.items).toEqual(["result:hooks"]);
+    }
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Typing Events](./01-typing-events.md) | [Module Index](./README.md) | [Next: Generics →](./03-generics.md)

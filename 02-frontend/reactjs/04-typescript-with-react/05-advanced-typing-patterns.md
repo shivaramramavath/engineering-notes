@@ -1,301 +1,474 @@
 # Advanced Typing Patterns
 
-Patterns that use TypeScript's type system to make **invalid states unrepresentable**: props that can't be combined wrongly, exhaustive handling of every case, polymorphic components, and runtime-validated data. These build on everything earlier in this chapter.
-
-## Prerequisites
-
-[`02-typing-hooks.md`](./02-typing-hooks.md), [`03-generics.md`](./03-generics.md), and [`04-utility-types.md`](./04-utility-types.md)
+- **Topic**: `04-typescript-with-react`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Discriminated unions, `never` constraints, and template literal types are erased at compile time; Zod v4 boundary validation runs in `domain/`/`api/`.
 
 ---
 
-## 1. Discriminated unions for props
+## 1. Concept Overview
 
-When props only make sense in certain combinations, a union of object types — tagged by a shared **discriminant** property — expresses that precisely.
+Advanced TypeScript patterns aim for one goal: **making invalid states unrepresentable**. Instead of relying on boolean flag soup (`isLoading`, `isError`, `data` all optional) or trusting `as User` casts at API boundaries, you encode legal state transitions and prop combinations directly in the type system.
 
-### The problem: flags that can contradict
-
-```tsx
-// ❌ Which combinations are valid? Can there be data AND an error?
-type Props = {
-  isLoading?: boolean;
-  error?: Error;
-  data?: User[];
-};
+```text
+api/ (Zod parse at boundary) ──▶ model/ (Discriminated ViewModel union) ──▶ ui/ (Exhaustive switch + assertNever)
 ```
 
-### The solution
+---
+
+## 2. Key Mechanics & Architecture
+
+### Discriminated Unions & `never` Exclusions
+
+A **discriminant** is a shared literal property (`status`, `variant`, `kind`) that TypeScript uses to narrow a union inside `switch` or `if` blocks. When no natural discriminant exists (e.g., controlled vs uncontrolled inputs), `never` forbids mutually exclusive props from appearing together.
+
+### Exhaustiveness Checking (`assertNever`)
+
+```ts
+export function assertNever(value: never): never {
+  throw new Error(`Unhandled discriminated union member: ${JSON.stringify(value)}`);
+}
+```
+
+Adding a new union variant without updating every `switch` immediately fails `tsc --noEmit`.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Compile-time narrowing (`tsgo`); `assertNever` acts as a runtime safety net if untyped JS calls in |
+| **Batching Semantics** | N/A |
+| **StrictMode Behavior** | Pure `switch` rendering over discriminated props is idempotent across StrictMode double-renders |
+| **React Compiler Impact** | React Compiler 1.0 narrows and memoizes branches cleanly when `props.status` is checked before destructuring |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 Basic: Discriminated Union Props & `never` Variant Exclusion
 
 ```tsx
-type Props =
-  | { status: "loading" }
-  | { status: "error"; error: Error }
-  | { status: "success"; data: User[] };
+type ActionButtonProps =
+  | { variant: "link"; href: string; label: string; onClick?: never }
+  | { variant: "button"; onClick: () => void; label: string; href?: never };
 
-function UserList(props: Props) {
-  switch (props.status) {
-    case "loading":
-      return <Spinner />;
-    case "error":
-      return <p>{props.error.message}</p>;      // error exists here
-    case "success":
-      return <ul>{props.data.map(/* ... */)}</ul>;  // data exists here
+export function ActionButton(props: ActionButtonProps) {
+  if (props.variant === "link") {
+    return <a href={props.href}>{props.label}</a>;
   }
-}
-
-<UserList status="success" data={users} />        // ✅
-<UserList status="success" />                     // ❌ data is required
-<UserList status="loading" data={users} />        // ❌ data not allowed
-```
-
-Checking `props.status` **narrows** the type, so each branch sees only valid fields. The same technique works for reducer actions ([`02-typing-hooks.md`](./02-typing-hooks.md)) and state.
-
-### Variant props
-
-```tsx
-type ButtonProps =
-  | { variant: "link"; href: string; onClick?: never }
-  | { variant: "button"; onClick: () => void; href?: never };
-```
-
-`never` on the other branch's property forbids passing both. Don't destructure props too early in the component; destructuring before checking the discriminant loses the narrowing in some cases, so check `props.variant` first (or destructure inside each branch).
-
----
-
-## 2. Mutually exclusive props without a discriminant
-
-Sometimes there's no natural tag — either prop A **or** prop B, never both. Use `never` to forbid the other:
-
-```tsx
-type ControlledProps = { value: string; onChange: (v: string) => void; defaultValue?: never };
-type UncontrolledProps = { defaultValue?: string; value?: never; onChange?: never };
-
-type InputProps = ControlledProps | UncontrolledProps;
-```
-
-This encodes the controlled/uncontrolled rule from [`../06-forms/00-controlled-and-uncontrolled-inputs.md`](../06-forms/00-controlled-and-uncontrolled-inputs.md) in the type system. Use sparingly; unions of many shapes get hard to read.
-
----
-
-## 3. Exhaustiveness checking
-
-Make the compiler tell you when you forget to handle a new case, with a `never` check:
-
-```tsx
-type Shape =
-  | { kind: "circle"; radius: number }
-  | { kind: "square"; size: number };
-
-function assertNever(value: never): never {
-  throw new Error(`Unhandled case: ${JSON.stringify(value)}`);
-}
-
-function area(shape: Shape): number {
-  switch (shape.kind) {
-    case "circle":
-      return Math.PI * shape.radius ** 2;
-    case "square":
-      return shape.size ** 2;
-    default:
-      return assertNever(shape);   // error if a new kind is added but not handled
-  }
-}
-```
-
-If you later add `{ kind: "triangle" }` to `Shape` and forget a `case`, the `default` branch receives a non-`never` value, and TypeScript reports an error **at compile time**. Ideal for reducers and status-driven UI.
-
----
-
-## 4. Polymorphic components (`as` prop)
-
-A component that can render as different elements while keeping the correct props for each:
-
-```tsx
-import type { ElementType, ComponentPropsWithoutRef } from "react";
-
-type PolymorphicProps<E extends ElementType, P = object> = P &
-  Omit<ComponentPropsWithoutRef<E>, keyof P | "as"> & {
-    as?: E;
-  };
-
-type TextOwnProps = { size?: "sm" | "md" | "lg" };
-
-function Text<E extends ElementType = "span">({
-  as,
-  size = "md",
-  ...rest
-}: PolymorphicProps<E, TextOwnProps>) {
-  const Component: ElementType = as ?? "span";
-  return <Component className={`text-${size}`} {...rest} />;
-}
-
-<Text>default span</Text>
-<Text as="h1" size="lg">heading</Text>
-<Text as="a" href="/home">link</Text>          // ✅ href is valid for "a"
-<Text as="span" href="/home">oops</Text>       // ❌ href is not valid for "span"
-```
-
-How it works:
-
-- `E` is the element or component chosen via `as`, defaulting to `"span"`.
-- `ComponentPropsWithoutRef<E>` supplies that element's native props.
-- `Omit<…, keyof P | "as">` prevents conflicts with your own props.
-- The inner `Component: ElementType` annotation avoids a deep inference problem when spreading `rest`.
-
-Typing `ref` on polymorphic components is more involved; in React 19, `ref` is a regular prop, which simplifies it. Often a library (Radix's `asChild` with `Slot`) is a better choice for production components — see [`../05-component-design/01-composition-patterns.md`](../05-component-design/01-composition-patterns.md).
-
----
-
-## 5. Typed context with a safe provider
-
-A reusable pattern for a context that can never be `null` to consumers is covered in [`02-typing-hooks.md`](./02-typing-hooks.md) and generalized with a factory in [`03-generics.md`](./03-generics.md). For compound components, the same idea applies: the child components read the parent's context through a typed hook ([`../05-component-design/02-compound-components.md`](../05-component-design/02-compound-components.md)).
-
----
-
-## 6. Typing data from outside your code
-
-TypeScript types **disappear at runtime**. Data from APIs, `localStorage`, URL parameters, and form input hasn't been checked against your types, so casting it (`as User`) only lies to the compiler:
-
-```tsx
-// ❌ Trusts the server blindly
-const user = (await res.json()) as User;
-```
-
-Validate at the boundary with a schema and **derive the type from the schema**:
-
-```tsx
-import { z } from "zod";
-
-const userSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  email: z.string().email(),
-  role: z.enum(["user", "admin"]),
-});
-
-type User = z.infer<typeof userSchema>;
-
-async function fetchUser(id: string): Promise<User> {
-  const res = await fetch(`/api/users/${id}`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return userSchema.parse(await res.json());   // throws if the shape is wrong
-}
-```
-
-Now `User` is true at runtime *and* compile time. Integrations: forms ([`../06-forms/01-form-validation.md`](../06-forms/01-form-validation.md)), API clients ([`../11-api-integration/02-api-client.md`](../11-api-integration/02-api-client.md), [`../20-frontend-architecture/02-api-architecture.md`](../20-frontend-architecture/02-api-architecture.md)).
-
----
-
-## 7. `unknown`, type guards, and assertions
-
-Use `unknown` instead of `any` when you don't know a value's type; it forces you to check before use:
-
-```tsx
-try {
-  await save();
-} catch (err: unknown) {
-  if (err instanceof Error) setMessage(err.message);
-  else setMessage("Something went wrong");
-}
-```
-
-A **type guard** packages a check so TypeScript narrows for you:
-
-```tsx
-function isUser(value: unknown): value is User {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    "id" in value &&
-    "name" in value
+    <button type="button" onClick={props.onClick}>
+      {props.label}
+    </button>
   );
 }
 ```
 
-Prefer schema validation for anything non-trivial; hand-written guards drift from the real shape.
+### 3.2 Realistic (Layered): Zod Boundary + Discriminated View-Model + Exhaustive `ui/`
 
----
+```ts
+// domain/invoice.ts (Pure TS + Zod v4)
+import { z } from "zod";
 
-## 8. Template literal and literal-union types
+export const invoiceSchema = z.object({
+  id: z.string(),
+  amountCents: z.number().int().nonnegative(),
+  status: z.enum(["pending", "paid", "overdue"]),
+});
 
-Build precise string types from smaller pieces:
+export type Invoice = z.infer<typeof invoiceSchema>;
 
-```tsx
-type Size = "sm" | "md" | "lg";
-type Color = "red" | "blue";
-type ButtonClass = `btn-${Size}-${Color}`;    // "btn-sm-red" | "btn-sm-blue" | ...
-
-type EventName = "click" | "hover";
-type HandlerProp = `on${Capitalize<EventName>}`;   // "onClick" | "onHover"
+export function assertNever(x: never): never {
+  throw new Error(`Unexpected state: ${JSON.stringify(x)}`);
+}
 ```
 
-Useful for design-token props, class names, and typed route paths. Don't go overboard: huge combinatorial unions slow the compiler.
+```ts
+// api/invoiceApi.ts (Validates untrusted JSON at runtime — never `as Invoice`)
+import { invoiceSchema, type Invoice } from "../domain/invoice";
 
----
-
-## 9. Constants as the source of truth
-
-Derive unions from `as const` objects instead of retyping them ([`04-utility-types.md`](./04-utility-types.md)):
-
-```tsx
-const STATUS = { idle: "idle", loading: "loading", done: "done" } as const;
-type Status = (typeof STATUS)[keyof typeof STATUS];
-```
-
----
-
-## 10. Typed render props and children as function
-
-```tsx
-type ToggleProps = {
-  children: (state: { on: boolean; toggle: () => void }) => ReactNode;
-};
-
-function Toggle({ children }: ToggleProps) {
-  const [on, setOn] = useState(false);
-  return <>{children({ on, toggle: () => setOn((o) => !o) })}</>;
+export interface InvoiceApiClient {
+  getInvoice(id: string): Promise<Invoice>;
 }
 
-<Toggle>{({ on, toggle }) => <button onClick={toggle}>{on ? "On" : "Off"}</button>}</Toggle>
+export function createHttpInvoiceApi(baseUrl: string): InvoiceApiClient {
+  return {
+    async getInvoice(id) {
+      const res = await fetch(`${baseUrl}/invoices/${id}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return invoiceSchema.parse(await res.json());
+    },
+  };
+}
 ```
 
-Render props are mostly replaced by hooks ([`../05-component-design/03-legacy-component-patterns.md`](../05-component-design/03-legacy-component-patterns.md)), but the typing is straightforward and still appears in libraries.
+```ts
+// model/useInvoiceViewModel.ts
+import { useEffect, useState } from "react";
+import type { InvoiceApiClient } from "../api/invoiceApi";
+import type { Invoice } from "../domain/invoice";
+
+export type InvoiceViewModel =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; invoiceId: string; amountLabel: string };
+
+export function useInvoiceViewModel(
+  id: string,
+  api: InvoiceApiClient
+): InvoiceViewModel {
+  const [vm, setVm] = useState<InvoiceViewModel>({ status: "loading" });
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getInvoice(id)
+      .then((inv: Invoice) => {
+        if (!active) return;
+        setVm({
+          status: "ready",
+          invoiceId: inv.id,
+          amountLabel: `$${(inv.amountCents / 100).toFixed(2)}`,
+        });
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setVm({
+          status: "error",
+          message: err instanceof Error ? err.message : "Failed to load invoice",
+        });
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, api]);
+
+  return vm;
+}
+```
+
+```tsx
+// ui/InvoiceStatusView.tsx (Pure presentational exhaustive switch)
+export type InvoiceStatusViewProps =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; invoiceId: string; amountLabel: string };
+
+export function InvoiceStatusView(props: InvoiceStatusViewProps) {
+  switch (props.status) {
+    case "loading":
+      return <p aria-busy="true">Loading invoice...</p>;
+    case "error":
+      return <p role="alert">{props.message}</p>;
+    case "ready":
+      return (
+        <article>
+          <h2>Invoice {props.invoiceId}</h2>
+          <p>{props.amountLabel}</p>
+        </article>
+      );
+  }
+}
+```
+
+### 3.3 Edge Case: Compound Components with Typed Context
+
+```tsx
+import { createContext, useContext, useState, type ReactNode } from "react";
+
+type TabsContextValue = { activeId: string; setActiveId: (id: string) => void };
+const TabsContext = createContext<TabsContextValue | null>(null);
+
+function useTabsContext(): TabsContextValue {
+  const ctx = useContext(TabsContext);
+  if (!ctx) throw new Error("Tabs subcomponents must be used inside <Tabs>");
+  return ctx;
+}
+
+export function Tabs({ defaultId, children }: { defaultId: string; children: ReactNode }) {
+  const [activeId, setActiveId] = useState(defaultId);
+  return <TabsContext value={{ activeId, setActiveId }}>{children}</TabsContext>;
+}
+
+Tabs.Tab = function Tab({ id, children }: { id: string; children: ReactNode }) {
+  const { activeId, setActiveId } = useTabsContext();
+  return (
+    <button type="button" aria-selected={activeId === id} onClick={() => setActiveId(id)}>
+      {children}
+    </button>
+  );
+};
+```
+
+### 3.4 Failure Mode & Fix: Destructuring Before Narrowing
+
+```tsx
+// ❌ BAD: Destructuring `props` before checking `props.status` can break narrowing in TS
+// function Broken({ status, message }: InvoiceStatusViewProps) { ... }
+
+// ✅ GOOD: Check `props.status` first, then read branch-specific fields
+export function SafeView(props: InvoiceStatusViewProps) {
+  if (props.status === "error") {
+    return <p role="alert">{props.message}</p>;
+  }
+  return null;
+}
+```
+
+### 3.5 Modern React 19: Template Literal Tokens & Typed Render Props
+
+```tsx
+import type { ReactNode } from "react";
+
+type SpaceScale = "sm" | "md" | "lg";
+type PaddingClass = `p-${SpaceScale}`; // "p-sm" | "p-md" | "p-lg"
+
+type DisclosureProps = {
+  padding?: PaddingClass;
+  children: (state: { open: boolean; toggle: () => void }) => ReactNode;
+};
+```
 
 ---
 
-## When to stop
+## 4. Common Anti-Patterns & Gotchas
 
-Types are a tool, not the goal. Signs you've gone too far:
-
-- Teammates can't read the type without a 10-minute explanation.
-- Compiler errors are cryptic walls of text.
-- You're adding `as` casts to satisfy your own clever types.
-- The editor slows down.
-
-Prefer a simpler API (fewer variants, separate components) to a heroic type. Aim for **types that make the common mistakes impossible and the common usage easy**.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Optional flag soup (`isLoading?`, `error?`, `data?`) | Allows contradictory states (`isLoading: true` + `error`) | Model as a discriminated union (`status: "loading" \| "error" \| "ready"`) |
+| Casting `await res.json() as User` | Types vanish at runtime; malformed payloads crash UI | Validate with Zod in `api/`/`domain/` and derive `z.infer` |
+| Catching `catch (err: any)` | Disables type checking on error objects | Use `catch (err: unknown)` and narrow with `err instanceof Error` |
+| Destructuring union props in parameter list | Loses correlation between discriminant and payload fields | Accept `props: UnionProps` and narrow via `props.status` |
+| Omitting `assertNever` in `switch` | New union members silently fall through | Add `default: return assertNever(x)` |
+| Massive combinatorial template literals | Exponentially expands union size and slows `tsc` | Keep template literal combinations small and bounded |
 
 ---
 
-## Common mistakes
+## 5. React Internals: Beneath the Abstraction
 
-- **Optional-flag soup** (`isLoading?`, `error?`, `data?`) — use a discriminated union.
-- **Destructuring before narrowing** — can break discriminated-union narrowing; check the tag first.
-- **Casting API data with `as`** — validate with a schema and derive the type.
-- **Forgetting an exhaustiveness check** — new variants silently fall through; add `assertNever`.
-- **`any` for caught errors or unknown data** — use `unknown` and narrow.
-- **Overly clever polymorphic types** — consider `asChild`/`Slot` or two components.
-- **Giant combinatorial literal types** — hurt compile times and readability.
-- **Hand-written type guards for complex shapes** — use a schema validator.
+- **Structural vs Discriminated Narrowing**: TypeScript's control-flow analyzer tracks `props.status` across `switch` and `if` statements. When `props` is kept intact (`props: Props`), TypeScript narrows the entire object type per branch.
+- **Runtime Boundary Safety**: React's reconciliation trusts that props passed to `ui/` match their runtime types; Zod v4 `schema.parse()` in `api/` guarantees that promise holds at runtime.
 
-## Quick summary
+---
 
-- Use discriminated unions so props and state can't be combined wrongly
-- Forbid conflicting props with `never` in union branches
-- Add `assertNever` for compile-time exhaustiveness
-- Type polymorphic components with `ElementType` and `ComponentPropsWithoutRef<E>`
-- Validate external data with a schema and derive types via `z.infer`
-- Prefer `unknown` plus narrowing to `any`
-- Keep types readable: simpler APIs beat clever types
+## 6. Performance, Bundling & React Compiler
 
-## Next
+- **Compiler Check**: Keep template literal unions under ~100 members so TypeScript 7.0 (`tsgo`) stays instantaneous.
+- **Zod v4**: `zod/v4` `z.compile()` and faster parsing reduce runtime validation overhead in `api/` adapters, while tree-shaking cleanly in Vite 8.4.
 
-You've finished the TypeScript chapter. Continue to **[`../05-component-design/README.md`](../05-component-design/README.md)** to design reusable component APIs using these tools. For form-specific schema usage, see [`../06-forms/01-form-validation.md`](../06-forms/01-form-validation.md).
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Discriminated unions enforce accessible pairings—for example, `ActionButton` guarantees `variant="link"` renders `<a href>` (preserving native link navigation and right-click "Open in new tab") while `variant="button"` renders `<button type="button">` (WCAG 2.2 Name, Role, Value).
+- Exhaustive `status` views ensure `"loading"` renders `aria-busy="true"` and `"error"` renders `role="alert"`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { InvoiceStatusView } from "./InvoiceStatusView";
+
+describe("InvoiceStatusView", () => {
+  it("renders alert on error and amount when ready", () => {
+    const { rerender } = render(<InvoiceStatusView status="error" message="Network timeout" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Network timeout");
+
+    rerender(<InvoiceStatusView status="ready" invoiceId="INV-9" amountLabel="$42.00" />);
+    expect(screen.getByText("$42.00")).toBeInTheDocument();
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Compound components used `<Ctx.Provider value={...}>` | Standardize on `null` context default + throwing hook |
+| **React 18** | `useSyncExternalStore` added for external state narrowing | Discriminated unions remain the standard for async UI state |
+| **React 19** | `<Ctx value={...}>` shorthand; `useActionState` returns typed state unions | Model action responses as discriminated unions (`{ ok: true } \| { ok: false; error: string }`) |
+
+---
+
+## 10. Security & Hardening
+
+- **Never trust `as` casts on external JSON, URL params, or `localStorage`**: Always parse with Zod in `domain/`/`api/` before entering `model/`.
+- **Safe `unknown` Error Handling**: Never render raw `err` objects; narrow `err instanceof Error` and map internal errors to safe user-facing messages in `model/`.
+
+---
+
+## 11. Real-World Case Study
+
+A checkout payment widget suffered from race conditions where both `errorBanner` and `confirmationReceipt` appeared simultaneously due to independent boolean flags (`isPaid`, `hasError`). Refactoring:
+1. Replaced flags with `PaymentViewModel = { status: "idle" } | { status: "processing" } | { status: "failed"; reason: string } | { status: "succeeded"; receiptId: string }`.
+2. Validated gateway responses with Zod in `api/paymentApi.ts`.
+3. Rendered `ui/PaymentWidget.tsx` via an exhaustive `switch (props.status)` with `assertNever`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why are discriminated unions better than optional boolean flags for component state?</summary>
+
+Optional flags (`isLoading?`, `error?`, `data?`) allow impossible combinations like `isLoading: true` with `error` set. A discriminated union (`status: "loading" | "error" | "success"`) makes invalid combinations unrepresentable at compile time.
+</details>
+
+<details>
+<summary>2. How do you forbid two props from being passed together without a discriminant?</summary>
+
+Use a union with `never` on the conflicting keys: `{ value: string; onChange: (v: string) => void; defaultValue?: never } | { defaultValue?: string; value?: never; onChange?: never }`.
+</details>
+
+<details>
+<summary>3. Why can destructuring a discriminated union prop in the function parameter break narrowing?</summary>
+
+Once destructured into standalone variables (`const { status, data } = props`), TypeScript may not correlate `status === "success"` with `data` being defined in older/complex patterns. Keep `props` intact and check `props.status` first.
+</details>
+
+<details>
+<summary>4. How does `assertNever` provide compile-time exhaustiveness checking?</summary>
+
+`assertNever` accepts `never`. In a `switch` over a union, if every member is handled, the `default` branch narrows the value to `never`. If a new union member is added later, `default` receives that member instead of `never`, triggering a compile error.
+</details>
+
+<details>
+<summary>5. Why is `as User` on `res.json()` dangerous, and what is the fix?</summary>
+
+TypeScript types are erased at runtime, so `as User` performs zero runtime checks. Parse the JSON with a Zod schema (`userSchema.parse(data)`) in `api/`/`domain/` and derive `type User = z.infer<typeof userSchema>`.
+</details>
+
+<details>
+<summary>6. Why should caught errors be typed as `unknown` instead of `any`?</summary>
+
+Any value can be thrown in JavaScript (not just `Error` instances). Typing `catch (err: unknown)` forces you to narrow with `err instanceof Error` before reading `err.message`.
+</details>
+
+<details>
+<summary>7. How do you type compound components like `Tabs` and `Tabs.Tab`?</summary>
+
+Create a strict context (`createContext<TabsContext | null>(null)`), attach subcomponents as properties on the parent function (`Tabs.Tab = Tab`), and throw in a custom hook if a subcomponent is rendered outside `<Tabs>`.
+</details>
+
+<details>
+<summary>8. When should you stop adding type-level complexity?</summary>
+
+When compiler errors become unreadable, teammates need long explanations, or you find yourself adding `as` casts to satisfy your own types. Split into two focused components instead.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Discriminated Alert Card</summary>
+
+Create `AlertCard` where `actionLabel` and `onAction` are required only when `variant="actionable"`.
+
+```tsx
+type AlertCardProps =
+  | { variant: "info"; message: string }
+  | { variant: "actionable"; message: string; actionLabel: string; onAction: () => void };
+
+export function AlertCard(props: AlertCardProps) {
+  return (
+    <div>
+      <p>{props.message}</p>
+      {props.variant === "actionable" && (
+        <button type="button" onClick={props.onAction}>{props.actionLabel}</button>
+      )}
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Safe `unknown` Error Formatter</summary>
+
+Write `toErrorMessage(err: unknown): string` without using `any`.
+
+```ts
+export function toErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  return "Unknown error";
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Exhaustive `switch` with `assertNever`</summary>
+
+Implement `getBadgeText(state: { kind: "draft" } | { kind: "published"; date: string }): string` using `assertNever`.
+
+```ts
+function assertNever(x: never): never {
+  throw new Error(`Unhandled: ${JSON.stringify(x)}`);
+}
+
+export function getBadgeText(
+  state: { kind: "draft" } | { kind: "published"; date: string }
+): string {
+  switch (state.kind) {
+    case "draft":
+      return "Draft";
+    case "published":
+      return `Published ${state.date}`;
+    default:
+      return assertNever(state);
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Controlled vs Uncontrolled `never` Union</summary>
+
+Type `ToggleInputProps` so callers pass either `{ checked: boolean; onChange: (v: boolean) => void }` or `{ defaultChecked?: boolean }`, never both.
+
+```tsx
+type ToggleInputProps =
+  | { checked: boolean; onChange: (v: boolean) => void; defaultChecked?: never }
+  | { defaultChecked?: boolean; checked?: never; onChange?: never };
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Template Literal Event Prop Map</summary>
+
+Use template literals to generate `"onOpen" | "onClose"` from `"open" | "close"`.
+
+```ts
+type ModalEvent = "open" | "close";
+type ModalHandlerProp = `on${Capitalize<ModalEvent>}`;
+type ModalCallbacks = Partial<Record<ModalHandlerProp, () => void>>;
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Zod Boundary Parser in `api/`</summary>
+
+Write a `fetchConfig` function that parses `unknown` JSON with Zod and rejects malformed payloads.
+
+```ts
+import { z } from "zod";
+
+const configSchema = z.object({ featureEnabled: z.boolean(), maxRetries: z.number().int() });
+export type AppConfig = z.infer<typeof configSchema>;
+
+export function parseAppConfig(raw: unknown): AppConfig {
+  return configSchema.parse(raw);
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Utility Types](./04-utility-types.md) | [Module Index](./README.md) | [Next: Typing Refs and Props in React 19 →](./06-typing-refs-and-props-in-19.md)

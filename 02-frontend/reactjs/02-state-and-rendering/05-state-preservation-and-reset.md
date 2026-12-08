@@ -1,202 +1,493 @@
 # State Preservation and Reset
 
-State isn't stored inside your component function. React stores it, and associates it with a **position in the render tree**. That one fact explains why some components keep their state when you expect them to reset, and why others lose it when you expect them to stay. This file gives the rules and the tools (`key`, lifting, CSS hiding) to control it.
-
-## Prerequisites
-
-[`04-component-lifecycle.md`](./04-component-lifecycle.md) and keys from [`../01-fundamentals/05-lists-and-keys.md`](../01-fundamentals/05-lists-and-keys.md).
-
----
-
-## The core rule
-
-> React keeps a component's state as long as **the same component type** is rendered **at the same position** in the tree. If either changes, the state is destroyed.
-
-The "position" is its place in the tree structure — not in your JSX file.
+- **Topic**: `02-state-and-rendering`
+- **React version**: React 19.3+ (including React 19.2+ `<Activity>`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `<Activity>` is a built-in React 19.2+ component with zero extra bundle cost; it preserves state and DOM while cleaning up effects when `mode="hidden"`.
 
 ---
 
-## State is tied to the tree position
+## 1. Concept Overview
 
-```jsx
-function App() {
-  return (
-    <div>
-      <Counter />   {/* position 0 */}
-      <Counter />   {/* position 1 */}
-    </div>
-  );
-}
+React does **not** store state inside your component function. React stores state on the **Fiber node** associated with a **position and type in the render tree**. That single rule explains both why components sometimes keep state unexpectedly when props change, and why they lose state when wrapped in a different tag or conditionally unmounted.
+
+> **Core Rule:** React preserves a component's state as long as **the same component type** is rendered **at the same position** with **the same `key`**. If type, position, or `key` changes, React destroys the old state and mounts a fresh instance.
+
+```text
+Same Type + Same Position + Same Key ──> State Preserved (props updated)
+Different Type OR Different Position ──> Old Unmounted (State Destroyed) -> New Mounted
+Same Type + Different `key`          ──> Old Unmounted (State Destroyed) -> New Mounted
+React 19.2 <Activity mode="hidden">  ──> DOM Hidden + Effects Cleaned Up + State Preserved!
 ```
 
-These are two separate counters because they sit at different positions. Each has its own state.
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **Identity keys** (`key={contact.id}`) are passed from `model/` containers to `ui/` views when switching entities.
+- **`<Activity mode={...}>`** wraps tab panels or sidebars in `model/` containers so `ui/` subtrees retain local input drafts without keeping effects active while hidden.
 
-### Same component, same position → state preserved
+---
 
-```jsx
-function App() {
+## 2. Key Mechanics & Architecture
+
+### What Preserves vs. Resets State
+
+| Scenario | State Outcome |
+| :--- | :--- |
+| Same component type, same position, same `key` | **Preserved** |
+| Same type & position, different `key` (e.g., `<Chat key={to.id} />`) | **Reset** (old unmounts, new mounts) |
+| Different component or HTML element type at same position (`<div>` ↔ `<section>`) | **Reset** (entire subtree destroyed) |
+| Conditionally unmounted (`{show && <Panel />}` becomes `false`) | **Destroyed** (slot preserved as `null` for siblings) |
+| Component defined *inside* another component | **Reset on every parent render** (new function reference = new type!) |
+| Wrapped in React 19.2 `<Activity mode="hidden">` | **Preserved** (DOM hidden via `display: none`, effects torn down, low-priority background updates) |
+
+### React 19.2 `<Activity>` vs. Conditional Rendering vs. CSS Hiding
+
+1. **`{isOpen && <Tab />}`**: Unmounts completely; destroys all state and DOM.
+2. **CSS `style={{ display: isOpen ? 'block' : 'none' }}`**: Keeps DOM and state, but **effects stay active** (timers/subscriptions keep running) and updates render at normal priority.
+3. **`<Activity mode={isOpen ? 'visible' : 'hidden'}>` (React 19.2+)**: Hides DOM visually, **runs effect cleanups** (pausing timers/subscriptions), **preserves component state & DOM nodes**, and defers hidden updates at low priority!
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Tree position & `key` matching occur during **Render** (reconciliation); `<Activity>` hides DOM and cleans up effects during **Commit**. |
+| **Batching Semantics** | Switching `key` or `<Activity mode>` batches unmount/hide and mount/show within a single commit. |
+| **StrictMode Behavior** | Double-renders and double-runs effects on `<Activity mode="visible">` transitions to verify effect cleanup symmetry. |
+| **React Compiler Impact** | React Compiler 1.0 preserves component identity stability; never define nested components inside render functions. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Same Type & Position Preserves State vs. Different Type Resets (Basic)
+
+```tsx
+import { useState } from 'react';
+
+function Counter({ label }: { label: string }) {
+  const [count, setCount] = useState(0);
+  return (
+    <button type="button" onClick={() => setCount((c) => c + 1)}>
+      {label}: {count}
+    </button>
+  );
+}
+
+export function PositionDemo() {
   const [isFancy, setIsFancy] = useState(false);
 
   return (
     <div>
-      {isFancy ? <Counter isFancy={true} /> : <Counter isFancy={false} />}
-      <button onClick={() => setIsFancy(!isFancy)}>Toggle</button>
+      {/* Same type <Counter /> at position 0 -> count is PRESERVED */}
+      {isFancy ? <Counter label="Fancy" /> : <Counter label="Plain" />}
+      <button type="button" onClick={() => setIsFancy((f) => !f)}>
+        Toggle Style
+      </button>
     </div>
   );
 }
 ```
 
-Even though the ternary produces two different JSX elements, both are `<Counter />` at the same position. Toggling keeps the count — React is just passing new props to the **same** instance.
+### Example 2: Deliberate Reset with `key` in a Layered Chat (`model/` + `ui/`)
 
-### Different component type at the same position → state reset
-
-```jsx
-{isPaused ? <p>Paused</p> : <Counter />}
+```ts
+// features/chat/domain/contact.ts
+export interface Contact {
+  readonly id: string;
+  readonly name: string;
+}
 ```
 
-When `isPaused` becomes `true`, `Counter` is **removed** and its state is gone. When it flips back, a **brand-new** `Counter` mounts, starting from its initial state.
+```tsx
+// features/chat/ui/ChatDraftView.tsx (Presentational ONLY: props in, events out)
+export interface ChatDraftViewProps {
+  contactName: string;
+  draft: string;
+  onDraftChange: (value: string) => void;
+  onSend: () => void;
+}
 
-Same idea applies to different element types:
-
-```jsx
-{isFancy ? <div><Counter /></div> : <section><Counter /></section>}
-```
-
-`<div>` vs `<section>` are different types at the same position, so the whole subtree (including `Counter`'s state) resets.
-
-### Conditionally rendering `null` or `false`
-
-```jsx
-{showHint && <Hint />}
-```
-
-Falsy values still **occupy a slot** in the tree, so siblings keep their positions. But the `Hint` itself unmounts and loses its state whenever `showHint` is `false`.
-
----
-
-## Resetting state deliberately: `key`
-
-Sometimes you want a fresh component even though the type and position are the same — for example, a chat or profile form shown for a different person. Give the component a `key` that identifies what it represents:
-
-```jsx
-function Messenger() {
-  const [to, setTo] = useState(contacts[0]);
-
+export function ChatDraftView({ contactName, draft, onDraftChange, onSend }: ChatDraftViewProps) {
   return (
-    <>
-      <ContactList contacts={contacts} onSelect={setTo} />
-      <Chat key={to.id} contact={to} />   {/* different id → fresh Chat */}
-    </>
+    <section aria-label={`Chat with ${contactName}`}>
+      <h3>To: {contactName}</h3>
+      <input
+        value={draft}
+        onChange={(e) => onDraftChange(e.target.value)}
+        placeholder={`Message ${contactName}`}
+      />
+      <button type="button" onClick={onSend}>Send</button>
+    </section>
   );
 }
 ```
 
-Without the `key`, switching contacts would **keep** the half-typed draft message in `Chat`. With `key={to.id}`, React treats each contact's `Chat` as a distinct component, so changing the key **unmounts the old one and mounts a new one** with fresh state.
+```tsx
+// features/chat/model/ChatPanelContainer.tsx (Thin container using `key` to reset draft per contact)
+import { useState } from 'react';
+import type { Contact } from '../domain/contact';
+import { ChatDraftView } from '../ui/ChatDraftView';
 
-Keys aren't only for lists. They are a general **identity** marker: same key means same component; different key means different component.
+function ChatPanel({ contact }: { contact: Contact }) {
+  const [draft, setDraft] = useState('');
+  return (
+    <ChatDraftView
+      contactName={contact.name}
+      draft={draft}
+      onDraftChange={setDraft}
+      onSend={() => setDraft('')}
+    />
+  );
+}
 
-### Resetting a form
-
-```jsx
-<ProfileForm key={user.id} user={user} />
+export function ChatWorkspace({ activeContact }: { activeContact: Contact }) {
+  // Changing activeContact.id unmounts old ChatPanel and mounts fresh one with empty draft
+  return <ChatPanel key={activeContact.id} contact={activeContact} />;
+}
 ```
 
-This is usually better than writing code that manually clears each field with effects when `user` changes, which is bug-prone. For the "adjusting state when a prop changes" cases, see [`../03-hooks/03-you-might-not-need-an-effect.md`](../03-hooks/03-you-might-not-need-an-effect.md).
+### Example 3: Preserving Tab State & Cleaning Up Effects with React 19.2 `<Activity>`
 
----
+```tsx
+import { Activity, useState } from 'react';
 
-## Preserving state when something is hidden
+function DraftTab() {
+  const [notes, setNotes] = useState('');
+  return (
+    <textarea
+      aria-label="Scratchpad notes"
+      value={notes}
+      onChange={(e) => setNotes(e.target.value)}
+    />
+  );
+}
 
-If you want a component to keep its state while not visible, you have several options:
+export function WorkspaceTabs() {
+  const [tab, setTab] = useState<'notes' | 'preview'>('notes');
 
-1. **Hide with CSS** — the component stays mounted, so state is kept:
+  return (
+    <div>
+      <button type="button" onClick={() => setTab('notes')}>Notes</button>
+      <button type="button" onClick={() => setTab('preview')}>Preview</button>
 
-   ```jsx
-   <Panel style={{ display: isVisible ? "block" : "none" }} />
-   ```
+      {/* Preserves `notes` state and DOM while hidden, AND cleans up any effects! */}
+      <Activity mode={tab === 'notes' ? 'visible' : 'hidden'}>
+        <DraftTab />
+      </Activity>
 
-   Good for small, cheap content (a tab with a half-filled form). The cost: hidden components still render, run effects, and stay in memory.
+      {tab === 'preview' && <p>Preview mode active</p>}
+    </div>
+  );
+}
+```
+Output (after typing `"Hello"` in Notes, switching to Preview, and switching back to Notes):
+```text
+Textarea still contains "Hello" (state preserved without lifting or CSS hacks).
+```
 
-2. **Lift state up** — hold the state in a parent that stays mounted, and pass it down. The child can unmount freely without losing data. This is often the right answer ([`02-state-structure-and-lifting.md`](./02-state-structure-and-lifting.md)).
+### Example 4: The Nested Component Definition Bug (Failure Mode & Fix)
 
-3. **Keep it elsewhere** — URL parameters, context, `localStorage`, or a state library (see [`../13-state-management/00-choosing-state-management.md`](../13-state-management/00-choosing-state-management.md)). This also survives page reloads and navigation.
+```tsx
+// ❌ BAD: Defining MyInput inside Parent creates a brand-new function reference every render!
+function BrokenParent() {
+  const [tick, setTick] = useState(0);
 
-React also offers an `Activity` component for hiding UI while preserving state; check the React docs for its current status before relying on it.
-
----
-
-## The nested component definition bug
-
-Defining a component **inside** another component creates a *new function every render*, so React sees a **different component type** each time and resets its state:
-
-```jsx
-function Parent() {
-  const [count, setCount] = useState(0);
-
-  // ❌ A new MyTextField function on every Parent render
-  function MyTextField() {
-    const [text, setText] = useState("");
+  function MyInput() {
+    const [text, setText] = useState('');
     return <input value={text} onChange={(e) => setText(e.target.value)} />;
   }
 
   return (
-    <>
-      <MyTextField />
-      <button onClick={() => setCount(count + 1)}>Clicked {count}</button>
-    </>
+    <div>
+      <MyInput />
+      <button type="button" onClick={() => setTick((t) => t + 1)}>Tick {tick}</button>
+    </div>
+  );
+}
+
+// ✅ GOOD: Declare MyInput at module top level so its function identity is stable
+function MyInput() {
+  const [text, setText] = useState('');
+  return <input value={text} onChange={(e) => setText(e.target.value)} />;
+}
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Defining components inside other components | Every render creates a new function reference, resetting state & DOM focus | Always declare components at module top level |
+| Writing `useEffect` to reset state when `userId` prop changes | Extra render pass with stale state before reset | Pass `key={userId}` to the component so React resets it atomically |
+| Using array index as `key` in dynamic/reorderable lists | React binds state to index position, attaching state to wrong items after insert/sort | Use stable domain IDs (`key={item.id}`) |
+| Using `key={Math.random()}` | Unmounts and remounts the component on every single render | Use deterministic domain IDs |
+| Using CSS `display: none` for heavy tabs with active timers/sockets | Effects keep running and consuming resources while hidden | Wrap in React 19.2 `<Activity mode="hidden">` or lift state and unmount |
+| Managing `key` reset logic inside `ui/` views | Mixes identity/lifecycle orchestration into pure presentation | Pass `key` from `model/` containers when rendering `ui/` or sub-containers |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+- **Reconciliation Key & Type Check**: During `reconcileSingleElement`, React compares `currentFiber.elementType === element.type && currentFiber.key === element.key`. Only if **both** match does React reuse the existing Fiber and preserve `memoizedState`.
+- **Falsy Slots**: In `{show && <Hint />}`, JSX compiles to `show && createElement(Hint)`. When `show` is `false`, React places a `null` child at index 0, keeping index 1's sibling aligned at position 1.
+- **`<Activity>` Fiber**: React 19.2 marks an `<Activity mode="hidden">` Fiber subtree as `Offscreen`, detaching/cleaning up its effects during Commit, setting `display: none !important` on host DOM nodes, and deprioritizing its lane so visible UI stays responsive.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **`<Activity>` pre-rendering**: You can pre-render a likely next tab (`<Activity mode="hidden">`) at low priority without blocking the current interaction, making tab switches feel instantaneous.
+- **Avoid accidental remounts**: Switching wrapper tags (`<div>` ↔ `<section>`) destroys and recreates the entire DOM subtree, hurting CLS and input focus.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Never destroy input focus mid-typing**: Defining a component inside another component destroys the `<input>` DOM node on every keystroke/parent update, kicking keyboard and screen-reader users out of the field.
+- **`<Activity mode="hidden">` and focus**: When an `<Activity>` becomes `hidden`, its DOM nodes get `display: none`, removing them from the tab order and accessibility tree automatically.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### Testing `key`-Based State Reset & `<Activity>` Preservation
+
+```tsx
+import { Activity, useState } from 'react';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, it, expect } from 'vitest';
+
+function DraftBox({ label }: { label: string }) {
+  const [val, setVal] = useState('');
+  return <input aria-label={label} value={val} onChange={(e) => setVal(e.target.value)} />;
+}
+
+describe('State preservation and reset', () => {
+  it('resets state when key changes', async () => {
+    const { rerender } = render(<DraftBox key="alice" label="draft" />);
+    await userEvent.type(screen.getByLabelText('draft'), 'Hi Alice');
+    expect(screen.getByLabelText('draft')).toHaveValue('Hi Alice');
+
+    rerender(<DraftBox key="bob" label="draft" />);
+    expect(screen.getByLabelText('draft')).toHaveValue('');
+  });
+
+  it('preserves state inside <Activity mode="hidden">', async () => {
+    const { rerender } = render(
+      <Activity mode="visible">
+        <DraftBox label="activity-draft" />
+      </Activity>
+    );
+    await userEvent.type(screen.getByLabelText('activity-draft'), 'Saved');
+    rerender(
+      <Activity mode="hidden">
+        <DraftBox label="activity-draft" />
+      </Activity>
+    );
+    rerender(
+      <Activity mode="visible">
+        <DraftBox label="activity-draft" />
+      </Activity>
+    );
+    expect(screen.getByLabelText('activity-draft')).toHaveValue('Saved');
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17–18** | Position + `key` reconciliation; CSS `display: none` or lifted state for hidden UI | Experimental `Offscreen` API was internal-only |
+| **React 19.0–19.1** | Position + `key` unchanged; React Compiler enforces no nested component definitions | Move any inline component factories to module scope |
+| **React 19.2–19.3** | `<Activity mode="visible" \| "hidden">` stable in `react` | Replace CSS-hidden tab hacks that leak active effects with `<Activity>` |
+
+---
+
+## 10. Security & Hardening
+
+- **Sensitive form resets on user switch**: Always attach `key={accountId}` to profile/payment forms in `model/` containers so switching accounts guarantees zero leftover draft data from the previous user session.
+- **Unmounting vs. hiding**: Never use `<Activity mode="hidden">` for sensitive views after logout—unmount them (`{isAuthenticated && <App />}`) so state is genuinely destroyed from memory.
+
+---
+
+## 11. Real-World Case Study
+
+In a multi-account CRM inbox, support agents frequently typed replies while switching between customer tickets. Initially, switching tickets left the previous customer's half-typed reply in the box because `<ReplyComposer customerId={id} />` occupied the same tree position. Adding `key={ticket.id}` fixed cross-ticket bleed, while wrapping the ticket sidebar's filter drawer in `<Activity mode={isFilterOpen ? 'visible' : 'hidden'}>` preserved filter scroll position without running background polling effects when collapsed.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Where does React store component state, and what determines whether it is kept or reset?</summary>
+
+React stores state on the Fiber node at a specific position in the render tree. State is preserved as long as the same component type with the same `key` remains at that same tree position.
+
+</details>
+
+<details>
+<summary>2. How can you force a component to reset its state when a prop like `userId` changes?</summary>
+
+Pass `key={userId}` to the component. Changing the `key` tells React it is a different component instance, unmounting the old one and mounting a fresh one.
+
+</details>
+
+<details>
+<summary>3. Why does defining a component inside another component's render body wipe its state?</summary>
+
+Every parent render creates a new function reference. React compares `prevType === nextType` by reference, sees two different functions, unmounts the old instance, and mounts a new one.
+
+</details>
+
+<details>
+<summary>4. In `{show && <Banner />}`, if `show` becomes `false`, do sibling components below `<Banner />` lose their state?</summary>
+
+No. The `false` expression still occupies that child slot in the JSX array, so subsequent siblings remain at their exact tree positions.
+
+</details>
+
+<details>
+<summary>5. What does React 19.2's `<Activity mode="hidden">` do?</summary>
+
+It hides the subtree's DOM (`display: none`), runs effect cleanups (pausing timers/subscriptions), preserves all component state and DOM nodes, and deprioritizes updates inside the hidden subtree.
+
+</details>
+
+<details>
+<summary>6. How does `<Activity>` compare to CSS `display: none`?</summary>
+
+CSS `display: none` leaves all `useEffect` subscriptions and timers running in the background and renders updates at normal priority. `<Activity mode="hidden">` tears down effects and defers background renders.
+
+</details>
+
+<details>
+<summary>7. Why are array indices dangerous as `key`s when list items have local state?</summary>
+
+If you prepend or delete an item, the indices shift. React matches Fibers by `key`, so index `0` keeps the old item `0`'s state even though the data at index `0` now belongs to a different item.
+
+</details>
+
+<details>
+<summary>8. When should you NOT use `<Activity mode="hidden">`?</summary>
+
+When switching authenticated users or sensitive views where state *must* be wiped from memory (unmount instead), or when the hidden subtree holds massive DOM trees that should be garbage-collected.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Reset Profile Form on User Switch</summary>
+
+Ensure `<ProfileEditor user={selectedUser} />` resets its `bio` draft when `selectedUser.id` changes without using `useEffect`.
+
+```tsx
+// Solution
+<ProfileEditor key={selectedUser.id} user={selectedUser} />
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Fix Lost Input Focus</summary>
+
+Move `Field` out of `Form` so typing doesn't reset the input on every keystroke.
+
+```tsx
+// Solution
+function Field({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return <input value={value} onChange={(e) => onChange(e.target.value)} />;
+}
+
+export function Form() {
+  const [name, setName] = useState('');
+  return <Field value={name} onChange={setName} />;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Predict State After Wrapper Tag Swap</summary>
+
+What happens to `<Counter />`'s count when `isSection` toggles from `false` to `true`?
+```tsx
+{isSection ? <section><Counter /></section> : <div><Counter /></div>}
+```
+
+**Answer:** `Counter` unmounts and its count resets to `0`, because `div` and `section` are different element types at the same position, destroying the entire subtree.
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Preserve Wizard Step State with `<Activity>`</summary>
+
+Use React 19.2 `<Activity>` to keep Step 1's form state alive while the user previews Step 2.
+
+```tsx
+// Solution
+import { Activity, useState } from 'react';
+
+export function Wizard({ step1, step2 }: { step1: React.ReactNode; step2: React.ReactNode }) {
+  const [step, setStep] = useState<1 | 2>(1);
+  return (
+    <div>
+      <button type="button" onClick={() => setStep(1)}>Step 1</button>
+      <button type="button" onClick={() => setStep(2)}>Step 2</button>
+      <Activity mode={step === 1 ? 'visible' : 'hidden'}>{step1}</Activity>
+      <Activity mode={step === 2 ? 'visible' : 'hidden'}>{step2}</Activity>
+    </div>
   );
 }
 ```
 
-Each click re-renders `Parent`, creating a new `MyTextField` type, so the input is wiped. Typing then clicking the button clears the text.
+</details>
 
-**Fix:** declare components at the **top level** of the module:
+<details>
+<summary>Exercise 5 (Hard): Explain Why Ternary Preserves State</summary>
 
-```jsx
-function MyTextField() { /* ... */ }
+Why does `{isPro ? <Badge tier="pro" /> : <Badge tier="free" />}` preserve internal state in `Badge`?
 
-function Parent() { /* uses <MyTextField /> */ }
+**Answer:** Both branches render the exact same component type (`Badge`) at the exact same position in the parent's tree with no differing `key`, so React reuses the Fiber and only updates `props.tier`.
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Layered Resettable Form Container</summary>
+
+Combine `model/` (`useResettableFormViewModel`) and `ui/` (`UserFormView`) where clicking "Switch User" resets all form state via `key` at the container boundary.
+
+```tsx
+// ui/UserFormView.tsx
+export function UserFormView({
+  name,
+  onNameChange,
+}: {
+  name: string;
+  onNameChange: (v: string) => void;
+}) {
+  return <input aria-label="User name" value={name} onChange={(e) => onNameChange(e.target.value)} />;
+}
+
+// model/UserFormContainer.tsx
+function InnerUserForm({ initialName }: { initialName: string }) {
+  const [name, setName] = useState(initialName);
+  return <UserFormView name={name} onNameChange={setName} />;
+}
+
+export function UserFormContainer({ user }: { user: { id: string; name: string } }) {
+  return <InnerUserForm key={user.id} initialName={user.name} />;
+}
 ```
 
----
-
-## Lists and state
-
-In lists, **keys are the identity** that preserves state per item (see [`../01-fundamentals/05-lists-and-keys.md`](../01-fundamentals/05-lists-and-keys.md)). With index keys, reordering or deleting makes React attach state to the wrong item. With stable ids, state follows its item.
+</details>
 
 ---
 
-## Summary of what resets state
-
-| Situation | State |
-|-----------|-------|
-| Same type, same position, same key | **Preserved** |
-| Same type and position, different `key` | **Reset** |
-| Different component type at the same position | **Reset** |
-| Component no longer rendered (conditional `false`) | **Destroyed** |
-| Component moved to a different position | **Reset** (it's a new instance) |
-| Hidden with CSS only | **Preserved** |
-
----
-
-## Common mistakes
-
-- **Expecting state to reset when props change** — same type and position means state persists; use a `key` to reset.
-- **Expecting state to persist across a conditional** — unmounting destroys it; lift the state or hide with CSS.
-- **Declaring components inside components** — state resets on every parent render; define components at module scope.
-- **Index keys on dynamic lists** — state attaches to the wrong items.
-- **Writing effects to reset state on prop change** — a `key` is simpler and more reliable.
-- **Using `Math.random()` as a key** — remounts everything on every render, destroying all state.
-
-## Quick summary
-
-- State is tied to a component's **type and position** in the tree, not to the function
-- Same type + position keeps state; different type, position, or key resets it
-- Use `key` to intentionally reset a component (a form or chat per user)
-- To keep state while hiding: hide with CSS, lift state up, or store it elsewhere
-- Never define components inside other components
-- Stable keys let list items keep their own state
-
-## Next
-
-You've finished the mental model. Continue to **[`../03-hooks/README.md`](../03-hooks/README.md)** for the hooks themselves, beginning with the rules that keep them predictable. For how React implements all of this, see [`../17-react-internals/01-reconciliation.md`](../17-react-internals/01-reconciliation.md).
+**Navigation:** [← Previous: Component Lifecycle](./04-component-lifecycle.md) | [Module Index](./README.md) | [Next: State Colocation and Derived State →](./06-state-colocation-and-derived-state.md)

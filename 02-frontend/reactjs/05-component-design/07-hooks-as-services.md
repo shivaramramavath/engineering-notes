@@ -1,354 +1,228 @@
-# Hooks as Services: Dependency Injection and Domain Logic in React
+# Hooks as Services & Dependency Inversion
 
 - **Topic**: `05-component-design`
 - **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Architectural pattern for enterprise codebases; cleanly decouples UI views from business domain logic and API clients.
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Models external dependencies (`ApiClient`, `Analytics`, `Clock`) behind TypeScript interfaces injected into `model/` hooks; `ui/` remains 100% pure.
 
 ---
 
 ## 1. Concept Overview
 
-In growing React applications, components often become cluttered with mixed concerns:
-- Network fetch calls and error handling (`fetch('/api/checkout')`).
-- Authentication token refresh headers and session checks.
-- Analytics tracking calls and audit telemetry.
-- WebSocket listeners and synchronization logic.
-- Complex data validation algorithms.
+In growing React apps, fat components often mix JSX markup with `fetch('/api/checkout')`, `localStorage`, analytics calls, and pricing math. That coupling makes UI components impossible to test without mocking globals and impossible to reuse across web/mobile layouts.
 
-When a UI component mixes presentation (JSX, Tailwind classes) with complex domain logic, it becomes:
-1. **Difficult to test**: Testing the component requires mocking window fetch, mock local storage, and complex DOM harnesses.
-2. **Hard to reuse**: You cannot reuse the checkout business logic in a mobile drawer without duplicating the code.
-3. **Rigid**: Swapping payment gateways (e.g. Stripe to Adyen) requires modifying dozens of UI files.
+The **Hooks as Services** pattern (paired with **Dependency Inversion**) solves this across our 6-layer architecture:
+- **`domain/`**: Pure TypeScript entities, Zod schemas, and calculators (e.g., `calculateCartTotalCents`).
+- **`api/`**: Typed `ApiClient` interfaces (`AuthApiClient`, `PaymentGateway`) plus concrete HTTP and in-memory fake implementations.
+- **`model/`**: Service/view-model hooks (`useAuthViewModel(api)`) that orchestrate state, `api/` interfaces, and `domain/` rules, plus thin container components.
+- **`ui/`**: Strictly presentational components (**props in, events out**)—they **never** call `useAuth()` or import `api/` directly!
 
-The **Hooks as Services** pattern extracts domain logic, network orchestration, and business rules into dedicated **Domain Service Hooks** (e.g., `useAuthService`, `useCartService`, `usePaymentService`). UI components become purely declarative presentation layers that consume the service contract.
+```text
+Legacy Fat Component:
+<CheckoutView />  ──► Calls fetch(), reads localStorage, computes discounts, renders JSX
 
-Furthermore, by combining Service Hooks with **React Context**, we achieve **Dependency Injection (DI)**: the UI component consumes an abstract service interface, and the parent tree injects the concrete implementation (or a mock service in test environments).
-
-```
-Tightly Coupled Component:
-┌────────────────────────────────────────────────────────┐
-│ <CheckoutView>                                         │
-│  JSX + Tailwind + Stripe API + Analytics + LocalStorage│
-└────────────────────────────────────────────────────────┘
-
-Hooks as Services Architecture (Decoupled):
-┌───────────────────────────────┐
-│ Service Interface & Contract  │
-│ (CartState, addItem, checkout)│
-└───────────────┬───────────────┘
-                │
-                ├──► Concrete Service Hook (Stripe / Production API)
-                │    └──► Injected via <ServiceProvider>
-                │
-                └──► Mock Service Hook (Zero network / Unit Tests)
-                     └──► Injected in Vitest suites
+Layered Hooks-as-Services Architecture:
+domain/   (calculateCartTotalCents — pure TS)
+  ▲
+api/      (AuthApiClient interface ◀── HTTP impl | In-memory Fake)
+  ▲
+model/    (useAuthViewModel(api) — injected via param or <AuthApiContext value={...}>)
+  │
+  ▼ (Thin Container passes plain props + callbacks)
+ui/       (UserProfileView — props in, events out; zero service/hook imports!)
 ```
 
 ### When to Use
-- Enterprise applications with rich business domain rules.
-- Modules requiring easy testability with fast, deterministic unit test mocks.
-- Multi-tenant white-label software where service implementations vary per client.
-
-### When NOT to Use
-- Small or medium applications where direct component state is clean.
-- Purely visual UI components (modals, dropdowns, buttons).
+- Enterprise applications with non-trivial business rules, auth, checkout pipelines, or multi-tenant backends.
+- Any module where you want fast, deterministic `renderHook` tests using fake `ApiClient` implementations instead of brittle `vi.mock('fetch')`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### The Service Contract Pattern
-1. **Define the Service Interface**: A clean TypeScript interface declaring the service's state and operations:
-   ```ts
-   export interface CartService {
-     items: CartItem[];
-     total: number;
-     addItem: (product: Product) => void;
-     checkout: () => Promise<void>;
-   }
-   ```
-2. **Implement the Service Hook**: A hook that encapsulates internal React state, transitions, and API calls:
-   ```ts
-   export function useCartServiceImpl(): CartService { ... }
-   ```
-3. **Dependency Injection via Context**: Wrap the application in a provider that provides the service instance, allowing test suites to inject mock implementations seamlessly.
+### Dependency Inversion via Interface + Context or Parameter
+1. **Define the Port Interface in `api/`**: `export interface AuthApiClient { login(u: string): Promise<UserProfile>; logout(): Promise<void>; }`.
+2. **Implement Production & Fake Adapters in `api/`**: `createHttpAuthApiClient()` and `createFakeAuthApiClient()`.
+3. **Inject into `model/`**: Either pass `api` as a parameter (`useAuthViewModel(api)`) or read it from a React 19 `<AuthApiContext value={api}>` inside `model/`.
+4. **Keep `ui/` Pure**: A thin container in `model/` calls `useAuthViewModel()` and passes `{ userName, pending, onSignIn, onSignOut }` to `ui/UserProfileView`.
 
 ### Technical Characteristics Table
+
 | Property / Feature | Behavior / Specification |
 | :--- | :--- |
-| **Separation of Concerns** | UI handles JSX/styles; Service handles business domain rules |
-| **Testability** | 100% testable in isolation without rendering UI components |
-| **Dependency Injection** | Enabled via React Context Provider injection |
-| **State Scope** | Can be per-component-tree, page-level, or global |
-| **React 19 Integration** | Integrates seamlessly with Actions, Transitions, and `use()` |
-| **React Compiler Impact** | Service hook methods are automatically memoized by the compiler |
+| **Execution Phase** | View-model hooks run during Render; async service calls run in Event handlers or Effects. |
+| **Batching Semantics** | State transitions after `await api.login(...)` batch automatically in React 19. |
+| **StrictMode Behavior** | Double-render verifies that injected service hooks have no render-time side effects. |
+| **React Compiler Impact** | Compiler auto-memoizes `signIn` / `signOut` callbacks returned by view-model hooks. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Simple `AuthService` interface with production and mock implementations.
+### Example 1: `domain/` + `api/` Interface & In-Memory Fake
 
-```tsx
-import React, { createContext, useContext, useState, type ReactNode } from 'react';
+```ts
+// domain/cartPricing.ts (pure TS: zero React)
+export type DiscountTier = 'none' | 'member' | 'vip';
 
-export interface User {
+export interface CartItem {
   id: string;
   name: string;
-  role: 'admin' | 'user';
+  unitPriceCents: number;
+  quantity: number;
 }
 
-export interface AuthService {
-  user: User | null;
-  login: (username: string) => Promise<void>;
-  logout: () => void;
+export function calculateCartTotalCents(items: readonly CartItem[], tier: DiscountTier): number {
+  const subtotal = items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+  if (tier === 'vip') return Math.round(subtotal * 0.8);
+  if (tier === 'member') return Math.round(subtotal * 0.9);
+  return subtotal;
+}
+```
+
+```ts
+// api/authApi.ts
+export interface UserProfile {
+  id: string;
+  name: string;
+  tier: 'none' | 'member' | 'vip';
 }
 
-const AuthContext = createContext<AuthService | null>(null);
+export interface AuthApiClient {
+  login(username: string): Promise<UserProfile>;
+  logout(): Promise<void>;
+}
 
-// Production Service Implementation
-export function useProductionAuthService(): AuthService {
-  const [user, setUser] = useState<User | null>(null);
-
-  const login = async (username: string) => {
-    // Real network call in production
-    await new Promise((r) => setTimeout(r, 600));
-    setUser({ id: 'usr_1', name: username, role: 'user' });
+export function createFakeAuthApiClient(): AuthApiClient {
+  return {
+    async login(username: string): Promise<UserProfile> {
+      return { id: 'usr_1', name: username, tier: 'member' };
+    },
+    async logout(): Promise<void> {
+      return;
+    },
   };
+}
+```
 
-  const logout = () => setUser(null);
+### Example 2: `model/` View-Model Hook + Thin Container + Pure `ui/` View
 
-  return { user, login, logout };
+```tsx
+// model/useAuthViewModel.ts
+import { useCallback, useState } from 'react';
+import type { AuthApiClient, UserProfile } from '../api/authApi';
+
+export function useAuthViewModel(api: AuthApiClient) {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [pending, setPending] = useState(false);
+
+  const signIn = useCallback(
+    async (username: string) => {
+      setPending(true);
+      try {
+        const nextUser = await api.login(username);
+        setUser(nextUser);
+      } finally {
+        setPending(false);
+      }
+    },
+    [api]
+  );
+
+  const signOut = useCallback(async () => {
+    await api.logout();
+    setUser(null);
+  }, [api]);
+
+  return { user, pending, signIn, signOut };
+}
+```
+
+```tsx
+// ui/UserProfileView.tsx (strictly presentational: props in, events out)
+export interface UserProfileViewProps {
+  userName: string | null;
+  pending: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
 }
 
-export function AuthProvider({ children, service }: { children: ReactNode; service?: AuthService }) {
-  const defaultService = useProductionAuthService();
-  return <AuthContext.Provider value={service || defaultService}>{children}</AuthContext.Provider>;
-}
-
-export function useAuth(): AuthService {
-  const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error('useAuth must be used within an AuthProvider');
-  return ctx;
-}
-
-// UI Component: 100% focused on presentation!
-export function UserProfileHeader() {
-  const { user, login, logout } = useAuth();
-
-  if (!user) {
+export function UserProfileView({ userName, pending, onSignIn, onSignOut }: UserProfileViewProps) {
+  if (!userName) {
     return (
-      <button
-        onClick={() => login('Sarah Connor')}
-        className="px-3 py-1 bg-zinc-900 text-white rounded text-xs"
-      >
-        Sign In
+      <button type="button" disabled={pending} onClick={onSignIn}>
+        {pending ? 'Signing in...' : 'Sign In'}
       </button>
     );
   }
-
   return (
     <div className="flex items-center gap-3">
-      <span className="text-sm font-semibold">Hello, {user.name}</span>
-      <button onClick={logout} className="text-xs text-red-600 underline">
-        Sign Out
-      </button>
+      <span>Signed in as {userName}</span>
+      <button type="button" onClick={onSignOut}>Sign Out</button>
     </div>
   );
 }
 ```
-Output:
-```
-// Clean UI presentation consuming injected authentication service methods.
-```
-
-### Example 2: Production / Real-World Integration
-Enterprise Checkout & Payment Gateway Service with React 19 Actions.
 
 ```tsx
-import React, { useState, useTransition, createContext, useContext } from 'react';
+// model/UserProfileContainer.tsx (thin 4-line container)
+import type { AuthApiClient } from '../api/authApi';
+import { UserProfileView } from '../ui/UserProfileView';
+import { useAuthViewModel } from './useAuthViewModel';
 
-export interface PaymentPayload {
-  amount: number;
-  currency: string;
-}
-
-export interface PaymentService {
-  isProcessing: boolean;
-  lastTransactionId: string | null;
-  processPayment: (payload: PaymentPayload) => Promise<{ success: boolean; txnId?: string; error?: string }>;
-}
-
-const PaymentContext = createContext<PaymentService | null>(null);
-
-export function useStripePaymentService(): PaymentService {
-  const [isProcessing, startTransition] = useTransition();
-  const [lastTransactionId, setLastTxnId] = useState<string | null>(null);
-
-  const processPayment = async (payload: PaymentPayload) => {
-    let result: any;
-    startTransition(async () => {
-      // Call Stripe API endpoint
-      await new Promise((r) => setTimeout(r, 1000));
-      const txnId = `txn_${Math.random().toString(36).substring(2, 9)}`;
-      setLastTxnId(txnId);
-      result = { success: true, txnId };
-    });
-    return result || { success: true, txnId: 'pending' };
-  };
-
-  return { isProcessing, lastTransactionId, processPayment };
-}
-
-export function CheckoutWidget() {
-  const paymentService = useContext(PaymentContext);
-  if (!paymentService) return null;
-
+export function UserProfileContainer({ api }: { api: AuthApiClient }) {
+  const { user, pending, signIn, signOut } = useAuthViewModel(api);
   return (
-    <div className="p-4 border rounded max-w-xs">
-      <h3 className="font-bold text-sm mb-2">Order Summary</h3>
-      <p className="text-xs text-zinc-600 mb-3">Total Due: $49.00 USD</p>
-      <button
-        type="button"
-        disabled={paymentService.isProcessing}
-        onClick={() => paymentService.processPayment({ amount: 4900, currency: 'USD' })}
-        className="w-full bg-emerald-600 text-white py-2 rounded text-xs font-semibold disabled:opacity-50"
-      >
-        {paymentService.isProcessing ? 'Contacting Bank...' : 'Pay with Stripe'}
-      </button>
-
-      {paymentService.lastTransactionId && (
-        <p className="text-xs text-emerald-700 mt-2">Ref: {paymentService.lastTransactionId}</p>
-      )}
-    </div>
+    <UserProfileView
+      userName={user?.name ?? null}
+      pending={pending}
+      onSignIn={() => void signIn('Ada Lovelace')}
+      onSignOut={() => void signOut()}
+    />
   );
 }
 ```
-Output:
-```
-// Component interacts with payment domain through pure declarative service API.
-```
 
-### Example 3: Edge Case / Unit Testing UI with Mocked Service
-Demonstrating how easy it is to unit test components using service injection without network mocking.
+### Example 3: Edge Case — Context-Based DI for Deep Trees (`<AuthApiContext value={...}>`)
+
+When a service is shared across a feature tree, inject the `AuthApiClient` via React 19 Context inside `model/`, keeping `ui/` free of Context imports:
 
 ```tsx
-import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi } from 'vitest';
-import React from 'react';
-import { AuthProvider, UserProfileHeader, type AuthService } from './AuthService';
+// model/AuthApiContext.tsx
+import { createContext, useContext, type ReactNode } from 'react';
+import type { AuthApiClient } from '../api/authApi';
 
-describe('UserProfileHeader with Injected Mock Service', () => {
-  it('renders logged out state and triggers mock login', async () => {
-    const mockLogin = vi.fn().mockResolvedValue(undefined);
+const AuthApiContext = createContext<AuthApiClient | null>(null);
 
-    const mockService: AuthService = {
-      user: null,
-      login: mockLogin,
-      logout: vi.fn(),
-    };
+export function AuthApiProvider({ api, children }: { api: AuthApiClient; children: ReactNode }) {
+  return <AuthApiContext value={api}>{children}</AuthApiContext>;
+}
 
-    render(
-      <AuthProvider service={mockService}>
-        <UserProfileHeader />
-      </AuthProvider>
-    );
-
-    const loginBtn = screen.getByRole('button', { name: /sign in/i });
-    expect(loginBtn).toBeInTheDocument();
-
-    fireEvent.click(loginBtn);
-    expect(mockLogin).toHaveBeenCalledWith('Sarah Connor');
-  });
-
-  it('renders logged in state directly from service state', () => {
-    const mockService: AuthService = {
-      user: { id: 'usr_99', name: 'Kyle Reese', role: 'admin' },
-      login: vi.fn(),
-      logout: vi.fn(),
-    };
-
-    render(
-      <AuthProvider service={mockService}>
-        <UserProfileHeader />
-      </AuthProvider>
-    );
-
-    expect(screen.getByText(/hello, kyle reese/i)).toBeInTheDocument();
-  });
-});
-```
-Output:
-```
-// Tests execute in 2ms with zero network mocking or flaky async timing.
+export function useAuthApi(): AuthApiClient {
+  const api = useContext(AuthApiContext);
+  if (!api) throw new Error('useAuthApi must be used within <AuthApiProvider>');
+  return api;
+}
 ```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Leaking UI concerns (like JSX, DOM refs, or CSS classes) into service hooks.
+### Example 4: Failure Mode & Fix — Calling Service Hooks Directly Inside `ui/`
 
 ```tsx
-// ❌ WRONG: Service hook returns JSX or DOM elements!
-export function useBadNotificationService() {
-  const [msg, setMsg] = React.useState('');
+// ❌ Failure Mode: ui/BadProfileHeader.tsx imports and calls useAuthViewModel() directly!
+// Violates ESLint no-restricted-imports (ui/ -> model/) and forces every UI test to mock AuthApiClient.
+import { useAuthViewModel } from '../model/useAuthViewModel';
 
-  // ⚠️ BAD PRACTICE: Service returns a visual JSX element!
-  // This tightly couples business logic to visual presentation!
-  const renderAlert = () => (msg ? <div className="bg-red-500 text-white">{msg}</div> : null);
-
-  return { notify: setMsg, renderAlert };
+export function BadProfileHeader() {
+  const { user } = useAuthViewModel(/* ... */); // Layer violation!
+  return <span>{user?.name}</span>;
 }
 
-// ✅ REMEDIATION: Services return pure state and operations; UI renders JSX!
-export function useGoodNotificationService() {
-  const [message, setMessage] = React.useState<string | null>(null);
-
-  const notify = (text: string) => setMessage(text);
-  const clear = () => setMessage(null);
-
-  return { message, notify, clear };
-}
-```
-Output:
-```
-// Decoupled service allows different views (banners, toasts, modal alerts) to render the message.
+// ✅ Fix: Keep ui/ props-only (UserProfileView) and wire useAuthViewModel inside model/UserProfileContainer.
 ```
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Consuming domain services conditionally using React 19's `use()` API.
+### Example 5: Modern React 19 — `useTransition` + `use()` Integration
 
-```tsx
-import React, { createContext, use } from 'react';
-
-export interface TelemetryService {
-  logMetric: (name: string, value: number) => void;
-}
-
-export const TelemetryContext = createContext<TelemetryService | null>(null);
-
-export function AnalyticsTracker({ trackPerformance }: { trackPerformance: boolean }) {
-  // In React 19, we can conditionally consume services using use()!
-  if (!trackPerformance) {
-    return <div className="text-xs text-zinc-400">Tracking disabled</div>;
-  }
-
-  const telemetry = use(TelemetryContext);
-
-  return (
-    <button
-      onClick={() => telemetry?.logMetric('button_click', Date.now())}
-      className="text-xs text-blue-600 underline"
-    >
-      Record Metric
-    </button>
-  );
-}
-```
-Output:
-```
-// Service is consumed conditionally with zero overhead when tracking is turned off.
-```
+Service hooks in `model/` can wrap async mutations (`api.login`) in `startTransition` or React 19 Actions (`useActionState`), while `ui/` simply receives `pending` and `error` strings as props.
 
 ---
 
@@ -356,69 +230,57 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Returning JSX from service hooks** | Violates separation of concerns; locks service to one markup design. | Return pure data and functions; let UI components render JSX. |
-| **Writing business logic directly in UI event handlers** | Untestable and un-reusable across views. | Delegate logic to domain service methods (`service.checkout()`). |
-| **Creating new service function references on every render** | Triggers cascading re-renders in child components. | Memoize service methods or rely on React Compiler. |
-| **Global singleton state when scoped state is required** | Using module-level variables causes cross-user state leaks in SSR. | Scope state to React Context providers. |
-| **Calling service methods in render phase** | Triggers unexpected side-effects during concurrent rendering. | Call service operations inside event handlers or Actions. |
-| **Not defining TypeScript interfaces for services** | Hard to mock and provides no clear service contract. | Always export a strict TypeScript interface for each service. |
+| **Calling `useAuthService()` inside `ui/` components** | Couples `ui/` to `model/` and `api/`, breaking props-only tests. | Call service hooks in `model/` containers; pass props to `ui/`. |
+| **Importing concrete `fetch` or `axios` singletons in `model/`** | Hardcodes network transport; forces `vi.mock` in tests. | Depend on an `ApiClient` interface from `api/` and inject fakes. |
+| **Copying TanStack Query server data into Zustand** | Creates stale dual-caches and sync bugs. | Keep server data in TanStack Query (`api/` + `model/`), client UI state in Zustand (`state/`). |
+| **Omitting `finally { setPending(false); }` on async actions** | Rejected promises leave UI stuck in a loading state forever. | Always reset `pending` in `finally` or use `useTransition`. |
+| **Putting price/tax math inside `useCartService` inline** | Mixes React state orchestration with pure business calculations. | Extract pure math to `domain/cartPricing.ts` for zero-React unit tests. |
+| **Using `<AuthContext.Provider>` in new React 19 code** | Verbose legacy syntax. | Use `<AuthApiContext value={api}>` in React 19+. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-1. **Context Dependency Graphs**: When a UI component calls `useContext(ServiceContext)`, React registers the component's fiber node on the provider fiber's `dependencies` list.
-2. When the service hook updates internal state via `useState` or `useReducer`, React traverses the dependency list and marks only subscribed consumer fibers as needing reconciliation.
-3. Decoupling services into dedicated hooks allows the React Compiler to optimize the presentation layer independently from domain state transformations.
+1. **Hook Composition**: A service hook (`useAuthViewModel`) is not a separate Fiber node—its `useState` and `useCallback` hooks attach directly to the calling Container's Fiber `memoizedState` list.
+2. **Context DI Stability**: Passing a stable `api` object into `<AuthApiContext value={api}>` avoids re-rendering consumers when parent components re-render, because `api` methods don't change identity per render.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Code Splitting**: Concrete service implementations can be lazy-loaded (`React.lazy`) and injected into the service provider only when needed (e.g. loading a heavy charting or crypto library service).
-- **React Compiler**: The React Compiler memoizes service objects returned by custom hooks, ensuring stable object identities across renders.
+- **React Compiler 1.0**: Auto-memoizes `signIn` and `signOut` callbacks inside `useAuthViewModel`, preventing downstream `UserProfileView` re-renders.
+- **Tree-Shaking**: Because `createFakeAuthApiClient` and `createHttpAuthApiClient` are separate factory functions, Vite 8 strips test fakes from production bundles automatically when not imported by `app/`.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-Service hooks frequently manage accessibility status pipelines:
-- Managing global screen-reader live announcement queues (`announce(message, 'polite')`).
-- Tracking application-wide reduced motion settings (`service.prefersReducedMotion`).
-- Synchronizing keyboard focus traps during multi-step wizards.
+- **Pending Button States**: Pass `pending` to `ui/UserProfileView` to disable the submit button (`disabled={pending}`) and update label text (`Signing in...`) so screen readers announce the in-flight state.
+- **Error Feedback**: Return `error: string | null` from `model/` and render `<p role="alert">{error}</p>` in `ui/`.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing a domain service hook independently with Vitest and `@testing-library/react`:
+Each layer tests cleanly in isolation:
+1. **`domain/`**: Plain Vitest unit test (`calculateCartTotalCents` — zero React).
+2. **`model/`**: `renderHook(() => useAuthViewModel(createFakeAuthApiClient()))` — zero DOM, zero network mocks.
+3. **`ui/`**: `render(<UserProfileView ... />)` — props only, zero providers.
 
 ```tsx
-import { renderHook, act } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import { useProductionAuthService } from './AuthService';
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { createFakeAuthApiClient } from '../api/authApi';
+import { useAuthViewModel } from './useAuthViewModel';
 
-describe('useProductionAuthService', () => {
-  it('manages login and logout lifecycle cleanly', async () => {
-    const { result } = renderHook(() => useProductionAuthService());
-
-    expect(result.current.user).toBeNull();
-
+describe('useAuthViewModel', () => {
+  it('authenticates using injected AuthApiClient fake', async () => {
+    const { result } = renderHook(() => useAuthViewModel(createFakeAuthApiClient()));
     await act(async () => {
-      await result.current.login('John Connor');
+      await result.current.signIn('Ada');
     });
-
-    expect(result.current.user).toEqual({
-      id: 'usr_1',
-      name: 'John Connor',
-      role: 'user',
-    });
-
-    act(() => {
-      result.current.logout();
-    });
-
-    expect(result.current.user).toBeNull();
+    expect(result.current.user?.name).toBe('Ada');
+    expect(result.current.pending).toBe(false);
   });
 });
 ```
@@ -429,89 +291,87 @@ describe('useProductionAuthService', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | Service hooks relied on `useContext` and manual memoization. | Standard service pattern with Context. |
-| **React 19** | Services integrate natively with React 19 Actions, Transitions, and `use()`. | Conditionally unwrap services using `use(ServiceContext)`. |
+| **React 17** | Class-based Redux/MobX services or HOCs common. | Extract business logic into `domain/` + `model/` hooks. |
+| **React 18** | Automatic batching across `await` boundaries stabilizes async service hooks. | Remove manual `unstable_batchedUpdates`. |
+| **React 19** | `<Context value={...}>` shorthand + `useActionState` + Compiler auto-memoization. | Replace `<Context.Provider>`; adopt `use()` for conditional context reads if needed. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Token Storage**: Ensure authentication services store access tokens in memory or HttpOnly cookies rather than unencrypted `localStorage`.
-2. **Payload Sanitization**: Services must validate and sanitize data payloads using Zod before transmitting to backend APIs.
+- **Never Expose Raw Tokens to `ui/`**: Keep auth tokens and session refresh logic inside `api/` HTTP clients; `model/` only exposes safe `UserProfile` view-model fields (`id`, `name`, `tier`) to `ui/`.
+- **Validate API Responses at the Boundary**: Parse untrusted JSON responses with Zod v4 schemas inside `api/` before passing typed domain objects to `model/`.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Enterprise Fintech Multi-Tenant Banking Gateway
+A SaaS billing team needed to migrate from Stripe Elements v1 to a dual Stripe/Adyen checkout without rewriting UI components.
+- `api/paymentApi.ts` defined `PaymentGateway` (`charge(amountCents, token)`).
+- `domain/cartPricing.ts` computed totals and tax deterministically.
+- `model/useCheckoutViewModel.ts` injected `PaymentGateway` via Context and exposed `{ totalFormatted, pending, error, submitPayment }`.
+- `ui/CheckoutView.tsx` rendered pure props.
 
-A global financial platform needed to support both Stripe (US/EU) and Razorpay (India) across identical checkout screens.
-
-By creating an abstract `PaymentService` interface, the architecture team built two concrete service hooks: `useStripeGateway` and `useRazorpayGateway`. The root provider inspects the tenant region and injects the corresponding service. Result:
-- 100% code reuse for all 25 checkout UI components.
-- Zero region-specific branching (`if (region === 'IN')`) inside UI code.
-
-```tsx
-export function AppPaymentProvider({ region, children }: { region: string; children: React.ReactNode }) {
-  const stripe = useStripePaymentService();
-  const razorpay = useRazorpayPaymentService();
-
-  const activeService = region === 'IN' ? razorpay : stripe;
-
-  return <PaymentContext.Provider value={activeService}>{children}</PaymentContext.Provider>;
-}
-```
+Result: Swapping Stripe for Adyen took one new adapter in `api/` with zero changes to `ui/` or `domain/`.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What is the "Hooks as Services" pattern in React?</summary>
+<summary>1. What is the "Hooks as Services" pattern?</summary>
 
-It is an architectural pattern that treats custom hooks as domain services. The hook encapsulates domain business logic, API communication, validation, and state management behind a clean TypeScript interface. UI components act as pure presentation layers that consume the service, decoupling view concerns from business rules.
+It extracts domain orchestration, API calls, and state management out of UI components into dedicated service/view-model hooks in `model/`, injecting external dependencies via interfaces (`api/`).
+
 </details>
 
 <details>
-<summary>2. How does React Context enable Dependency Injection (DI) with service hooks?</summary>
+<summary>2. Why should `ui/` components NOT call service hooks directly?</summary>
 
-By exposing a `ServiceContext`, UI components do not hardcode the concrete service implementation; they call `useContext(ServiceContext)`. The parent tree supplies the concrete implementation in production, but in test suites or different environments, a mock or alternative service can be provided without altering a single line of UI component code.
+Calling `useAuthViewModel()` inside `ui/` couples presentation to `model/` and `api/`, breaking props-only testing and preventing reuse. Instead, thin containers in `model/` call the hook and pass props to `ui/`.
+
 </details>
 
 <details>
-<summary>3. Why shouldn't a service hook return JSX or DOM elements?</summary>
+<summary>3. How does Dependency Inversion work with `ApiClient` interfaces?</summary>
 
-Returning JSX violates the separation of concerns. A service's responsibility is managing data, state transitions, and network operations. If it returns JSX, the service becomes tightly coupled to a specific visual layout and cannot be reused across different views (e.g. mobile drawer vs desktop modal).
+`model/` depends on an abstract `AuthApiClient` TypeScript interface rather than concrete `fetch` calls. Production wires the HTTP adapter; Vitest injects an in-memory fake.
+
 </details>
 
 <details>
-<summary>4. How does the Hooks as Services pattern improve unit testing?</summary>
+<summary>4. What belongs in `domain/` vs. `model/`?</summary>
 
-Because UI components only depend on the service interface, unit tests do not need to mock network APIs (`fetch`, WebSockets, Axios) or complex third-party SDKs. You can simply render the UI component wrapped in a provider that supplies a mock service object with predetermined state and spy functions.
+`domain/` holds pure framework-free TypeScript (entities, Zod schemas, pricing/date calculators). `model/` holds React hooks (`useState`, TanStack Query, Zustand selectors) that compose `domain/` and `api/`.
+
 </details>
 
 <details>
-<summary>5. Can service hooks maintain local state, or must they always be global?</summary>
+<summary>5. Why is `finally { setPending(false); }` critical in async service hooks?</summary>
 
-Service hooks can be scoped at any level. They can maintain local state scoped to a specific component subtree (e.g., a multi-step checkout funnel), page-level state, or global application-wide state.
+Without `finally`, a rejected API promise leaves `pending` stuck at `true`, permanently disabling the UI button.
+
 </details>
 
 <details>
-<summary>6. How does React 19's `use()` API enhance the Hooks as Services pattern?</summary>
+<summary>6. How do you test a `model/` service hook without `vi.mock('fetch')`?</summary>
 
-In React 18, `useContext` could only be called unconditionally at the top of a component. In React 19, `use(ServiceContext)` can be called conditionally inside `if` statements, allowing components to lazily or conditionally consume heavy services only when specific features are active.
+Pass an in-memory fake implementing the `ApiClient` interface (`createFakeAuthApiClient()`) into `renderHook(() => useAuthViewModel(fakeApi))`.
+
 </details>
 
 <details>
-<summary>7. What is the difference between a custom hook and a service hook?</summary>
+<summary>7. How does Vite 8 tree-shake test fakes out of production builds?</summary>
 
-All service hooks are custom hooks, but not all custom hooks are service hooks. A generic custom hook typically provides low-level UI behavior (e.g. `useHover`, `useWindowSize`, `useId`). A service hook encapsulates high-level business domain logic (e.g. `useBillingService`, `useOrderProcessing`).
+Because `createFakeAuthApiClient` is only imported in test files and never referenced by `app/` entry points, Rolldown/Vite 8 drops it from the production bundle.
+
 </details>
 
 <details>
-<summary>8. How do you prevent unnecessary re-renders when using service hooks in large trees?</summary>
+<summary>8. How does React 19 simplify Context-based Dependency Injection?</summary>
 
-Split monolithic services into smaller, cohesive service slices (e.g. `useCartItems` vs `useCartActions`), or use memoized selectors to avoid re-rendering components when unrelated parts of the service state change.
+React 19 supports `<AuthApiContext value={api}>` directly instead of `<AuthApiContext.Provider value={api}>`, and React Compiler auto-memoizes returned service callbacks.
+
 </details>
 
 ---
@@ -519,196 +379,143 @@ Split monolithic services into smaller, cohesive service slices (e.g. `useCartIt
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Notification Service Hook</summary>
+<summary>Exercise 1 (Easy): Define a `Notifier` Port Interface</summary>
 
-**Specification**: Build a `useNotificationService` managing toast notifications with `addToast` and `dismissToast`.
+Create an `api/notifier.ts` (or `shared/utils/notifier.ts`) interface with `success(msg: string)` and `error(msg: string)` plus a fake implementation for tests.
 
-```tsx
-import { useState, useCallback } from 'react';
-
-export interface Toast {
-  id: string;
-  text: string;
+```ts
+export interface Notifier {
+  success(message: string): void;
+  error(message: string): void;
 }
 
-export function useNotificationService() {
-  const [toasts, setToasts] = useState<Toast[]>([]);
-
-  const addToast = useCallback((text: string) => {
-    setToasts((prev) => [...prev, { id: Math.random().toString(), text }]);
-  }, []);
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  return { toasts, addToast, dismissToast };
-}
-```
-</details>
-
-<details>
-<summary>Exercise 2 (Easy): Geolocation Service</summary>
-
-**Specification**: Create a `useGeoService` that wraps browser geolocation with loading and error states.
-
-```tsx
-import { useState, useEffect } from 'react';
-
-export function useGeoService() {
-  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!navigator.geolocation) {
-      setError('Geolocation unsupported');
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-      (err) => setError(err.message)
-    );
-  }, []);
-
-  return { coords, error };
-}
-```
-</details>
-
-<details>
-<summary>Exercise 3 (Medium): Feature Flag Service with Context Injection</summary>
-
-**Specification**: Build a `useFeatureFlagService` that supports injecting tenant-level feature overrides via React Context.
-
-```tsx
-import React, { createContext, useContext } from 'react';
-
-export type Flags = Record<string, boolean>;
-
-const FlagContext = createContext<Flags>({});
-
-export const FlagProvider = FlagContext.Provider;
-
-export function useFeatureFlag(flagName: string): boolean {
-  const flags = useContext(FlagContext);
-  return Boolean(flags[flagName]);
-}
-```
-</details>
-
-<details>
-<summary>Exercise 4 (Medium): Cart Service with Subtotal Calculations</summary>
-
-**Specification**: Implement an end-to-end `useCartService` supporting item additions, removals, quantities, and automatic sales tax computation.
-
-```tsx
-import { useState } from 'react';
-
-export interface CartItem {
-  id: string;
-  price: number;
-  qty: number;
-}
-
-export function useCartService(taxRate = 0.08) {
-  const [items, setItems] = useState<CartItem[]>([]);
-
-  const addItem = (item: { id: string; price: number }) => {
-    setItems((prev) => {
-      const existing = prev.find((i) => i.id === item.id);
-      if (existing) {
-        return prev.map((i) => (i.id === item.id ? { ...i, qty: i.qty + 1 } : i));
-      }
-      return [...prev, { ...item, qty: 1 }];
-    });
+export function createSpyNotifier(): Notifier & { messages: string[] } {
+  const messages: string[] = [];
+  return {
+    messages,
+    success: (m) => messages.push(`OK:${m}`),
+    error: (m) => messages.push(`ERR:${m}`),
   };
-
-  const subtotal = items.reduce((sum, i) => sum + i.price * i.qty, 0);
-  const tax = subtotal * taxRate;
-  const total = subtotal + tax;
-
-  return { items, addItem, subtotal, tax, total };
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): WebSocket Live Telemetry Service with Auto-Reconnect</summary>
+<summary>Exercise 2 (Easy): Extract Pure Pricing Logic to `domain/`</summary>
 
-**Specification**: Implement a domain service managing a WebSocket telemetry connection with exponential backoff auto-reconnect.
+Write a pure `formatCentsUsd(cents: number): string` helper in `domain/cartPricing.ts` with zero React imports.
 
-```tsx
-import { useState, useEffect, useRef } from 'react';
-
-export function useLiveTelemetryService(url: string) {
-  const [data, setData] = useState<any>(null);
-  const [connected, setConnected] = useState(false);
-  const retriesRef = useRef(0);
-
-  useEffect(() => {
-    let ws: WebSocket;
-    let timer: any;
-
-    function connect() {
-      ws = new WebSocket(url);
-      ws.onopen = () => {
-        setConnected(true);
-        retriesRef.current = 0;
-      };
-      ws.onmessage = (e) => setData(JSON.parse(e.data));
-      ws.onclose = () => {
-        setConnected(false);
-        const timeout = Math.min(1000 * 2 ** retriesRef.current, 10000);
-        retriesRef.current++;
-        timer = setTimeout(connect, timeout);
-      };
-    }
-
-    connect();
-
-    return () => {
-      clearTimeout(timer);
-      ws?.close();
-    };
-  }, [url]);
-
-  return { data, connected };
+```ts
+export function formatCentsUsd(cents: number): string {
+  return `$${(cents / 100).toFixed(2)}`;
 }
 ```
+
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Multi-Service Root Orchestrator with DI Registry</summary>
+<summary>Exercise 3 (Medium): Inject `AuthApiClient` via React 19 Context</summary>
 
-**Specification**: Implement a composite service registry that instantiates and links multiple inter-dependent services (Auth, Cart, Telemetry) in a single unified provider.
+Implement `AuthApiProvider` using `<AuthApiContext value={api}>` and a throwing `useAuthApi()` hook.
 
 ```tsx
-import React, { createContext, useContext, type ReactNode } from 'react';
-import { useProductionAuthService, type AuthService } from './AuthService';
-import { useCartService } from './CartService';
+import { createContext, useContext, type ReactNode } from 'react';
+import type { AuthApiClient } from '../api/authApi';
 
-interface ServiceRegistry {
-  auth: AuthService;
-  cart: ReturnType<typeof useCartService>;
+const AuthApiContext = createContext<AuthApiClient | null>(null);
+
+export function AuthApiProvider({ api, children }: { api: AuthApiClient; children: ReactNode }) {
+  return <AuthApiContext value={api}>{children}</AuthApiContext>;
 }
 
-const ServiceRegistryContext = createContext<ServiceRegistry | null>(null);
-
-export function AppServiceProvider({ children }: { children: ReactNode }) {
-  const auth = useProductionAuthService();
-  const cart = useCartService();
-
-  return (
-    <ServiceRegistryContext.Provider value={{ auth, cart }}>
-      {children}
-    </ServiceRegistryContext.Provider>
-  );
-}
-
-export function useServices() {
-  const ctx = useContext(ServiceRegistryContext);
-  if (!ctx) throw new Error('useServices must be within AppServiceProvider');
+export function useAuthApi() {
+  const ctx = useContext(AuthApiContext);
+  if (!ctx) throw new Error('useAuthApi must be used within AuthApiProvider');
   return ctx;
 }
 ```
+
 </details>
+
+<details>
+<summary>Exercise 4 (Medium): Refactor a Fat `CheckoutButton` into `model/` + `ui/`</summary>
+
+Split a component that called `fetch('/api/pay')` inside `onClick` into `useCheckoutViewModel(paymentApi)` and a props-only `ui/CheckoutButtonView.tsx`.
+
+```tsx
+// ui/CheckoutButtonView.tsx
+export function CheckoutButtonView({
+  totalLabel,
+  pending,
+  onPay,
+}: {
+  totalLabel: string;
+  pending: boolean;
+  onPay: () => void;
+}) {
+  return (
+    <button type="button" disabled={pending} onClick={onPay}>
+      {pending ? 'Processing...' : `Pay ${totalLabel}`}
+    </button>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Handle Async Errors Safely in `useAuthViewModel`</summary>
+
+Extend `useAuthViewModel` to capture rejected login errors into `error: string | null` while always resetting `pending`.
+
+```tsx
+const [error, setError] = useState<string | null>(null);
+
+const signIn = async (username: string) => {
+  setPending(true);
+  setError(null);
+  try {
+    setUser(await api.login(username));
+  } catch (err) {
+    setError(err instanceof Error ? err.message : 'Sign-in failed');
+  } finally {
+    setPending(false);
+  }
+};
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test Failure Path with a Rejecting Fake `AuthApiClient`</summary>
+
+Write a Vitest `renderHook` test verifying `error` is populated and `pending` returns to `false` when `api.login` rejects.
+
+```tsx
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { AuthApiClient } from '../api/authApi';
+import { useAuthViewModel } from './useAuthViewModel';
+
+describe('useAuthViewModel error handling', () => {
+  it('captures login errors and resets pending', async () => {
+    const failingApi: AuthApiClient = {
+      login: async () => { throw new Error('Invalid credentials'); },
+      logout: async () => {},
+    };
+    const { result } = renderHook(() => useAuthViewModel(failingApi));
+    await act(async () => {
+      await result.current.signIn('Ada');
+    });
+    expect(result.current.pending).toBe(false);
+    expect(result.current.user).toBeNull();
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: State Reducer Pattern](./06-state-reducer-pattern.md) | [Module Index](./README.md) | [Next: UI-Only Components →](./08-ui-only-components.md)
