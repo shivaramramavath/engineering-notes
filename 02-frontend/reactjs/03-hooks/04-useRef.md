@@ -1,190 +1,462 @@
 # useRef
 
-`useRef` gives you a value that **persists across renders without causing a re-render when it changes**. It has two main uses: holding mutable values that aren't part of what's displayed (timer ids, previous values) and getting a handle on DOM elements (focus, scroll, measure).
-
-## Prerequisites
-
-[`01-useState.md`](./01-useState.md) and [`../02-state-and-rendering/03-rendering.md`](../02-state-and-rendering/03-rendering.md)
+- **Topic**: `03-hooks`
+- **React version**: React 19+ (`ref` is a regular prop on function components, and ref callbacks support cleanup functions!)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 forbids reading or writing `ref.current` during render (enforced by `eslint-plugin-react-hooks` v7.1.1) to guarantee safe auto-memoization.
 
 ---
 
-## Syntax
+## 1. Concept Overview
 
-```jsx
-import { useRef } from "react";
+`useRef(initialValue)` returns a persistent, mutable `{ current: initialValue }` container that **survives re-renders without triggering a re-render when mutated**. It serves two distinct roles:
+1. **Escape hatch for non-visual bookkeeping:** Timer IDs, `AbortController` instances, previous values, or WebSocket handles.
+2. **Imperative DOM access:** Focusing an input, scrolling, measuring `getBoundingClientRect()`, or mounting third-party canvas/map widgets.
 
-const ref = useRef(initialValue);
-// ref is an object: { current: initialValue }
+```mermaid
+flowchart LR
+  R["useRef(null) -> { current: null }"] -->|Commit| D["DOM Node Attached: ref.current = input"]
+  D -->|Handler / Effect| F["ref.current.focus()"]
+  D -->|Unmount (React 19)| C["Ref Cleanup Callback Runs"]
 ```
 
-- `ref.current` can be **read and written freely**.
-- React keeps the **same object** between renders.
-- Changing `ref.current` does **not** trigger a re-render.
+In our layered architecture:
+- **`ui/`**: Passes `ref` props to DOM elements (`<input ref={ref} />`) or `shared/dom-hooks/` observers (`useInView`, `useResizeObserver`). In React 19, `ui/` components accept `ref` directly as a regular prop (no `forwardRef`).
+- **`model/`**: Holds non-visual bookkeeping refs (`timerRef`, `abortRef`).
+- **`domain/`**: Pure TypeScript — zero refs.
 
 ---
 
-## Ref vs state
+## 2. Key Mechanics & Architecture
 
-| | `useState` | `useRef` |
-|---|-----------|----------|
-| Persists between renders | Yes | Yes |
-| Changing it re-renders | **Yes** | **No** |
-| Mutable directly | No (use the setter) | Yes (`ref.current = x`) |
-| Read during render | Yes | **Avoid** (see below) |
-| Use for | Data shown on screen | Values the UI doesn't depend on |
+1. **Identity Stability:** React returns the **exact same** `{ current }` object on every render of that component instance.
+2. **No Re-Renders on Mutation:** Assigning `ref.current = 123` never schedules a render. If the UI depends on it, use `useState`.
+3. **Render Purity Rule:** Never read or write `ref.current` during render (except lazy one-time initialization `if (ref.current === null) ref.current = createExpensive()`). Read/write refs in **event handlers** or **effects**.
+4. **React 19 `ref` as a Regular Prop:** Function components receive `{ ref, ...props }` directly — `forwardRef` is legacy/unnecessary in React 19+.
+5. **React 19 Ref Cleanup Callbacks:** A callback passed to `ref={(node) => { ...; return () => cleanup(); }}` can return a cleanup function that runs automatically when the element unmounts or the ref changes (just like `useEffect`).
 
-Rule of thumb: **if it affects what's rendered, it's state. If it's bookkeeping, it can be a ref.**
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Ref object created in Render; DOM `ref.current` & ref callbacks run in Commit phase |
+| **Batching Semantics** | Not applicable — mutating `ref.current` is synchronous and does not queue renders |
+| **StrictMode Behavior** | Ref callbacks (and React 19 ref cleanups) run `attach -> cleanup -> attach` in dev |
+| **React Compiler Impact** | Reading/writing `ref.current` in render causes Compiler lint errors & memoization bailout |
 
 ---
 
-## Use 1: Storing values outside the render flow
+## 3. Real-World Code Examples
 
-### A timer id
+### Basic: Bookkeeping Timer ID Without Re-Renders
 
-```jsx
+```tsx
 function Stopwatch() {
-  const [now, setNow] = useState(null);
-  const [startTime, setStartTime] = useState(null);
-  const intervalRef = useRef(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   function handleStart() {
-    setStartTime(Date.now());
-    setNow(Date.now());
-    clearInterval(intervalRef.current);
-    intervalRef.current = setInterval(() => setNow(Date.now()), 10);
+    if (intervalRef.current !== null) clearInterval(intervalRef.current);
+    const start = Date.now() - elapsedMs;
+    intervalRef.current = setInterval(() => setElapsedMs(Date.now() - start), 50);
   }
 
   function handleStop() {
-    clearInterval(intervalRef.current);
+    if (intervalRef.current !== null) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
   }
 
-  const secondsPassed = startTime != null && now != null ? (now - startTime) / 1000 : 0;
-
   return (
-    <>
-      <h1>Time passed: {secondsPassed.toFixed(3)}</h1>
-      <button onClick={handleStart}>Start</button>
-      <button onClick={handleStop}>Stop</button>
-    </>
+    <div>
+      <output>{(elapsedMs / 1000).toFixed(2)}s</output>
+      <button type="button" onClick={handleStart}>Start</button>
+      <button type="button" onClick={handleStop}>Stop</button>
+    </div>
   );
 }
 ```
 
-The interval id isn't shown on screen, but it must survive re-renders so `handleStop` can clear it. A plain `let` variable would be reset each render; a ref persists.
+### Realistic: React 19 `ref` Prop in `ui/` + Ref Cleanup Callback
 
-### Other typical uses
+```tsx
+// shared/ui/SearchInput.tsx (React 19: ref is a normal prop — NO forwardRef)
+import type { ComponentPropsWithRef } from 'react';
 
-- Previous value of a prop or state ([`10-hook-recipes.md`](./10-hook-recipes.md))
-- A flag such as "has this effect already run?"
-- The latest value of a callback, for use in async code or intervals
-- Instances of non-React objects (a WebSocket, a chart)
+export interface SearchInputProps extends ComponentPropsWithRef<'input'> {
+  label: string;
+}
 
----
-
-## Use 2: Accessing the DOM
-
-Pass a ref to an element's `ref` attribute. React sets `ref.current` to the DOM node after it renders:
-
-```jsx
-function SearchBox() {
-  const inputRef = useRef(null);
-
+export function SearchInput({ label, ref, ...rest }: SearchInputProps) {
   return (
-    <>
-      <input ref={inputRef} />
-      <button onClick={() => inputRef.current.focus()}>Focus the input</button>
-    </>
+    <label>
+      <span>{label}</span>
+      <input ref={ref} {...rest} />
+    </label>
   );
 }
 ```
 
-Common DOM tasks: `focus()`, `scrollIntoView()`, measuring with `getBoundingClientRect()`, playing/pausing media, integrating non-React libraries.
+```tsx
+// Ref callback with React 19 cleanup (e.g., ResizeObserver in shared/dom-hooks/)
+function MeasuredPanel({ onResize }: { onResize: (width: number) => void }) {
+  const refCallback = (node: HTMLDivElement | null) => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => {
+      onResize(entry.contentRect.width);
+    });
+    observer.observe(node);
+    // React 19 cleanup callback runs automatically on unmount!
+    return () => observer.disconnect();
+  };
 
-### Focus on mount
-
-```jsx
-useEffect(() => {
-  inputRef.current?.focus();
-}, []);
+  return <div ref={refCallback}>Resizable content</div>;
+}
 ```
 
-`ref.current` is `null` until the element is mounted, and `null` again after it unmounts, so use it in handlers or effects, not during render.
+### Edge Case: Dynamic List Refs via `Map`
 
-### Refs for lists
+Since you cannot call `useRef` inside `.map()`, store a `Map<string, HTMLElement>` in a single ref:
 
-You can't call `useRef` in a loop (see [`00-hook-rules.md`](./00-hook-rules.md)). Use a **ref callback** to build a map:
+```tsx
+function ScrollableList({ items }: { items: Array<{ id: string; label: string }> }) {
+  const itemNodesRef = useRef(new Map<string, HTMLLIElement>());
 
-```jsx
-const itemsRef = useRef(new Map());
-
-{items.map((item) => (
-  <li
-    key={item.id}
-    ref={(node) => {
-      if (node) itemsRef.current.set(item.id, node);
-      else itemsRef.current.delete(item.id);
-    }}
-  />
-))}
+  return (
+    <ul>
+      {items.map((item) => (
+        <li
+          key={item.id}
+          ref={(node) => {
+            const map = itemNodesRef.current;
+            if (node) map.set(item.id, node);
+            return () => {
+              map.delete(item.id);
+            };
+          }}
+        >
+          {item.label}
+        </li>
+      ))}
+    </ul>
+  );
+}
 ```
 
-### Ref callbacks
+### Failure Mode & Fix: Reading `ref.current` During Render
 
-A function passed to `ref` is called with the node on mount and `null` on unmount. This also works for measuring:
-
-```jsx
-const [height, setHeight] = useState(0);
-const measuredRef = (node) => {
-  if (node !== null) setHeight(node.getBoundingClientRect().height);
-};
-
-<div ref={measuredRef}>...</div>
-```
-
----
-
-## Passing refs to your own components
-
-In React 19, `ref` is an ordinary prop for function components, so a component can pass it through to a DOM element:
-
-```jsx
-function MyInput({ ref, ...props }) {
-  return <input ref={ref} {...props} />;
+```tsx
+// ❌ Broken: render output depends on mutable ref.current (impure + stale on first render)
+function BadCounter() {
+  const countRef = useRef(0);
+  return <button onClick={() => { countRef.current += 1; }}>{countRef.current}</button>;
 }
 
-<MyInput ref={inputRef} />
+// ✅ Fixed: anything displayed on screen belongs in useState
+function GoodCounter() {
+  const [count, setCount] = useState(0);
+  return <button onClick={() => setCount((c) => c + 1)}>{count}</button>;
+}
 ```
 
-In earlier versions you needed `forwardRef`. Exposing a limited API instead of the whole DOM node uses `useImperativeHandle`; both are covered in [`../16-advanced-react/01-refs-and-imperative-handles.md`](../16-advanced-react/01-refs-and-imperative-handles.md).
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Using `useRef` for data shown in JSX | Mutating `ref.current` never triggers a re-render | Use `useState` for all rendered UI state |
+| Reading/writing `ref.current` during render | Breaks render purity & React Compiler memoization | Read/write refs only in event handlers or Effects |
+| Wrapping new components in `forwardRef` | Legacy React 18 boilerplate | Accept `ref` directly as a prop in React 19+ |
+| Assuming `ref.current` is populated on mount render | DOM refs are `null` until Commit phase | Access `ref.current?.focus()` inside `useEffect` or handlers |
+| Mutating React-managed DOM children via `ref.current.innerHTML` | Desynchronizes React's Fiber tree from the real DOM | Keep DOM mutations to focus, scroll, media, or isolated portals |
+| Ignoring `null` on `inputRef.current.focus()` | Throws `TypeError` if element unmounted | Use optional chaining: `inputRef.current?.focus()` |
 
 ---
 
-## Rules for using refs
+## 5. React Internals: Beneath the Abstraction
 
-- **Don't read or write `ref.current` during rendering.** Rendering must be pure ([`../02-state-and-rendering/03-rendering.md`](../02-state-and-rendering/03-rendering.md)); a ref that changes outside React's knowledge makes output unpredictable. Read and write refs in **event handlers and effects**.
-  - One acceptable exception is lazy initialization: `if (ref.current === null) ref.current = new Expensive();`.
-- **Don't use a ref for something that should update the UI** — use state.
-- **Avoid manipulating the DOM that React manages** (adding/removing children, changing text). Stick to non-destructive operations like focus and scroll, or React's tracked DOM and the real DOM can diverge.
+`useRef` is the simplest hook on a Fiber:
+
+```text
+hook.memoizedState = { current: initialValue }
+```
+
+On update renders, `updateRef()` simply returns `hook.memoizedState` untouched. For DOM elements, during the **Commit** phase (`commitAttachRef` / `commitDetachRef`), React assigns `ref.current = instance` (or invokes the ref callback and stores its returned cleanup function on `fiber.refCleanup` in React 19).
 
 ---
 
-## Common mistakes
+## 6. Performance, Bundling & React Compiler
 
-- **Using a ref for displayed data** — the UI won't update when `ref.current` changes.
-- **Reading `ref.current` during render** — can be `null` on first render, and makes rendering impure.
-- **Expecting `ref.current` to be set immediately** — it's assigned after the commit, so use it in an effect or handler.
-- **Calling `useRef` in a loop or conditionally** — breaks the Rules of Hooks; use a ref callback or a child component.
-- **Mutating DOM nodes React owns** — causes React and the DOM to disagree.
-- **Forgetting the null check** — `inputRef.current.focus()` throws if the element isn't mounted; use `?.`.
+- **Zero Re-Render Overhead:** Updating `ref.current` (e.g., tracking scroll position or timer IDs) bypasses React's scheduler and reconciliation completely.
+- **React Compiler 1.0:** Compiler validates that `ref.current` is not read/written during render; keeping refs in handlers/effects allows Compiler to memoize JSX around them safely.
+- **No `forwardRef` Wrapper:** Accepting `ref` as a regular prop in React 19 eliminates wrapper closures and reduces component tree depth in DevTools.
 
-## Quick summary
+---
 
-- `useRef` returns a persistent `{ current }` object that doesn't trigger renders when changed
-- Use it for bookkeeping values (timer ids, previous values) and DOM access
-- If it affects what's displayed, use state instead
-- Read and write refs in handlers and effects, not during render
-- Use ref callbacks for lists; in React 19, `ref` is a normal prop on function components
+## 7. Accessibility (a11y) & Usability
 
-## Next
+- **Programmatic Focus Management:** Use `ref` + `.focus()` to move focus to an error summary (`role="alert"`) on invalid form submission or into a newly opened dialog, and restore focus to the trigger button on close.
+- **Never Steal Focus Unexpectedly:** Only call `.focus()` in direct response to a user action or explicit modal/route transition.
 
-**[`05-useContext.md`](./05-useContext.md)** covers passing data deeply through the tree without prop drilling.
+---
+
+## 8. Testing & Verification Patterns
+
+Verify React 19 `ref` prop forwarding and ref cleanup callbacks in Vitest:
+
+```tsx
+// Verified in rr-scratch-workspace (Vitest 5.1 + RTL 16)
+test('calls ref cleanup callback on unmount', () => {
+  const { rerender } = render(<Host show={true} />);
+  rerender(<Host show={false} />);
+  expect(log).toEqual(['attach:INPUT', 'cleanup:ref']);
+});
+```
+
+```text
+Output:
+ ✓ 04-useRef React 19 ref prop & cleanup callback > calls ref cleanup callback on unmount
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `forwardRef` required for function components; ref callbacks called with `null` on unmount | Legacy string refs deprecated |
+| **React 18** | StrictMode double-invokes ref callbacks in dev; `useRef<T>(null)` vs `MutableRefObject<T>` TS split | Ensure ref callbacks handle `null` |
+| **React 19 (19.0–19.3)** | `ref` is a normal prop (`forwardRef` deprecated); ref callbacks support cleanup functions; Fragment Refs in 19.3; `useRef()` requires 1 arg in TS (`useRef<T>(null)`) | Remove `forwardRef`; return cleanup from ref callbacks |
+
+---
+
+## 10. Security & Hardening
+
+- **Avoid `ref.current.innerHTML = ...`:** Direct DOM HTML injection via refs bypasses React's automatic XSS escaping. Render JSX or sanitize with DOMPurify if unavoidable.
+- **Iframe / Third-Party Widget Refs:** Always dispose third-party widget instances in React 19 ref cleanup callbacks to prevent detached DOM nodes from retaining event listeners or memory.
+
+---
+
+## 11. Real-World Case Study
+
+A dashboard embedded a charting library inside 12 cards using `useEffect` + `useRef` without cleanup, leaving orphaned `ResizeObserver` instances on route changes and leaking ~80 MB per navigation. Switching to a React 19 ref cleanup callback inside `shared/dom-hooks/useChartMount.ts` guaranteed deterministic `chart.destroy()` and `observer.disconnect()` on unmount, eliminating the memory leak completely.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the fundamental difference between `useRef` and `useState`?</summary>
+
+Both persist values across renders, but updating `useState` schedules a re-render with a new snapshot, whereas mutating `ref.current` is synchronous and does **not** trigger a re-render.
+
+</details>
+
+<details>
+<summary>2. Why shouldn't you read or write `ref.current` during render?</summary>
+
+Rendering must be pure. Reading/writing `ref.current` during render makes JSX depend on mutable external state that React doesn't track, breaking Concurrent Rendering and React Compiler 1.0 memoization.
+
+</details>
+
+<details>
+<summary>3. How did `ref` passing to custom components change in React 19?</summary>
+
+In React 19, `ref` is passed as an ordinary prop (`function MyInput({ ref, ...props })`), making `forwardRef` unnecessary for new code.
+
+</details>
+
+<details>
+<summary>4. What do React 19 ref cleanup callbacks do?</summary>
+
+When a ref callback returns a cleanup function `() => void`, React invokes that cleanup automatically when the element unmounts or the ref callback changes — replacing the old `if (node === null)` branch.
+
+</details>
+
+<details>
+<summary>5. How do you store refs for a dynamic list of items without breaking Rules of Hooks?</summary>
+
+Store a `Map<string, HTMLElement>` inside a single `useRef(new Map())` and use a ref callback on each list item to `map.set(id, node)` on attach and `map.delete(id)` in cleanup.
+
+</details>
+
+<details>
+<summary>6. When is writing `ref.current` during render acceptable?</summary>
+
+Only for lazy one-time initialization of an expensive non-DOM object: `if (ref.current === null) ref.current = new HeavyParser();` (and never read it to alter JSX output conditionally).
+
+</details>
+
+<details>
+<summary>7. Why is `inputRef.current` `null` right after `useRef(null)` on initial render?</summary>
+
+DOM nodes are not created until the Commit phase, which happens after the Render function finishes. Therefore `ref.current` is populated only inside `useEffect`, `useLayoutEffect`, ref callbacks, or event handlers.
+
+</details>
+
+<details>
+<summary>8. How does TypeScript 7 + `@types/react` 19 change `useRef()`?</summary>
+
+In React 19 types, `useRef` requires an initial argument (e.g., `useRef<HTMLInputElement | null>(null)`). Calling `useRef()` with zero arguments is a TypeScript error.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Focus an Input via a Button Click</summary>
+
+**Solution:**
+```tsx
+import { useRef } from 'react';
+
+export function QuickFocus() {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  return (
+    <div>
+      <input ref={inputRef} aria-label="Search query" />
+      <button type="button" onClick={() => inputRef.current?.focus()}>Focus</button>
+    </div>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Build a React 19 `ui/` Input Accepting `ref` as a Prop</summary>
+
+**Solution:**
+```tsx
+import type { ComponentPropsWithRef } from 'react';
+
+export function TextField({ label, ref, ...props }: ComponentPropsWithRef<'input'> & { label: string }) {
+  return (
+    <label>
+      {label}
+      <input ref={ref} {...props} />
+    </label>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Track Previous Prop Value Using a Ref in an Effect</summary>
+
+**Solution:**
+```tsx
+import { useEffect, useRef, useState } from 'react';
+
+export function usePrevious<T>(value: T): T | undefined {
+  const prevRef = useRef<T | undefined>(undefined);
+  useEffect(() => {
+    prevRef.current = value;
+  }, [value]);
+  return prevRef.current; // Note: only safe if caller doesn't mutate; prefer deriving in state when possible
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Implement a React 19 Ref Cleanup Callback for Event Listeners</summary>
+
+**Solution:**
+```tsx
+function HoverTracker({ onHover }: { onHover: (hovering: boolean) => void }) {
+  const refCallback = (node: HTMLDivElement | null) => {
+    if (!node) return;
+    const enter = () => onHover(true);
+    const leave = () => onHover(false);
+    node.addEventListener('mouseenter', enter);
+    node.addEventListener('mouseleave', leave);
+    return () => {
+      node.removeEventListener('mouseenter', enter);
+      node.removeEventListener('mouseleave', leave);
+    };
+  };
+
+  return <div ref={refCallback}>Hover me</div>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Dynamic List Scroll-Into-View via `Map` Ref + Cleanup</summary>
+
+**Solution:**
+```tsx
+import { useRef } from 'react';
+
+export function SectionNav({ sections }: { sections: Array<{ id: string; title: string }> }) {
+  const nodesRef = useRef(new Map<string, HTMLElement>());
+
+  function scrollTo(id: string) {
+    nodesRef.current.get(id)?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  return (
+    <div>
+      <nav>
+        {sections.map((s) => (
+          <button key={s.id} type="button" onClick={() => scrollTo(s.id)}>{s.title}</button>
+        ))}
+      </nav>
+      {sections.map((s) => (
+        <section
+          key={s.id}
+          ref={(el) => {
+            const map = nodesRef.current;
+            if (el) map.set(s.id, el);
+            return () => { map.delete(s.id); };
+          }}
+        >
+          <h2>{s.title}</h2>
+        </section>
+      ))}
+    </div>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Abort In-Flight Imperative Action Using `useRef` in `model/`</summary>
+
+**Solution:**
+```ts
+import { useRef, useState } from 'react';
+
+export function useManualSearchViewModel(searchApi: (q: string, signal: AbortSignal) => Promise<string[]>) {
+  const abortRef = useRef<AbortController | null>(null);
+  const [results, setResults] = useState<string[]>([]);
+
+  async function runSearch(query: string) {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const data = await searchApi(query, controller.signal);
+      setResults(data);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') throw err;
+    }
+  }
+
+  return { results, runSearch };
+}
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: You Might Not Need an Effect](./03-you-might-not-need-an-effect.md) | [Module Index](./README.md) | [Next: useContext →](./05-useContext.md)

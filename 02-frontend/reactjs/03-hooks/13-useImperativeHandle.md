@@ -1,343 +1,159 @@
-# React useImperativeHandle: Customizing Exposed Ref Handles
+# useImperativeHandle: Customizing Exposed Ref Handles (React 19 `ref` Prop)
 
 - **Topic**: `03-hooks`
-- **React version**: React 16.8+ (Updated for React 19 Native Ref Props)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Eliminates boilerplate when paired with React 19 regular `ref` props; `forwardRef` is deprecated in React 19.
+- **React version**: React 16.8+ (React 19+ native `ref` prop; `forwardRef` deprecated)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Core React hook; React 19 eliminates `forwardRef` wrappers, and React Compiler 1.0 auto-memoizes handle methods and objects when dependencies are stable.
 
 ---
 
 ## 1. Concept Overview
 
-React embraces a declarative mental model: parents control children by passing props down, and children communicate upward by triggering callbacks. However, certain imperative interactions with the underlying DOM or imperative third-party libraries require a direct command interface:
-- Focusing an input element or moving cursor focus.
-- Scrolling a specific container or virtualized list to an exact coordinate.
-- Triggering imperatively controlled media play/pause states on `<video>` or `<audio>` elements.
-- Measuring layout boundaries via `getBoundingClientRect()`.
+React is declarative by default: parents pass props down, and children invoke callbacks up. Occasionally, a parent must trigger an **imperative command** on a child—focusing an input, scrolling a virtualized list, controlling `<video>` playback, or calling `.showModal()` on a `<dialog>`.
 
-If a parent assigns a `ref` to a child component, the default behavior in classic React (via `forwardRef`) exposed the **entire raw DOM node**. Exposing raw DOM nodes violates encapsulation: parent components can mutate arbitrary attributes, manipulate inner DOM trees, or bypass component invariants.
+Passing a `ref` directly to a child's DOM node exposes the entire `HTMLElement` (over 100 mutable properties like `innerHTML` and `style`). `useImperativeHandle` lets a `ui/` component expose a **strict, minimal command contract** (`{ focus, clear }`) while keeping its internal DOM structure encapsulated.
 
-`useImperativeHandle` allows a child component to customize and restrict the object instance exposed to parent refs. Instead of handing over the raw DOM node, the child exposes an explicit, limited interface containing only sanctioned methods.
+In **React 19**, `forwardRef` is **deprecated**: `ref` is a regular prop on function components (`{ label, ref }: Props`), making `useImperativeHandle` clean and boilerplate-free.
 
-```
-Without useImperativeHandle (Raw DOM leak):
-Parent Ref ─────────────────────────────► <input> DOM Node (Exposes 100+ native properties)
-                                          (Parent can mutate className, style, innerHTML!)
-
-With useImperativeHandle (Encapsulated Handle):
-Parent Ref ──► Custom Handle Object ───► Child Component Internal Logic
-               {                         │
-                 focus: () => void,      ├──► inputRef.current.focus()
-                 clear: () => void       └──► setValue('')
-               }
+```mermaid
+flowchart LR
+    P["Parent / model/ Container (ref)"] -->|"calls handle.focus()"| H["useImperativeHandle ({ focus, clear })"]
+    H -->|"encapsulates"| DOM["Internal <input ref={innerRef} />"]
 ```
 
-### When to Use
-- Exposing a focused, minimal imperative contract (`focus()`, `scrollIntoView()`, `reset()`).
-- Integrating with non-React imperative canvas, WebGL, or mapping engines (Leaflet, Mapbox, Three.js).
-- Building composite UI library primitives (modals, video players, rich text editors).
-
-### When NOT to Use
-- **Do NOT use to duplicate state**: Avoid calling child methods to trigger state changes that could be managed declaratively via props.
-- **Do NOT expose internal component state**: Exposing getters for internal child state breaks unidirectional data flow.
+In our layered architecture:
+- **`ui/`** components may use `useImperativeHandle` to expose purely visual/DOM imperative commands (`focus()`, `scrollToTop()`, `play()`) via React 19's `ref` prop.
+- **Never** expose business state getters (`getCartTotal()`) or domain mutations via `useImperativeHandle`—those belong in `domain/` and `model/`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### React 19 Paradigm Shift: `ref` as a Regular Prop
-In React 19, `React.forwardRef` is **deprecated**. `ref` is now passed directly as a standard component prop, simplifying `useImperativeHandle` declarations.
-
-### API Signature
 ```ts
 useImperativeHandle(
-  ref: React.Ref<THandle> | undefined,
+  ref: Ref<THandle> | undefined,
   createHandle: () => THandle,
-  dependencies?: any[]
+  dependencies?: readonly unknown[]
 ): void;
 ```
 
-1. **`ref`**: The ref received from the parent component (in React 19, directly via props).
-2. **`createHandle`**: A function that returns the custom object exposed to the parent's `ref.current`.
-3. **`dependencies`**: Optional dependency array. If omitted, `createHandle` re-executes on every render; if specified, React only recreates the handle when dependencies change. (Note: With React Compiler, dependency arrays are automatically optimized).
+1. **`ref`**: Received directly as a prop in React 19 (`ref?: Ref<FormInputHandle>`). If `undefined` or `null`, `useImperativeHandle` is a safe no-op.
+2. **`createHandle`**: Returns the restricted handle object assigned to `ref.current` (or passed to a callback ref).
+3. **`dependencies`**: Optional dependency list controlling when `createHandle` re-runs (React Compiler 1.0 optimizes this automatically).
 
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Property | Behavior / Specification |
 | :--- | :--- |
-| **Execution Phase** | Layout phase (`useLayoutEffect` timing) before passive effects run |
-| **React 19 Changes** | Directly accepts `ref` prop; `forwardRef` wrapper is obsolete |
-| **Encapsulation Level** | High: hides internal DOM structure and prevents arbitrary DOM mutations |
-| **TypeScript Support** | Strictly typed via `React.Ref<THandle>` and interface declarations |
-| **Cleanup Timing** | Ref set to `null` on unmount before DOM node detachment |
-| **Compiler Optimization** | Handle creation is safely memoized when dependencies are stable |
+| **Execution Phase** | Layout phase (`useLayoutEffect` timing) after DOM mutations, before paint |
+| **Batching Semantics** | Handle methods calling `setState` batch normally inside event handlers |
+| **StrictMode Behavior** | Setup -> Cleanup (`ref.current = null`) -> Setup in dev |
+| **React Compiler Impact** | Auto-memoizes `createHandle` dependencies and handle object stability |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Restricting an input component to only expose `focus` and `reset` in React 19.
+### Example 1: React 19 Native `ref` Prop in `ui/FocusInputView.tsx` (No `forwardRef`)
 
 ```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
+// ui/FocusInputView.tsx (Purely presentational — props in, events out, encapsulated DOM handle)
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface FormInputHandle {
+export interface FocusInputHandle {
   focus: () => void;
-  reset: () => void;
+  selectAll: () => void;
 }
 
-interface FormInputProps {
+interface FocusInputViewProps {
   label: string;
-  ref?: React.Ref<FormInputHandle>;
+  value: string;
+  onChange: (next: string) => void;
+  ref?: Ref<FocusInputHandle>;
 }
 
-// React 19: ref is a regular prop (NO forwardRef needed!)
-export function FormInput({ label, ref }: FormInputProps) {
-  const [value, setValue] = useState('');
-  const internalInputRef = useRef<HTMLInputElement>(null);
+export function FocusInputView({ label, value, onChange, ref }: FocusInputViewProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  useImperativeHandle(ref, () => ({
-    focus: () => {
-      internalInputRef.current?.focus();
-    },
-    reset: () => {
-      setValue('');
-    },
-  }), []);
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => inputRef.current?.focus(),
+      selectAll: () => inputRef.current?.select(),
+    }),
+    []
+  );
 
   return (
-    <label className="block mb-2 text-sm font-medium">
-      {label}
+    <label className="flex flex-col gap-1 text-sm">
+      <span>{label}</span>
       <input
-        ref={internalInputRef}
+        ref={inputRef}
         value={value}
-        onChange={(e) => setValue(e.target.value)}
-        className="block w-full border px-3 py-1.5 rounded mt-1"
+        onChange={(e) => onChange(e.target.value)}
+        className="rounded border px-3 py-1.5"
       />
     </label>
   );
 }
-
-export function ParentForm() {
-  const inputRef = useRef<FormInputHandle>(null);
-
-  return (
-    <div className="p-4">
-      <FormInput ref={inputRef} label="User Handle" />
-      <div className="flex gap-2 mt-2">
-        <button
-          type="button"
-          onClick={() => inputRef.current?.focus()}
-          className="px-3 py-1 bg-zinc-800 text-white rounded text-sm"
-        >
-          Focus Input
-        </button>
-        <button
-          type="button"
-          onClick={() => inputRef.current?.reset()}
-          className="px-3 py-1 bg-zinc-200 rounded text-sm"
-        >
-          Reset Input
-        </button>
-      </div>
-    </div>
-  );
-}
-```
-Output:
-```
-// Parent clicking "Focus Input" sets focus without having direct access to raw input DOM element.
 ```
 
-### Example 2: Production / Real-World Integration
-A custom HTML5 Video Player component exposing media playback controls while hiding native DOM elements.
+### Example 2: Encapsulated `<dialog>` Modal Handle (`ui/ConfirmDialogView.tsx`)
 
 ```tsx
-import React, { useRef, useImperativeHandle } from 'react';
+import { useImperativeHandle, useRef, type ReactNode, type Ref } from 'react';
 
-export interface VideoPlayerHandle {
-  play: () => Promise<void>;
-  pause: () => void;
-  seekTo: (seconds: number) => void;
-  getCurrentTime: () => number;
-}
-
-interface VideoPlayerProps {
-  src: string;
-  poster?: string;
-  ref?: React.Ref<VideoPlayerHandle>;
-}
-
-export function VideoPlayer({ src, poster, ref }: VideoPlayerProps) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-
-  useImperativeHandle(ref, () => ({
-    play: async () => {
-      if (videoRef.current) {
-        await videoRef.current.play();
-      }
-    },
-    pause: () => {
-      videoRef.current?.pause();
-    },
-    seekTo: (seconds: number) => {
-      if (videoRef.current) {
-        videoRef.current.currentTime = seconds;
-      }
-    },
-    getCurrentTime: () => {
-      return videoRef.current?.currentTime ?? 0;
-    },
-  }), []);
-
-  return (
-    <div className="rounded-xl overflow-hidden shadow-lg bg-black">
-      <video ref={videoRef} src={src} poster={poster} className="w-full h-auto" />
-    </div>
-  );
-}
-```
-Output:
-```
-// Parent component controls video playback imperatively via typed handle methods.
-```
-
-### Example 3: Edge Case / Virtualized Scroll Container Navigation
-Exposing smooth scrolling commands (`scrollToTop`, `scrollToItem`) on a virtualized list container.
-
-```tsx
-import React, { useRef, useImperativeHandle } from 'react';
-
-export interface ScrollListHandle {
-  scrollToIndex: (index: number) => void;
-  scrollToTop: () => void;
-}
-
-interface ScrollListProps {
-  items: string[];
-  ref?: React.Ref<ScrollListHandle>;
-}
-
-export function ScrollList({ items, ref }: ScrollListProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useImperativeHandle(ref, () => ({
-    scrollToIndex: (index: number) => {
-      if (!containerRef.current) return;
-      const targetElement = containerRef.current.children[index] as HTMLElement | undefined;
-      targetElement?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    },
-    scrollToTop: () => {
-      containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-  }), []);
-
-  return (
-    <div ref={containerRef} className="h-48 overflow-y-auto border rounded p-2">
-      {items.map((item, idx) => (
-        <div key={idx} className="p-2 border-b last:border-b-0 text-sm">
-          #{idx + 1}: {item}
-        </div>
-      ))}
-    </div>
-  );
-}
-```
-Output:
-```
-// Parent can call listRef.current?.scrollToIndex(45) to scroll directly to item 45.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Capturing stale component state inside `createHandle` by omitting dependency arrays.
-
-```tsx
-// ❌ WRONG: Stale closure trap!
-export function StaleHandleComponent({ ref, count }: { ref?: React.Ref<any>; count: number }) {
-  // BUG: Empty dependency array means createHandle captures count from initial mount (0)!
-  useImperativeHandle(ref, () => ({
-    logCount: () => {
-      console.log('Count is:', count); // Always prints 0!
-    },
-  }), []); // Missing count dependency!
-
-  return <div>Count: {count}</div>;
-}
-
-// ✅ CORRECT: Include reactive dependencies or use functional ref patterns!
-export function FixedHandleComponent({ ref, count }: { ref?: React.Ref<any>; count: number }) {
-  const countRef = useRef(count);
-  countRef.current = count;
-
-  useImperativeHandle(ref, () => ({
-    logCount: () => {
-      // Always reads latest count through mutable ref
-      console.log('Count is:', countRef.current);
-    },
-  }), []); // Stable handle reference, zero stale closures
-
-  return <div>Count: {count}</div>;
-}
-```
-Output:
-```
-// Calling logCount() now prints the updated count value accurately.
-```
-
-### Example 5: Idiomatic Modern React 19 Pattern
-Modal Dialog with accessible focus trapping, utilizing React 19 native ref props and `useImperativeHandle`.
-
-```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
-
-export interface ModalHandle {
+export interface DialogHandle {
   open: () => void;
   close: () => void;
 }
 
-interface ModalProps {
+interface ConfirmDialogViewProps {
   title: string;
-  children: React.ReactNode;
-  ref?: React.Ref<ModalHandle>;
+  children: ReactNode;
+  ref?: Ref<DialogHandle>;
 }
 
-export function AccessibleModal({ title, children, ref }: ModalProps) {
-  const [isOpen, setIsOpen] = useState(false);
+export function ConfirmDialogView({ title, children, ref }: ConfirmDialogViewProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useImperativeHandle(ref, () => ({
-    open: () => {
-      setIsOpen(true);
-      dialogRef.current?.showModal();
-    },
-    close: () => {
-      dialogRef.current?.close();
-      setIsOpen(false);
-    },
-  }), []);
+  useImperativeHandle(
+    ref,
+    () => ({
+      open: () => dialogRef.current?.showModal(),
+      close: () => dialogRef.current?.close(),
+    }),
+    []
+  );
 
   return (
-    <dialog
-      ref={dialogRef}
-      onClose={() => setIsOpen(false)}
-      className="p-6 rounded-2xl shadow-2xl backdrop:bg-black/50 border border-zinc-200"
-    >
-      <h3 className="text-lg font-bold mb-2">{title}</h3>
-      <div className="text-sm text-zinc-600 mb-4">{children}</div>
-      <button
-        type="button"
-        onClick={() => dialogRef.current?.close()}
-        className="px-4 py-2 bg-zinc-900 text-white rounded text-sm font-medium"
-      >
-        Dismiss
-      </button>
+    <dialog ref={dialogRef} className="rounded-xl p-6 shadow-xl backdrop:bg-black/50">
+      <h2 className="text-lg font-semibold">{title}</h2>
+      <div className="mt-2 text-sm">{children}</div>
+      <button type="button" onClick={() => dialogRef.current?.close()}>Dismiss</button>
     </dialog>
   );
 }
 ```
-Output:
-```
-// Parent opens modal natively via modalRef.current?.open(), triggering <dialog>.showModal().
+
+### Example 3: Failure Mode — Stale Closure in `createHandle`
+
+```tsx
+// ❌ BAD: Empty [] deps captures initial `count = 0` forever!
+function BadHandle({ ref, count }: { ref?: Ref<{ log: () => void }>; count: number }) {
+  useImperativeHandle(ref, () => ({
+    log: () => console.log(count), // Always logs 0
+  }), []);
+  return <span>{count}</span>;
+}
+
+// ✅ GOOD: Include `count` in deps (or read from a latest-value ref)
+function GoodHandle({ ref, count }: { ref?: Ref<{ log: () => void }>; count: number }) {
+  useImperativeHandle(ref, () => ({
+    log: () => console.log(count),
+  }), [count]);
+  return <span>{count}</span>;
+}
 ```
 
 ---
@@ -346,83 +162,66 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Using `forwardRef` in React 19** | `React.forwardRef` is deprecated and generates unnecessary AST wrappers. | Pass `ref` as a standard component prop: `{ ref }: ComponentProps`. |
-| **Exposing component state getters via ref** | `ref.current.getState()` breaks declarative data flow and misses re-renders. | Lift state up to parent or pass state via props/context. |
-| **Stale closures in handle methods** | Passing an empty `[]` dependency array while referencing changing state. | Keep a mutable ref to the latest state or include dependencies in the hook array. |
-| **Overusing imperative handles for simple actions** | Using ref handles to toggle flags (e.g. `setIsOpen(true)`) instead of passing props. | Use declarative boolean props (e.g. `isOpen={true}`) for UI state. |
-| **Mutating `ref.current` manually** | Manually reassigning `ref.current = { ... }` in component body breaks React lifecycle. | Always let `useImperativeHandle` manage ref binding and cleanup. |
-| **Calling handle methods during render** | Calling `ref.current.method()` during the render phase causes side effects and race conditions. | Only call ref methods inside event handlers or `useEffect`. |
+| **Wrapping components in `React.forwardRef` in React 19** | `forwardRef` is deprecated in React 19 and adds unnecessary wrapper overhead. | Accept `ref?: Ref<THandle>` directly in component props. |
+| **Exposing state getters (`getValue()`) via `useImperativeHandle`** | Reads state outside React's reactive cycle; parent UI won't re-render on change. | Lift state to `model/` and pass `value` + `onChange` props to `ui/`. |
+| **Using imperative `.open()` when a declarative `isOpen` prop works** | Breaks declarative data flow and makes state harder to serialize/test. | Reserve handles for focus, scroll, media, and native `<dialog>` commands. |
+| **Mutating `ref.current = { ... }` directly during render** | Bypasses React's layout timing, callback-ref support, and unmount cleanup. | Always use `useImperativeHandle(ref, createHandle, deps)`. |
+| **Calling `ref.current.focus()` during the render phase** | `ref.current` is not yet attached on mount and causes side effects in render. | Call handle methods inside event handlers or `useEffect`/`useLayoutEffect`. |
+| **Exposing raw `domNode: innerRef.current` on the handle** | Leaks internal DOM structure and allows arbitrary parent mutations. | Expose only explicit, minimal methods (`focus`, `scrollToTop`). |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside `ReactFiberHooks.js`:
-1. `useImperativeHandle` delegates internally to `useLayoutEffect`.
-2. When the layout phase executes (after DOM mutation but before browser paint):
-   - React invokes the `createHandle` function.
-   - If `ref` is a function (callback ref), React invokes `ref(handle)`.
-   - If `ref` is an object with a `current` property (`RefObject`), React assigns `ref.current = handle`.
-3. When the component unmounts or re-renders with changed dependencies:
-   - React's layout cleanup runs.
-   - It sets `ref.current = null` (or invokes `ref(null)`).
-   - If re-rendering, it immediately evaluates `createHandle` and binds the new handle.
+Inside `ReactFiberHooks`, `useImperativeHandle` is implemented on top of the **layout effect** queue (`HookLayout`):
+1. During the commit phase (after DOM mutations, before paint), React invokes `createHandle()`.
+2. If `ref` is a callback ref (`typeof ref === 'function'`), React calls `ref(handle)` (and in React 19, supports cleanup functions returned from callback refs).
+3. If `ref` is a `RefObject` (`{ current }`), React sets `ref.current = handle`.
+4. On unmount or dependency change, React runs cleanup (`ref.current = null` or `ref(null)`), guaranteeing no dangling references to unmounted components.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Object Allocation**: The handle object is only allocated when dependencies change.
-- **Render Phase Impact**: `useImperativeHandle` executes in the layout effect queue, meaning it does not block the initial virtual DOM diffing.
-- **React Compiler**: The React Compiler memoizes the returned handle object automatically, ensuring parent components observing the ref do not receive unstable handle references.
+- **Minimal Allocation**: When `deps` are stable (e.g., `[]`), the handle object is created once per mount.
+- **No Render-Phase Blocking**: `createHandle` runs in the layout commit phase, not during Virtual DOM reconciliation.
+- **React Compiler 1.0**: Automatically memoizes the `createHandle` factory and its dependencies, preventing unnecessary handle recreation on parent re-renders.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-`useImperativeHandle` is essential for WCAG 2.2 focus management:
-- **Focus Restoration**: When closing a modal or flyout, focus must return to the trigger button. Exposing `focus()` allows the parent to restore focus smoothly.
-- **Error Stepping**: In complex multi-field forms, when a user submits invalid data, calling `ref.current.focus()` on the first failing field directs screen readers directly to the problem.
+`useImperativeHandle` is a key tool for WCAG 2.2 focus management:
+- **Validation Error Focus**: When a `model/` form view-model detects invalid submission, the container can call `firstInvalidRef.current?.focus()` so keyboard and screen-reader users land directly on the offending field.
+- **Focus Restoration**: When closing a custom modal or drawer, calling `triggerRef.current?.focus()` restores keyboard focus to the element that opened it.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing imperative handles with Vitest and `@testing-library/react`:
+Test `ui/` components with `useImperativeHandle` using Vitest and `@testing-library/react` by passing a `ref` from a small test host:
 
 ```tsx
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect } from 'vitest';
-import React, { useRef } from 'react';
-import { FormInput, type FormInputHandle } from './FormInput';
+import { useRef } from 'react';
+import { FocusInputView, type FocusInputHandle } from './FocusInputView';
 
-describe('useImperativeHandle - FormInput', () => {
-  it('exposes focus and reset methods to parent ref', () => {
-    let handle: FormInputHandle | null = null;
-
-    function TestWrapper() {
-      const ref = useRef<FormInputHandle>(null);
+describe('FocusInputView', () => {
+  it('focuses the inner input via React 19 ref prop without exposing the DOM node', () => {
+    function Host() {
+      const ref = useRef<FocusInputHandle>(null);
       return (
-        <div>
-          <FormInput ref={ref} label="Username" />
-          <button
-            type="button"
-            onClick={() => {
-              handle = ref.current;
-            }}
-          >
-            Capture Ref
-          </button>
-        </div>
+        <>
+          <FocusInputView ref={ref} label="Code" value="abc" onChange={() => {}} />
+          <button type="button" onClick={() => ref.current?.focus()}>Focus</button>
+        </>
       );
     }
 
-    render(<TestWrapper />);
-    screen.getByText('Capture Ref').click();
-
-    expect(handle).toBeDefined();
-    expect(typeof (handle as any)?.focus).toBe('function');
-    expect(typeof (handle as any)?.reset).toBe('function');
+    render(<Host />);
+    fireEvent.click(screen.getByRole('button', { name: 'Focus' }));
+    expect(document.activeElement).toBe(screen.getByLabelText('Code'));
   });
 });
 ```
@@ -433,125 +232,77 @@ describe('useImperativeHandle - FormInput', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | Required `React.forwardRef((props, ref) => ...)` to forward refs into child components. | Remove `forwardRef` wrapper when upgrading to React 19. |
-| **React 19** | `ref` is a native prop. `forwardRef` is formally deprecated. | Declare `ref?: React.Ref<T>` directly in component props interface. |
+| **React 17 / 18** | Required `React.forwardRef((props, ref) => ...)` to receive `ref` on function components. | Run React's `forwardRef` codemod when upgrading. |
+| **React 19** | `ref` is a standard prop on function components; `forwardRef` is deprecated. | Declare `ref?: Ref<THandle>` in props and pass directly to `useImperativeHandle`. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Information Hiding**: Exposing a raw DOM node via ref allows untrusted third-party scripts to access `.innerHTML` or `.outerHTML`. Custom handles act as a security sandbox, exposing only explicit methods.
-2. **Method Sanitization**: Ensure methods exposed on the handle validate arguments (e.g. bounds checking `seekTo(seconds)` to prevent negative time errors).
+- **Encapsulation Boundary**: Hiding the raw `HTMLElement` prevents callers or third-party plugins from reading/writing `.innerHTML`, `.outerHTML`, or arbitrary attributes.
+- **Validate Handle Arguments**: Any parameterized handle method (such as `seekTo(seconds)` or `scrollToIndex(i)`) should clamp/validate inputs (`Number.isFinite(seconds) && seconds >= 0`) before mutating DOM properties.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Complex Rich Text Editor Handle in an Enterprise CMS
-
-In a publishing CMS, the parent authoring toolbar needs to command the rich text editor (insert markdown, toggle bold, get word count) without manipulating ProseMirror or DOM nodes directly.
-
-```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
-
-export interface EditorHandle {
-  insertText: (text: string) => void;
-  clear: () => void;
-  getWordCount: () => number;
-}
-
-export function MarkdownEditor({ ref }: { ref?: React.Ref<EditorHandle> }) {
-  const [content, setContent] = useState('');
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  useImperativeHandle(ref, () => ({
-    insertText: (text: string) => {
-      setContent((prev) => prev + text);
-    },
-    clear: () => {
-      setContent('');
-    },
-    getWordCount: () => {
-      return content.trim().split(/\s+/).filter(Boolean).length;
-    },
-  }), [content]);
-
-  return (
-    <div className="border rounded-lg p-2">
-      <textarea
-        ref={textareaRef}
-        value={content}
-        onChange={(e) => setContent(e.target.value)}
-        rows={6}
-        className="w-full p-2 border-0 focus:outline-none font-mono text-sm"
-        placeholder="Type markdown content..."
-      />
-      <div className="text-xs text-zinc-400 text-right mt-1">
-        Words: {content.trim().split(/\s+/).filter(Boolean).length}
-      </div>
-    </div>
-  );
-}
-```
+**Scenario**: A multi-step checkout form needed to focus the first invalid input on submit and scroll a terms box to the bottom—without leaking `<input>` DOM nodes into `model/`.
+- **Layered Solution**:
+  1. `ui/FocusInputView.tsx` accepts `ref?: Ref<FocusInputHandle>` (React 19 `ref` prop) and exposes only `{ focus, selectAll }`.
+  2. `domain/checkoutValidation.ts` returns `{ firstInvalidFieldId }`.
+  3. `model/CheckoutContainer.tsx` maps `firstInvalidFieldId` to the corresponding `FocusInputHandle` ref and invokes `.focus()` on failed submit.
+  - Result: Clean accessibility focus management with zero `forwardRef` boilerplate and strict `ui/` encapsulation.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. How does React 19 change the way `useImperativeHandle` is used compared to React 18?</summary>
+<summary>1. How does React 19 change `useImperativeHandle` compared to React 18?</summary>
 
-In React 18 and earlier, functional components could not receive a `ref` prop directly; they had to be wrapped in `React.forwardRef((props, ref) => ...)`.
-In React 19, `ref` is a first-class prop on functional components. `React.forwardRef` is deprecated. You can declare `ref?: React.Ref<T>` directly in the component's props interface and pass that prop directly to `useImperativeHandle(ref, createHandle)`.
+In React 18, function components had to be wrapped in `React.forwardRef((props, ref) => ...)` to accept a `ref`. In React 19, `ref` is passed as a regular prop (`{ ref }: Props`), and `forwardRef` is deprecated—simplifying both component definitions and TypeScript types.
 </details>
 
 <details>
-<summary>2. Why does `useImperativeHandle` execute during the layout phase rather than the passive effect phase?</summary>
+<summary>2. Why use `useImperativeHandle` instead of forwarding the raw DOM `ref`?</summary>
 
-Parent components expect `ref.current` to be populated immediately after DOM mutations occur. If a parent has a `useLayoutEffect` that inspects or manipulates the child's ref, the handle must already exist. Running `useImperativeHandle` in the layout phase guarantees ref synchronization before browser paint and before parent passive effects execute.
+Forwarding a raw DOM `ref` exposes the entire `HTMLElement` API (`innerHTML`, `style`, `remove()`), coupling parents to internal markup. `useImperativeHandle` restricts the contract to explicit, safe methods like `{ focus, clear }`.
 </details>
 
 <details>
-<summary>3. What is the danger of returning component state directly from `useImperativeHandle`?</summary>
+<summary>3. When does `useImperativeHandle` execute and clean up?</summary>
 
-If you expose a method like `getData: () => state`, the parent calling that method reads state outside React's reactive rendering cycle. When the child state changes, the parent will not automatically re-render, leading to stale UI. State should always flow down via props or shared context.
+It runs during the **layout phase** (same timing as `useLayoutEffect`), after DOM updates and before browser paint. On unmount or dependency changes, React sets `ref.current = null` (or calls callback refs with `null`) before re-creating the handle.
 </details>
 
 <details>
-<summary>4. How does `useImperativeHandle` handle callback refs passed from a parent?</summary>
+<summary>4. What happens if a parent does not pass a `ref` prop?</summary>
 
-React internally detects whether `ref` is a `RefObject` (`{ current: ... }`) or a callback ref (`(node) => void`). If it is a callback ref, React invokes the function with the handle returned by `createHandle`. On unmount, it invokes the callback with `null`.
+If `ref` is `undefined` or `null`, `useImperativeHandle` safely does nothing and does not throw.
 </details>
 
 <details>
-<summary>5. How can you prevent `useImperativeHandle` from recreating the handle object on every render?</summary>
+<summary>5. Why is exposing `getState()` via `useImperativeHandle` an anti-pattern?</summary>
 
-Pass a dependency array as the third argument: `useImperativeHandle(ref, () => ({ ... }), [dep1, dep2])`. React will reuse the existing handle object as long as the dependencies do not change. With the React Compiler enabled, this memoization is applied automatically.
+Reading child state imperatively via a ref bypasses React's reactive rendering cycle—parents won't re-render when that state changes. Lift state up to `model/` and pass it down via props instead.
 </details>
 
 <details>
-<summary>6. Can you combine `useImperativeHandle` with native DOM element forwarding?</summary>
+<summary>6. How does `useImperativeHandle` support callback refs?</summary>
 
-Yes. You can assign an internal `useRef` to the native DOM element and expose both custom methods and the underlying DOM element:
-```tsx
-useImperativeHandle(ref, () => ({
-  focus: () => internalRef.current?.focus(),
-  domNode: internalRef.current,
-}));
-```
-However, exposing `domNode` defeats encapsulation and should only be done when external libraries require native node references.
+React checks whether `ref` is a function or a `{ current }` object. For callback refs, React invokes `ref(handle)` on mount/update and `ref(null)` (or the React 19 cleanup function) on unmount.
 </details>
 
 <details>
-<summary>7. What happens if a parent does not pass a `ref` to a component using `useImperativeHandle`?</summary>
+<summary>7. How do you avoid stale closures inside `useImperativeHandle`?</summary>
 
-If `ref` is `undefined` or `null`, `useImperativeHandle` acts as a no-op. It will not evaluate `createHandle` unnecessarily and will not throw an error.
+Include every reactive prop/state value used inside `createHandle` in the dependency array `[dep1, dep2]`, or store the latest value in a `useRef` if the handle reference itself must never change.
 </details>
 
 <details>
-<summary>8. Is `useImperativeHandle` supported in Server Components (RSC)?</summary>
+<summary>8. Can `useImperativeHandle` be used in React Server Components (RSC)?</summary>
 
-No. Server Components run only on the server and do not produce DOM instances or support interactive ref objects or hooks. `useImperativeHandle` can only be used in Client Components (`'use client'`).
+No. Refs and imperative DOM handles only exist in Client Components (`'use client'`), never in Server Components.
 </details>
 
 ---
@@ -559,148 +310,157 @@ No. Server Components run only on the server and do not produce DOM instances or
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Form Reset Handle</summary>
+<summary>Exercise 1 (Easy): `SearchInputView` with `clearAndFocus()`</summary>
 
-**Specification**: Create a `SearchBox` component that exposes a `clearSearch()` imperative method.
+Build a React 19 `SearchInputView` (no `forwardRef`) exposing `{ clearAndFocus: () => void }` via `useImperativeHandle`.
 
 ```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface SearchBoxHandle {
-  clearSearch: () => void;
-}
+export interface SearchInputHandle { clearAndFocus: () => void }
 
-export function SearchBox({ ref }: { ref?: React.Ref<SearchBoxHandle> }) {
-  const [query, setQuery] = useState('');
+export function SearchInputView({
+  value,
+  onChange,
+  onClear,
+  ref,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onClear: () => void;
+  ref?: Ref<SearchInputHandle>;
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
-
   useImperativeHandle(ref, () => ({
-    clearSearch: () => {
-      setQuery('');
+    clearAndFocus: () => {
+      onClear();
       inputRef.current?.focus();
     },
-  }), []);
+  }), [onClear]);
 
-  return (
-    <input
-      ref={inputRef}
-      value={query}
-      onChange={(e) => setQuery(e.target.value)}
-      placeholder="Search..."
-      className="border p-2 rounded"
-    />
-  );
+  return <input ref={inputRef} value={value} onChange={(e) => onChange(e.target.value)} aria-label="Search" />;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Audio Player Trigger</summary>
+<summary>Exercise 2 (Easy): `AudioClipView` Media Handle</summary>
 
-**Specification**: Build an `AudioPlayer` that exposes `playAudio()` and `pauseAudio()` without revealing the `<audio>` tag.
+Create an `AudioClipView` exposing `{ play: () => Promise<void> | undefined; pause: () => void }` without leaking `<audio>`.
 
 ```tsx
-import React, { useRef, useImperativeHandle } from 'react';
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface AudioHandle {
-  playAudio: () => void;
-  pauseAudio: () => void;
-}
+export interface AudioHandle { play: () => Promise<void> | undefined; pause: () => void }
 
-export function AudioPlayer({ src, ref }: { src: string; ref?: React.Ref<AudioHandle> }) {
+export function AudioClipView({ src, ref }: { src: string; ref?: Ref<AudioHandle> }) {
   const audioRef = useRef<HTMLAudioElement>(null);
-
   useImperativeHandle(ref, () => ({
-    playAudio: () => audioRef.current?.play(),
-    pauseAudio: () => audioRef.current?.pause(),
+    play: () => audioRef.current?.play(),
+    pause: () => audioRef.current?.pause(),
   }), []);
-
   return <audio ref={audioRef} src={src} />;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Canvas Drawing Surface with Clear Command</summary>
+<summary>Exercise 3 (Medium): `ScrollBoxView` with `scrollToTop()` and `scrollToIndex(i)`</summary>
 
-**Specification**: Create a 2D HTML5 Canvas drawing component that exposes `clearCanvas()` and `getBlob()` through an imperative handle.
+Implement a scrollable list container exposing `scrollToTop()` and `scrollToIndex(index)` with bounds validation.
 
 ```tsx
-import React, { useRef, useImperativeHandle, useEffect } from 'react';
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface CanvasHandle {
-  clearCanvas: () => void;
-  toDataURL: () => string;
+export interface ScrollBoxHandle {
+  scrollToTop: () => void;
+  scrollToIndex: (index: number) => void;
 }
 
-export function DrawingCanvas({ ref }: { ref?: React.Ref<CanvasHandle> }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
+export function ScrollBoxView({ items, ref }: { items: string[]; ref?: Ref<ScrollBoxHandle> }) {
+  const boxRef = useRef<HTMLDivElement>(null);
   useImperativeHandle(ref, () => ({
-    clearCanvas: () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      ctx?.clearRect(0, 0, canvas.width, canvas.height);
-    },
-    toDataURL: () => {
-      return canvasRef.current?.toDataURL() ?? '';
+    scrollToTop: () => boxRef.current?.scrollTo({ top: 0, behavior: 'smooth' }),
+    scrollToIndex: (index: number) => {
+      if (!Number.isInteger(index) || index < 0) return;
+      const target = boxRef.current?.children[index] as HTMLElement | undefined;
+      target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     },
   }), []);
 
-  return <canvas ref={canvasRef} width={400} height={300} className="border bg-white" />;
+  return (
+    <div ref={boxRef} className="h-48 overflow-y-auto">
+      {items.map((item, i) => <div key={i}>{item}</div>)}
+    </div>
+  );
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): OTP 6-Digit Code Input Focus Manager</summary>
+<summary>Exercise 4 (Medium): `CanvasPadView` with `clear()` and `toDataURL()`</summary>
 
-**Specification**: Build a 6-digit OTP component that exposes `focusFirstEmpty()` and `reset()` to the parent form.
+Wrap an HTML5 `<canvas>` in a `ui/` component exposing `clear()` and `toDataURL()`.
 
 ```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface OTPHandle {
-  focusFirstEmpty: () => void;
-  reset: () => void;
+export interface CanvasPadHandle { clear: () => void; toDataURL: () => string }
+
+export function CanvasPadView({ ref }: { ref?: Ref<CanvasPadHandle> }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  useImperativeHandle(ref, () => ({
+    clear: () => {
+      const c = canvasRef.current;
+      c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+    },
+    toDataURL: () => canvasRef.current?.toDataURL() ?? '',
+  }), []);
+  return <canvas ref={canvasRef} width={320} height={200} className="border" />;
 }
+```
+</details>
 
-export function OTPInput({ ref }: { ref?: React.Ref<OTPHandle> }) {
-  const [digits, setDigits] = useState(['', '', '', '', '', '']);
+<details>
+<summary>Exercise 5 (Hard): 6-Digit `OtpInputView` with `focusFirstEmpty()`</summary>
+
+Build an OTP input component exposing `focusFirstEmpty()` using an array of input refs and React 19 `ref` prop.
+
+```tsx
+import { useImperativeHandle, useRef, type Ref } from 'react';
+
+export interface OtpHandle { focusFirstEmpty: () => void }
+
+export function OtpInputView({
+  digits,
+  onDigitChange,
+  ref,
+}: {
+  digits: string[];
+  onDigitChange: (index: number, val: string) => void;
+  ref?: Ref<OtpHandle>;
+}) {
   const inputsRef = useRef<(HTMLInputElement | null)[]>([]);
-
   useImperativeHandle(ref, () => ({
     focusFirstEmpty: () => {
-      const firstEmptyIndex = digits.findIndex((d) => d === '');
-      const idx = firstEmptyIndex === -1 ? 0 : firstEmptyIndex;
-      inputsRef.current[idx]?.focus();
-    },
-    reset: () => {
-      setDigits(['', '', '', '', '', '']);
-      inputsRef.current[0]?.focus();
+      const idx = digits.findIndex((d) => d === '');
+      inputsRef.current[idx === -1 ? 0 : idx]?.focus();
     },
   }), [digits]);
 
-  const handleChange = (val: string, index: number) => {
-    const next = [...digits];
-    next[index] = val.slice(-1);
-    setDigits(next);
-    if (val && index < 5) {
-      inputsRef.current[index + 1]?.focus();
-    }
-  };
-
   return (
     <div className="flex gap-2">
-      {digits.map((digit, idx) => (
+      {digits.map((d, i) => (
         <input
-          key={idx}
-          ref={(el) => (inputsRef.current[idx] = el)}
-          value={digit}
+          key={i}
+          ref={(el) => { inputsRef.current[i] = el; }}
+          value={d}
           maxLength={1}
-          onChange={(e) => handleChange(e.target.value, idx)}
-          className="w-10 h-10 border text-center font-bold text-lg rounded"
+          aria-label={`Digit ${i + 1}`}
+          onChange={(e) => {
+            onDigitChange(i, e.target.value.slice(-1));
+            if (e.target.value && i < digits.length - 1) inputsRef.current[i + 1]?.focus();
+          }}
         />
       ))}
     </div>
@@ -710,116 +470,34 @@ export function OTPInput({ ref }: { ref?: React.Ref<OTPHandle> }) {
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Virtualized Tree View Expansion Controller</summary>
+<summary>Exercise 6 (Hard): Validated `VideoPlayerView` Handle with Bounds Checking</summary>
 
-**Specification**: Implement a hierarchical tree view that allows a parent search bar to programmatically expand and scroll to specific nested node IDs via an imperative handle.
-
-```tsx
-import React, { useRef, useImperativeHandle, useState } from 'react';
-
-interface TreeNode {
-  id: string;
-  label: string;
-  children?: TreeNode[];
-}
-
-export interface TreeViewHandle {
-  expandPath: (nodeId: string) => void;
-}
-
-export function TreeView({ data, ref }: { data: TreeNode[]; ref?: React.Ref<TreeViewHandle> }) {
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-
-  useImperativeHandle(ref, () => ({
-    expandPath: (targetId: string) => {
-      const toExpand = new Set<string>();
-      function findPath(nodes: TreeNode[], path: string[]): boolean {
-        for (const node of nodes) {
-          if (node.id === targetId) {
-            path.forEach((id) => toExpand.add(id));
-            return true;
-          }
-          if (node.children && findPath(node.children, [...path, node.id])) {
-            return true;
-          }
-        }
-        return false;
-      }
-      findPath(data, []);
-      setExpandedIds((prev) => new Set([...prev, ...toExpand]));
-    },
-  }), [data]);
-
-  const renderNodes = (nodes: TreeNode[]) => (
-    <ul className="pl-4">
-      {nodes.map((node) => {
-        const isExpanded = expandedIds.has(node.id);
-        return (
-          <li key={node.id} className="py-1">
-            <span
-              onClick={() => {
-                setExpandedIds((prev) => {
-                  const next = new Set(prev);
-                  next.has(node.id) ? next.delete(node.id) : next.add(node.id);
-                  return next;
-                });
-              }}
-              className="cursor-pointer font-medium"
-            >
-              {node.children ? (isExpanded ? '▼ ' : '▶ ') : '• '}
-              {node.label}
-            </span>
-            {isExpanded && node.children && renderNodes(node.children)}
-          </li>
-        );
-      })}
-    </ul>
-  );
-
-  return <div>{renderNodes(data)}</div>;
-}
-```
-</details>
-
-<details>
-<summary>Exercise 6 (Hard): Headless Dropdown Trigger Alignment Engine</summary>
-
-**Specification**: Create a floating dropdown container that exposes an imperative recalculate/reposition method so parent scroll/resize listeners can synchronously recompute bounding rect coordinates.
+Implement a `VideoPlayerView` exposing `play()`, `pause()`, and `seekTo(seconds)` that validates finite non-negative timestamps before mutating `currentTime`.
 
 ```tsx
-import React, { useRef, useImperativeHandle, useState, type CSSProperties } from 'react';
+import { useImperativeHandle, useRef, type Ref } from 'react';
 
-export interface DropdownHandle {
-  reposition: (triggerRect: DOMRect) => void;
+export interface VideoPlayerHandle {
+  play: () => Promise<void> | undefined;
+  pause: () => void;
+  seekTo: (seconds: number) => void;
 }
 
-export function FloatingMenu({ ref }: { ref?: React.Ref<DropdownHandle> }) {
-  const [style, setStyle] = useState<CSSProperties>({ display: 'none' });
-  const menuRef = useRef<HTMLDivElement>(null);
-
+export function VideoPlayerView({ src, ref }: { src: string; ref?: Ref<VideoPlayerHandle> }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
   useImperativeHandle(ref, () => ({
-    reposition: (triggerRect: DOMRect) => {
-      setStyle({
-        position: 'fixed',
-        top: `${triggerRect.bottom + 8}px`,
-        left: `${triggerRect.left}px`,
-        display: 'block',
-        zIndex: 50,
-      });
+    play: () => videoRef.current?.play(),
+    pause: () => videoRef.current?.pause(),
+    seekTo: (seconds: number) => {
+      if (!videoRef.current || !Number.isFinite(seconds) || seconds < 0) return;
+      videoRef.current.currentTime = Math.min(seconds, videoRef.current.duration || seconds);
     },
   }), []);
-
-  return (
-    <div
-      ref={menuRef}
-      style={style}
-      className="bg-white border shadow-xl rounded-lg p-2 min-w-[160px]"
-    >
-      <div className="p-2 hover:bg-zinc-100 rounded text-sm cursor-pointer">Profile</div>
-      <div className="p-2 hover:bg-zinc-100 rounded text-sm cursor-pointer">Settings</div>
-      <div className="p-2 hover:bg-rose-50 text-rose-600 rounded text-sm cursor-pointer">Logout</div>
-    </div>
-  );
+  return <video ref={videoRef} src={src} />;
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: useSyncExternalStore](./12-useSyncExternalStore.md) | [Module Index](./README.md) | [Next: useInsertionEffect →](./14-useInsertionEffect.md)

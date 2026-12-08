@@ -1,294 +1,178 @@
-# React use: Reading Promises & Context Conditionally in React 19
+# React `use()`: Conditional Context & Promise Unwrapping in React 19
 
 - **Topic**: `03-hooks`
-- **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Core React 19 API; breaks traditional hook constraints by permitting execution inside conditional blocks (`if`) and loops.
+- **React version**: React 19+ (Standard in React 19.3)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Built into `'react'`; unlike traditional hooks, `use()` can be called conditionally inside `if` blocks, after early returns, and inside loops. React Compiler 1.0 treats `use()` as a suspension/context read boundary.
 
 ---
 
 ## 1. Concept Overview
 
-Historically, all React hooks (`useState`, `useEffect`, `useContext`) have obeyed the strict **Rules of Hooks**: they must be called unconditionally at the top level of a component and never inside `if` statements, loops, or nested functions.
+Traditional hooks (`useState`, `useEffect`, `useContext`) must be called unconditionally at the top level of a component because React tracks them via a positional linked list on the Fiber node. Calling them inside an `if` branch shifts hook indices and corrupts state.
 
-In React 19, the new `use` API is introduced. While technically an API rather than a traditional hook, it allows components to read the value of a resource—specifically **Promises** and **React Contexts**.
+React 19's `use(resource)` is a render-phase API (not stored in the hook linked list) that reads **Promises** and **React Contexts**—and **can be called conditionally** after early returns or inside `if` statements and loops.
 
-Crucially, **`use` can be called conditionally** inside `if` branches and loops!
-
-```
-Traditional useContext vs React 19 use():
-┌──────────────────────────────────────┐     ┌──────────────────────────────────────┐
-│ useContext(ThemeContext)             │     │ use(ThemeContext)                    │
-│ ❌ Cannot be inside `if` statement   │     │ ✅ CAN be called inside `if` block   │
-│ ❌ Must be top-level unconditional   │     │ ✅ Evaluates only when condition met │
-└──────────────────────────────────────┘     └──────────────────────────────────────┘
-
-Reading Promises:
-┌──────────────────────────────────────┐
-│ const data = use(fetchPromise);      │
-│ ──► If Promise is pending: Suspends! │ ──► Nearest <Suspense fallback={...}>
-│ ──► If Promise resolves: Returns data│
-│ ──► If Promise rejects: Throws error │ ──► Nearest <ErrorBoundary>
-└──────────────────────────────────────┘
+```text
+use(resource)
+  ├── Context ──► Reads nearest <Context value={...}> (even inside `if`!)
+  └── Promise
+        ├── pending   ──► Suspends to nearest <Suspense fallback={...}>
+        ├── fulfilled ──► Returns resolved value T
+        └── rejected  ──► Bubbles error to nearest <ErrorBoundary>
 ```
 
-### When to Use
-- **Reading Context Conditionally**: When a component only needs a Context under certain props or conditional paths.
-- **Unwrapping Promises with `<Suspense>`**: Reading async data passed from Server Components or cached data loaders directly during render without `useEffect` or `useState`.
-- **Server-to-Client Promise Streaming**: Passing an unresolved Promise from a Server Component to a Client Component as a prop, unwrapping it with `use(promise)`.
-
-### When NOT to Use
-- **Do NOT create Promises directly inside the render phase**: Calling `use(fetch(...))` on every render creates a new un-cached Promise, causing an infinite suspension loop. Promises passed to `use` must be cached (via a cache library, module scope, or Server Component).
-- **Do NOT use in arbitrary non-React functions**: `use` must still be called inside a React Component or a Custom Hook.
+- **Architecture Layer Fit**: `api/` owns cached Promise loaders (`ApiClient` + cache/query layer); `model/` (thin container or view-model boundary) unwraps `use(promise)` or `use(Context)` inside `<Suspense>` + `<ErrorBoundary>` and passes resolved plain data down to pure `ui/` components.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### API Signature
 ```ts
+import { use } from 'react';
+
 const value = use<T>(resource: Promise<T> | React.Context<T>): T;
 ```
 
-1. **When passed a Promise**:
-   - If the Promise is **pending**, React suspends rendering and renders the nearest `<Suspense>` fallback.
-   - If the Promise **resolves**, React resumes rendering and returns the resolved value `T`.
-   - If the Promise **rejects**, React throws the rejection error to the nearest `<ErrorBoundary>`.
-2. **When passed a Context**:
-   - Behaves identically to `useContext(Context)`, returning the current context value.
-   - Unlike `useContext`, it can be invoked conditionally after early returns or inside `if` statements.
-
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Property | Behavior / Specification |
 | :--- | :--- |
-| **Execution Phase** | Render phase (synchronous unwrapping) |
-| **Conditional Support** | Allowed inside `if` statements and loops |
-| **Suspense Integration** | Suspends component automatically when promise is pending |
-| **Error Handling** | Bubbles promise rejections to the nearest Error Boundary |
-| **Promise Caching Requirement** | The Promise MUST be cached across renders to prevent infinite suspension loops |
-| **React Compiler Impact** | Recognized as a suspension boundary; compiler preserves caching semantics |
+| **Execution Phase** | Render phase (synchronous context lookup or promise status inspection) |
+| **Batching Semantics** | Suspense resolution batches multiple resolved siblings in one commit |
+| **StrictMode Behavior** | Double-renders in dev; Promises MUST be cached outside render to avoid infinite loops |
+| **React Compiler Impact** | Preserves suspension boundaries; memoizes downstream `ui/` JSX |
+| **Conditional Rules** | Allowed inside `if`, loops, and after early returns (must still run inside a Component or Custom Hook) |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Reading React Context conditionally inside an `if` block.
+### Example 1: Basic Pattern — Conditional Context Reading (`<Context value={...}>`)
 
 ```tsx
-import React, { createContext, use } from 'react';
+import { createContext, use } from 'react';
 
-const AdminSettingsContext = createContext<{ debugMode: boolean } | null>(null);
+const AdminConfigContext = createContext<{ debugMode: boolean } | null>(null);
 
 export function FeaturePanel({ isAdmin }: { isAdmin: boolean }) {
-  // Traditional useContext cannot be placed inside this if-block!
-  // React 19 use() handles conditional context cleanly:
-  if (isAdmin) {
-    const adminSettings = use(AdminSettingsContext);
-    return (
-      <div className="p-3 bg-red-50 border border-red-200 rounded text-xs text-red-800">
-        Admin Mode Active: Debug = {adminSettings?.debugMode ? 'TRUE' : 'FALSE'}
-      </div>
-    );
+  if (!isAdmin) {
+    return <p className="text-sm text-zinc-500">Standard User View</p>;
   }
 
-  return <div className="text-sm text-zinc-500">Standard User View</div>;
+  // ✅ Allowed: conditional Context read after an early return!
+  const config = use(AdminConfigContext);
+  return (
+    <div className="p-3 border rounded text-xs">
+      Admin Debug Mode: {config?.debugMode ? 'ON' : 'OFF'}
+    </div>
+  );
 }
 ```
-Output:
-```
-// If isAdmin is false: renders "Standard User View" without reading AdminSettingsContext.
-// If isAdmin is true: reads context and renders debug status.
-```
 
-### Example 2: Production / Real-World Integration
-Unwrapping a cached data-fetching Promise wrapped in `<Suspense>` and `<ErrorBoundary>`.
+### Example 2: Realistic Layered Promise Unwrapping (`api/` + `model/` + pure `ui/`)
 
 ```tsx
-import React, { use, Suspense } from 'react';
-
-interface UserData {
+// features/users/api/userApi.ts (Cached Promise Loader)
+export interface UserProfile {
   id: string;
   name: string;
   role: string;
 }
 
-// Simulated module-level promise cache
-const userPromiseCache = new Map<string, Promise<UserData>>();
-
-function getUserPromise(userId: string): Promise<UserData> {
-  if (!userPromiseCache.has(userId)) {
-    const promise = fetch(`/api/users/${userId}`).then((res) => {
-      if (!res.ok) throw new Error(`User fetch failed: ${res.statusText}`);
-      return res.json();
-    });
-    userPromiseCache.set(userId, promise);
-  }
-  return userPromiseCache.get(userId)!;
+export interface UserApi {
+  getUserPromise(id: string): Promise<UserProfile>;
 }
 
-function UserCard({ userPromise }: { userPromise: Promise<UserData> }) {
-  // Unwraps promise directly during render!
+export function createCachedUserApi(fetcher: (id: string) => Promise<UserProfile>): UserApi {
+  const cache = new Map<string, Promise<UserProfile>>();
+  return {
+    getUserPromise(id: string) {
+      if (!cache.has(id)) cache.set(id, fetcher(id));
+      return cache.get(id)!;
+    },
+  };
+}
+
+// features/users/ui/UserCard.tsx (Pure UI — zero React `use()` or `api/` imports)
+export function UserCard({ name, role }: { name: string; role: string }) {
+  return (
+    <article className="p-4 border rounded-xl">
+      <h3 className="font-bold">{name}</h3>
+      <p className="text-xs text-zinc-500">{role}</p>
+    </article>
+  );
+}
+
+// features/users/model/UserProfileContainer.tsx (Thin container boundary)
+import { Suspense, use } from 'react';
+import type { UserApi, UserProfile } from '../api/userApi';
+import { UserCard } from '../ui/UserCard';
+
+function UserLoader({ promise }: { promise: Promise<UserProfile> }) {
+  const user = use(promise);
+  return <UserCard name={user.name} role={user.role} />;
+}
+
+export function UserProfileContainer({ userId, api }: { userId: string; api: UserApi }) {
+  const promise = api.getUserPromise(userId);
+  return (
+    <Suspense fallback={<div role="status" aria-busy="true">Loading profile...</div>}>
+      <UserLoader promise={promise} />
+    </Suspense>
+  );
+}
+```
+
+### Example 3: Edge Case — Server-to-Client Promise Streaming
+
+A React Server Component can start an async query and pass the unresolved `Promise<Metrics>` as a prop to a Client Component (`'use client'`), which unwraps it inside `<Suspense>` using `use(metricsPromise)` without blocking initial HTML streaming.
+
+### Example 4: Failure Mode & Fix — Creating an Uncached Promise During Render
+
+```tsx
+// ❌ WRONG: fetch() inside render creates a brand-new Promise on every render -> INFINITE LOOP!
+function BrokenUser({ id }: { id: string }) {
+  const user = use(fetch(`/api/users/${id}`).then((r) => r.json()));
+  return <div>{user.name}</div>;
+}
+
+// ✅ FIXED: Read a cached Promise from api/ or a prop passed from a parent/server
+function FixedUser({ userPromise }: { userPromise: Promise<{ name: string }> }) {
   const user = use(userPromise);
-
-  return (
-    <div className="p-4 border rounded-xl shadow-sm bg-white">
-      <h3 className="font-bold text-zinc-900">{user.name}</h3>
-      <p className="text-xs text-zinc-500">{user.role}</p>
-    </div>
-  );
-}
-
-export function UserProfileScreen({ userId }: { userId: string }) {
-  const promise = getUserPromise(userId);
-
-  return (
-    <Suspense
-      fallback={
-        <div className="p-4 border rounded-xl animate-pulse bg-zinc-50 text-xs text-zinc-400">
-          Loading profile...
-        </div>
-      }
-    >
-      <UserCard userPromise={promise} />
-    </Suspense>
-  );
+  return <div>{user.name}</div>;
 }
 ```
+
 Output:
-```
-// Displays pulse skeleton while promise is pending; renders UserCard as soon as promise resolves.
+
+```text
+1. Initial render (pending): "Loading..."
+2. Promise resolves: "Ready!"
 ```
 
-### Example 3: Edge Case / Server-to-Client Promise Streaming
-Passing an unresolved promise from a Server Component to an interactive Client Component.
+### Example 5: Modern React 19 Pattern — Conditional Context + Conditional Promise
 
 ```tsx
-// Client Component ('use client')
-'use client';
+import { createContext, Suspense, use } from 'react';
 
-import React, { use, Suspense, useState } from 'react';
+const FlagsContext = createContext({ liveMetrics: false });
 
-interface AnalyticsData {
-  views: number;
-  conversion: number;
-}
-
-export function AnalyticsViewer({
-  analyticsPromise,
-}: {
-  analyticsPromise: Promise<AnalyticsData>;
-}) {
-  return (
-    <Suspense fallback={<div className="text-xs text-zinc-400">Streaming analytics metrics...</div>}>
-      <AnalyticsDetails promise={analyticsPromise} />
-    </Suspense>
-  );
-}
-
-function AnalyticsDetails({ promise }: { promise: Promise<AnalyticsData> }) {
-  const data = use(promise);
-  const [multiplier, setMultiplier] = useState(1);
-
-  return (
-    <div className="p-4 border rounded-lg bg-zinc-950 text-white font-mono text-xs">
-      <div>PAGE VIEWS: {data.views * multiplier}</div>
-      <div>CONVERSION: {(data.conversion * 100).toFixed(2)}%</div>
-      <button
-        type="button"
-        onClick={() => setMultiplier((m) => m + 1)}
-        className="mt-3 px-2 py-1 bg-zinc-800 text-zinc-200 rounded text-[11px]"
-      >
-        Simulate 2x Traffic
-      </button>
-    </div>
-  );
-}
-```
-Output:
-```
-// Client suspends until Server Component streaming promise finishes;
-// then hydrates as a fully interactive stateful widget.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Creating the Promise inline inside the render phase.
-
-```tsx
-// ❌ CRITICAL BUG: Creating an uncached Promise inside the render phase!
-export function InfiniteSuspension({ id }: { id: string }) {
-  // ⚠️ BUG: On every render pass, fetch() creates a BRAND NEW Promise instance!
-  // React suspends, the promise resolves, React re-renders, creates ANOTHER promise,
-  // suspends again -> INFINITE SUSPENSION LOOP!
-  const data = use(fetch(`/api/items/${id}`).then((r) => r.json()));
-
-  return <div>{data.title}</div>;
-}
-
-// ✅ REMEDIATION: Cache the promise outside the render phase or pass it as a prop!
-const promiseCache = new Map<string, Promise<any>>();
-function getCachedItem(id: string) {
-  if (!promiseCache.has(id)) {
-    promiseCache.set(id, fetch(`/api/items/${id}`).then((r) => r.json()));
-  }
-  return promiseCache.get(id)!;
-}
-
-export function WorkingSuspension({ id }: { id: string }) {
-  const data = use(getCachedItem(id));
-  return <div>{data.title}</div>;
-}
-```
-Output:
-```
-// Component renders cleanly with single network fetch and stable cache.
-```
-
-### Example 5: Idiomatic Modern React 19 Pattern
-Combining conditional Context reading and conditional Promise unwrapping based on user configuration.
-
-```tsx
-import React, { createContext, use, Suspense } from 'react';
-
-const ConfigContext = createContext<{ enableLiveMetrics: boolean }>({ enableLiveMetrics: false });
-
-async function fetchLiveMetrics(): Promise<{ status: string; uptime: number }> {
-  await new Promise((r) => setTimeout(r, 800));
-  return { status: 'OPTIMAL', uptime: 99.98 };
-}
-
-// Cached promise
-const metricsPromise = fetchLiveMetrics();
-
-function MetricsDisplay() {
-  const config = use(ConfigContext);
-
-  // Conditional Promise unwrapping based on Context value!
-  if (!config.enableLiveMetrics) {
-    return <div className="text-xs text-zinc-400">Metrics are disabled in settings.</div>;
-  }
+function MetricsContent({ metricsPromise }: { metricsPromise: Promise<{ uptime: number }> }) {
+  const flags = use(FlagsContext);
+  if (!flags.liveMetrics) return <p>Live metrics disabled.</p>;
 
   const metrics = use(metricsPromise);
-
-  return (
-    <div className="p-2 bg-emerald-50 text-emerald-800 rounded text-xs font-mono">
-      STATUS: {metrics.status} | UPTIME: {metrics.uptime}%
-    </div>
-  );
+  return <p>Uptime: {metrics.uptime}%</p>;
 }
 
-export function DashboardWidget() {
+export function MetricsPanel({ metricsPromise }: { metricsPromise: Promise<{ uptime: number }> }) {
   return (
-    <Suspense fallback={<div className="text-xs text-zinc-400">Loading metrics...</div>}>
-      <MetricsDisplay />
+    <Suspense fallback={<p>Loading metrics...</p>}>
+      <MetricsContent metricsPromise={metricsPromise} />
     </Suspense>
   );
 }
-```
-Output:
-```
-// If metrics enabled: suspends, loads, and displays green status pill.
-// If metrics disabled: renders disabled note immediately without reading the promise.
 ```
 
 ---
@@ -297,67 +181,66 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Creating Promises inline inside render (`use(fetch())`)** | New promise instance created every render pass, triggering an infinite suspension loop. | Cache promises in a Map, pass from Server Components, or use TanStack Query. |
-| **Using `use(promise)` without a `<Suspense>` boundary** | Unhandled suspension throws a fatal runtime exception in React. | Always wrap components that call `use(promise)` with `<Suspense>`. |
-| **Using `use(promise)` without an `<ErrorBoundary>`** | If the promise rejects, the entire application tree crashes unhandled. | Always pair `<Suspense>` with an `<ErrorBoundary>`. |
-| **Calling `use` in a regular JavaScript function** | `use` requires a React Component or Hook execution context. | Only invoke `use` inside components or custom hooks. |
-| **Replacing all `useState` with `use(promise)` for client state** | `use` is for reading static or server-streamed resources, not mutable local state. | Use `useState` or `useReducer` for interactive local state. |
-| **Calling `use` inside `try/catch` blocks** | React relies on throwing Promises to trigger Suspense; catching it aborts Suspense. | Do not wrap `use(promise)` in a `try/catch`; let Suspense handle suspension. |
+| **Calling `use(fetch(...))` inline in render** | Creates a new Promise every render, causing an infinite suspension loop | Cache Promises in `api/` (`Map`, TanStack Query `useSuspenseQuery`, or RSC prop) |
+| **Using `use(promise)` without `<Suspense>`** | Uncaught suspension throws a runtime error | Always wrap with `<Suspense fallback={...}>` |
+| **Omitting `<ErrorBoundary>` around `use(promise)`** | Rejected Promises crash the entire React tree | Pair `<Suspense>` with `<ErrorBoundary>` |
+| **Wrapping `use(promise)` in `try/catch`** | `catch` intercepts the thrown Promise and breaks Suspense | Let React catch the suspension; handle rejections via `<ErrorBoundary>` |
+| **Calling `use()` in plain utility functions** | `use()` requires an active Component or Custom Hook Fiber | Only call inside components or custom hooks |
+| **Putting `use(apiPromise)` inside pure `ui/` leaves** | Couples `ui/` to async/Suspense orchestration | Unwrap in `model/` containers and pass plain props to `ui/` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside `ReactFiberHooks.js`:
-1. When `use(resource)` is called with a Context:
-   - React reads the Fiber's current dependency list and registers the context dependency directly, identical to `readContext`.
-2. When `use(resource)` is called with a Promise:
-   - React checks if the Promise has already been instrumented with status fields (`promise.status`, `promise.value`, `promise.reason`).
-   - **If status is `'fulfilled'`**: React returns `promise.value` immediately (synchronous fast path).
-   - **If status is `'rejected'`**: React throws `promise.reason` immediately.
-   - **If status is `'pending'` (or uninstrumented)**: React attaches `.then()` handlers to mutate the promise status upon settlement and then **throws the Promise itself**.
-3. React's work loop catches the thrown Promise, pauses execution on the current fiber, unwinds to the nearest ancestor `<Suspense>` boundary, and renders its fallback.
-4. When the thrown Promise resolves, React re-schedules the suspended fiber and renders it again.
+Inside `ReactFiberHooks`:
+1. **Context**: `use(Context)` calls `readContext(Context)` directly on the current Fiber's dependency list—no hook slot is allocated on `fiber.memoizedState`.
+2. **Promise**: React instruments the Promise with `status` (`'pending' | 'fulfilled' | 'rejected'`), `value`, and `reason`.
+   - If `'fulfilled'`, returns `promise.value` synchronously.
+   - If `'rejected'`, throws `promise.reason` to the nearest `<ErrorBoundary>`.
+   - If `'pending'`, attaches a `.then()` listener and throws the Promise to unwind to the nearest `<Suspense>` boundary, resuming render once settled.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Client Overhead**: Replaces hundreds of lines of `useEffect` + `useState` + cancellation token boilerplates.
-- **Concurrent Streaming**: Enables streaming HTML responses from the server directly into Client Component Suspense boundaries.
-- **React Compiler**: The React Compiler recognizes `use()` as an unwrapping boundary and avoids re-running expensive computations until the resource resolves.
+- **Streaming SSR**: Eliminates client waterfalls by letting Server Components stream Promises directly into Client `<Suspense>` boundaries.
+- **Zero Extra Bundle Cost**: Built into `'react'`.
+- **React Compiler 1.0**: Understands `use()` suspension points and safely memoizes post-unwrap computations.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Suspense Fallback A11y**: Ensure `<Suspense fallback={...}>` components include `aria-busy="true"` and an accessible loading announcement:
-  ```html
-  <div role="status" aria-busy="true" class="sr-only">Loading dynamic content...</div>
-  ```
-- **Focus Preservation**: When a component transitions from a suspended fallback to resolved content, ensure keyboard focus is not lost or reset to `document.body`.
+- Give `<Suspense fallback={...}>` elements `role="status"` and `aria-busy="true"` so screen readers announce loading states.
+- Avoid shifting keyboard focus abruptly when a Suspense fallback swaps to resolved content.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing `use(promise)` with Vitest and `@testing-library/react`:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
+import { Suspense, use } from 'react';
 import { describe, it, expect } from 'vitest';
-import React, { Suspense } from 'react';
-import { UserProfileScreen } from './UserProfileScreen';
 
-describe('use(promise) - UserProfileScreen', () => {
-  it('displays loading fallback then resolves user details', async () => {
-    render(<UserProfileScreen userId="u100" />);
+describe('use(promise)', () => {
+  it('renders Suspense fallback then resolves content', async () => {
+    let resolve!: (v: string) => void;
+    const promise = new Promise<string>((r) => { resolve = r; });
 
-    // Fallback is rendered initially
-    expect(screen.getByText(/loading profile.../i)).toBeInTheDocument();
+    function Reader({ p }: { p: Promise<string> }) {
+      return <span>{use(p)}</span>;
+    }
 
-    // After mock resolution, user name appears
-    expect(await screen.findByText('Alex Mercer')).toBeInTheDocument();
+    render(
+      <Suspense fallback={<span>Loading...</span>}>
+        <Reader p={promise} />
+      </Suspense>
+    );
+
+    expect(screen.getByText('Loading...')).toBeInTheDocument();
+    await act(async () => resolve('Loaded!'));
+    expect(await screen.findByText('Loaded!')).toBeInTheDocument();
   });
 });
 ```
@@ -368,130 +251,72 @@ describe('use(promise) - UserProfileScreen', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | Hooks could never be called conditionally. Promises required `useEffect` or external suspense libraries. | Refactor conditional context reads to `use(Context)`. |
-| **React Canary** | Previewed as `use` RFC. | Finalized in React 19 stable. |
-| **React 19** | Standardized `use()` for both Promises and Contexts. | Import `{ use } from 'react'`. |
+| **React 17 / 18** | Conditional hooks forbidden; async data required `useEffect` or Suspense wrappers | Refactor conditional `useContext` reads to `use(Context)` |
+| **React 19** | `use()` stabilized in `'react'` for Promises and Contexts | Use `<Context value={...}>` + `use()` for conditional reads and RSC streaming |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Server-Client Promise Serialization**: When passing promises from Server Components to Client Components, ensure the resolved payload does not serialize sensitive server secrets, unhashed passwords, or internal API tokens.
-2. **Error Boundary Information Leakage**: Sanitize rejection messages in Error Boundaries to avoid exposing database connection strings or stack traces to end users.
+1. **RSC Promise Serialization**: Never resolve Promises passed from Server to Client Components with secrets, tokens, or internal stack traces.
+2. **Error Boundary Sanitization**: Display generic user-safe messages in `<ErrorBoundary>` fallbacks instead of raw `error.message` from backend failures.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Multi-Tenant Feature Flag & Settings Hydration
-
-An enterprise dashboard reads tenant configuration from context and then lazily fetches localized regulatory policies only if the tenant resides in the EU or UK.
-
-```tsx
-import React, { createContext, use, Suspense } from 'react';
-
-interface TenantConfig {
-  region: 'US' | 'EU' | 'APAC';
-}
-
-const TenantContext = createContext<TenantConfig>({ region: 'US' });
-
-const policyPromiseCache = new Map<string, Promise<string[]>>();
-function getRegionPolicies(region: string): Promise<string[]> {
-  if (!policyPromiseCache.has(region)) {
-    policyPromiseCache.set(
-      region,
-      new Promise((res) => setTimeout(() => res(['GDPR-2016', 'EU-AI-Act']), 500))
-    );
-  }
-  return policyPromiseCache.get(region)!;
-}
-
-function ComplianceRules() {
-  const tenant = use(TenantContext);
-
-  // Conditional early return: Non-EU tenants skip fetching entirely!
-  if (tenant.region !== 'EU') {
-    return <p className="text-xs text-zinc-500">Standard global policies apply.</p>;
-  }
-
-  // Unwraps promise conditionally only for EU tenants
-  const policies = use(getRegionPolicies('EU'));
-
-  return (
-    <div className="p-3 bg-blue-50 text-blue-900 border rounded text-xs">
-      <h4 className="font-bold mb-1">Mandatory Compliance Frameworks:</h4>
-      <ul className="list-disc pl-4">
-        {policies.map((p) => (
-          <li key={p}>{p}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-export function TenantComplianceWidget() {
-  return (
-    <Suspense fallback={<div className="text-xs text-zinc-400">Evaluating regional mandates...</div>}>
-      <ComplianceRules />
-    </Suspense>
-  );
-}
-```
+An enterprise compliance dashboard used `use(TenantContext)` inside an early-return gate in `model/ComplianceContainer.tsx` so non-EU tenants skipped fetching EU regulatory rules entirely. EU tenants unwrapped a cached `api.getEuPoliciesPromise()` inside `<Suspense>` + `<ErrorBoundary>`, passing plain `policies: string[]` props into pure `ui/ComplianceList.tsx`.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why can `use()` be called conditionally inside `if` statements, while `useState` and `useEffect` cannot?</summary>
+<summary>1. Why can `use()` be called conditionally when `useContext` cannot?</summary>
 
-Traditional hooks like `useState` and `useEffect` rely on a linked list attached to the Fiber node. React traverses this linked list in the exact order the hooks were called during the previous render. If a hook call is skipped inside an `if` statement, all subsequent hook pointers misalign, corrupting component state.
-`use()` does not store state in the hook linked list. When passed a Context, it queries React's context tree directly. When passed a Promise, it inspects the Promise's status and throws if pending. Neither operation depends on fixed linked-list ordering.
+`useContext` is a standard hook tied to the Fiber's positional hook linked list. `use()` does not allocate a hook node on `fiber.memoizedState`; it reads Context or inspects Promise status directly, so conditional calls never misalign hook indices.
 </details>
 
 <details>
-<summary>2. What happens if you call `use(promise)` with an uncached Promise created inside the component body?</summary>
+<summary>2. What happens if you pass an uncached `fetch()` Promise created during render to `use()`?</summary>
 
-It causes an infinite re-render / suspension loop. Every time the component renders, a new Promise instance is created. `use()` suspends. When the promise resolves, React re-renders the component. On re-render, a *new* promise is created, causing React to suspend again, looping indefinitely until memory or rate limits are exhausted. Promises passed to `use()` must be cached outside the render pass.
+Each render creates a new pending Promise, causing React to suspend, resolve, re-render, create a new Promise, and suspend again in an infinite loop.
 </details>
 
 <details>
-<summary>3. Can `use()` be called in regular helper functions?</summary>
+<summary>3. Why must you never wrap `use(promise)` in a `try/catch` block?</summary>
 
-No. `use()` must still be called inside a React Component or a Custom Hook. React needs the active component's Fiber context to register Context subscriptions or find the nearest `<Suspense>` boundary when suspending.
+React triggers `<Suspense>` by throwing the pending Promise. A `try/catch` block intercepts that thrown Promise and breaks Suspense.
 </details>
 
 <details>
-<summary>4. What is the difference between `use(Context)` and `useContext(Context)`?</summary>
+<summary>4. How are rejected Promises handled by `use(promise)`?</summary>
 
-Functionally they return the same context value. However:
-- `useContext(Context)` must be called unconditionally at the top level of the component.
-- `use(Context)` can be called conditionally inside `if` statements, after early returns, or inside loops.
+React throws `promise.reason` during render, bubbling it to the nearest `<ErrorBoundary>`.
 </details>
 
 <details>
-<summary>5. How does `use(promise)` interact with Error Boundaries?</summary>
+<summary>5. Can `use()` be called inside a plain JavaScript utility function?</summary>
 
-If the Promise passed to `use(promise)` rejects, React treats the rejection reason as an unhandled error during the render phase and bubbles it up to the nearest `<ErrorBoundary>`, invoking `componentDidCatch` or `getDerivedStateFromError`.
+No. `use()` must be called inside a React Component or a Custom Hook so React has an active Fiber context.
 </details>
 
 <details>
-<summary>6. Why shouldn't you wrap `use(promise)` inside a JavaScript `try/catch` block?</summary>
+<summary>6. Does `use()` replace TanStack Query?</summary>
 
-React implements `<Suspense>` by having `use()` throw the pending Promise. If you wrap `use(promise)` in a `try/catch` block, your `catch` handler will intercept the thrown Promise and prevent React from discovering the suspension, breaking the `<Suspense>` fallback mechanism.
+No. `use()` is a low-level Promise/Context unwrapping primitive without caching, invalidation, retries, or `gcTime` management. TanStack Query v5 provides `useSuspenseQuery` on top of Suspense.
 </details>
 
 <details>
-<summary>7. How does `use()` support Server-to-Client streaming in React 19?</summary>
+<summary>7. How does `use()` enable Server-to-Client streaming?</summary>
 
-A React Server Component can initiate an asynchronous operation (e.g. database query) and pass the resulting pending Promise as a prop to a Client Component. The server streams the initial HTML immediately with a Suspense fallback. When the Promise resolves on the server, React streams the resolved data over the wire, and the Client Component's `use(promise)` unwraps it seamlessly.
+A Server Component starts an async operation and passes the unresolved Promise as a prop to a Client Component, which unwraps it with `use(promise)` inside `<Suspense>` as data streams in.
 </details>
 
 <details>
-<summary>8. Does `use()` replace data fetching libraries like TanStack Query?</summary>
+<summary>8. What is the React 19 syntax for providing Context read by `use(Context)`?</summary>
 
-No. `use()` is a low-level primitive for unwrapping promises within Suspense. It does not provide caching strategies, background refetching on window focus, garbage collection, query invalidation, or retry logic. Libraries like TanStack Query v5 use `use()` internally for their `useSuspenseQuery` implementations.
+`<MyContext value={val}>` replaces `<MyContext.Provider value={val}>` (though `.Provider` remains supported).
 </details>
 
 ---
@@ -501,48 +326,34 @@ No. `use()` is a low-level primitive for unwrapping promises within Suspense. It
 <details>
 <summary>Exercise 1 (Easy): Conditional Theme Reader</summary>
 
-**Specification**: Component that reads `ThemeContext` only if `overrideTheme` prop is `true`, otherwise uses `'system'`.
-
 ```tsx
-import React, { createContext, use } from 'react';
+import { createContext, use } from 'react';
 
-const ThemeContext = createContext('dark');
+const ThemeContext = createContext<'light' | 'dark'>('dark');
 
-export function DynamicThemedBox({ overrideTheme }: { overrideTheme: boolean }) {
-  let theme = 'system';
-
-  if (overrideTheme) {
-    theme = use(ThemeContext);
-  }
-
-  return (
-    <div className={`p-4 border rounded ${theme === 'dark' ? 'bg-zinc-900 text-white' : 'bg-white text-black'}`}>
-      Active mode: {theme}
-    </div>
-  );
+export function ThemeBox({ useOverride }: { useOverride: boolean }) {
+  const theme = useOverride ? use(ThemeContext) : 'system';
+  return <div className="p-3 border rounded">Theme: {theme}</div>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Cached String Message Loader</summary>
-
-**Specification**: Render a message fetched from a cached Promise with Suspense fallback.
+<summary>Exercise 2 (Easy): Cached Announcement Loader</summary>
 
 ```tsx
-import React, { use, Suspense } from 'react';
+import { Suspense, use } from 'react';
 
-const messagePromise = new Promise<string>((res) => setTimeout(() => res('Welcome to React 19!'), 500));
+const announcementPromise = Promise.resolve('React 19.3 is live!');
 
-function MessageText() {
-  const msg = use(messagePromise);
-  return <p className="font-semibold text-sm">{msg}</p>;
+function AnnouncementText() {
+  return <p>{use(announcementPromise)}</p>;
 }
 
-export function MessageWidget() {
+export function AnnouncementBanner() {
   return (
-    <Suspense fallback={<p className="text-xs text-zinc-400">Loading announcement...</p>}>
-      <MessageText />
+    <Suspense fallback={<p>Loading announcement...</p>}>
+      <AnnouncementText />
     </Suspense>
   );
 }
@@ -550,99 +361,80 @@ export function MessageWidget() {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): User Role Permission Gate</summary>
-
-**Specification**: Read a `PermissionsContext` conditionally only if user is logged in, avoiding context overhead for anonymous guests.
+<summary>Exercise 3 (Medium): Conditional Permission Gate</summary>
 
 ```tsx
-import React, { createContext, use } from 'react';
+import { createContext, use, type ReactNode } from 'react';
 
 const PermissionsContext = createContext<string[]>([]);
 
 export function PermissionGate({
-  isLoggedIn,
-  requiredPermission,
+  isAuthenticated,
+  required,
   children,
 }: {
-  isLoggedIn: boolean;
-  requiredPermission: string;
-  children: React.ReactNode;
+  isAuthenticated: boolean;
+  required: string;
+  children: ReactNode;
 }) {
-  if (!isLoggedIn) {
-    return <div className="text-xs text-zinc-400">Please sign in to view.</div>;
-  }
-
-  const permissions = use(PermissionsContext);
-  if (!permissions.includes(requiredPermission)) {
-    return <div className="text-xs text-red-500">Access Denied: Missing {requiredPermission}</div>;
-  }
-
+  if (!isAuthenticated) return <p>Please sign in.</p>;
+  const perms = use(PermissionsContext);
+  if (!perms.includes(required)) return <p role="alert">Missing permission: {required}</p>;
   return <>{children}</>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Simple In-Memory Promise Cache Helper</summary>
+<summary>Exercise 4 (Medium): Generic Promise Cache Factory (`api/`) </summary>
 
-**Specification**: Implement a generic `createResourceCache` utility that guarantees promises passed to `use` are strictly cached per key.
-
-```tsx
-import { use } from 'react';
-
-export function createResourceCache<K, V>(fetcher: (key: K) => Promise<V>) {
+```ts
+export function createPromiseCache<K, V>(loader: (key: K) => Promise<V>) {
   const cache = new Map<K, Promise<V>>();
-
   return {
-    read: (key: K): V => {
-      if (!cache.has(key)) {
-        cache.set(key, fetcher(key));
-      }
-      return use(cache.get(key)!);
+    get: (key: K) => {
+      if (!cache.has(key)) cache.set(key, loader(key));
+      return cache.get(key)!;
     },
-    clear: () => cache.clear(),
+    invalidate: (key: K) => cache.delete(key),
   };
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Multi-Resource Parallel Suspense Coordinator</summary>
-
-**Specification**: Component that reads multiple independent cached promises conditionally using `use()` within a single Suspense boundary.
+<summary>Exercise 5 (Hard): Conditional Multi-Resource Suspense Reader</summary>
 
 ```tsx
-import React, { use, Suspense } from 'react';
+import { Suspense, use } from 'react';
 
-const profilePromise = new Promise<{ name: string }>((r) => setTimeout(() => r({ name: 'Jordan' }), 400));
-const notificationsPromise = new Promise<string[]>((r) => setTimeout(() => r(['New message', 'Invoice ready']), 600));
-
-function UserOverview({ showNotifications }: { showNotifications: boolean }) {
-  const profile = use(profilePromise);
-
-  let notifications: string[] = [];
-  if (showNotifications) {
-    notifications = use(notificationsPromise);
-  }
-
+function Overview({
+  userPromise,
+  auditPromise,
+  includeAudit,
+}: {
+  userPromise: Promise<{ name: string }>;
+  auditPromise: Promise<string[]>;
+  includeAudit: boolean;
+}) {
+  const user = use(userPromise);
+  const audits = includeAudit ? use(auditPromise) : [];
   return (
-    <div className="p-4 border rounded max-w-sm">
-      <h3 className="font-bold">Welcome, {profile.name}</h3>
-      {showNotifications && (
-        <ul className="text-xs mt-2 list-disc pl-4 text-zinc-600">
-          {notifications.map((n, i) => (
-            <li key={i}>{n}</li>
-          ))}
-        </ul>
-      )}
+    <div>
+      <h3>{user.name}</h3>
+      {includeAudit && <ul>{audits.map((a) => <li key={a}>{a}</li>)}</ul>}
     </div>
   );
 }
 
-export function OverviewDashboard() {
+export function OverviewBoundary(props: {
+  userPromise: Promise<{ name: string }>;
+  auditPromise: Promise<string[]>;
+  includeAudit: boolean;
+}) {
   return (
-    <Suspense fallback={<div className="text-xs text-zinc-400">Gathering user data...</div>}>
-      <UserOverview showNotifications={true} />
+    <Suspense fallback={<p>Loading overview...</p>}>
+      <Overview {...props} />
     </Suspense>
   );
 }
@@ -650,78 +442,43 @@ export function OverviewDashboard() {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Resilient Fallback Boundary with Promise Retry</summary>
-
-**Specification**: Build an interactive component that catches promise rejections from `use()` with a custom error boundary and provides a "Retry" button that invalidates the cached promise.
+<summary>Exercise 6 (Hard): Retryable ErrorBoundary + Cache Invalidation</summary>
 
 ```tsx
-import React, { Component, use, Suspense, useState, type ReactNode } from 'react';
+import { Component, Suspense, use, useState, type ReactNode } from 'react';
 
-class CustomErrorBoundary extends Component<{ fallback: (retry: () => void) => ReactNode; children: ReactNode }, { hasError: boolean }> {
-  state = { hasError: false };
-
-  static getDerivedStateFromError() {
-    return { hasError: true };
-  }
-
-  retry = () => {
-    this.setState({ hasError: false });
-  };
-
+class RetryBoundary extends Component<{ onRetry: () => void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
   render() {
-    if (this.state.hasError) {
-      return this.props.fallback(this.retry);
+    if (this.state.failed) {
+      return (
+        <button type="button" onClick={() => { this.setState({ failed: false }); this.props.onRetry(); }}>
+          Retry
+        </button>
+      );
     }
     return this.props.children;
   }
 }
 
-let attempt = 0;
-let promiseRef: Promise<string>;
-
-function getFailablePromise(): Promise<string> {
-  attempt++;
-  if (attempt === 1) {
-    return Promise.reject(new Error('Initial connection failed'));
-  }
-  return Promise.resolve('Connected successfully on attempt ' + attempt);
-}
-
-function ResilientData({ version }: { version: number }) {
-  const data = use(promiseRef);
-  return <div className="text-xs text-green-700 font-bold">{data}</div>;
-}
-
-export function ResilientContainer() {
-  const [version, setVersion] = useState(0);
-
-  if (!promiseRef || version > 0) {
-    promiseRef = getFailablePromise();
-  }
-
+export function RetryableResource({ load }: { load: () => Promise<string> }) {
+  const [promise, setPromise] = useState(load);
   return (
-    <CustomErrorBoundary
-      fallback={(retry) => (
-        <div className="p-3 border border-red-200 bg-red-50 rounded text-xs text-red-700">
-          <p>Failed to load data.</p>
-          <button
-            type="button"
-            onClick={() => {
-              setVersion((v) => v + 1);
-              retry();
-            }}
-            className="mt-2 bg-red-600 text-white px-2 py-1 rounded text-[11px]"
-          >
-            Retry Connection
-          </button>
-        </div>
-      )}
-    >
-      <Suspense fallback={<div className="text-xs text-zinc-400">Connecting...</div>}>
-        <ResilientData version={version} />
+    <RetryBoundary onRetry={() => setPromise(load())}>
+      <Suspense fallback={<p>Loading...</p>}>
+        <DataView promise={promise} />
       </Suspense>
-    </CustomErrorBoundary>
+    </RetryBoundary>
   );
+}
+
+function DataView({ promise }: { promise: Promise<string> }) {
+  return <p>{use(promise)}</p>;
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: `useFormStatus`](./17-useFormStatus.md) | [Module Index](./README.md) | [Next: `useEffectEvent` →](./19-useEffectEvent.md)

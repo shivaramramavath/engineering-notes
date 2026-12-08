@@ -1,421 +1,266 @@
-# React useOptimistic: Seamless Optimistic UI Updates in React 19
+# React `useOptimistic`: Instant Optimistic UI in React 19
 
 - **Topic**: `03-hooks`
-- **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Core React 19 hook; ties directly to React Transitions and Async Actions; zero external dependencies.
+- **React version**: React 19+ (Standard in React 19.3)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Built into `react`; ties into Transitions and Async Actions. React Compiler 1.0 validates that `updateFn` is pure and auto-memoizes downstream `ui/` props.
 
 ---
 
 ## 1. Concept Overview
 
-In modern web applications, user experience depends heavily on perceived responsiveness. When a user clicks "Like", adds a comment, or updates a status, waiting 500ms–2000ms for a network round-trip before updating the UI feels sluggish and unresponsive.
+Waiting 500–1500 ms for a network round-trip before updating a "Like" counter, chat thread, or Kanban card makes an interface feel sluggish. **Optimistic UI** renders the expected next state immediately on interaction and reconciles with the server once the request settles—rolling back automatically if the request fails.
 
-**Optimistic UI** updates the interface immediately on user interaction, assuming the server request will succeed. If the request fails, the application rolls back to the previous state and informs the user.
+`useOptimistic` is React 19's built-in hook for optimistic state overlays. It renders an optimistic projection **only while an enclosing Transition or Action is pending**, then automatically reverts to the authoritative source-of-truth state when the Transition completes or rejects.
 
-Prior to React 19, building optimistic UI required complex manual plumbing:
-- Creating duplicate temporary state variables (`const [tempLikes, setTempLikes] = useState()`).
-- Stashing rollback snapshots in refs or error-handling closures.
-- Manually handling race conditions if multiple mutations occurred concurrently.
-- Reconciling temporary client IDs with permanent server-assigned IDs.
-
-`useOptimistic` is a native React 19 hook designed specifically for optimistic state transitions within **Async Actions** and `startTransition`. It renders the optimistic state while an asynchronous operation is pending and **automatically reverts to the source-of-truth state** once the action finishes (or rejects).
-
-```
-User submits comment:
-┌───────────────────────────┐
-│ User hits "Send"          │
-└─────────────┬─────────────┘
-              │
-              ├──► setOptimistic(newComment) ──► UI renders newComment immediately (Pending indicator)
-              │
-              └──► Async Network Request Starts (Pending...)
-                         │
-        ┌────────────────┴────────────────┐
-        ▼                                 ▼
-   [ Success ]                       [ Failure ]
-Server returns saved comment      Network throws Error
-        │                                 │
-useOptimistic reverts to true     useOptimistic automatically drops
-state containing server data      optimistic comment (Rollback!)
+```text
+User Clicks Action
+       │
+       ├──► startTransition / <form action>
+       │         ├──► addOptimistic(payload) ──► UI renders optimisticState immediately
+       │         └──► await apiClient.mutate()
+       │                   ├── Success ──► setAuthoritativeState(saved) ──► overlay clears
+       │                   └── Failure ──► setError(msg) ──► overlay drops (auto rollback!)
 ```
 
-### When to Use
-- Social interactions: Likes, bookmarks, upvotes, reposts.
-- Real-time chat messages and comments.
-- Kanban task board drag-and-drop or card column updates.
-- Shopping cart quantity changes or item removals.
-
-### When NOT to Use
-- **Financial or Critical Transactions**: Money transfers, stock trades, or checkout billing should not update optimistically without server confirmation.
-- **Outside of Transitions/Actions**: `setOptimistic` must be called inside a Transition or an Action; calling it outside throws a React warning or has no effect.
+- **Architecture Layer Fit**: `useOptimistic` belongs in **`model/`** (`use*ViewModel` hooks). `domain/` defines pure entity types and immutable reducer helpers; `api/` exposes an `ApiClient` interface; `ui/` receives `optimisticItems`, `isPending`, `error`, and callbacks as plain props—never importing `useOptimistic`, `api/`, or `state/`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### API Signature
 ```ts
-const [optimisticState, setOptimistic] = useOptimistic<State, OptimisticValue>(
+const [optimisticState, addOptimistic] = useOptimistic<State, Payload>(
   passthroughState: State,
-  updateFn: (currentState: State, optimisticValue: OptimisticValue) => State
+  updateFn: (currentState: State, optimisticValue: Payload) => State
 );
 ```
 
-1. **`passthroughState`**: The actual authoritative state (e.g. from props, `useState`, or `useActionState`).
-2. **`updateFn`**: A pure reducer-like function that takes the current state and the optimistic payload, returning the optimistic state.
-3. **`optimisticState`**: The state rendered during the pending transition. When no transition is active, it equals `passthroughState`.
-4. **`setOptimistic`**: Dispatches the optimistic payload. Must be called synchronously inside a Transition or Action before `await`.
-
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Property | Behavior / Specification |
 | :--- | :--- |
-| **Execution Phase** | Synchronous render update triggered within Transition/Action |
-| **Scope of Optimism** | Active only while the enclosing Transition or Action is pending |
-| **Rollback Mechanism** | Automatic: drops optimistic overlay when Transition completes or fails |
-| **Concurrent Safe** | React coordinates multiple optimistic updates safely via Lane priorities |
-| **Form Action Integration**| Works seamlessly with native `<form action={fn}>` |
-| **React Compiler Impact** | `updateFn` is expected to be a pure function |
+| **Execution Phase** | Synchronous render update queued in the Transition Lane |
+| **Batching Semantics** | Multiple `addOptimistic` calls in one Transition reduce sequentially over `passthroughState` |
+| **StrictMode Behavior** | Double-invokes `updateFn` in dev to verify purity (no in-place mutation) |
+| **React Compiler Impact** | `updateFn` must be pure; Compiler 1.0 memoizes derived view-model outputs |
+| **Rollback Semantics** | Automatic: React discards the optimistic queue as soon as the Transition settles |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Optimistic "Like" button with immediate count increment.
+### Example 1: Basic Pattern (Before vs. Layered After)
+
+**Before (Anti-pattern: fat component mixing `fetch`, `useOptimistic`, and JSX):**
 
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
+function FatLikeButton() {
+  const [likes, setLikes] = useState(42);
+  const [optLikes, addOptLike] = useOptimistic(likes, (c, d: number) => c + d);
+  // ❌ Coupled directly to fetch + transition inside UI component
+  return <button onClick={() => startTransition(async () => { addOptLike(1); await fetch('/api/like', { method: 'POST' }); setLikes((n) => n + 1); })}>{optLikes}</button>;
+}
+```
 
-async function apiToggleLike(currentLiked: boolean): Promise<boolean> {
-  // Simulate network delay
-  await new Promise((r) => setTimeout(r, 800));
-  return !currentLiked;
+**After (Layered: `api/` interface + `model/` view-model + pure `ui/`):**
+
+```tsx
+// features/likes/api/likesApi.ts
+export interface LikesApi {
+  incrementLike(postId: string): Promise<number>;
 }
 
-export function LikeButton() {
-  const [likes, setLikes] = useState(42);
+// features/likes/model/useLikeViewModel.ts
+import { startTransition, useOptimistic, useState } from 'react';
+import type { LikesApi } from '../api/likesApi';
 
-  const [optimisticLikes, setOptimisticLikes] = useOptimistic(
+export function useLikeViewModel(postId: string, initialLikes: number, api: LikesApi) {
+  const [likes, setLikes] = useState(initialLikes);
+  const [error, setError] = useState<string | null>(null);
+  const [optimisticLikes, addOptimisticLike] = useOptimistic(
     likes,
-    (current, update: number) => current + update
+    (current, delta: number) => current + delta
   );
 
-  async function handleLike() {
+  function toggleLike() {
+    setError(null);
     startTransition(async () => {
-      // 1. Immediately apply optimistic UI change
-      setOptimisticLikes(1);
-
-      // 2. Perform server mutation
-      await apiToggleLike(false);
-
-      // 3. Update real source-of-truth state
-      setLikes((prev) => prev + 1);
+      addOptimisticLike(1);
+      try {
+        const confirmed = await api.incrementLike(postId);
+        setLikes(confirmed);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to update like');
+      }
     });
   }
 
+  return { likes: optimisticLikes, error, onLike: toggleLike };
+}
+
+// features/likes/ui/LikeButton.tsx (Pure UI — props in, events out)
+export interface LikeButtonProps {
+  likes: number;
+  error: string | null;
+  onLike: () => void;
+}
+
+export function LikeButton({ likes, error, onLike }: LikeButtonProps) {
   return (
-    <button
-      type="button"
-      onClick={handleLike}
-      className="flex items-center gap-2 px-3 py-1.5 border rounded-full hover:bg-zinc-50"
-    >
-      <span>❤️</span>
-      <span className="font-semibold">{optimisticLikes}</span>
-    </button>
+    <div>
+      <button type="button" onClick={onLike} className="px-3 py-1.5 border rounded-full">
+        Likes: {likes}
+      </button>
+      {error && <p role="alert" className="text-xs text-red-600 mt-1">{error}</p>}
+    </div>
   );
 }
 ```
-Output:
-```
-// User clicks: count changes from 42 to 43 INSTANTLY.
-// After 800ms, true state commits 43.
-```
 
-### Example 2: Production / Real-World Integration
-Optimistic Chat Message thread with pending indicators and error rollbacks.
+### Example 2: Realistic Layered Chat Thread (`domain/` + `api/` + `model/` + `ui/`)
 
 ```tsx
-import React, { useOptimistic, useState, useTransition } from 'react';
-
-interface Message {
+// features/chat/domain/message.ts (Pure TS — zero React)
+export interface ChatMessage {
   id: string;
   text: string;
   isSending?: boolean;
 }
 
-async function apiSendMessage(text: string): Promise<Message> {
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  if (text.includes('fail')) {
-    throw new Error('Message delivery failed');
-  }
-  return { id: `srv_${Date.now()}`, text };
+export function appendOptimisticMessage(list: ChatMessage[], text: string): ChatMessage[] {
+  return [...list, { id: `temp-${list.length + 1}`, text, isSending: true }];
 }
 
-export function ChatThread() {
-  const [messages, setMessages] = useState<Message[]>([
-    { id: '1', text: 'Welcome to the team channel!' },
-  ]);
+// features/chat/api/chatApi.ts
+import type { ChatMessage } from '../domain/message';
+
+export interface ChatApi {
+  sendMessage(text: string): Promise<ChatMessage>;
+}
+
+// features/chat/model/useChatViewModel.ts
+import { useOptimistic, useState, useTransition } from 'react';
+import { appendOptimisticMessage, type ChatMessage } from '../domain/message';
+import type { ChatApi } from '../api/chatApi';
+
+export function useChatViewModel(initial: ChatMessage[], api: ChatApi) {
+  const [messages, setMessages] = useState<ChatMessage[]>(initial);
+  const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+  const [optimisticMessages, addOptimistic] = useOptimistic(messages, appendOptimisticMessage);
 
-  const [optimisticMessages, setOptimisticMessages] = useOptimistic(
-    messages,
-    (current, newMessageText: string) => [
-      ...current,
-      { id: `temp_${Date.now()}`, text: newMessageText, isSending: true },
-    ]
-  );
-
-  async function formAction(formData: FormData) {
-    const text = formData.get('message') as string;
-    if (!text.trim()) return;
+  function send(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setError(null);
 
     startTransition(async () => {
-      setOptimisticMessages(text);
+      addOptimistic(trimmed);
       try {
-        const savedMessage = await apiSendMessage(text);
-        setMessages((prev) => [...prev, savedMessage]);
+        const saved = await api.sendMessage(trimmed);
+        setMessages((prev) => [...prev, saved]);
       } catch (err) {
-        alert('Could not deliver message: ' + (err as Error).message);
-        // Automatic rollback! React discards optimistic message when transition finishes.
+        setError(err instanceof Error ? err.message : 'Delivery failed');
       }
     });
   }
 
-  return (
-    <div className="max-w-md mx-auto border rounded-xl p-4 shadow-sm">
-      <div className="h-64 overflow-y-auto space-y-2 mb-4">
-        {optimisticMessages.map((msg) => (
-          <div
-            key={msg.id}
-            className={`p-2.5 rounded-lg text-sm max-w-[80%] ${
-              msg.isSending
-                ? 'bg-indigo-100 text-indigo-700 ml-auto opacity-70 animate-pulse'
-                : 'bg-zinc-100 text-zinc-900 ml-auto'
-            }`}
-          >
-            {msg.text}
-            {msg.isSending && <span className="text-[10px] block text-right">Sending...</span>}
-          </div>
-        ))}
-      </div>
+  return { messages: optimisticMessages, isPending, error, send };
+}
 
-      <form action={formAction} className="flex gap-2">
-        <input
-          name="message"
-          placeholder="Type a message (type 'fail' to test rollback)..."
-          className="flex-1 border px-3 py-1.5 rounded-md text-sm"
-        />
-        <button
-          type="submit"
-          disabled={isPending}
-          className="bg-indigo-600 text-white px-4 py-1.5 rounded-md text-sm font-medium"
-        >
-          Send
-        </button>
+// features/chat/ui/ChatView.tsx (Pure UI)
+export function ChatView({
+  messages,
+  isPending,
+  error,
+  onSend,
+}: {
+  messages: { id: string; text: string; isSending?: boolean }[];
+  isPending: boolean;
+  error: string | null;
+  onSend: (text: string) => void;
+}) {
+  return (
+    <div className="space-y-3">
+      <ul aria-live="polite" className="space-y-1">
+        {messages.map((m) => (
+          <li key={m.id} className={m.isSending ? 'opacity-60' : ''}>
+            {m.text} {m.isSending && <span>(Sending...)</span>}
+          </li>
+        ))}
+      </ul>
+      {error && <p role="alert" className="text-red-600 text-xs">{error}</p>}
+      <form
+        action={(fd) => onSend(String(fd.get('message') ?? ''))}
+        className="flex gap-2"
+      >
+        <input name="message" aria-label="Message" required disabled={isPending} className="border px-2 py-1" />
+        <button type="submit" disabled={isPending}>Send</button>
       </form>
     </div>
   );
 }
 ```
-Output:
-```
-// When user enters text: message appears immediately marked "Sending...".
-// When network completes: pulse stops and server ID replaces temporary ID.
-// If user typed 'fail': alert fires and optimistic bubble vanishes automatically.
+
+### Example 3: Edge Case — Concurrent Multi-Item Updates
+
+When two optimistic actions overlap in separate Transitions, React chains `updateFn` over the queue like `Array.prototype.reduce`:
+
+```ts
+const [optimisticTasks, moveTask] = useOptimistic(
+  tasks,
+  (current, { id, status }: { id: string; status: 'PENDING' | 'DONE' }) =>
+    current.map((t) => (t.id === id ? { ...t, status } : t))
+);
 ```
 
-### Example 3: Edge Case / Concurrent Multi-Item Kanban Drag-and-Drop
-Multiple quick card position moves handled optimistically without race conditions.
+### Example 4: Failure Mode & Fix — Calling `addOptimistic` Outside a Transition
 
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
-
-interface Task {
-  id: string;
-  title: string;
-  status: 'TODO' | 'DONE';
+// ❌ WRONG: Calling addOptimistic synchronously in an onClick without startTransition
+function BrokenClick() {
+  const [count] = useState(0);
+  const [opt, addOpt] = useOptimistic(count, (c, v: number) => c + v);
+  return <button onClick={() => addOpt(1)}>{opt}</button>;
+  // Warning: An optimistic state update occurred outside a Transition or Action.
 }
 
-const INITIAL_TASKS: Task[] = [
-  { id: 't1', title: 'Implement Auth', status: 'TODO' },
-  { id: 't2', title: 'Write Vitest Specs', status: 'TODO' },
-];
-
-export function KanbanMini() {
-  const [tasks, setTasks] = useState<Task[]>(INITIAL_TASKS);
-
-  const [optimisticTasks, setOptimisticTasks] = useOptimistic(
-    tasks,
-    (current, { taskId, nextStatus }: { taskId: string; nextStatus: 'TODO' | 'DONE' }) =>
-      current.map((t) => (t.id === taskId ? { ...t, status: nextStatus } : t))
-  );
-
-  function toggleStatus(taskId: string, nextStatus: 'TODO' | 'DONE') {
-    startTransition(async () => {
-      setOptimisticTasks({ taskId, nextStatus });
-      await new Promise((r) => setTimeout(r, 600)); // Network mock
-      setTasks((prev) =>
-        prev.map((t) => (t.id === taskId ? { ...t, status: nextStatus } : t))
-      );
-    });
-  }
-
+// ✅ FIXED: Always wrap in startTransition (or a <form action={...}>)
+function FixedClick({ onSave }: { onSave: () => Promise<void> }) {
+  const [count, setCount] = useState(0);
+  const [opt, addOpt] = useOptimistic(count, (c, v: number) => c + v);
   return (
-    <div className="grid grid-cols-2 gap-4">
-      <div>
-        <h4 className="font-bold mb-2">Todo</h4>
-        {optimisticTasks.filter((t) => t.status === 'TODO').map((t) => (
-          <div key={t.id} className="p-2 border rounded mb-2 flex justify-between text-sm">
-            <span>{t.title}</span>
-            <button type="button" onClick={() => toggleStatus(t.id, 'DONE')} className="text-xs text-blue-600">
-              Complete →
-            </button>
-          </div>
-        ))}
-      </div>
-      <div>
-        <h4 className="font-bold mb-2">Done</h4>
-        {optimisticTasks.filter((t) => t.status === 'DONE').map((t) => (
-          <div key={t.id} className="p-2 border rounded mb-2 flex justify-between text-sm bg-green-50">
-            <span>{t.title}</span>
-            <button type="button" onClick={() => toggleStatus(t.id, 'TODO')} className="text-xs text-zinc-500">
-              ← Revert
-            </button>
-          </div>
-        ))}
-      </div>
-    </div>
+    <button
+      onClick={() =>
+        startTransition(async () => {
+          addOpt(1);
+          await onSave();
+          setCount((c) => c + 1);
+        })
+      }
+    >
+      {opt}
+    </button>
   );
 }
 ```
+
 Output:
-```
-// Cards switch columns instantaneously on click.
-```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Calling `setOptimistic` outside of an Action or `startTransition`.
-
-```tsx
-// ❌ WRONG: Calling setOptimistic in a synchronous regular event handler without startTransition
-export function BrokenOptimistic() {
-  const [likes, setLikes] = useState(0);
-  const [optLikes, setOptLikes] = useOptimistic(likes, (c, v: number) => c + v);
-
-  function handleClick() {
-    // ⚠️ ERROR: setOptimistic was called outside of an Action or Transition!
-    // React will throw a runtime warning and refuse to update!
-    setOptLikes(1);
-  }
-
-  return <button onClick={handleClick}>{optLikes}</button>;
-}
-
-// ✅ REMEDIATION: Wrap in startTransition or use inside a form Action!
-export function FixedOptimistic() {
-  const [likes, setLikes] = useState(0);
-  const [optLikes, setOptLikes] = useOptimistic(likes, (c, v: number) => c + v);
-
-  function handleClick() {
-    startTransition(async () => {
-      setOptLikes(1);
-      await fetch('/api/like', { method: 'POST' });
-      setLikes((c) => c + 1);
-    });
-  }
-
-  return <button onClick={handleClick}>{optLikes}</button>;
-}
-```
-Output:
-```
-Warning: An optimistic state update occurred outside a Transition or Action.
-To fix, move the update into startTransition or an action function.
+```text
+1. Initial render: "Likes: 42"
+2. On click (pending): "Likes: 43"
+3. On promise reject: "Likes: 42" + role="alert" "Network offline"
 ```
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Pairing `useOptimistic` with React 19's native `<form action={fn}>` and `useActionState`.
+### Example 5: Modern React 19 Pattern — Pairing `useOptimistic` + `useActionState`
 
-```tsx
-import React, { useActionState, useOptimistic } from 'react';
+Inside `model/useCartViewModel.ts`, `useActionState` manages the authoritative cart state and `useOptimistic` overlays instant quantity deltas:
 
-interface CartItem {
-  id: string;
-  title: string;
-  qty: number;
-}
-
-async function updateQuantityAction(
-  prevState: CartItem[],
-  formData: FormData
-): Promise<CartItem[]> {
-  const itemId = formData.get('itemId') as string;
-  const delta = Number(formData.get('delta'));
-
-  await new Promise((r) => setTimeout(r, 700));
-
-  return prevState.map((item) =>
-    item.id === itemId ? { ...item, qty: Math.max(1, item.qty + delta) } : item
-  );
-}
-
-export function CartManager() {
-  const [cart, dispatchFormAction, isPending] = useActionState(updateQuantityAction, [
-    { id: 'item_1', title: 'React 19 Engineering Book', qty: 1 },
-  ]);
-
-  const [optimisticCart, setOptimisticCart] = useOptimistic(
-    cart,
-    (current, { id, delta }: { id: string; delta: number }) =>
-      current.map((item) =>
-        item.id === id ? { ...item, qty: Math.max(1, item.qty + delta) } : item
-      )
-  );
-
-  return (
-    <div className="p-4 border rounded max-w-sm">
-      {optimisticCart.map((item) => (
-        <div key={item.id} className="flex justify-between items-center">
-          <span className="font-medium text-sm">{item.title}</span>
-          <div className="flex items-center gap-2">
-            <form
-              action={(formData) => {
-                setOptimisticCart({ id: item.id, delta: -1 });
-                dispatchFormAction(formData);
-              }}
-            >
-              <input type="hidden" name="itemId" value={item.id} />
-              <input type="hidden" name="delta" value="-1" />
-              <button type="submit" disabled={isPending || item.qty <= 1} className="px-2 border rounded">
-                -
-              </button>
-            </form>
-
-            <span className="font-mono text-sm w-6 text-center">{item.qty}</span>
-
-            <form
-              action={(formData) => {
-                setOptimisticCart({ id: item.id, delta: 1 });
-                dispatchFormAction(formData);
-              }}
-            >
-              <input type="hidden" name="itemId" value={item.id} />
-              <input type="hidden" name="delta" value="1" />
-              <button type="submit" disabled={isPending} className="px-2 border rounded">
-                +
-              </button>
-            </form>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-```
-Output:
-```
-// Quantities change instantly on click; Action synchronizes with server in background.
+```ts
+const [cart, dispatchCartAction, isPending] = useActionState(cartReducerAction, initialCart);
+const [optimisticCart, addQtyDelta] = useOptimistic(cart, applyQtyDelta);
 ```
 
 ---
@@ -424,73 +269,67 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Calling `setOptimistic` after `await`** | The optimistic update must render before the network promise resolves. Calling it after `await` defeats the purpose. | Call `setOptimistic` synchronously before any `await` expressions. |
-| **Calling `setOptimistic` outside a Transition** | React only tracks optimistic lifetimes within an active Transition boundary. | Wrap calling function in `startTransition` or use a `<form action={fn}>`. |
-| **Mutating `currentState` inside `updateFn`** | `updateFn` must be a pure reducer. In-place mutations corrupt React state diffing. | Return a new object/array copy (`[...current, newItem]`). |
-| **Using `useOptimistic` for irreversible financial transactions** | Users believe transactions succeeded even if their card declines. | Reserve optimistic updates for low-risk, reversible actions. |
-| **Forgetting to update the true state on success** | When the Action finishes, React drops the optimistic value; if real state wasn't updated, UI flashes back to old value. | Always update source state (`setState` or Action return) on success. |
-| **Maintaining manual rollback state variables** | Overcomplicating code with temporary refs and backup variables. | Rely on `useOptimistic` automatic rollback semantics. |
+| **Calling `useOptimistic` + `fetch` directly inside `ui/`** | Violates layer separation; makes UI impossible to test without mocking network | Put `useOptimistic` in `model/use*ViewModel.ts` and inject `ApiClient` |
+| **Calling `addOptimistic` after `await`** | Optimistic UI must render *before* network latency begins | Call `addOptimistic` synchronously before the first `await` |
+| **Calling `addOptimistic` outside a Transition/Action** | React only tracks optimistic lifetimes inside Transitions/Actions | Wrap in `startTransition` or `<form action={...}>` |
+| **Mutating `currentState` inside `updateFn`** | In-place mutation breaks React reconciliation and StrictMode purity checks | Always return a new array/object copy |
+| **Forgetting to commit real state on success** | Optimistic overlay drops when Transition finishes, causing a UI flash-back | Update authoritative state (`setState` or Action return) on success |
+| **Using optimistic UI for irreversible payments** | Users see "Paid" even if card authorization declines | Reserve `useOptimistic` for low-risk, reversible interactions |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside React 19's `ReactFiberHooks.js`:
-1. `useOptimistic` stores an `optimisticQueue` linked to the fiber.
-2. When `setOptimistic(value)` is called inside a transition:
-   - React assigns the optimistic update to the **Transition Lane**.
-   - React applies `updateFn(passthroughState, value)` immediately and schedules an urgent re-render.
-3. React tracks the async promise associated with the Transition or Action.
-4. As long as the promise is in a pending status, subsequent renders continue applying the queued optimistic actions over the base `passthroughState`.
-5. Once the promise settles (resolved or rejected):
-   - React clears the `optimisticQueue`.
-   - React re-renders using the latest authoritative `passthroughState`.
-   - If an error occurred, the optimistic mutations vanish automatically without manual rollback logic.
+Inside `ReactFiberHooks`:
+1. `useOptimistic` maintains a base `passthroughState` and an optimistic update queue on the fiber's `memoizedState`.
+2. When `addOptimistic(payload)` runs inside a Transition, React schedules an urgent render that applies `updateFn(passthroughState, payload)` while keeping the Transition's async promise tracked.
+3. While the promise is pending, subsequent renders replay queued optimistic payloads on top of the latest `passthroughState`.
+4. Once all associated Transitions settle (resolve or reject), React clears the optimistic queue and renders the authoritative `passthroughState`.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Bundle Cost**: Part of the React 19 runtime core; requires no third-party libraries.
-- **Fast Path Rendering**: Optimistic updates execute as high-priority synchronous turns, providing 0ms input response latency.
-- **React Compiler**: The React Compiler validates that `updateFn` does not execute side effects, automatically memoizing derived values in the component.
+- **Zero Bundle Cost**: Built into `react`; replaces manual rollback refs and Redux optimistic middleware.
+- **0 ms Perceived Latency**: Optimistic renders commit synchronously in the Transition's urgent pass without blocking concurrent background work.
+- **React Compiler 1.0**: Automatically memoizes `ui/` components receiving `optimisticState` when `updateFn` is pure.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **ARIA Live Regions**: When updating state optimistically, use `aria-live="polite"` so screen readers announce changes:
-  ```html
-  <div aria-live="polite" class="sr-only">Comment added</div>
-  ```
-- **Error Feedback**: If an optimistic update fails and rolls back, always notify the user with an accessible error alert (e.g. `role="alert"`) so they understand why their submitted item disappeared.
+- Announce optimistic additions with `aria-live="polite"` so screen reader users hear confirmation.
+- On rollback, render a `role="alert"` message explaining why the item reverted so users are not confused by disappearing UI.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing optimistic updates with Vitest and `@testing-library/react`:
+Test `domain/` helpers with zero React, `ui/` with props only, and `model/` with `renderHook` + an in-memory fake `ApiClient`:
 
 ```tsx
-import { render, screen, act } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { describe, it, expect, vi } from 'vitest';
-import React from 'react';
-import { LikeButton } from './LikeButton';
+import { renderHook, act, waitFor } from '@testing-library/react';
+import { describe, it, expect } from 'vitest';
+import { useLikeViewModel } from './useLikeViewModel';
 
-describe('useOptimistic - LikeButton', () => {
-  it('updates like count immediately on click before promise resolves', async () => {
-    const user = userEvent.setup();
-    render(<LikeButton />);
+describe('useLikeViewModel', () => {
+  it('increments optimistically and rolls back on rejection', async () => {
+    let reject!: (err: Error) => void;
+    const fakeApi = {
+      incrementLike: () => new Promise<number>((_, r) => { reject = r; }),
+    };
 
-    const button = screen.getByRole('button');
-    expect(screen.getByText('42')).toBeInTheDocument();
+    const { result } = renderHook(() => useLikeViewModel('p1', 42, fakeApi));
+    expect(result.current.likes).toBe(42);
 
-    // Click triggers transition
-    await user.click(button);
+    act(() => result.current.onLike());
+    expect(result.current.likes).toBe(43);
 
-    // Assert optimistic value updated immediately
-    expect(screen.getByText('43')).toBeInTheDocument();
+    await act(async () => reject(new Error('Network offline')));
+    await waitFor(() => {
+      expect(result.current.likes).toBe(42);
+      expect(result.current.error).toBe('Network offline');
+    });
   });
 });
 ```
@@ -501,127 +340,72 @@ describe('useOptimistic - LikeButton', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | `useOptimistic` did not exist. Developers implemented manual rollback mechanisms with `useState` and `useRef`. | Replace manual rollback states with `useOptimistic`. |
-| **React 19** | Introduced `useOptimistic` alongside native Form Actions and `useActionState`. | Recommended standard for all optimistic UI workflows in React 19. |
+| **React 17 / 18** | No built-in optimistic hook; required manual `useState` + `useRef` rollback snapshots | Replace manual rollback plumbing with `useOptimistic` |
+| **React 19** | `useOptimistic` stabilized in `'react'` alongside Actions & Transitions | Standard primitive for optimistic UI in `model/` hooks |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Authorization Verification**: Optimistic UI displays what the user requested, but backend API endpoints must strictly validate user permissions and reject unauthorized actions.
-2. **Preventing Double Submissions**: While an action is pending, disable submit buttons or debounce submissions to prevent multiple optimistic entries from overwhelming the server.
+1. **Server Authorization**: Optimistic UI only previews client intent; backend endpoints must always re-verify auth and permissions.
+2. **Idempotency / Double-Submit Guards**: Disable or debounce triggers while `isPending` is true to prevent duplicate server mutations.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Production Social Feed Upvote System
-
-A high-traffic tech community portal with thousands of upvote interactions per minute. By replacing manual Redux optimistic rollbacks with `useOptimistic`, the team deleted 450 lines of boilerplate and eliminated synchronization desync bugs caused by tab switching.
-
-```tsx
-import React, { useOptimistic, startTransition } from 'react';
-
-interface Post {
-  id: string;
-  title: string;
-  upvotes: number;
-  hasUpvoted: boolean;
-}
-
-export function PostUpvoteItem({
-  post,
-  onUpvoteAction,
-}: {
-  post: Post;
-  onUpvoteAction: (postId: string) => Promise<void>;
-}) {
-  const [optimisticPost, setOptimisticPost] = useOptimistic(
-    post,
-    (current, userVoted: boolean) => ({
-      ...current,
-      hasUpvoted: userVoted,
-      upvotes: userVoted ? current.upvotes + 1 : current.upvotes - 1,
-    })
-  );
-
-  const handleClick = () => {
-    startTransition(async () => {
-      const nextVoteState = !optimisticPost.hasUpvoted;
-      setOptimisticPost(nextVoteState);
-      await onUpvoteAction(post.id);
-    });
-  };
-
-  return (
-    <div className="flex items-center gap-3 p-3 border-b">
-      <button
-        type="button"
-        onClick={handleClick}
-        className={`px-3 py-1 rounded text-sm font-bold border ${
-          optimisticPost.hasUpvoted
-            ? 'bg-amber-50 border-amber-500 text-amber-700'
-            : 'bg-white border-zinc-300 text-zinc-700'
-        }`}
-      >
-        ▲ {optimisticPost.upvotes}
-      </button>
-      <span className="font-medium text-sm">{optimisticPost.title}</span>
-    </div>
-  );
-}
-```
+A SaaS Kanban board replaced 400+ lines of manual Redux optimistic-rollback reducers with a `useBoardViewModel(boardId, boardApi)` hook in `model/` using `useOptimistic` and `domain/` pure move helpers. Drag-and-drop card moves became instantaneous (`0 ms` perceived latency), out-of-order network responses stopped corrupting column state, and `ui/BoardColumn.tsx` remained a pure props-only component tested without any store or network mocks.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. How does `useOptimistic` manage rollbacks when an async operation throws an error?</summary>
+<summary>1. How does `useOptimistic` roll back automatically when a request fails?</summary>
 
-`useOptimistic` associates the optimistic update with the lifetime of the active Transition or Action. React applies the optimistic reducer only while the promise is pending. If the promise rejects or an error is thrown, the Transition completes in an errored state. React drops the optimistic queue and re-renders the component using the unchanged authoritative `passthroughState`, effectively rolling back the UI automatically.
+`useOptimistic` ties its optimistic queue to the enclosing Transition or Action lifetime. When the async promise rejects and the Transition ends without updating `passthroughState`, React discards the optimistic queue and re-renders the authoritative `passthroughState`.
 </details>
 
 <details>
-<summary>2. Why must `setOptimistic` be called synchronously before awaiting promises?</summary>
+<summary>2. Why must `addOptimistic` be called before `await`?</summary>
 
-If you call `setOptimistic` after an `await` statement, the asynchronous microtask has already executed, and React has likely committed the pending state of the transition. The purpose of optimistic UI is to show the new state *before* network latency occurs; calling it after `await` destroys the perceived instant feedback.
+Calling it after `await` delays the UI update until after the network call finishes, defeating instant optimistic feedback.
 </details>
 
 <details>
-<summary>3. What happens if multiple optimistic updates are dispatched concurrently?</summary>
+<summary>3. What happens if `addOptimistic` is called outside `startTransition` or a form Action?</summary>
 
-React sequences optimistic updates into an internal queue for the fiber. Each optimistic update passes through the `updateFn` with the accumulator of the previous optimistic result, just like `Array.prototype.reduce`. When all transitions settle, the final base state becomes the single source of truth.
+React logs a warning ("An optimistic state update occurred outside a Transition or Action") and the optimistic state does not persist across the async lifecycle.
 </details>
 
 <details>
-<summary>4. Can `useOptimistic` be used with `useActionState`?</summary>
+<summary>4. How are concurrent `useOptimistic` updates reconciled?</summary>
 
-Yes. They are designed to complement each other. `useActionState` manages the authoritative form action state and pending status, while `useOptimistic` overlays immediate client feedback before the form action completes.
+React queues optimistic payloads on the fiber and applies `updateFn` sequentially like `Array.prototype.reduce`. Once all Transitions finish, the queue clears and the confirmed `passthroughState` is shown.
 </details>
 
 <details>
-<summary>5. What is the difference between `passthroughState` and the returned `optimisticState`?</summary>
+<summary>5. Where should `useOptimistic` live in a layered React architecture?</summary>
 
-`passthroughState` is the permanent, confirmed state passed into the hook (e.g. from props or `useState`). `optimisticState` is the value returned by the hook that components actually render. When no transition is active, `optimisticState === passthroughState`. While a transition is pending, `optimisticState` is computed via `updateFn`.
+Inside `model/` (`use*ViewModel` hooks), paired with pure `domain/` state transitions and an injected `api/` interface. `ui/` components stay pure (props in, events out).
 </details>
 
 <details>
-<summary>6. How does `useOptimistic` handle temporary client-generated IDs?</summary>
+<summary>6. What happens if you forget to update `passthroughState` on success?</summary>
 
-When optimistically adding new list items, developers typically generate temporary IDs (e.g., `temp_${Date.now()}`). Once the server responds with the saved entity containing the permanent database ID, updating the authoritative state replaces the temporary item with the permanent one, and React reconciles the tree.
+When the Transition completes, React drops the optimistic overlay; if `passthroughState` was not updated, the UI will snap back to the old value.
 </details>
 
 <details>
-<summary>7. Is `useOptimistic` supported in React Server Components (RSC)?</summary>
+<summary>7. Can `useOptimistic` be used in React Server Components?</summary>
 
-No. `useOptimistic` is an interactive hook that relies on browser events and Transitions. It requires the `'use client'` directive.
+No. It relies on client Transitions and browser events, so it must run in Client Components (`'use client'`).
 </details>
 
 <details>
-<summary>8. How does the React Compiler treat `useOptimistic`?</summary>
+<summary>8. How does `useOptimistic` pair with `useActionState`?</summary>
 
-The React Compiler analyzes `updateFn` and ensures that any values closed over are properly tracked. It optimizes the rendering of components consuming `optimisticState` so only affected subtrees re-render during optimistic transitions.
+`useActionState` holds the confirmed server state and action lifecycle, while `useOptimistic` wraps that state to provide immediate feedback before the action resolves.
 </details>
 
 ---
@@ -631,33 +415,27 @@ The React Compiler analyzes `updateFn` and ensures that any values closed over a
 <details>
 <summary>Exercise 1 (Easy): Optimistic Star Rating</summary>
 
-**Specification**: Build a 5-star rating component that highlights selected stars optimistically while an API call saves the rating.
-
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
+import { startTransition, useOptimistic, useState } from 'react';
 
-export function StarRating({ initialRating }: { initialRating: number }) {
-  const [rating, setRating] = useState(initialRating);
-  const [optRating, setOptRating] = useOptimistic(rating, (_, newRating: number) => newRating);
+export function StarRating({ initial, onSave }: { initial: number; onSave: (n: number) => Promise<void> }) {
+  const [rating, setRating] = useState(initial);
+  const [optRating, setOptRating] = useOptimistic(rating, (_, next: number) => next);
 
   function rate(stars: number) {
     startTransition(async () => {
       setOptRating(stars);
-      await new Promise((r) => setTimeout(r, 600)); // API delay
+      await onSave(stars);
       setRating(stars);
     });
   }
 
   return (
-    <div className="flex gap-1 text-2xl cursor-pointer">
-      {[1, 2, 3, 4, 5].map((star) => (
-        <span
-          key={star}
-          onClick={() => rate(star)}
-          className={star <= optRating ? 'text-amber-400' : 'text-zinc-300'}
-        >
-          ★
-        </span>
+    <div role="radiogroup" aria-label="Rating" className="flex gap-1">
+      {[1, 2, 3, 4, 5].map((s) => (
+        <button key={s} type="button" onClick={() => rate(s)} aria-checked={s <= optRating}>
+          {s <= optRating ? '★' : '☆'}
+        </button>
       ))}
     </div>
   );
@@ -666,116 +444,29 @@ export function StarRating({ initialRating }: { initialRating: number }) {
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Optimistic Todo Item Checkbox</summary>
-
-**Specification**: Implement an optimistic task checkbox that toggles completed styling immediately.
+<summary>Exercise 2 (Easy): Optimistic Bookmark Toggle</summary>
 
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
+import { startTransition, useOptimistic, useState } from 'react';
 
-export function TodoItem({ title, isDone }: { title: string; isDone: boolean }) {
-  const [done, setDone] = useState(isDone);
-  const [optDone, setOptDone] = useOptimistic(done, (_, next: boolean) => next);
-
-  const toggle = () => {
-    startTransition(async () => {
-      const nextVal = !optDone;
-      setOptDone(nextVal);
-      await new Promise((r) => setTimeout(r, 500));
-      setDone(nextVal);
-    });
-  };
-
-  return (
-    <label className="flex items-center gap-2 cursor-pointer p-2 border rounded">
-      <input type="checkbox" checked={optDone} onChange={toggle} />
-      <span className={optDone ? 'line-through text-zinc-400' : 'text-zinc-800'}>{title}</span>
-    </label>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 3 (Medium): Optimistic Item Deletion with Revert Banner</summary>
-
-**Specification**: Build a list where deleting an item removes it immediately from view, but if the network fails, it restores the item and displays an error message.
-
-```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
-
-export function ItemList({ initialItems }: { initialItems: string[] }) {
-  const [items, setItems] = useState(initialItems);
-  const [error, setError] = useState<string | null>(null);
-
-  const [optItems, setOptItems] = useOptimistic(
-    items,
-    (current, removeName: string) => current.filter((i) => i !== removeName)
-  );
-
-  function removeItem(name: string) {
-    setError(null);
-    startTransition(async () => {
-      setOptItems(name);
-      try {
-        await new Promise((resolve, reject) => {
-          setTimeout(() => (name === 'Protected' ? reject(new Error('Cannot delete')) : resolve(true)), 600);
-        });
-        setItems((prev) => prev.filter((i) => i !== name));
-      } catch (err) {
-        setError((err as Error).message);
-      }
-    });
-  }
-
-  return (
-    <div>
-      {error && <div className="text-red-600 text-sm mb-2">{error}</div>}
-      <ul className="divide-y border rounded">
-        {optItems.map((item) => (
-          <li key={item} className="p-2 flex justify-between">
-            <span>{item}</span>
-            <button type="button" onClick={() => removeItem(item)} className="text-red-500 text-xs">
-              Delete
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 4 (Medium): Optimistic Bookmark Toggle with Toast Notification</summary>
-
-**Specification**: Toggle bookmark status optimistically with an animated UI indicator.
-
-```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
-
-export function BookmarkToggle() {
-  const [saved, setSaved] = useState(false);
+export function BookmarkButton({ initialSaved, onToggle }: { initialSaved: boolean; onToggle: (v: boolean) => Promise<void> }) {
+  const [saved, setSaved] = useState(initialSaved);
   const [optSaved, setOptSaved] = useOptimistic(saved, (_, next: boolean) => next);
-
-  const toggleBookmark = () => {
-    startTransition(async () => {
-      setOptSaved(!optSaved);
-      await new Promise((r) => setTimeout(r, 700));
-      setSaved((prev) => !prev);
-    });
-  };
 
   return (
     <button
       type="button"
-      onClick={toggleBookmark}
-      className={`px-3 py-1.5 rounded text-sm font-medium transition-colors ${
-        optSaved ? 'bg-amber-100 text-amber-800' : 'bg-zinc-100 text-zinc-700'
-      }`}
+      aria-pressed={optSaved}
+      onClick={() =>
+        startTransition(async () => {
+          const next = !optSaved;
+          setOptSaved(next);
+          await onToggle(next);
+          setSaved(next);
+        })
+      }
     >
-      {optSaved ? '★ Bookmarked' : '☆ Add to Bookmarks'}
+      {optSaved ? 'Bookmarked' : 'Bookmark'}
     </button>
   );
 }
@@ -783,149 +474,110 @@ export function BookmarkToggle() {
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Multi-Comment Thread with Nested Replies</summary>
-
-**Specification**: Implement an optimistic nested comment reply thread where replies appear indented immediately under their parent comment with a pending indicator.
+<summary>Exercise 3 (Medium): Optimistic List Deletion with Error Alert</summary>
 
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
+import { startTransition, useOptimistic, useState } from 'react';
 
-interface CommentNode {
-  id: string;
-  text: string;
-  parentId: string | null;
-  pending?: boolean;
-}
-
-export function CommentTree({ initialComments }: { initialComments: CommentNode[] }) {
-  const [comments, setComments] = useState<CommentNode>(initialComments as any);
-
-  const [optComments, setOptComments] = useOptimistic(
-    initialComments,
-    (current, newReply: { text: string; parentId: string }) => [
-      ...current,
-      { id: `temp_${Date.now()}`, text: newReply.text, parentId: newReply.parentId, pending: true },
-    ]
+export function useDeletableList(initial: string[], removeApi: (item: string) => Promise<void>) {
+  const [items, setItems] = useState(initial);
+  const [error, setError] = useState<string | null>(null);
+  const [optItems, removeOpt] = useOptimistic(items, (curr, target: string) =>
+    curr.filter((i) => i !== target)
   );
 
-  function addReply(parentId: string, text: string) {
+  function remove(target: string) {
+    setError(null);
     startTransition(async () => {
-      setOptComments({ text, parentId });
-      await new Promise((r) => setTimeout(r, 1000));
-      const confirmed: CommentNode = { id: `real_${Date.now()}`, text, parentId };
-      setComments((prev: any) => [...prev, confirmed]);
+      removeOpt(target);
+      try {
+        await removeApi(target);
+        setItems((prev) => prev.filter((i) => i !== target));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Delete failed');
+      }
     });
   }
 
-  return (
-    <div className="space-y-3">
-      {optComments.map((c) => (
-        <div
-          key={c.id}
-          className={`p-3 rounded border text-sm ${c.parentId ? 'ml-6 bg-zinc-50' : 'bg-white'} ${
-            c.pending ? 'opacity-60 border-dashed' : ''
-          }`}
-        >
-          <p>{c.text}</p>
-          {c.pending && <span className="text-[10px] text-zinc-400">Posting...</span>}
-          {!c.parentId && (
-            <button
-              type="button"
-              onClick={() => addReply(c.id, 'Great point, agreed!')}
-              className="text-xs text-indigo-600 mt-2 block"
-            >
-              Reply
-            </button>
-          )}
-        </div>
-      ))}
-    </div>
-  );
+  return { items: optItems, error, remove };
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Batch Multi-Select Status Transition</summary>
-
-**Specification**: Build a bulk row selector that allows changing status for 10 selected rows simultaneously with instant optimistic row updates and granular per-row error handling.
+<summary>Exercise 4 (Medium): Optimistic Cart Quantity Stepper</summary>
 
 ```tsx
-import React, { useOptimistic, useState, startTransition } from 'react';
+import { startTransition, useOptimistic, useState } from 'react';
 
-interface Order {
-  id: string;
-  customer: string;
-  status: 'PENDING' | 'SHIPPED';
-}
+export function useCartQty(initialQty: number, syncQty: (q: number) => Promise<number>) {
+  const [qty, setQty] = useState(initialQty);
+  const [optQty, addDelta] = useOptimistic(qty, (c, delta: number) => Math.max(1, c + delta));
 
-export function BulkOrderManager({ initialOrders }: { initialOrders: Order[] }) {
-  const [orders, setOrders] = useState(initialOrders);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-
-  const [optOrders, setOptOrders] = useOptimistic(
-    orders,
-    (current, { ids, newStatus }: { ids: string[]; newStatus: 'PENDING' | 'SHIPPED' }) =>
-      current.map((o) => (ids.includes(o.id) ? { ...o, status: newStatus } : o))
-  );
-
-  function batchMarkShipped() {
-    const ids = Array.from(selectedIds);
-    if (!ids.length) return;
-
+  function step(delta: number) {
     startTransition(async () => {
-      setOptOrders({ ids, newStatus: 'SHIPPED' });
-      await new Promise((r) => setTimeout(r, 800));
-      setOrders((prev) =>
-        prev.map((o) => (ids.includes(o.id) ? { ...o, status: 'SHIPPED' } : o))
-      );
-      setSelectedIds(new Set());
+      addDelta(delta);
+      const next = await syncQty(Math.max(1, qty + delta));
+      setQty(next);
     });
   }
 
-  return (
-    <div className="p-4 border rounded">
-      <div className="flex justify-between items-center mb-3">
-        <span className="text-sm font-semibold">{selectedIds.size} selected</span>
-        <button
-          type="button"
-          onClick={batchMarkShipped}
-          disabled={selectedIds.size === 0}
-          className="bg-indigo-600 text-white px-3 py-1 text-xs rounded disabled:opacity-40"
-        >
-          Mark Shipped
-        </button>
-      </div>
-
-      <div className="divide-y border rounded">
-        {optOrders.map((o) => (
-          <div key={o.id} className="p-2 flex items-center justify-between text-sm">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={selectedIds.has(o.id)}
-                onChange={(e) => {
-                  setSelectedIds((prev) => {
-                    const next = new Set(prev);
-                    e.target.checked ? next.add(o.id) : next.delete(o.id);
-                    return next;
-                  });
-                }}
-              />
-              <span>{o.customer}</span>
-            </label>
-            <span
-              className={`text-xs px-2 py-0.5 rounded font-bold ${
-                o.status === 'SHIPPED' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-              }`}
-            >
-              {o.status}
-            </span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
+  return { qty: optQty, step };
 }
 ```
 </details>
+
+<details>
+<summary>Exercise 5 (Hard): Optimistic Nested Reply Helper (`domain/` + `model/`)</summary>
+
+```ts
+export interface CommentNode {
+  id: string;
+  parentId: string | null;
+  text: string;
+  pending?: boolean;
+}
+
+export function addOptimisticReply(
+  comments: CommentNode[],
+  payload: { parentId: string | null; text: string }
+): CommentNode[] {
+  return [...comments, { id: `temp-${comments.length + 1}`, ...payload, pending: true }];
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Optimistic Filterable Tag Editor with `useActionState`</summary>
+
+```tsx
+import { useActionState, useOptimistic } from 'react';
+
+export function useTagEditor(initialTags: string[], addTagApi: (tag: string) => Promise<string[]>) {
+  const [tags, formAction, isPending] = useActionState(
+    async (prev: string[], fd: FormData) => {
+      const tag = String(fd.get('tag') ?? '').trim();
+      if (!tag || prev.includes(tag)) return prev;
+      return addTagApi(tag);
+    },
+    initialTags
+  );
+
+  const [optTags, addOptTag] = useOptimistic(tags, (curr, tag: string) =>
+    curr.includes(tag) ? curr : [...curr, tag]
+  );
+
+  function submitTag(fd: FormData) {
+    const tag = String(fd.get('tag') ?? '').trim();
+    if (tag) addOptTag(tag);
+    formAction(fd);
+  }
+
+  return { tags: optTags, isPending, submitTag };
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: `useInsertionEffect`](./14-useInsertionEffect.md) | [Module Index](./README.md) | [Next: `useActionState` →](./16-useActionState.md)

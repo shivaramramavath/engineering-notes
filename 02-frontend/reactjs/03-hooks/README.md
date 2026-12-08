@@ -43,13 +43,13 @@ Hooks are functions that let components use React features: state, side effects,
 | 16 | [16-useActionState.md](./16-useActionState.md) | React 19 Form Actions, async pending transitions, returned state | React 19 |
 | 17 | [17-useFormStatus.md](./17-useFormStatus.md) | Contextual form status from parent forms without prop drilling | React 19 |
 | 18 | [18-use-hook.md](./18-use-hook.md) | Reading Promises & Context conditionally inside `if` statements and loops | React 19 |
-| 19 | [19-useEffectEvent.md](./19-useEffectEvent.md) | Extracting non-reactive event logic from effects, stable callbacks | React 19 Exp |
+| 19 | [19-useEffectEvent.md](./19-useEffectEvent.md) | Extracting non-reactive event logic from effects, stable callbacks | React 19.2+ |
 
 ---
 
 ## Architectural Relationships & Mental Models
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────────┐
 │                          React Hook Ecosystem                          │
 ├────────────────────────────────┬───────────────────────────────────────┤

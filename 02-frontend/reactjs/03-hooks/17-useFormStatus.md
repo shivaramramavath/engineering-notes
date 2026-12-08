@@ -1,271 +1,73 @@
-# React useFormStatus: Contextual Form Submission State Without Prop Drilling
+# React `useFormStatus`: Contextual Form Status in `ui/` Without Prop Drilling
 
 - **Topic**: `03-hooks`
-- **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Exported from `'react-dom'`; reads implicit Context from the parent `<form>`; zero bundle cost.
+- **React version**: React 19+ (Standard in React 19.3)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Exported from `'react-dom'` (not `'react'`); reads implicit Context from the nearest ancestor `<form>`. React Compiler 1.0 preserves context subscriptions while auto-memoizing sibling static JSX.
 
 ---
 
 ## 1. Concept Overview
 
-In web applications, submit buttons and interactive form controls need to know when their parent form is in the process of submitting. Common requirements include:
-- Disabling the submit button while an async request is in flight (`disabled={pending}`).
-- Rendering a loading spinner or "Submitting..." label.
-- Displaying real-time feedback about the data currently being transmitted.
+Submit buttons, fieldsets, and progress indicators inside a `<form>` need to know when the form is actively submitting so they can disable controls, show spinners, and set `aria-busy="true"`. Before React 19, sharing `isSubmitting` with deeply nested design-system buttons required prop drilling through every intermediate layout wrapper.
 
-In legacy React, sharing submission state between a form and deeply nested child controls required manual **prop drilling** or custom Context providers:
-```
-Legacy Approach (Prop Drilling):
-<ParentForm> (holds `isSubmitting` state)
-   └──► <Card> (forwards `isSubmitting`)
-          └──► <Fieldset> (forwards `isSubmitting`)
-                 └──► <SubmitButton isSubmitting={isSubmitting} />
-```
+`useFormStatus` (from `'react-dom'`) eliminates prop drilling by letting any descendant component of a `<form>` subscribe directly to that form's submission status:
 
-`useFormStatus` is a native hook exported from `react-dom` that eliminates this prop drilling. Any component rendered *inside* a `<form>` can call `useFormStatus` to access the parent form's submission state directly.
-
-```
-React 19 Contextual Form Status:
-<form action={submitAction}>
-  <InputField />
+```text
+<form action={formAction}>           ◄── model/ provides formAction
   <Card>
-    <ChildComponent>
-      {/* Reads parent form status directly from React DOM internal context! */}
-      <SubmitButton /> ◄── useFormStatus() -> { pending, data, method, action }
-    </ChildComponent>
+    <Fieldset>
+      <SubmitButton />               ◄── shared/ui/ calls useFormStatus() -> { pending, data, method, action }
+    </Fieldset>
   </Card>
 </form>
 ```
 
-### When to Use
-- Building reusable design system buttons (`<SubmitButton />`) that automatically disable and spin during parent form submission.
-- Reading submitted `FormData` in real time to render optimistic previews inside child controls.
-- Disabling child inputs or fieldsets while a parent form action is executing.
-
-### When NOT to Use
-- **Do NOT call `useFormStatus` inside the same component that renders the `<form>`**: It will always return `pending: false` because it reads context from an *ancestor* `<form>`.
-- **Do NOT use for tracking non-form state**: Use `useTransition` or `useActionState` for standalone triggers outside a `<form>`.
+- **Architecture Layer Fit**: Because `useFormStatus` is a pure DOM-rendering primitive with zero business logic or network coupling, it belongs in **`shared/ui/`** (e.g., `SubmitButton`, `FormFieldset`) or feature **`ui/`** components. Meanwhile, the `<form action={formAction}>` logic stays in **`model/`** (`useActionState`) + **`api/`** + **`domain/`**.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### API Signature
 ```ts
 import { useFormStatus } from 'react-dom';
 
 const { pending, data, method, action } = useFormStatus();
 ```
 
-### Returned Properties Table
-| Property | Type | Description |
+| Returned Field | Type | Description |
 | :--- | :--- | :--- |
-| **`pending`** | `boolean` | `true` if the parent `<form>` is actively submitting an action; otherwise `false`. |
-| **`data`** | `FormData \| null` | A `FormData` object containing the data submitted by the form. `null` when not pending. |
-| **`method`** | `'get' \| 'post' \| null` | The HTTP method of the parent `<form>` (defaults to `'get'`). |
-| **`action`** | `Function \| string \| null` | The function or URL string passed to the parent `<form action={...}>`. |
+| **`pending`** | `boolean` | `true` while the ancestor `<form>` action is in flight; `false` otherwise |
+| **`data`** | `FormData \| null` | Snapshot of the submitted `FormData` while pending; `null` when idle |
+| **`method`** | `'get' \| 'post' \| null` | HTTP method of the ancestor `<form>` (defaults to `'get'`) |
+| **`action`** | `((fd: FormData) => void \| Promise<void>) \| string \| null` | Reference to the action passed to `<form action={...}>` |
 
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Property | Behavior / Specification |
 | :--- | :--- |
-| **Import Source** | Exported from `'react-dom'` (NOT `'react'`) |
-| **Execution Phase** | Synchronous during render phase; subscribes to Form Context |
-| **Ancestor Requirement** | Must be called inside a component rendered as a descendant of `<form>` |
-| **SSR Support** | Fully supported in SSR and React Server Component trees |
-| **Automatic Reset** | `pending` resets to `false` and `data` to `null` once the action settles |
-| **React Compiler Impact** | Subscribes child to form context; unaffected by outer component memoization |
+| **Execution Phase** | Synchronous render-phase subscription to React DOM's internal `FormContext` |
+| **Batching Semantics** | Updates in the Transition Lane when the parent form's Action starts and settles |
+| **StrictMode Behavior** | Pure context read; no side effects on double-render |
+| **React Compiler Impact** | Only components calling `useFormStatus` re-render on `pending` transitions |
+| **Ancestor Requirement** | Must be called in a **child** component rendered inside `<form>`, never in the `<form>` owner itself |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Reusable design system `SubmitButton` component.
+### Example 1: Basic Pattern — Design System `SubmitButton` in `shared/ui/`
 
 ```tsx
-import React from 'react';
+// shared/ui/SubmitButton.tsx (Pure UI primitive)
 import { useFormStatus } from 'react-dom';
 
-export function SubmitButton({ label = 'Submit' }: { label?: string }) {
-  // Must be called inside a child component within <form>!
-  const { pending } = useFormStatus();
-
-  return (
-    <button
-      type="submit"
-      disabled={pending}
-      className={`px-4 py-2 rounded text-sm font-semibold transition-colors ${
-        pending ? 'bg-zinc-400 text-zinc-200 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-700'
-      }`}
-    >
-      {pending ? (
-        <span className="flex items-center gap-2">
-          <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
-          Saving...
-        </span>
-      ) : (
-        label
-      )}
-    </button>
-  );
+export interface SubmitButtonProps {
+  label?: string;
+  pendingLabel?: string;
 }
 
-// Parent Form:
-export function ContactForm() {
-  async function handleContact(formData: FormData) {
-    await new Promise((r) => setTimeout(r, 1000));
-    console.log('Submitted message:', formData.get('message'));
-  }
-
-  return (
-    <form action={handleContact} className="p-4 border rounded max-w-sm">
-      <textarea name="message" placeholder="Your message..." required className="w-full border p-2 text-sm rounded mb-3" />
-      <SubmitButton label="Send Message" />
-    </form>
-  );
-}
-```
-Output:
-```
-// Clicking Send Message: button immediately shows "Saving..." with spinner and disables itself.
-```
-
-### Example 2: Production / Real-World Integration
-Reading `data` to render live pending preview inside a child widget.
-
-```tsx
-import React from 'react';
-import { useFormStatus } from 'react-dom';
-
-function PendingUploadSummary() {
-  const { pending, data } = useFormStatus();
-
-  if (!pending || !data) return null;
-
-  const fileName = (data.get('document') as File)?.name;
-  const category = data.get('category') as string;
-
-  return (
-    <div className="p-3 bg-amber-50 border border-amber-200 rounded text-xs text-amber-900 mt-3 animate-pulse">
-      <p className="font-semibold">Uploading in background:</p>
-      <p>File: {fileName || 'Selected Document'}</p>
-      <p>Category: {category}</p>
-    </div>
-  );
-}
-
-export function DocumentUploadForm() {
-  async function uploadAction(formData: FormData) {
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-
-  return (
-    <form action={uploadAction} className="p-6 border rounded-xl max-w-md">
-      <h3 className="font-bold mb-3">Upload Compliance Document</h3>
-      <div className="space-y-3">
-        <input name="document" type="file" required className="block w-full text-xs" />
-        <select name="category" className="w-full border p-2 text-sm rounded bg-white">
-          <option value="KYC">KYC Identity Document</option>
-          <option value="TAX">Tax Certification</option>
-          <option value="AUDIT">Financial Audit</option>
-        </select>
-        <button type="submit" className="w-full bg-zinc-900 text-white py-2 rounded text-sm font-semibold">
-          Upload
-        </button>
-      </div>
-
-      <PendingUploadSummary />
-    </form>
-  );
-}
-```
-Output:
-```
-// While uploadAction is running, PendingUploadSummary displays:
-// "Uploading in background: File: passport.pdf, Category: KYC"
-```
-
-### Example 3: Edge Case / Nested Custom Fieldset Disabler
-Disabling an entire nested section of inputs when the parent form submits.
-
-```tsx
-import React, { type ReactNode } from 'react';
-import { useFormStatus } from 'react-dom';
-
-export function FormFieldset({ children, legend }: { children: ReactNode; legend: string }) {
-  const { pending } = useFormStatus();
-
-  return (
-    <fieldset disabled={pending} className="border p-4 rounded-lg mb-4 disabled:opacity-50 transition-opacity">
-      <legend className="text-xs font-bold text-zinc-700 px-1">{legend}</legend>
-      {children}
-    </fieldset>
-  );
-}
-```
-Output:
-```
-// All inputs inside FormFieldset automatically lock and dim during parent form submission.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Calling `useFormStatus` inside the component that renders `<form>`.
-
-```tsx
-// ❌ CRITICAL BUG: Calling useFormStatus in the same component declaring <form>
-export function BrokenForm() {
-  // ⚠️ BUG: pending will ALWAYS be false here!
-  // useFormStatus looks UP the React tree for an ancestor <form>.
-  // It cannot see the <form> rendered below in its own JSX return!
-  const { pending } = useFormStatus();
-
-  async function action(formData: FormData) {
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-
-  return (
-    <form action={action}>
-      <input name="test" />
-      {/* pending is always false here! */}
-      <button disabled={pending}>Submit ({pending ? 'Pending' : 'Idle'})</button>
-    </form>
-  );
-}
-
-// ✅ REMEDIATION: Extract the submit button (or inner contents) into a separate child component!
-function ChildSubmitButton() {
-  const { pending } = useFormStatus();
-  return <button disabled={pending}>Submit ({pending ? 'Pending' : 'Idle'})</button>;
-}
-
-export function WorkingForm() {
-  async function action(formData: FormData) {
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-
-  return (
-    <form action={action}>
-      <input name="test" />
-      <ChildSubmitButton />
-    </form>
-  );
-}
-```
-Output:
-```
-// WorkingForm correctly updates ChildSubmitButton from "Idle" to "Pending" upon submission.
-```
-
-### Example 5: Idiomatic Modern React 19 Pattern
-Pairing `useFormStatus` with React 19 Action feedback in a complete checkout workflow.
-
-```tsx
-import React from 'react';
-import { useFormStatus } from 'react-dom';
-import { useActionState } from 'react';
-
-function CheckoutSubmit() {
+export function SubmitButton({ label = 'Submit', pendingLabel = 'Saving...' }: SubmitButtonProps) {
   const { pending } = useFormStatus();
 
   return (
@@ -273,37 +75,152 @@ function CheckoutSubmit() {
       type="submit"
       disabled={pending}
       aria-busy={pending}
-      className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-lg text-sm transition-all disabled:opacity-50"
+      className="px-4 py-2 rounded text-sm font-medium bg-indigo-600 text-white disabled:opacity-50"
     >
-      {pending ? 'Processing Card...' : 'Pay $99.00'}
+      {pending ? pendingLabel : label}
     </button>
   );
 }
+```
 
-async function orderAction(_prev: any, formData: FormData) {
-  await new Promise((r) => setTimeout(r, 1200));
-  return { success: true, txn: 'TXN-90218' };
+### Example 2: Realistic Layered Form (`api/` + `model/` + `ui/`)
+
+```tsx
+// features/contact/api/contactApi.ts
+export interface ContactApi {
+  sendMessage(message: string): Promise<void>;
 }
 
-export function CheckoutWidget() {
-  const [result, formAction] = useActionState(orderAction, { success: false });
+// features/contact/model/useContactViewModel.ts
+import { useActionState } from 'react';
+import type { ContactApi } from '../api/contactApi';
 
-  if (result.success) {
-    return <div className="p-4 bg-emerald-100 text-emerald-800 rounded font-medium">Order confirmed! Reference: {result.txn}</div>;
-  }
+export function useContactViewModel(api: ContactApi) {
+  const [state, formAction] = useActionState(
+    async (_prev: { sent: boolean; error: string | null }, fd: FormData) => {
+      const msg = String(fd.get('message') ?? '').trim();
+      if (msg.length < 5) return { sent: false, error: 'Message must be at least 5 characters.' };
+      await api.sendMessage(msg);
+      return { sent: true, error: null };
+    },
+    { sent: false, error: null }
+  );
 
+  return { state, formAction };
+}
+
+// features/contact/ui/ContactForm.tsx (Pure UI — zero api/ or model/ imports)
+import { SubmitButton } from '../../../shared/ui/SubmitButton';
+
+export interface ContactFormProps {
+  sent: boolean;
+  error: string | null;
+  formAction: (fd: FormData) => void;
+}
+
+export function ContactForm({ sent, error, formAction }: ContactFormProps) {
   return (
-    <form action={formAction} className="border p-4 rounded-xl max-w-xs space-y-3">
-      <h3 className="font-bold text-sm">Express Checkout</h3>
-      <input name="cardholder" placeholder="Name on Card" required className="w-full border p-2 text-xs rounded" />
-      <CheckoutSubmit />
+    <form action={formAction} className="space-y-3 max-w-sm">
+      <textarea name="message" aria-label="Message" required className="w-full border p-2 rounded" />
+      <SubmitButton label="Send Message" pendingLabel="Sending..." />
+      {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+      {sent && <p className="text-xs text-emerald-700">Message delivered.</p>}
     </form>
   );
 }
 ```
-Output:
+
+### Example 3: Edge Case — Reading `data` for Live Optimistic Preview & Locking a `<fieldset>`
+
+```tsx
+import type { ReactNode } from 'react';
+import { useFormStatus } from 'react-dom';
+
+export function FormFieldset({ legend, children }: { legend: string; children: ReactNode }) {
+  const { pending } = useFormStatus();
+  return (
+    <fieldset disabled={pending} className="border p-4 rounded disabled:opacity-60">
+      <legend className="text-xs font-semibold px-1">{legend}</legend>
+      {children}
+    </fieldset>
+  );
+}
+
+export function PendingUploadBanner() {
+  const { pending, data } = useFormStatus();
+  if (!pending || !data) return null;
+
+  const fileName = (data.get('document') as File | null)?.name ?? 'Document';
+  return (
+    <p role="status" className="text-xs text-amber-800 bg-amber-50 p-2 rounded mt-2">
+      Uploading {fileName}...
+    </p>
+  );
+}
 ```
-// Clean separation of concerns: CheckoutSubmit handles pending UX; CheckoutWidget handles form action logic.
+
+### Example 4: Failure Mode & Fix — Calling `useFormStatus` in the `<form>` Owner Component
+
+```tsx
+// ❌ WRONG: Calling useFormStatus in the component that renders <form>
+function BrokenForm({ onSubmit }: { onSubmit: (fd: FormData) => Promise<void> }) {
+  const { pending } = useFormStatus(); // ALWAYS false! No ancestor <form> above this component!
+  return (
+    <form action={onSubmit}>
+      <button type="submit" disabled={pending}>{pending ? 'Saving...' : 'Save'}</button>
+    </form>
+  );
+}
+
+// ✅ FIXED: Move useFormStatus into a child component rendered inside <form>
+function ChildSubmitButton() {
+  const { pending } = useFormStatus();
+  return <button type="submit" disabled={pending}>{pending ? 'Saving...' : 'Save'}</button>;
+}
+
+function FixedForm({ onSubmit }: { onSubmit: (fd: FormData) => Promise<void> }) {
+  return (
+    <form action={onSubmit}>
+      <ChildSubmitButton />
+    </form>
+  );
+}
+```
+
+Output:
+
+```text
+1. Initial: button text="Save", enabled=true
+2. During submit: button text="Saving...", disabled=true, aria-busy="true"
+3. After resolve: button text="Save", enabled=true
+```
+
+### Example 5: Modern React 19 Pattern — Polymorphic `<Button>` with Optional Form Awareness
+
+```tsx
+import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import { useFormStatus } from 'react-dom';
+
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  children: ReactNode;
+  pendingText?: string;
+}
+
+export function Button({ type = 'button', disabled, children, pendingText = 'Processing...', ...rest }: ButtonProps) {
+  const { pending } = useFormStatus();
+  const isFormPending = type === 'submit' && pending;
+
+  return (
+    <button
+      {...rest}
+      type={type}
+      disabled={disabled || isFormPending}
+      aria-busy={isFormPending}
+    >
+      {isFormPending ? pendingText : children}
+    </button>
+  );
+}
 ```
 
 ---
@@ -312,70 +229,65 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Calling `useFormStatus` in the `<form>` component itself** | Reads ancestor context; cannot read the form rendered in its own return. | Extract button or controls into a child component. |
-| **Importing from `'react'` instead of `'react-dom'`** | `useFormStatus` is DOM-specific and lives in `'react-dom'`. | Import: `import { useFormStatus } from 'react-dom'`. |
-| **Mutating `data` directly** | `data` is an immutable snapshot of the submitted `FormData`. | Read values using `data.get('fieldName')`. |
-| **Using `useFormStatus` outside of a `<form>`** | Returns default `{ pending: false, data: null, method: null, action: null }`. | Only call inside components rendered inside `<form>`. |
-| **Using `e.preventDefault()` on form submit** | Bypasses React's action pipeline; `pending` will never toggle. | Use `<form action={...}>` without manual `e.preventDefault()`. |
-| **Ignoring `aria-busy` on pending buttons** | Screen readers do not announce loading status automatically. | Add `aria-busy={pending}` to submit buttons. |
+| **Calling `useFormStatus` in the `<form>` owner component** | Reads *ancestor* `<form>` context; cannot see the `<form>` in its own JSX | Extract `<SubmitButton />` into a child component |
+| **Importing `useFormStatus` from `'react'`** | Form DOM context lives in `'react-dom'` | `import { useFormStatus } from 'react-dom'` |
+| **Using `onSubmit={(e) => e.preventDefault()}`** | Bypasses React 19 Action pipeline, so `pending` stays `false` | Use `<form action={...}>` without `e.preventDefault()` |
+| **Calling `useFormStatus` outside any `<form>`** | Always returns idle defaults `{ pending: false, data: null, method: null, action: null }` | Use `useTransition` or `useActionState`'s `isPending` for non-form triggers |
+| **Rendering `data.get(...)` via `dangerouslySetInnerHTML`** | Raw user input in `FormData` creates an XSS vector | Render `FormData` strings as plain JSX text nodes |
+| **Omitting `aria-busy={pending}` on submit buttons** | Screen readers do not announce background submission state | Always pair `disabled={pending}` with `aria-busy={pending}` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
 Inside `react-dom`:
-1. When React mounts a `<form>`, it creates an internal **`FormContext`** provider.
-2. When the user submits the form, React intercept the native DOM submit event and initiates an Action Transition.
-3. React updates the `FormContext` value with:
-   - `pending = true`
-   - `data = new FormData(formElement)`
-   - `method = formElement.method`
-   - `action = formAction`
-4. Any child component subscribing to `useFormStatus` immediately re-renders with the pending context.
-5. Once the Action's async promise resolves, React resets the `FormContext` to idle and notifies subscribers.
+1. Every `<form action={fn}>` renders an internal `FormContext` provider around its children.
+2. On submission, React intercepts the DOM submit event, prevents full-page navigation, constructs `new FormData(form)`, and starts an Action Transition.
+3. `FormContext` updates to `{ pending: true, data, method, action }`, re-rendering only descendants that subscribe via `useFormStatus()`.
+4. When the Action Promise settles, `FormContext` resets to `{ pending: false, data: null, method: null, action: null }`.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Bundle Impact**: Provided directly by `react-dom`.
-- **Targeted Re-renders**: Only components that invoke `useFormStatus` re-render when submission begins or ends. Static sibling components (labels, headers) do not re-render.
-- **React Compiler**: The React Compiler preserves context subscriptions and memoizes child JSX efficiently.
+- **Zero Extra Bundle Cost**: Built into `react-dom`.
+- **Targeted Re-renders**: Static form labels and inputs that do not call `useFormStatus` do not re-render when `pending` toggles.
+- **React Compiler 1.0**: Preserves `FormContext` subscriptions while auto-memoizing sibling JSX elements.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **`aria-busy`**: Always set `aria-busy={pending}` on the submitting form or button so assistive technologies inform the user that a background process is active.
-- **`disabled` vs `aria-disabled`**: While `disabled={pending}` prevents clicks, `aria-disabled="true"` keeps the button focusable so screen reader users do not lose their focus position unexpectedly.
+- Pair `disabled={pending}` with `aria-busy={pending}` so assistive technologies announce submission progress.
+- For keyboard-heavy flows where disabling a button abruptly shifts focus, consider `aria-disabled={pending}` paired with an early return in click/submit handling, plus an `aria-live="polite"` status message.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing `useFormStatus` with Vitest and `@testing-library/react`:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
+import { render, screen, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { ContactForm } from './SubmitButton';
+import { SubmitButton } from './SubmitButton';
 
-describe('useFormStatus - ContactForm', () => {
-  it('disables button and displays pending text during submission', async () => {
+describe('SubmitButton (useFormStatus)', () => {
+  it('disables and shows pending label while ancestor form action runs', async () => {
     const user = userEvent.setup();
-    render(<ContactForm />);
+    let resolve!: () => void;
 
-    const textarea = screen.getByPlaceholderText(/your message.../i);
-    const submitBtn = screen.getByRole('button', { name: /send message/i });
+    render(
+      <form action={() => new Promise<void>((r) => { resolve = r; })}>
+        <SubmitButton label="Save" pendingLabel="Saving..." />
+      </form>
+    );
 
-    await user.type(textarea, 'Hello team!');
-    await user.click(submitBtn);
-
-    // Button should now be disabled and show Saving...
-    expect(screen.getByRole('button')).toHaveTextContent(/saving.../i);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('button')).toHaveTextContent('Saving...');
     expect(screen.getByRole('button')).toBeDisabled();
+
+    await act(async () => resolve());
+    await waitFor(() => expect(screen.getByRole('button')).toBeEnabled());
   });
 });
 ```
@@ -386,101 +298,73 @@ describe('useFormStatus - ContactForm', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | Did not exist. Required manual Context or prop drilling for submit button loading states. | Migrate custom button loading props to `useFormStatus`. |
-| **React Canary** | Introduced in `react-dom` experimental builds. | Retained identical signature in 19 stable. |
-| **React 19** | Standard stable API in `react-dom`. | Use directly with React 19 Actions. |
+| **React 17 / 18** | Did not exist; required `isSubmitting` props or custom Form Context | Replace prop-drilled `isLoading` props on submit buttons with `useFormStatus` |
+| **React Canary** | Previewed in `'react-dom'` | Stabilized with identical API in React 19 |
+| **React 19** | Standard stable hook in `'react-dom'` | Pair with `useActionState` in `model/` and pure `SubmitButton` in `ui/` |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Inspecting Submitted `data`**: When displaying values from `data.get('field')` optimistically in the UI, ensure values are rendered as standard React text nodes rather than `dangerouslySetInnerHTML` to prevent XSS.
-2. **Preventing Spam Submissions**: Always enforce `disabled={pending}` to prevent users from rapidly clicking submit multiple times before the server responds.
+1. **Prevent Duplicate Submissions**: Disable submit buttons (`disabled={pending}`) during flight to reduce accidental double-charges or duplicate writes.
+2. **Safe Preview Rendering**: Render `data.get(...)` values as escaped JSX text—never inject into HTML or URLs without validation.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Enterprise Design System Button Library
-
-A core design system team maintained a `<Button variant="submit">` used across 40 applications. Previously, every product team had to manually pass `isLoading={isSubmitting}`. Refactoring `<Button type="submit">` to internally call `useFormStatus()` eliminated 3,000+ lines of prop-drilling boilerplate across the company monorepo.
-
-```tsx
-import React, { type ButtonHTMLAttributes } from 'react';
-import { useFormStatus } from 'react-dom';
-
-interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  children: React.ReactNode;
-}
-
-export function DesignSystemButton({ children, type, disabled, ...props }: ButtonProps) {
-  const formStatus = useFormStatus();
-  const isFormPending = type === 'submit' && formStatus.pending;
-
-  return (
-    <button
-      {...props}
-      type={type}
-      disabled={disabled || isFormPending}
-      aria-busy={isFormPending}
-      className="px-4 py-2 bg-indigo-600 text-white rounded font-medium disabled:opacity-50"
-    >
-      {isFormPending ? 'Processing...' : children}
-    </button>
-  );
-}
-```
+A design-system team supporting 30+ product squads eliminated `isSubmitting` prop drilling across nested `<Card>` and `<FormSection>` wrappers by embedding `useFormStatus()` inside `shared/ui/SubmitButton.tsx` (`type="submit"`). Product teams kept all Zod schemas in `domain/` and `useActionState` in `model/`, while `ui/` forms dropped 3–4 boilerplate props per screen.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why does calling `useFormStatus` inside the component that renders `<form>` fail?</summary>
+<summary>1. Why does calling `useFormStatus` in the component that renders `<form>` always return `pending: false`?</summary>
 
-`useFormStatus` relies on React Context. React Context can only read values provided by an *ancestor* in the component tree. When a component returns `<form>`, the context provider is created for its *children*. The component itself sits above that context provider, so calling `useFormStatus` in that component returns the default idle status (`pending: false`). To read the form's status, the call must be placed in a child component nested inside the `<form>`.
+`useFormStatus` reads an internal React Context provided by `<form>` to its **descendants**. The component rendering `<form>` sits *above* that provider in the tree, so it cannot read its own form's status.
 </details>
 
 <details>
-<summary>2. What package exports `useFormStatus`?</summary>
+<summary>2. Which package exports `useFormStatus` and why?</summary>
 
-`useFormStatus` is exported from `'react-dom'`, not `'react'`. This is because forms and form submission semantics are specific to the DOM renderer.
+`'react-dom'`, because `<form>` elements and `FormData` submission semantics belong to the DOM renderer rather than core `'react'`.
 </details>
 
 <details>
-<summary>3. What data is available in the `data` property of `useFormStatus`?</summary>
+<summary>3. What 4 fields does `useFormStatus()` return?</summary>
 
-The `data` property contains a browser `FormData` instance populated with all named fields of the parent form that was submitted. It is only non-null while `pending` is `true`. Once the action resolves, `data` resets to `null`.
+`{ pending, data, method, action }`—where `data` is the submitted `FormData` while `pending` is `true`, and `null` otherwise.
 </details>
 
 <details>
-<summary>4. Can `useFormStatus` track submissions triggered by `<button formAction={...}>`?</summary>
+<summary>4. How does `useFormStatus` behave when multiple `<form>` elements exist on a page?</summary>
 
-Yes. If a button specifies an overriding `formAction`, `useFormStatus` tracks that specific action and exposes its pending status to all child components of the form.
+Each call binds to its **nearest ancestor `<form>`** in the React tree, isolating sibling or nested forms cleanly.
 </details>
 
 <details>
-<summary>5. How does `useFormStatus` compare to `useActionState`'s `isPending`?</summary>
+<summary>5. Does `useFormStatus` work with `<button formAction={...}>`?</summary>
 
-`useActionState` returns `isPending` at the location where the action is declared (usually the parent form component). `useFormStatus` exposes that pending status to deeply nested child components (like submit buttons or input fields) without requiring props to be passed down through intermediate components.
+Yes. When a button overrides the form's action via `formAction`, `useFormStatus` tracks that action's pending state and exposes it to all descendants of the `<form>`.
 </details>
 
 <details>
-<summary>6. What happens if multiple forms are rendered on a page?</summary>
+<summary>6. How do `useActionState`'s `isPending` and `useFormStatus`'s `pending` complement each other?</summary>
 
-Each `useFormStatus` call binds to its closest ancestor `<form>` in the DOM tree hierarchy, ensuring complete isolation between multiple forms.
+`useActionState` exposes `isPending` at the `model/` hook level where the action is defined, while `useFormStatus` exposes `pending` to deeply nested `ui/` controls without prop drilling.
 </details>
 
 <details>
-<summary>7. What is the value of `method` in `useFormStatus`?</summary>
+<summary>7. Can `useFormStatus` be used in React Server Components (RSC)?</summary>
 
-It returns the HTTP method defined on the parent `<form>`, typically `'get'` or `'post'`. If unspecified, it defaults to `'get'`.
+No. It reads client-side form submission state, so components calling `useFormStatus` must be Client Components (`'use client'`).
 </details>
 
 <details>
-<summary>8. Does `useFormStatus` work with Server Components (RSC)?</summary>
+<summary>8. Why doesn't `useFormStatus` update if you use `onSubmit={(e) => e.preventDefault()}`?</summary>
 
-No. `useFormStatus` is an interactive hook that tracks client-side form submission states. It must be used in a Client Component with the `'use client'` directive.
+Manual `onSubmit` handlers bypass React 19's `<form action={...}>` Transition pipeline, so `FormContext` is never transitioned into the pending state.
 </details>
 
 ---
@@ -488,22 +372,18 @@ No. `useFormStatus` is an interactive hook that tracks client-side form submissi
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Form Submission Progress Bar</summary>
-
-**Specification**: Build a linear indeterminate progress bar component that renders at the top of a form only while the form is pending.
+<summary>Exercise 1 (Easy): Form-Level Indeterminate Progress Bar</summary>
 
 ```tsx
-import React from 'react';
 import { useFormStatus } from 'react-dom';
 
 export function FormProgressBar() {
   const { pending } = useFormStatus();
-
   if (!pending) return null;
 
   return (
-    <div className="w-full bg-zinc-200 h-1 overflow-hidden rounded">
-      <div className="bg-indigo-600 h-full w-1/3 animate-[shimmer_1s_infinite]" />
+    <div role="progressbar" aria-label="Submitting form" className="w-full h-1 bg-zinc-200 overflow-hidden rounded">
+      <div className="h-full w-1/3 bg-indigo-600 animate-pulse" />
     </div>
   );
 }
@@ -511,53 +391,33 @@ export function FormProgressBar() {
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Contextual Input Disabler</summary>
-
-**Specification**: Build an `AutoDisableInput` component that disables itself whenever its enclosing form is submitting.
+<summary>Exercise 2 (Easy): Auto-Disabling Input Primitive</summary>
 
 ```tsx
-import React, { type InputHTMLAttributes } from 'react';
+import type { InputHTMLAttributes } from 'react';
 import { useFormStatus } from 'react-dom';
 
-export function AutoDisableInput(props: InputHTMLAttributes<HTMLInputElement>) {
+export function FormInput({ disabled, ...props }: InputHTMLAttributes<HTMLInputElement>) {
   const { pending } = useFormStatus();
-
-  return (
-    <input
-      {...props}
-      disabled={props.disabled || pending}
-      className={`border p-2 rounded text-sm w-full ${pending ? 'bg-zinc-100 text-zinc-400' : 'bg-white'}`}
-    />
-  );
+  return <input {...props} disabled={disabled || pending} className="border p-2 rounded text-sm w-full" />;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Live Form Data Echo Display</summary>
-
-**Specification**: Create a component inside a form that prints the values of the fields currently being sent while the action is pending.
+<summary>Exercise 3 (Medium): In-Flight Payload Previewer</summary>
 
 ```tsx
-import React from 'react';
 import { useFormStatus } from 'react-dom';
 
-export function FormSubmissionEcho() {
+export function PendingPayloadSummary() {
   const { pending, data } = useFormStatus();
-
   if (!pending || !data) return null;
 
-  const entries: [string, string][] = [];
-  data.forEach((val, key) => {
-    entries.push([key, String(val)]);
-  });
-
+  const entries = Array.from(data.entries()).map(([k, v]) => [k, typeof v === 'string' ? v : v.name] as const);
   return (
-    <div className="p-2 bg-zinc-100 border rounded text-xs font-mono mt-2">
-      <p className="font-bold text-zinc-700">Payload in flight:</p>
-      {entries.map(([k, v]) => (
-        <div key={k}>{k}: {v}</div>
-      ))}
+    <div className="p-2 bg-zinc-100 rounded text-xs font-mono">
+      {entries.map(([k, v]) => <div key={k}>{k}: {v}</div>)}
     </div>
   );
 }
@@ -565,72 +425,21 @@ export function FormSubmissionEcho() {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Conditional Submit Button Icon</summary>
-
-**Specification**: Create a button that dynamically displays an airplane icon when idle, a spinning loader when pending, and disables clicks.
+<summary>Exercise 4 (Medium): Multi-Button `formAction` Aware Control</summary>
 
 ```tsx
-import React from 'react';
 import { useFormStatus } from 'react-dom';
 
-export function FlightSubmitButton() {
-  const { pending } = useFormStatus();
+export function DualActionSubmit({ draftAction }: { draftAction: (fd: FormData) => void | Promise<void> }) {
+  const { pending, action } = useFormStatus();
+  const savingDraft = pending && action === draftAction;
 
   return (
-    <button
-      type="submit"
-      disabled={pending}
-      className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded text-sm font-semibold disabled:opacity-50"
-    >
-      {pending ? (
-        <>
-          <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
-          <span>Booking Flight...</span>
-        </>
-      ) : (
-        <>
-          <span>✈️</span>
-          <span>Book Flight</span>
-        </>
-      )}
-    </button>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 5 (Hard): Multi-Form Conflict Resolver</summary>
-
-**Specification**: Demonstrate two independent sibling forms on a single dashboard, verifying that submitting Form A triggers pending status only in Form A's children, while Form B remains idle.
-
-```tsx
-import React from 'react';
-import { useFormStatus } from 'react-dom';
-
-function SubButton({ name }: { name: string }) {
-  const { pending } = useFormStatus();
-  return (
-    <button type="submit" disabled={pending} className="border px-3 py-1 text-xs rounded">
-      {name} {pending ? '(Busy)' : '(Ready)'}
-    </button>
-  );
-}
-
-export function DualFormDashboard() {
-  const mockAction = async () => new Promise((r) => setTimeout(r, 1000));
-
-  return (
-    <div className="flex gap-4 p-4 border rounded">
-      <form action={mockAction} className="p-3 border rounded">
-        <h4 className="font-bold text-xs mb-2">Form Alpha</h4>
-        <SubButton name="Alpha Submit" />
-      </form>
-
-      <form action={mockAction} className="p-3 border rounded">
-        <h4 className="font-bold text-xs mb-2">Form Beta</h4>
-        <SubButton name="Beta Submit" />
-      </form>
+    <div className="flex gap-2">
+      <button type="submit" disabled={pending}>Publish</button>
+      <button type="submit" formAction={draftAction} disabled={pending}>
+        {savingDraft ? 'Saving Draft...' : 'Save Draft'}
+      </button>
     </div>
   );
 }
@@ -638,33 +447,54 @@ export function DualFormDashboard() {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Accessible Announcer with `aria-live`</summary>
-
-**Specification**: Create a live status announcer component that uses `useFormStatus` to inject polite screen reader announcements when a form starts and completes submission.
+<summary>Exercise 5 (Hard): Isolated Sibling Forms Dashboard</summary>
 
 ```tsx
-import React, { useEffect, useState } from 'react';
 import { useFormStatus } from 'react-dom';
 
-export function FormScreenReaderAnnouncer() {
+function StatusButton({ name }: { name: string }) {
   const { pending } = useFormStatus();
-  const [announcement, setAnnouncement] = useState('');
+  return <button type="submit" disabled={pending}>{name}: {pending ? 'Busy' : 'Idle'}</button>;
+}
+
+export function DualForms({ onAlpha, onBeta }: { onAlpha: () => Promise<void>; onBeta: () => Promise<void> }) {
+  return (
+    <div className="flex gap-4">
+      <form action={onAlpha}><StatusButton name="Alpha" /></form>
+      <form action={onBeta}><StatusButton name="Beta" /></form>
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Accessible Live Submission Announcer</summary>
+
+```tsx
+import { useEffect, useRef, useState } from 'react';
+import { useFormStatus } from 'react-dom';
+
+export function FormStatusAnnouncer() {
+  const { pending } = useFormStatus();
+  const wasPending = useRef(false);
+  const [message, setMessage] = useState('');
 
   useEffect(() => {
     if (pending) {
-      setAnnouncement('Form submission started. Please wait.');
-    } else if (announcement) {
-      setAnnouncement('Form submission completed.');
-      const t = setTimeout(() => setAnnouncement(''), 3000);
-      return () => clearTimeout(t);
+      wasPending.current = true;
+      setMessage('Submitting form, please wait.');
+    } else if (wasPending.current) {
+      wasPending.current = false;
+      setMessage('Form submission finished.');
     }
   }, [pending]);
 
-  return (
-    <div role="status" aria-live="polite" className="sr-only">
-      {announcement}
-    </div>
-  );
+  return <div role="status" aria-live="polite" className="sr-only">{message}</div>;
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: `useActionState`](./16-useActionState.md) | [Module Index](./README.md) | [Next: `use()` →](./18-use-hook.md)
