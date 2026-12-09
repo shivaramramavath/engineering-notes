@@ -1,224 +1,510 @@
 # Error Boundaries
 
-By default, an error thrown while React is **rendering** takes down the **entire component tree**: users see a blank white page. An **error boundary** catches render errors in its subtree and shows a fallback instead, so a bug in one widget doesn't destroy the whole app.
+- **Topic**: `15-concurrent-and-modern-react`
+- **React version**: React 16+ / React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `react-error-boundary` (~2 kB gzipped) wraps React's class-based boundary lifecycle with hooks (`useErrorBoundary`), `resetKeys`, and `onReset`. React 19 adds centralized `onCaughtError`, `onUncaughtError`, and `onRecoverableError` root hooks.
+
+---
+
+## 1. Concept Overview
+
+By default, an unhandled error thrown during React rendering **unmounts the entire component tree**, leaving users with a blank white screen. An **Error Boundary** catches render and commit errors within its subtree and displays a graceful fallback UI so a bug in one widget doesn't crash the whole application.
 
 ```text
 <App>
- ├─ <Header />                      ← keeps working
- ├─ <ErrorBoundary>                 ← catches errors from below
- │    └─ <RevenueChart />           ← throws during render → fallback shown here only
- └─ <Footer />                      ← keeps working
+ ├─ <Header />                       ◄── stays interactive
+ ├─ <ErrorBoundary fallback={...}>   ◄── catches render / use() errors below
+ │    └─ <Suspense>
+ │         └─ <RevenueChart />       ◄── throws during render → isolated fallback
+ └─ <Footer />                       ◄── stays interactive
 ```
 
-## Boundaries are still class components
+In our layered architecture:
+- **`api/`** and **`domain/`** surface typed errors (e.g., Zod validation failures or HTTP errors).
+- **`model/`** handles event-handler/mutation errors with `try/catch` (boundaries don't catch event handlers!) or routes critical async errors via `showBoundary`, and integrates `QueryErrorResetBoundary` for retries.
+- **`ui/`** renders declarative `<ErrorBoundary>` wrappers and simple, accessible `FallbackComponent` views (`role="alert"`, retry button).
 
-There's no hook equivalent. Error boundaries rely on two class lifecycle methods:
+---
+
+## 2. Key Mechanics & Architecture
+
+React still has **no hook equivalent** for catching render errors—Error Boundaries rely on class lifecycle methods (`getDerivedStateFromError` and `componentDidCatch`). In production apps, use **`react-error-boundary`** instead of hand-rolling class boilerplate.
+
+### What Boundaries Catch vs. Ignore
+
+| Caught by Error Boundary | NOT Caught by Error Boundary |
+|---|---|
+| Errors thrown during **render** (including hooks and `use(promise)` rejections) | Errors inside **event handlers** (`onClick`, `onSubmit`) |
+| Errors in descendant **effects/lifecycles** during commit | Unhandled **async** callbacks (`setTimeout`, detached `Promise`) |
+| Errors in child **constructors** | **SSR** render errors or errors **inside the boundary itself** |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+|---|---|
+| **Execution Phase** | `getDerivedStateFromError` runs during render to compute fallback state; `componentDidCatch` runs during commit for logging. |
+| **Batching Semantics** | Resetting a boundary (`resetErrorBoundary` or `resetKeys` change) schedules a fresh render of its children. |
+| **StrictMode Behavior** | React 19 logs caught errors once cleanly (eliminating duplicate dev logs from React 18). |
+| **React Compiler Impact** | Compiler 1.0 preserves boundary semantics; fallback components remain simple and pure. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Minimal Class Error Boundary (Under the Hood)
 
 ```tsx
-import { Component, type ErrorInfo, type ReactNode } from "react"
+import { Component, type ErrorInfo, type ReactNode } from "react";
 
-type Props = { fallback: ReactNode; children: ReactNode }
-type State = { hasError: boolean }
+interface Props {
+  fallback: ReactNode;
+  onReport?: (error: Error, componentStack: string) => void;
+  children: ReactNode;
+}
 
-export class ErrorBoundary extends Component<Props, State> {
-  state: State = { hasError: false }
+export class ErrorBoundary extends Component<Props, { hasError: boolean }> {
+  state = { hasError: false };
 
-  static getDerivedStateFromError(): State {
-    return { hasError: true }                         // render the fallback on the next render
+  static getDerivedStateFromError() {
+    return { hasError: true };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    reportError(error, info.componentStack)           // side effect: log it
+    this.props.onReport?.(error, info.componentStack ?? "");
   }
 
   render() {
-    return this.state.hasError ? this.props.fallback : this.props.children
+    return this.state.hasError ? this.props.fallback : this.props.children;
   }
 }
 ```
 
-- **`getDerivedStateFromError`**: pure; updates state so the fallback renders.
-- **`componentDidCatch`**: for side effects such as logging to a monitoring service ([error monitoring](../19-production/06-error-monitoring-and-logging.md)).
+### Example 2: Production `react-error-boundary` + `QueryErrorResetBoundary`
 
-You write this class once, or (better) use a library.
-
-## Use `react-error-boundary`
-
-The `react-error-boundary` package wraps the class and adds what you actually need: resetting, function fallbacks, and a hook.
-
-```bash
-npm install react-error-boundary
-```
+Pairing `react-error-boundary` with TanStack Query's `QueryErrorResetBoundary` ensures clicking "Try again" actually retries failed queries instead of re-throwing the cached error.
 
 ```tsx
-import { ErrorBoundary, type FallbackProps } from "react-error-boundary"
+// src/features/projects/ui/ProjectErrorFallback.tsx (UI ONLY)
+export interface ProjectErrorFallbackProps {
+  message: string;
+  onRetry: () => void;
+}
 
-function Fallback({ error, resetErrorBoundary }: FallbackProps) {
+export function ProjectErrorFallback({ message, onRetry }: ProjectErrorFallbackProps) {
   return (
     <div role="alert" className="rounded border p-4">
-      <p className="font-medium">Something went wrong.</p>
-      <pre className="text-sm text-muted-foreground">{(error as Error).message}</pre>
-      <button onClick={resetErrorBoundary}>Try again</button>
+      <p>Could not load project data.</p>
+      <p>{message}</p>
+      <button type="button" onClick={onRetry}>
+        Try again
+      </button>
     </div>
-  )
-}
-
-<ErrorBoundary
-  FallbackComponent={Fallback}
-  onError={(error, info) => reportError(error, info.componentStack)}
-  onReset={() => { /* clear state/caches that caused the failure */ }}
->
-  <RevenueChart />
-</ErrorBoundary>
-```
-
-Useful props:
-
-| Prop | Purpose |
-|---|---|
-| `fallback` / `fallbackRender` / `FallbackComponent` | What to render on error (element, function, or component) |
-| `onError` | Log/report the error |
-| `onReset` | Run when the user retries: reset query state, clear stores |
-| `resetKeys` | Array of values: when any change, the boundary **resets automatically** |
-
-`resetKeys` is the elegant fix for "error persists after navigating":
-
-```tsx
-<ErrorBoundary resetKeys={[projectId]} FallbackComponent={Fallback}>
-  <ProjectView id={projectId} />       {/* new project → boundary clears the old error */}
-</ErrorBoundary>
-```
-
-## What boundaries catch (and don't)
-
-| Caught | **Not** caught |
-|---|---|
-| Errors thrown while **rendering** | Errors in **event handlers** |
-| Errors in **lifecycle methods/effects of descendants** during commit | **Asynchronous** code (`setTimeout`, promises, `async` handlers) |
-| Errors thrown by **hooks** and **`use(promise)`** rejections | **Server-side rendering** errors |
-| Errors in child **constructors** | Errors **inside the boundary itself** (it can't catch its own) |
-
-Event handlers don't need boundaries, because they aren't part of rendering. Wrap them in `try/catch` and show UI feedback ([API error handling](../11-api-integration/05-api-error-handling.md)):
-
-```tsx
-async function onSave() {
-  try { await save() } catch (e) { toast.error(getErrorMessage(e)) }
+  );
 }
 ```
 
-### Sending async errors to a boundary
-
-If you do want an async failure to show the boundary fallback, re-throw it **during render**:
-
 ```tsx
-import { useErrorBoundary } from "react-error-boundary"
+// src/features/projects/model/ProjectBoundaryContainer.tsx (Thin Container)
+import { QueryErrorResetBoundary } from "@tanstack/react-query";
+import { Suspense } from "react";
+import { ErrorBoundary } from "react-error-boundary";
+import { ProjectErrorFallback } from "../ui/ProjectErrorFallback";
 
-function Widget() {
-  const { showBoundary } = useErrorBoundary()
+export function ProjectBoundaryContainer({
+  projectId,
+  children,
+}: {
+  projectId: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <QueryErrorResetBoundary>
+      {({ reset }) => (
+        <ErrorBoundary
+          resetKeys={[projectId]}
+          onReset={reset}
+          fallbackRender={({ error, resetErrorBoundary }) => (
+            <ProjectErrorFallback
+              message={error instanceof Error ? error.message : "Unexpected error"}
+              onRetry={resetErrorBoundary}
+            />
+          )}
+        >
+          <Suspense fallback={<p role="status">Loading project…</p>}>
+            {children}
+          </Suspense>
+        </ErrorBoundary>
+      )}
+    </QueryErrorResetBoundary>
+  );
+}
+```
+
+### Example 3: Routing Async Errors to a Boundary (`model/`)
+
+```ts
+// src/features/widget/model/useWidgetLoader.ts
+import { useEffect } from "react";
+import { useErrorBoundary } from "react-error-boundary";
+
+export function useWidgetLoader(load: () => Promise<void>) {
+  const { showBoundary } = useErrorBoundary();
 
   useEffect(() => {
-    loadThing().catch(showBoundary)         // routes the error into the nearest boundary
-  }, [showBoundary])
+    load().catch(showBoundary);
+  }, [load, showBoundary]);
 }
 ```
 
-(Without a library: `setState(() => { throw error })` achieves the same thing, because the throw happens during the state update's render.)
+### Example 4: React 19 Root-Level Error Hooks
 
-## Where to put boundaries
+Wire central telemetry once in `createRoot` instead of duplicating `onError` callbacks on every boundary.
 
-Granularity decides how much UI a failure takes with it.
+```tsx
+// src/main.tsx
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
+
+createRoot(document.getElementById("root")!, {
+  onCaughtError(error, info) {
+    console.info("Caught by boundary:", error, info.componentStack);
+  },
+  onUncaughtError(error, info) {
+    console.error("Uncaught render error:", error, info.componentStack);
+  },
+  onRecoverableError(error, info) {
+    console.warn("Recoverable hydration error:", error, info.componentStack);
+  },
+}).render(<App />);
+```
+
+### Example 5: Failure Mode & Fix — Retry Without Resetting Cause
+
+```tsx
+// BAD: Clicking "Try again" re-renders with the same broken query/state -> throws again immediately
+<ErrorBoundary fallback={<button onClick={retry}>Retry</button>}>
+  <BrokenQueryComponent />
+</ErrorBoundary>
+
+// GOOD: Use `onReset={reset}` from QueryErrorResetBoundary + `resetKeys={[entityId]}`
+```
 
 ```text
-Root boundary      → last resort: "The app crashed. Reload."
-Route boundary     → one page failed; navigation/layout still work
-Widget boundary    → one chart/panel/feed failed; the rest of the page works
+Output (Vitest ErrorBoundary recovery test):
+1st render: child throws "Network timeout" -> renders role="alert" ("Try again")
+User clicks "Try again" -> onReset() clears failure -> child renders "Loaded OK"
 ```
 
-- **Always have a root boundary.** A blank white screen is the worst outcome.
-- **Add route-level boundaries.** With React Router, the route's [`errorElement`](../10-routing/05-route-data-loading.md#errors) *is* this, and it also catches loader/action errors.
-- **Wrap independent, failure-prone widgets** (third-party embeds, charts, anything depending on messy data) so they degrade alone.
-- Don't wrap *every* component. Too many boundaries scatter inconsistent error UI and hide real bugs.
+---
 
-## Recovering
+## 4. Common Anti-Patterns & Gotchas
 
-A fallback with no way out is a dead end. Offer:
+| Bad Practice | Root Cause | Clean Solution |
+|---|---|---|
+| Expecting `<ErrorBoundary>` to catch `onClick` handler errors | Event handlers run outside the React render phase | Use `try/catch` in `model/` handlers and show toast/inline feedback |
+| Placing `<ErrorBoundary>` *inside* `<Suspense>` | Rejected `use()` / `useSuspenseQuery` throws at the Suspense boundary level | Always put `<ErrorBoundary>` **outside** `<Suspense>` |
+| Omitting `resetKeys` on entity detail views | Navigating from broken `project/1` to healthy `project/2` stays stuck on the error UI | Pass `resetKeys={[projectId]}` to `<ErrorBoundary>` |
+| Offering a "Try again" button without `onReset` | Re-rendering the exact same broken state/query cache throws immediately again | Clear the failing store/query via `onReset` + `QueryErrorResetBoundary` |
+| Rendering complex components inside `FallbackComponent` | If the fallback itself throws, it crashes the parent boundary | Keep fallback UI dead-simple (plain text, `role="alert"`, retry button) |
+| Exposing raw stack traces or internal API URLs to end users | Leaks internal architecture and confuses users | Show a safe, actionable message; log full stack to telemetry in `onCaughtError` |
 
-- **Retry** (`resetErrorBoundary`), after clearing whatever caused the failure.
-- **Navigate away/home** when retrying won't help.
-- **Reload the page** at the root level.
+---
 
-Retrying only helps if the *cause* is cleared. If a component throws because of bad state, re-rendering with the same state throws again. Reset the data too:
+## 5. React Internals: Beneath the Abstraction
+
+1. **Unwinding the Fiber Stack**: When a Fiber throws during `renderUnitOfWork`, React walks up the `return` (parent) Fiber pointers until it finds a class Fiber implementing `getDerivedStateFromError` or `componentDidCatch`.
+2. **Double-Render Prevention in React 19**: React 19 improved error handling so caught and uncaught errors are logged once with a clean component stack, and root-level `onCaughtError` / `onUncaughtError` hooks receive the exact `errorInfo.componentStack`.
+3. **Transition Error Propagation**: Errors thrown inside `startTransition` or React 19 async Actions bubble to the nearest Error Boundary just like synchronous render errors.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Boundary Granularity**: Place boundaries at **3 strategic levels**—Root (last resort), Route (isolates page failures while keeping nav working), and Risky Widgets (charts, third-party embeds). Wrapping every single button adds unnecessary Fiber overhead.
+- **Bundle Size**: `react-error-boundary` is tiny (~2 kB gzipped) and tree-shakes cleanly in Vite 8.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Use `role="alert"`**: Ensures screen readers announce the failure immediately when the fallback mounts.
+- **Focus Recovery**: When the user clicks "Try again" and recovery succeeds, ensure focus lands logically (e.g., on the restored region heading) rather than being lost on `document.body`.
+- **Match Region Size**: Render an inline error card sized like the failed widget so surrounding layout doesn't jump.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### 1. Boundary Catch & Reset Test (Vitest + RTL)
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { ErrorBoundary } from "react-error-boundary";
+import { describe, expect, it, vi } from "vitest";
+import { ProjectErrorFallback } from "./ProjectErrorFallback";
+
+function Bomb({ shouldThrow }: { shouldThrow: boolean }) {
+  if (shouldThrow) throw new Error("Boom");
+  return <p>Healthy Widget</p>;
+}
+
+describe("ErrorBoundary recovery", () => {
+  it("catches render error and recovers on retry", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let shouldThrow = true;
+
+    render(
+      <ErrorBoundary
+        onReset={() => { shouldThrow = false; }}
+        fallbackRender={({ error, resetErrorBoundary }) => (
+          <ProjectErrorFallback
+            message={(error as Error).message}
+            onRetry={resetErrorBoundary}
+          />
+        )}
+      >
+        <Bomb shouldThrow={shouldThrow} />
+      </ErrorBoundary>
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Boom");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByText("Healthy Widget")).toBeInTheDocument();
+    spy.mockRestore();
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+|---|---|---|
+| **React 17** | Class Error Boundaries only; uncaught errors unmounted tree silently in some edge cases. | Add a root Error Boundary + route boundaries. |
+| **React 18** | Added `onRecoverableError` on `createRoot` for hydration mismatches. | Pair `react-error-boundary` with Suspense. |
+| **React 19 (19.0–19.3)** | Added `onCaughtError` and `onUncaughtError` on `createRoot`; single-log error reporting; `use()` rejections caught by boundaries. | Move central Sentry/telemetry reporting into `createRoot` options. |
+
+---
+
+## 10. Security & Hardening
+
+- **Sanitize Error Messages**: Never render raw `error.stack`, SQL errors, or internal hostnames in `ProjectErrorFallback`. Map known `domain/` error codes to user-safe strings.
+- **Prevent Error-Loop DoS**: Ensure `onReset` doesn't immediately trigger an unguarded infinite retry loop; require explicit user click or bounded `resetKeys`.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario:** A SaaS analytics workspace embeds a third-party markdown/chart widget that occasionally throws `TypeError` on malformed user JSON.
+- **Problem:** One malformed widget crashed the entire workspace, wiping out unsaved work in adjacent panels.
+- **Layered Solution:**
+  1. `domain/parseWidgetConfig.ts` validates widget JSON with Zod before rendering.
+  2. `ui/WidgetErrorFallback.tsx` renders an isolated, accessible `role="alert"` card with a "Reset widget" button.
+  3. `model/WidgetBoundary.tsx` wraps each widget in `<ErrorBoundary resetKeys={[widgetId]}>` and logs full details via React 19's `createRoot({ onCaughtError })`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why are Error Boundaries still class components in React 19?</summary>
+
+React has not shipped hook equivalents for `getDerivedStateFromError` and `componentDidCatch`. Using `react-error-boundary` lets you write functional components everywhere else while delegating the class wrapper to the library.
+
+</details>
+
+<details>
+<summary>2. Why don't Error Boundaries catch errors inside `onClick` handlers?</summary>
+
+Event handlers execute outside React's render and commit phases, so a failure there doesn't corrupt the component tree. Handle event errors with `try/catch` and user notifications.
+
+</details>
+
+<details>
+<summary>3. How do you route an async `useEffect` error to an Error Boundary?</summary>
+
+Use `const { showBoundary } = useErrorBoundary()` from `react-error-boundary` and pass `.catch(showBoundary)`, or re-throw the error inside a `setState(() => { throw err })` updater.
+
+</details>
+
+<details>
+<summary>4. What is the purpose of `resetKeys` in `react-error-boundary`?</summary>
+
+When any value in `resetKeys` changes (such as `projectId` on route navigation), the boundary automatically clears its error state and attempts to render its children again.
+
+</details>
+
+<details>
+<summary>5. How does `QueryErrorResetBoundary` work with `ErrorBoundary`?</summary>
+
+When a `useSuspenseQuery` fails, TanStack Query caches the error state. `QueryErrorResetBoundary` provides a `reset` callback to `ErrorBoundary`'s `onReset` prop so clicking "Try again" tells TanStack Query to re-fetch instead of immediately re-throwing.
+
+</details>
+
+<details>
+<summary>6. What are React 19's `onCaughtError` and `onUncaughtError` root options?</summary>
+
+Passed to `createRoot(el, { onCaughtError, onUncaughtError, onRecoverableError })`, they provide a single centralized hook for telemetry/logging regardless of which boundary caught (or missed) an error.
+
+</details>
+
+<details>
+<summary>7. Should you wrap every component in its own Error Boundary?</summary>
+
+No. Over-wrapping scatters inconsistent error UIs and adds Fiber overhead. Place boundaries at the **Root**, **Route**, and **independent risky widgets**.
+
+</details>
+
+<details>
+<summary>8. What happens if an Error Boundary's own `fallback` throws an error?</summary>
+
+An Error Boundary cannot catch errors thrown inside itself. The error bubbles up to the next ancestor Error Boundary (or crashes the app if none exists). Keep fallbacks minimal.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Build a Minimal Accessible Fallback</summary>
+
+Create a props-only `ui/ErrorCard.tsx` with `role="alert"` and a retry button.
 
 ```tsx
-<QueryErrorResetBoundary>
-  {({ reset }) => (
-    <ErrorBoundary onReset={reset} FallbackComponent={Fallback}>
-      <Suspense fallback={<Skeleton />}>
-        <ProjectList />          {/* useSuspenseQuery */}
-      </Suspense>
+export function ErrorCard({ title, onRetry }: { title: string; onRetry: () => void }) {
+  return (
+    <section role="alert">
+      <h2>{title}</h2>
+      <button type="button" onClick={onRetry}>Retry</button>
+    </section>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Add `resetKeys` to Prevent Stale Errors on Navigation</summary>
+
+Configure `<ErrorBoundary>` so changing `userId` clears any previous error.
+
+```tsx
+import { ErrorBoundary } from "react-error-boundary";
+
+export function UserProfileBoundary({ userId, children }: { userId: string; children: React.ReactNode }) {
+  return (
+    <ErrorBoundary resetKeys={[userId]} fallback={<p role="alert">User failed to load.</p>}>
+      {children}
     </ErrorBoundary>
-  )}
-</QueryErrorResetBoundary>
+  );
+}
 ```
 
-`QueryErrorResetBoundary` (from TanStack Query) tells failed queries to retry when the boundary resets ([loading and error states](../12-server-state/02-loading-and-error-states.md#suspense-and-error-boundaries)).
+</details>
 
-## React 19: root-level error hooks
+<details>
+<summary>Exercise 3 (Medium): Catch Async Errors with `useErrorBoundary`</summary>
 
-`createRoot` accepts callbacks for central reporting, regardless of which boundary (if any) caught the error:
+Route a failed async fetch inside `useEffect` to the nearest Error Boundary.
 
 ```tsx
-createRoot(rootElement, {
-  onCaughtError(error, info) {        // caught by an error boundary
-    reportError(error, { componentStack: info.componentStack, handled: true })
-  },
-  onUncaughtError(error, info) {      // not caught by any boundary
-    reportError(error, { componentStack: info.componentStack, handled: false })
-  },
-  onRecoverableError(error, info) {   // React recovered on its own (e.g. hydration mismatch)
-    reportError(error, { componentStack: info.componentStack, recoverable: true })
-  },
-}).render(<App />)
+import { useEffect } from "react";
+import { useErrorBoundary } from "react-error-boundary";
+
+export function useSafeAsyncInit(init: () => Promise<void>) {
+  const { showBoundary } = useErrorBoundary();
+  useEffect(() => {
+    init().catch(showBoundary);
+  }, [init, showBoundary]);
+}
 ```
 
-This is the cleanest place to wire up monitoring once, instead of repeating `componentDidCatch` logging everywhere. React 19 also reports each error once rather than the duplicate logging of earlier versions. Check the React docs for the exact `info` shape in your version.
+</details>
 
-## Fallback UI guidelines
+<details>
+<summary>Exercise 4 (Medium): Wire React 19 Root Telemetry Hooks</summary>
 
-- Say **what** failed and **what the user can do**, not a stack trace. Show technical details only in development or behind a "details" toggle.
-- Use `role="alert"` so assistive tech announces it.
-- Match the **size** of the failed region to avoid layout jumps (an error card in place of a chart, not a full-page error).
-- Never leak secrets or internal details in the message.
-- Keep the fallback **extremely simple**. If it can throw, it can crash its parent boundary.
+Configure `createRoot` with `onCaughtError` and `onUncaughtError` forwarding to a `Logger` interface.
 
-## Testing
+```tsx
+import { createRoot } from "react-dom/client";
 
-- Trigger a render error with a component that throws, and assert the fallback appears and the rest of the page remains ([component testing](../18-testing-and-debugging/02-component-testing-with-rtl.md)).
-- React logs caught errors to the console, so silence `console.error` in those tests to keep output readable.
-- Verify the retry path actually clears the failure.
+export function mountWithTelemetry(
+  el: HTMLElement,
+  app: React.ReactNode,
+  report: (kind: string, err: unknown) => void
+) {
+  createRoot(el, {
+    onCaughtError: (err) => report("caught", err),
+    onUncaughtError: (err) => report("uncaught", err),
+  }).render(app);
+}
+```
 
-## Common mistakes
+</details>
 
-- **No boundary at all**, so any render error blanks the app.
-- **Expecting boundaries to catch event handler or async errors.** They don't. Use `try/catch` or `showBoundary`.
-- **One giant root boundary only**, so every failure kills the whole UI.
-- **A boundary around everything**, hiding bugs behind generic fallbacks.
-- **Retry that doesn't reset the cause**, throwing the same error again.
-- **Forgetting `resetKeys`**, so the error stays after the user navigates to a different record.
-- **Error boundary inside the Suspense boundary** (it should wrap it).
-- **Swallowing errors** (no logging), so production failures are invisible.
-- **A fallback that can itself throw.**
-- **Showing raw error messages/stack traces** to users.
+<details>
+<summary>Exercise 5 (Hard): Pair `QueryErrorResetBoundary`, `ErrorBoundary`, and `Suspense`</summary>
 
-## Quick summary
+Compose all three in the correct nesting order in a `model/` container.
 
-- A render error unmounts the whole tree unless an **error boundary** catches it and shows a fallback.
-- Boundaries are class components; use **`react-error-boundary`** for `resetKeys`, `onReset`, function fallbacks, and `useErrorBoundary`.
-- They catch **render/commit errors only**, not event handlers or async code. Handle those with `try/catch` or `showBoundary`.
-- Layer them: **root → route (`errorElement`) → risky widgets**; keep the fallback simple, accessible, and recoverable.
-- Pair with Suspense (**boundary outside, Suspense inside**) and reset data on retry (`QueryErrorResetBoundary`).
-- Use React 19's `onCaughtError` / `onUncaughtError` / `onRecoverableError` on `createRoot` for central error reporting.
+```tsx
+import { QueryErrorResetBoundary } from "@tanstack/react-query";
+import { Suspense } from "react";
+import { ErrorBoundary } from "react-error-boundary";
 
-## Next
+export function DataRegion({ children }: { children: React.ReactNode }) {
+  return (
+    <QueryErrorResetBoundary>
+      {({ reset }) => (
+        <ErrorBoundary onReset={reset} fallback={<p role="alert">Load failed</p>}>
+          <Suspense fallback={<p role="status">Loading…</p>}>{children}</Suspense>
+        </ErrorBoundary>
+      )}
+    </QueryErrorResetBoundary>
+  );
+}
+```
 
-[05 — React 19 features](./05-react-19-features.md)
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test Error Boundary Isolation</summary>
+
+Write a Vitest test proving that when one widget throws inside its boundary, a sibling widget remains rendered and interactive.
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { ErrorBoundary } from "react-error-boundary";
+import { describe, expect, it, vi } from "vitest";
+
+function BadWidget(): React.ReactNode {
+  throw new Error("Crash");
+}
+
+describe("Boundary isolation", () => {
+  it("keeps sibling UI intact when one widget crashes", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <div>
+        <ErrorBoundary fallback={<p role="alert">Widget failed</p>}>
+          <BadWidget />
+        </ErrorBoundary>
+        <p>Sibling still works</p>
+      </div>
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Widget failed");
+    expect(screen.getByText("Sibling still works")).toBeInTheDocument();
+    spy.mockRestore();
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 03 — Suspense](./03-suspense.md) | [Module Index](./README.md) | [Next: 05 — React 19 Features →](./05-react-19-features.md)

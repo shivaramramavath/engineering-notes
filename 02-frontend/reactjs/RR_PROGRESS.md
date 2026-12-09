@@ -13,7 +13,8 @@
 - [x] **Batch 3:** `06-forms/` (25 notes: RHF v7.93 + Zod v4.6 + TanStack Form v1 + React 19 Actions)
 - [x] **Batch 4:** `12-server-state/` (28 notes: TanStack Query v5.108 + RTK Query / SWR comparisons)
 - [x] **Batch 5:** `13-state-management/` (22 notes: Zustand v5.1 + Jotai/RTK/XState/Signals)
-- [ ] **Batch 6:** `20-frontend-architecture/` (8 notes), `08-accessibility/` (7 notes), `14-performance/` (9 notes), `15-concurrent-and-modern-react/` (9 notes)
+- [x] **Batch 6:** `20-frontend-architecture/` (8 notes), `08-accessibility/` (7 notes), `14-performance/` (9 notes), `15-concurrent-and-modern-react/` (9 notes)
+- [ ] **Batch 7:** `25-browser-apis-in-react/` (NEW: 25 notes), `21-specializations/animation/` (19 Motion v15 notes)
 - [ ] **Batch 5:** `13-state-management/` (17+ Zustand v5 + Jotai/RTK/XState notes)
 - [ ] **Batch 6:** `20-frontend-architecture/`, `08-accessibility/`, `14-performance/`, `15-concurrent-and-modern-react/`
 - [ ] **Batch 7:** `25-browser-apis-in-react/` (NEW), `21-specializations/animation/` (Motion v15)

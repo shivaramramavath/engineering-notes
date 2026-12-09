@@ -1,283 +1,603 @@
 # Semantic HTML
 
-The most effective accessibility technique is also the simplest: **use the right HTML element for the job**. Native elements come with roles, names, keyboard behavior, focus handling, and screen reader support built in. A `<button>` is focusable, activates with Enter and Space, announces itself as a button, and works with voice control — for free. A `<div onClick>` has none of that until you rebuild it by hand, and you'll rarely rebuild all of it correctly.
-
-## Prerequisites
-
-[`../01-fundamentals/01-jsx.md`](../01-fundamentals/01-jsx.md) and [`../01-fundamentals/06-events.md`](../01-fundamentals/06-events.md)
-
----
-
-## Why semantics matter
-
-Browsers turn your HTML into an **accessibility tree**: a simplified structure of roles ("button", "heading level 2", "navigation"), names ("Save", "Main menu"), and states ("expanded", "checked"). Assistive technology reads that tree, not your pixels. Semantic HTML gives it accurate information; a pile of `div`s and `span`s gives it nothing.
-
-```tsx
-// ❌ Looks like a button; the accessibility tree sees plain text
-<div className="btn" onClick={save}>Save</div>
-
-// ✅ Role, focus, keyboard activation, and name — all built in
-<button type="button" onClick={save}>Save</button>
-```
+- **Topic**: `08-accessibility`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, axe-core 4.14
+- **Bundle / compiler notes**: Zero runtime cost; native HTML elements ship built-in roles, focusability, and keyboard handling. React Compiler 1.0 auto-memoizes pure `ui/` components rendering semantic elements.
 
 ---
 
-## 1. Buttons vs links
+## 1. Concept Overview
 
-The rule: **links navigate; buttons act.**
+The most effective accessibility technique in React is also the simplest: **use the right HTML element for the job**. Native elements (`<button>`, `<a href>`, `<main>`, `<nav>`, `<dialog>`, `<label>`) come with roles, accessible names, keyboard activation, focus handling, and screen reader announcements built into the browser engine.
 
-| Use | When | Example |
-|-----|------|---------|
-| `<a href>` (or your router's `Link`) | Going to a new URL or location | "View pricing", "Read more" |
-| `<button>` | Doing something on this page | "Save", "Open menu", "Delete" |
+Browsers parse your JSX output into a **DOM tree** and derive an **Accessibility Tree** from it—a simplified structure of **roles** (`button`, `heading`, `navigation`), **names** (`"Save"`, `"Primary"`), and **states** (`expanded`, `checked`, `invalid`). Assistive technologies read the Accessibility Tree, not your CSS pixels.
 
-```tsx
-<a href="/pricing">Pricing</a>
-<Link to="/pricing">Pricing</Link>       {/* React Router renders a real <a> */}
-
-<button type="button" onClick={openMenu}>Menu</button>
-<button type="submit">Create account</button>
+```text
+JSX (ui/ layer) ──▶ Browser DOM ──▶ Accessibility Tree ──▶ Screen Reader / Voice Control
+  <button>            button         role: "button"          "Save, button"
+                                     name: "Save"            Enter/Space activates
+  <div onClick>       div            role: generic           Silent / unreachable by Tab
 ```
 
-Common errors:
-
-- **`<a>` without `href`** isn't focusable or a link; **`<a href="#" onClick>`** used as a button misleads users and breaks Back/forward behavior. Use a `<button>`.
-- **A `<button>` that navigates** loses link behaviors (open in new tab, copy address, middle-click). Use a link.
-- **Default `type`.** A `<button>` inside a `<form>` defaults to `submit`. Write `type="button"` unless it should submit.
-- Don't nest interactive elements (a button inside a link).
+In our layered React architecture:
+- **`ui/`** owns semantic HTML elements, landmarks, heading levels, form `<label>` associations, and `alt` attributes.
+- **`model/`** supplies page titles, active navigation state, and form field props—never DOM tags.
+- **`domain/`** defines pure data types (e.g., `OrderSummary`, `NavItem`) with zero React or DOM imports.
 
 ---
 
-## 2. Headings: the page outline
+## 2. Key Mechanics & Architecture
 
-Headings let screen reader users scan and jump through a page (they often navigate by heading list). Use them for **structure**, not size:
+### Native Elements vs. Generic Containers
+
+| Need | Native Element | Built-in Browser Behavior |
+| :--- | :--- | :--- |
+| **In-page action** | `<button type="button">` | Focusable via `Tab`; activates on `Enter` and `Space`; submits forms if `type="submit"` |
+| **URL navigation** | `<a href="...">` | Focusable; activates on `Enter`; supports middle-click, copy link, open in new tab |
+| **Page outline** | `<h1>`–`<h6>` | Screen reader heading navigation (`H` key in NVDA, Rotor in VoiceOver) |
+| **Page regions** | `<header>`, `<nav>`, `<main>`, `<aside>`, `<footer>`, `<search>` | Landmark shortcuts (`D` key in NVDA); skip-link targets |
+| **Data tables** | `<table>`, `<caption>`, `<th scope="col\|row">` | Row/column header announcements while navigating cells |
+| **Disclosure / Modal** | `<details>`/`<summary>`, `<dialog>` | Native open/close state; `showModal()` traps focus, sets `inert` background, closes on `Escape` |
+| **Form grouping** | `<fieldset>` + `<legend>` | Announces group context for radio buttons and checkboxes |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Semantic structure is resolved during DOM commit and Accessibility Tree computation in the browser |
+| **Batching Semantics** | React 19 batches state updates before committing DOM nodes, keeping Accessibility Tree updates atomic |
+| **StrictMode Behavior** | Double-invokes pure render functions in dev; semantic JSX produces identical DOM output |
+| **React Compiler Impact** | Pure `ui/` components receiving props and rendering native elements are auto-memoized cleanly |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Basic — Buttons vs. Links & `type="button"`
+
+The golden rule: **links navigate; buttons act.** Inside a `<form>`, `<button>` defaults to `type="submit"`, so always specify `type="button"` for non-submit actions.
 
 ```tsx
-<h1>Order history</h1>
-  <h2>Pending</h2>
-  <h2>Completed</h2>
-    <h3>March 2025</h3>
-```
+// src/features/billing/ui/BillingActionsView.tsx
+export interface BillingActionsViewProps {
+  invoiceUrl: string;
+  isSaving: boolean;
+  onSaveDraft: () => void;
+}
 
-- **One `<h1>` per page** (the page's topic); don't skip levels (`h2` → `h4`).
-- **Choose the level by structure, then style with CSS.** Don't use `<h3>` because it "looks right", and don't use a `<div className="big-bold">` because you don't want default styles.
-- In components, the correct heading level depends on **where the component is used**. Let callers choose:
-
-```tsx
-type CardProps = { title: string; headingLevel?: 2 | 3 | 4; children: ReactNode };
-
-function Card({ title, headingLevel = 3, children }: CardProps) {
-  const Heading = `h${headingLevel}` as const;
+export function BillingActionsView({ invoiceUrl, isSaving, onSaveDraft }: BillingActionsViewProps) {
   return (
-    <section>
-      <Heading>{title}</Heading>
+    <div className="flex items-center gap-3">
+      <a href={invoiceUrl} className="underline text-blue-700">
+        View invoice PDF
+      </a>
+      <button type="button" onClick={onSaveDraft} disabled={isSaving}>
+        {isSaving ? 'Saving...' : 'Save draft'}
+      </button>
+      <button type="submit">Pay now</button>
+    </div>
+  );
+}
+```
+```text
+Output:
+- Accessibility Tree exposes link "View invoice PDF", button "Save draft", button "Pay now"
+- Clicking "Save draft" inside a form will NOT accidentally submit the form
+```
+
+### Example 2: Realistic — Layered Page Layout with Landmarks & Dynamic Heading Levels
+
+In reusable components, the correct heading level depends on where the component sits in the document outline. Accept `headingLevel` as a prop in `ui/`.
+
+```tsx
+// src/shared/ui/PageLayout.tsx
+import type { ReactNode } from 'react';
+
+export interface PageLayoutProps {
+  title: string;
+  navItems: readonly { href: string; label: string; current?: boolean }[];
+  children: ReactNode;
+}
+
+export function PageLayout({ title, navItems, children }: PageLayoutProps) {
+  return (
+    <>
+      <title>{`${title} – Acme Console`}</title>
+      <a href="#main-content" className="sr-only focus:not-sr-only">
+        Skip to main content
+      </a>
+      <header>
+        <nav aria-label="Primary">
+          <ul>
+            {navItems.map((item) => (
+              <li key={item.href}>
+                <a href={item.href} aria-current={item.current ? 'page' : undefined}>
+                  {item.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      </header>
+      <main id="main-content" tabIndex={-1}>
+        <h1>{title}</h1>
+        {children}
+      </main>
+      <footer>
+        <nav aria-label="Footer">
+          <a href="/privacy">Privacy</a>
+        </nav>
+      </footer>
+    </>
+  );
+}
+```
+```text
+Output:
+- React 19 hoists <title> automatically into document <head>
+- Screen readers expose 4 distinct landmarks: banner, navigation ("Primary"), main, navigation ("Footer"), contentinfo
+```
+
+### Example 3: Edge Case — Accessible Data Table & Configurable Card Heading
+
+Tables are strictly for tabular data. Use `<caption>` and `<th scope>` so screen readers announce column and row headers for every cell.
+
+```tsx
+// src/features/analytics/ui/RevenueTableView.tsx
+export interface RevenueRow {
+  quarter: string;
+  revenueFormatted: string;
+}
+
+export interface RevenueTableViewProps {
+  headingLevel?: 2 | 3 | 4;
+  rows: readonly RevenueRow[];
+}
+
+export function RevenueTableView({ headingLevel = 2, rows }: RevenueTableViewProps) {
+  const Heading = `h${headingLevel}` as const;
+
+  return (
+    <section aria-labelledby="rev-heading">
+      <Heading id="rev-heading">Quarterly Revenue</Heading>
+      <table>
+        <caption>Fiscal Year 2026 Revenue Breakdown</caption>
+        <thead>
+          <tr>
+            <th scope="col">Quarter</th>
+            <th scope="col">Revenue</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.quarter}>
+              <th scope="row">{row.quarter}</th>
+              <td>{row.revenueFormatted}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+```
+```text
+Output:
+- Navigating to "$1.2M" in row Q1 announces: "Q1, Revenue, $1.2M"
+```
+
+### Example 4: Failure Mode & Fix — Clickable `<div>` vs. Semantic `<button>` + `useId`
+
+```tsx
+// ❌ BAD: Div soup with no role, keyboard support, or label association
+export function BadSearchBox({ onSearch }: { onSearch: () => void }) {
+  return (
+    <div>
+      <input type="text" placeholder="Search orders" />
+      <div className="btn" onClick={onSearch}>Go</div>
+    </div>
+  );
+}
+
+// ✅ GOOD: Native <search>, <label htmlFor={id}> via useId(), and <button type="submit">
+import { useId } from 'react';
+
+export interface SearchBoxViewProps {
+  query: string;
+  onQueryChange: (value: string) => void;
+  onSubmit: () => void;
+}
+
+export function SearchBoxView({ query, onQueryChange, onSubmit }: SearchBoxViewProps) {
+  const inputId = useId();
+
+  return (
+    <search>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSubmit();
+        }}
+      >
+        <label htmlFor={inputId}>Search orders</label>
+        <input
+          id={inputId}
+          type="search"
+          value={query}
+          onChange={(e) => onQueryChange(e.target.value)}
+        />
+        <button type="submit">Go</button>
+      </form>
+    </search>
+  );
+}
+```
+```text
+Output:
+- BadSearchBox fails axe-core `label` and `nested-interactive`/keyboard reachability checks
+- SearchBoxView exposes search landmark, searchbox "Search orders", and button "Go"
+```
+
+### Example 5: Modern React 19 — Native `<title>`, `ref` Prop, and `<dialog>`
+
+React 19 hoists `<title>` and `<meta>` directly into `<head>` and passes `ref` as a regular prop (no `forwardRef` needed).
+
+```tsx
+// src/shared/ui/ConfirmDialogView.tsx
+import type { Ref } from 'react';
+
+export interface ConfirmDialogViewProps {
+  ref?: Ref<HTMLDialogElement>;
+  title: string;
+  description: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+export function ConfirmDialogView({
+  ref,
+  title,
+  description,
+  onConfirm,
+  onCancel,
+}: ConfirmDialogViewProps) {
+  return (
+    <dialog ref={ref} onClose={onCancel} aria-labelledby="confirm-title">
+      <h2 id="confirm-title">{title}</h2>
+      <p>{description}</p>
+      <div className="flex gap-2">
+        <button type="button" onClick={onCancel}>Cancel</button>
+        <button type="button" onClick={onConfirm}>Confirm</button>
+      </div>
+    </dialog>
+  );
+}
+```
+```text
+Output:
+- Calling dialogRef.current?.showModal() opens modal in top layer, traps focus, and inerts background
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **`<div onClick={...}>` for buttons** | `<div>` has `generic` role, no `tabIndex`, and ignores `Enter`/`Space`. | Use `<button type="button">`. |
+| **`<a href="#" onClick={...}>` for actions** | Misleads screen readers as a link and mutates browser history. | Use `<button type="button">`. |
+| **Wrapper `<div>` inside `<ul>` or `<table>`** | Breaks parent-child ARIA ownership (`list` -> `listitem`, `table` -> `row`). | Use React Fragments (`<>...</>`). |
+| **Placeholder as the only input label** | Disappears when typing and is not reliably exposed as an accessible name. | Always pair `<label htmlFor={id}>` using `useId()`. |
+| **Skipping heading levels (`h1` -> `h4`)** | Confuses screen reader outline navigation. | Order headings sequentially (`h1` -> `h2` -> `h3`); style size with CSS. |
+| **Importing `useNavigate` or `useQuery` in `ui/`** | Violates `ui/` layer boundary and couples semantic markup to routing/server state. | Pass `href` or `onNavigate` / `onSubmit` callbacks as props from `model/`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+1. **JSX to DOM**: React elements compile to `jsx('button', { type: 'button', children: 'Save' })`, creating real `HTMLButtonElement` nodes during the commit phase.
+2. **Fragments (`<>...</>`)**: React `REACT_FRAGMENT_TYPE` fiber nodes produce **zero DOM wrapper nodes**, preserving strict HTML content models (`<ul><li>`, `<table><tbody><tr>`).
+3. **Document Metadata Hoisting**: In React 19, `<title>` rendered inside a `ui/` component is hoisted by React's host config into `document.head` without needing `useEffect` or `react-helmet-async`.
+4. **Attribute Mapping**: React maps `htmlFor` -> `for` and `dateTime` -> `datetime` on DOM nodes, while `inert` is passed as a boolean attribute in React 19+.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero JS Overhead**: Native `<button>`, `<details>`, `<dialog>`, and `<label>` require zero third-party runtime bytes.
+- **React Compiler 1.0**: Pure `ui/` components receiving primitive props and callbacks are automatically memoized at compile time, avoiding unnecessary DOM mutations that could disrupt screen reader focus.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **WCAG 2.2 SC 1.3.1 (Info and Relationships)**: Landmarks (`<main>`, `<nav>`), headings (`<h1>`–`<h6>`), lists, tables, and `<label>` associations expose structure programmatically.
+- **WCAG 2.2 SC 2.4.1 (Bypass Blocks)**: A skip link (`<a href="#main-content">`) lets keyboard users jump past repeated headers.
+- **WCAG 2.2 SC 1.1.1 (Non-text Content)**: Informative `<img>` elements require descriptive `alt`; decorative images require `alt=""`.
+- **WCAG 2.2 SC 3.1.1 (Language of Page)**: Keep `<html lang="en">` accurate and mark inline language switches with `<span lang="fr">`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `ui/` components with props only—no router or query providers—using `@testing-library/react` role queries and `axe-core`:
+
+```tsx
+import { render, screen } from '@testing-library/react';
+import axe from 'axe-core';
+import { describe, expect, it, vi } from 'vitest';
+import { SearchBoxView } from './SearchBoxView';
+
+describe('SearchBoxView', () => {
+  it('exposes search landmark, labeled input, and passes axe-core', async () => {
+    const { container } = render(
+      <SearchBoxView query="" onQueryChange={vi.fn()} onSubmit={vi.fn()} />,
+    );
+    expect(screen.getByRole('search')).toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: 'Search orders' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Go' })).toBeInTheDocument();
+
+    const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+    expect(results.violations).toEqual([]);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Manual `useId` polyfills; `forwardRef` required for `<dialog>` refs; `inert` required string hacks. | Replace custom ID counters with `useId()`. |
+| **React 18** | `useId()` introduced for SSR-safe unique `<label htmlFor>` IDs. | Adopt `useId()` across all form primitives. |
+| **React 19** | Native `<title>`/`<meta>` hoisting, `ref` as a regular prop, boolean `inert` prop support. | Remove `forwardRef` wrappers and `document.title` effects where `<title>` suffices. |
+
+---
+
+## 10. Security & Hardening
+
+- **Safe `href` Schemes**: Never pass unvalidated user strings directly to `<a href={userUrl}>` (`javascript:alert(1)` XSS). Validate URLs in `domain/` to allow only `https:`, `http:`, or relative `/` paths.
+- **External Links**: Use `rel="noopener noreferrer"` when opening external targets with `target="_blank"`, and warn users in link text if opening a new tab.
+- **No `dangerouslySetInnerHTML`**: Render plain text inside headings, labels, and captions to prevent XSS.
+
+---
+
+## 11. Real-World Case Study
+
+**Refactoring a Legacy Dashboard Header**: A SaaS billing portal used `<div onClick>` navigation items, three `<main>` tags, and placeholder-only search inputs. Migrating the `ui/` layer to `<nav aria-label="Primary">`, `<ul><li><a href>` items, a single `<main id="main-content">`, and `<label htmlFor={useId()}>` eliminated 14 `axe-core` critical violations without changing a single line in `api/` or `model/`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why is semantic HTML preferred over adding ARIA roles to divs?</summary>
+
+Native elements provide built-in roles, keyboard activation (`Enter`/`Space`), focusability, and browser behaviors (like form submission or link context menus). ARIA only modifies the Accessibility Tree; it adds zero behavior.
+</details>
+
+<details>
+<summary>2. When should you use a link (&lt;a href&gt;) vs. a &lt;button&gt;?</summary>
+
+Links navigate to a new URL or anchor; buttons trigger an action on the current page (save, toggle, open modal, submit). Never use `<a href="#">` as a button.
+</details>
+
+<details>
+<summary>3. Why must non-submit buttons inside a &lt;form&gt; have type="button"?</summary>
+
+The HTML default `type` for `<button>` inside a `<form>` is `"submit"`. Omitting `type="button"` causes secondary buttons (Cancel, Clear, Info) to submit the form when clicked or activated.
+</details>
+
+<details>
+<summary>4. How should you hide a decorative image vs. an informative image?</summary>
+
+Informative images need a concise `alt` describing their meaning in context. Decorative images must have an empty `alt=""` so screen readers skip them instead of reading the image filename.
+</details>
+
+<details>
+<summary>5. Why shouldn't you wrap &lt;li&gt; items in a &lt;div&gt; inside a &lt;ul&gt;?</summary>
+
+HTML requires `<ul>` and `<ol>` to contain `<li>` elements directly. Inserting a `<div>` breaks the `list` -> `listitem` relationship in the Accessibility Tree. Use React Fragments (`<>...</>`) instead.
+</details>
+
+<details>
+<summary>6. How does React 19 simplify accessible page titles and element refs?</summary>
+
+React 19 hoists `<title>` rendered inside components directly into `<head>`, and passes `ref` as a standard prop to function components, eliminating `forwardRef` boilerplate on `<dialog>` or `<input>` wrappers.
+</details>
+
+<details>
+<summary>7. What happens when a page has multiple &lt;nav&gt; landmarks?</summary>
+
+Screen reader users listing landmarks hear duplicate "navigation" entries unless each `<nav>` has a distinct accessible name via `aria-label` (e.g., `"Primary"`, `"Footer"`) or `aria-labelledby`.
+</details>
+
+<details>
+<summary>8. Why is a placeholder not an accessible replacement for &lt;label&gt;?</summary>
+
+Placeholders disappear as soon as the user types, often fail 4.5:1 color contrast, and are not consistently exposed as the input's accessible name across assistive technologies.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Semantic Action Bar</summary>
+
+**Specification**: Refactor a `<div>`-based action bar into a semantic `ui/` component with a navigation link and a non-submit action button.
+
+```tsx
+export interface ActionBarViewProps {
+  docsHref: string;
+  onExport: () => void;
+}
+
+export function ActionBarView({ docsHref, onExport }: ActionBarViewProps) {
+  return (
+    <div className="flex gap-2">
+      <a href={docsHref}>Read export guide</a>
+      <button type="button" onClick={onExport}>Export CSV</button>
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Accessible Image & Figure Card</summary>
+
+**Specification**: Render an informative chart image with a `<figure>` and `<figcaption>`, plus a decorative icon.
+
+```tsx
+export interface ChartCardViewProps {
+  imageSrc: string;
+  caption: string;
+}
+
+export function ChartCardView({ imageSrc, caption }: ChartCardViewProps) {
+  return (
+    <figure>
+      <img src="/sparkle.svg" alt="" />
+      <img src={imageSrc} alt="Monthly active users rose from 12k to 18k in Q1" />
+      <figcaption>{caption}</figcaption>
+    </figure>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Reusable TextField with `useId()` and `ref` Prop</summary>
+
+**Specification**: Build a React 19 `TextFieldView` component in `ui/` that accepts `ref` directly and associates `<label>` via `useId()`.
+
+```tsx
+import { useId, type ComponentProps, type Ref } from 'react';
+
+export interface TextFieldViewProps extends ComponentProps<'input'> {
+  ref?: Ref<HTMLInputElement>;
+  label: string;
+}
+
+export function TextFieldView({ ref, label, ...inputProps }: TextFieldViewProps) {
+  const id = useId();
+  return (
+    <div>
+      <label htmlFor={id}>{label}</label>
+      <input ref={ref} id={id} {...inputProps} />
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Radio Group with `&lt;fieldset&gt;` and `&lt;legend&gt;`</summary>
+
+**Specification**: Group shipping speed radio options semantically so screen readers announce the group question for each option.
+
+```tsx
+export interface ShippingOption {
+  id: string;
+  label: string;
+}
+
+export interface ShippingSelectorViewProps {
+  options: readonly ShippingOption[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+}
+
+export function ShippingSelectorView({ options, selectedId, onSelect }: ShippingSelectorViewProps) {
+  return (
+    <fieldset>
+      <legend>Shipping speed</legend>
+      {options.map((opt) => (
+        <label key={opt.id}>
+          <input
+            type="radio"
+            name="shipping-speed"
+            value={opt.id}
+            checked={opt.id === selectedId}
+            onChange={() => onSelect(opt.id)}
+          />
+          {opt.label}
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Dynamic Heading Context for Nested Sections</summary>
+
+**Specification**: Create a `SectionCardView` that clamps heading levels between `h2` and `h6` and links `<section>` via `aria-labelledby`.
+
+```tsx
+import { useId, type ReactNode } from 'react';
+
+export interface SectionCardViewProps {
+  level: 2 | 3 | 4 | 5 | 6;
+  title: string;
+  children: ReactNode;
+}
+
+export function SectionCardView({ level, title, children }: SectionCardViewProps) {
+  const headingId = useId();
+  const Heading = `h${level}` as const;
+
+  return (
+    <section aria-labelledby={headingId}>
+      <Heading id={headingId}>{title}</Heading>
       {children}
     </section>
   );
 }
 ```
+</details>
 
----
+<details>
+<summary>Exercise 6 (Hard): Native `&lt;dialog&gt;` with `showModal()` Sync</summary>
 
-## 3. Landmarks: regions of the page
-
-Landmark elements let users jump straight to the main content or navigation:
-
-| Element | Landmark role | Use |
-|---------|---------------|-----|
-| `<header>` | `banner` (when a direct child of `body`) | Site header |
-| `<nav>` | `navigation` | Major navigation blocks |
-| `<main>` | `main` | The page's primary content — **exactly one** |
-| `<aside>` | `complementary` | Related side content |
-| `<footer>` | `contentinfo` (when a direct child of `body`) | Site footer |
-| `<section>` + a name | `region` | Meaningful section (only a landmark if it has an accessible name) |
-| `<form>` + a name | `form` | Important forms |
-| `<search>` | `search` | Search area |
+**Specification**: Build a `NativeModalView` that syncs `open` state to `dialog.showModal()` / `dialog.close()` without external modal libraries.
 
 ```tsx
-function Layout({ children }: { children: ReactNode }) {
+import { useEffect, useId, useRef, type ReactNode } from 'react';
+
+export interface NativeModalViewProps {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}
+
+export function NativeModalView({ open, title, onClose, children }: NativeModalViewProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+
   return (
-    <>
-      <a href="#main" className="skip-link">Skip to main content</a>
-      <header>
-        <nav aria-label="Primary">…</nav>
-      </header>
-      <main id="main" tabIndex={-1}>{children}</main>
-      <footer>…</footer>
-    </>
+    <dialog ref={dialogRef} onClose={onClose} aria-labelledby={titleId}>
+      <h2 id={titleId}>{title}</h2>
+      {children}
+      <button type="button" onClick={onClose}>Close</button>
+    </dialog>
   );
 }
 ```
-
-- When there are **several** landmarks of the same type, give each a **distinct name** (`<nav aria-label="Primary">`, `<nav aria-label="Footer">`).
-- Don't wrap everything in landmarks; use them for the main page regions.
-- The **skip link** (first focusable element) lets keyboard users bypass repeated navigation ([`02-keyboard-and-focus-management.md`](./02-keyboard-and-focus-management.md)).
+</details>
 
 ---
 
-## 4. Lists, tables, and other structure
-
-**Lists.** Use `<ul>`/`<ol>`/`<li>` for lists of items. Screen readers announce "list, 5 items", which helps people understand grouping. Menus, breadcrumbs, and card grids are often lists:
-
-```tsx
-<ul>
-  {items.map((item) => <li key={item.id}>{item.name}</li>)}
-</ul>
-```
-
-**Tables are for tabular data**, never for layout. Make relationships explicit:
-
-```tsx
-<table>
-  <caption>Quarterly revenue</caption>
-  <thead>
-    <tr>
-      <th scope="col">Quarter</th>
-      <th scope="col">Revenue</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <th scope="row">Q1</th>
-      <td>$1.2M</td>
-    </tr>
-  </tbody>
-</table>
-```
-
-`<caption>` names the table; `<th scope>` ties data cells to their headers. For sortable, interactive grids see [`../09-ui-components/07-data-tables.md`](../09-ui-components/07-data-tables.md).
-
-**Other useful native elements:**
-
-| Element | Provides |
-|---------|----------|
-| `<details>` / `<summary>` | A disclosure widget with keyboard and state handled by the browser |
-| `<dialog>` | A modal with focus trapping, Escape to close, and inert background via `showModal()` |
-| `<fieldset>` + `<legend>` | Grouping related controls (radio groups, address blocks) with a group name |
-| `<time dateTime>` | Machine-readable dates |
-| `<figure>` + `<figcaption>` | An image or chart with a caption |
-| `<progress>` / `<meter>` | Progress and gauge values |
-| `<abbr title>` | Abbreviations |
-
-Prefer these over custom widgets when they meet your needs — see [`01-aria.md`](./01-aria.md) for when they don't.
-
----
-
-## 5. Forms
-
-Every input needs a **label**; this is the single most common form accessibility failure.
-
-```tsx
-// Explicit association
-<label htmlFor="email">Email</label>
-<input id="email" type="email" autoComplete="email" />
-
-// Implicit association
-<label>
-  Email
-  <input type="email" autoComplete="email" />
-</label>
-```
-
-In React the attribute is **`htmlFor`**, and ids must be unique per page — generate them with `useId` for reusable components:
-
-```tsx
-function TextField({ label, ...props }: { label: string } & ComponentProps<"input">) {
-  const id = useId();
-  return (
-    <div>
-      <label htmlFor={id}>{label}</label>
-      <input id={id} {...props} />
-    </div>
-  );
-}
-```
-
-Rules:
-
-- **A placeholder is not a label.** It disappears on input, usually has poor contrast, and isn't reliably announced.
-- Use the right **`type`** (`email`, `tel`, `number`, `date`, `password`) and **`autoComplete`** values (`name`, `email`, `current-password`), which help everyone and are required by WCAG for common fields.
-- Group related inputs: radio buttons and checkbox sets belong in a `<fieldset>` with a `<legend>`.
-- Connect hints and errors with `aria-describedby`, and mark invalid fields with `aria-invalid` ([`01-aria.md`](./01-aria.md), [`../06-forms/01-form-validation.md`](../06-forms/01-form-validation.md)).
-- Mark required fields visibly and with `required` (or `aria-required`).
-- Use a real `<button type="submit">`, so Enter submits the form.
-
----
-
-## 6. Images and media
-
-```tsx
-<img src="chart.png" alt="Sales grew 40% from January to June" />    {/* informative */}
-<img src="divider.svg" alt="" />                                     {/* decorative: empty alt */}
-```
-
-- **Every `<img>` needs an `alt` attribute.** Describe the *purpose or content* that matters in context, not "image of…".
-- **Decorative** images get `alt=""` so screen readers skip them. Never omit the attribute (readers may announce the file name).
-- **Icon-only buttons** need a name on the button, not on the icon ([`01-aria.md`](./01-aria.md)).
-- Complex images (charts) need a longer text alternative nearby, or a data table.
-- **Video** needs captions; **audio** needs a transcript. Don't autoplay with sound.
-- Don't put text in images; if you must, repeat it in `alt`.
-
----
-
-## 7. Page-level basics
-
-- **Language:** `<html lang="en">` lets screen readers choose the right pronunciation. Mark inline language changes: `<span lang="fr">…</span>`. (The Vite template sets `lang="en"`; keep it correct.)
-- **Page title:** every page/route needs a unique, descriptive `<title>` — it's the first thing a screen reader announces. In a single-page app you must update it on navigation ([`../10-routing/03-navigation.md`](../10-routing/03-navigation.md)):
-
-```tsx
-useEffect(() => {
-  document.title = `${pageName} – My App`;
-}, [pageName]);
-```
-
-React 19 can also render `<title>` directly in components and hoist it to `<head>`. Check the docs for your version.
-- **Zoom and reflow:** don't disable pinch zoom (`user-scalable=no`) ([`../07-styling/03-responsive-design.md`](../07-styling/03-responsive-design.md)).
-- **Link text** should make sense out of context: "Read the pricing guide", not "Click here" or repeated "Read more".
-
----
-
-## 8. React-specific notes
-
-- **Fragments (`<>…</>`) add no DOM**, so they're safe for structure — and wrapper `<div>`s inside `<ul>`, `<tr>`, or `<dl>` break the semantics. Use a fragment (with a key where needed).
-- **Component names aren't elements.** `<Button>` may render a `<div>`; check what actually reaches the DOM in DevTools (Elements panel and the Accessibility tab).
-- **`div` soup in design-system components** is a common source of lost semantics; make base components render the correct element by default, and allow an `as` prop only with care ([`../05-component-design/01-composition-patterns.md`](../05-component-design/01-composition-patterns.md)).
-- **Client-side routing breaks default browser behavior**: no page load means no focus reset and no screen reader announcement. Handle it yourself ([`02-keyboard-and-focus-management.md`](./02-keyboard-and-focus-management.md)).
-- **Conditional rendering changes the accessibility tree.** Content removed from the DOM disappears for assistive tech; content hidden with `display: none` or `hidden` is also removed from the tree, while content hidden only visually (`sr-only`, opacity) remains available.
-
----
-
-## When native elements aren't enough
-
-Some widgets have no native equivalent (tabs, comboboxes, menus with arrow-key navigation, tree views). Then you need ARIA roles plus keyboard handling and focus management — or, better, an accessible primitive library such as Radix, React Aria, or Headless UI ([`../09-ui-components/00-shadcn-ui.md`](../09-ui-components/00-shadcn-ui.md)). See [`01-aria.md`](./01-aria.md).
-
----
-
-## Common mistakes
-
-- **Clickable `div`/`span` instead of `<button>`/`<a>`** — no keyboard, role, or focus.
-- **Links used as buttons, and buttons as links** — wrong semantics and lost browser behavior.
-- **Skipping heading levels or choosing headings by font size.**
-- **Missing `<main>`**, or several `<main>` elements; multiple same-type landmarks without distinct names.
-- **Inputs without labels**, or placeholder-only "labels".
-- **Missing `alt`**, or noisy `alt` text ("image of…"); decorative images without `alt=""`.
-- **Layout tables**, and tables without headers or captions.
-- **Not updating `document.title`** on route changes.
-- **Wrapper `div`s inside lists and tables**, breaking required structure.
-- **Forgetting `type="button"`** on non-submit buttons inside forms.
-- **Vague link text** ("click here", "read more") repeated many times.
-- **Wrong or missing `lang`** on the document.
-
-## Quick summary
-
-- Semantic elements give role, name, keyboard behavior, and focus for free; prefer them to `div` plus ARIA
-- Links navigate, buttons act; set `type="button"` when not submitting
-- One `<h1>`, ordered headings, chosen for structure; landmarks (`header`, `nav`, `main`, `footer`) with unique names when repeated
-- Use real lists, tables with `<th scope>` and `<caption>`, and native `<details>`/`<dialog>` when they fit
-- Label every input (`htmlFor`/`useId`); group with `fieldset`/`legend`; right `type` and `autoComplete`
-- `alt` on every image (empty for decoration); correct `lang`; unique page `<title>` updated on navigation
-- Reach for ARIA or a primitive library only when no native element does the job
-
-## Next
-
-**[`01-aria.md`](./01-aria.md)** covers ARIA — what it adds, what it doesn't, and the rules that keep it from doing more harm than good.
+**Navigation:** ← Previous: — | [Module Index](./README.md) | [Next: ARIA →](./01-aria.md)

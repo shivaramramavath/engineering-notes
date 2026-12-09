@@ -1,221 +1,437 @@
 # Rendering Performance
 
-React re-renders components often, and that's normally fine: rendering is cheap, and React only touches the DOM for what actually changed. Rendering becomes a *problem* when a re-render is **slow** (it does heavy work) or **wasted and frequent** (large trees re-rendering on every keystroke).
+- **Topic**: `14-performance`
+- **React version**: React 19+ (19.2+ `<Activity>`, Concurrent Transitions, React Compiler 1.0)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 automatically memoizes JSX and callbacks, reducing wasted child re-renders; structural fixes (state colocation, composition, derived values) remain the cheapest, cleanest first line of defense.
 
-This note is about **fixing renders in order of preference**. The cheapest, most robust fixes come first. [Memoization](./02-memoization.md) is deliberately near the end.
+---
 
-(Background: [rendering](../02-state-and-rendering/03-rendering.md), [reconciliation](../17-react-internals/01-reconciliation.md).)
+## 1. Concept Overview
 
-## What causes a re-render
+React re-renders components frequently, and that is usually fine: rendering is just calling JavaScript functions, and React only mutates the DOM for actual differences. Rendering becomes a performance problem only when a render is **slow** (heavy work per render) or **wasted and frequent** (large unvirtualized trees re-rendering on every keystroke).
+
+```text
+Fix order (cheapest & cleanest first):
+1. Move state down (colocate) ──► 2. Lift content up (children) ──► 3. Derive, don't store
+4. Keep identity stable (keys / module-level components) ──► 5. Do less work (virtualize / <Activity>)
+6. Defer non-urgent updates (useTransition / useDeferredValue) ──► 7. Compiler / targeted memo
+```
+
+In our layered architecture:
+- **`domain/`** owns pure filtering, sorting, and formatting functions (easy to benchmark and keep fast).
+- **`model/`** owns state colocation, derived view-model values, and `useTransition` / `useDeferredValue` scheduling.
+- **`ui/`** stays purely presentational (props in, events out) so it is trivial to compose with `children` slots.
+
+---
+
+## 2. Key Mechanics & Architecture
 
 A component re-renders when:
+1. **Its own state changes** (`useState`, `useReducer`, `useSyncExternalStore` selector).
+2. **Its parent re-renders**, and by default all children re-render unless skipped by React Compiler 1.0, `React.memo`, or stable element references (`children`).
+3. **A context value it reads changes** ([context patterns](../13-state-management/01-context-patterns-and-performance.md)).
 
-1. **Its own state changes** (`useState`, `useReducer`).
-2. **Its parent re-renders**, and by default **all children re-render too**, whether or not their props changed.
-3. **A context it reads changes** ([context performance](../13-state-management/01-context-patterns-and-performance.md)).
+### Technical Characteristics Table
 
-That second rule is the surprising one. Props changing is *not* required for a child to re-render.
+| Characteristic | Details |
+| :--- | :--- |
+| **Execution Phase** | Render phase computes JSX/VDOM synchronously (or interruptibly in transitions); commit phase applies minimal DOM diffs. |
+| **Batching Semantics** | React 18+ automatically batches all `setState` calls inside event handlers, promises, `setTimeout`, and native listeners into one render pass. |
+| **StrictMode Behavior** | Development `<StrictMode>` double-invokes render bodies to expose impure renders (like mutating arrays in-place during render). |
+| **React Compiler Impact** | React Compiler 1.0 caches JSX elements and derived values per reactive scope, skipping downstream child renders when props have not changed. |
 
-## Diagnose first
+---
 
-Use the [Profiler](./00-profiling-and-measuring.md#react-devtools-profiler) with "record why each component rendered". You're looking for:
+## 3. Real-World Code Examples
 
-- A **slow** component (ranked chart), meaning each render costs real time.
-- A **fast component rendering constantly** (typing → 500 rows re-render).
-- The *reason*: "parent rendered" suggests restructuring; "props changed" with identical values suggests unstable references; "context changed" suggests splitting context.
+### Progression: Colocating State & Composition Before Memoization
 
-## Fix 1: move state down (colocate)
-
-The most effective and least clever fix. State should live **as close as possible** to where it's used.
+**Before (Anti-Pattern — page-level state re-renders heavy siblings):**
 
 ```tsx
-// ✗ `query` lives in the page, so every keystroke re-renders the whole page
-function Page() {
-  const [query, setQuery] = useState("")
+// ✗ Bad: query lives at the top of the page, forcing Chart & Table to re-render on every keystroke
+export function AnalyticsPageBad() {
+  const [query, setQuery] = useState("");
   return (
-    <>
+    <main>
       <input value={query} onChange={(e) => setQuery(e.target.value)} />
-      <ExpensiveChart />            {/* re-renders on every keystroke */}
-      <HugeTable />
-    </>
-  )
-}
-
-// ✓ state moved into the component that needs it
-function Page() {
-  return (
-    <>
-      <SearchBox />                 {/* owns `query`; only it re-renders */}
       <ExpensiveChart />
       <HugeTable />
-    </>
-  )
-}
-
-function SearchBox() {
-  const [query, setQuery] = useState("")
-  return <input value={query} onChange={(e) => setQuery(e.target.value)} />
+    </main>
+  );
 }
 ```
 
-No `memo`, no hooks, no cleverness, and it's easier to read. Always try this first.
+**After (Layered — state colocated in `model/` + pure `ui/`):**
 
-## Fix 2: lift content up (pass `children`)
+```ts
+// src/features/analytics/domain/filterMetrics.ts
+export interface MetricRow {
+  id: string;
+  label: string;
+  value: number;
+}
 
-If the state must wrap the expensive part, pass the expensive part **as `children`** (or any prop). Elements created by the *parent* keep the same identity, so React skips re-rendering them when the wrapper's state changes:
+export function filterMetrics(rows: readonly MetricRow[], query: string): MetricRow[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [...rows];
+  return rows.filter((row) => row.label.toLowerCase().includes(normalized));
+}
+```
 
 ```tsx
-function ScrollTracker({ children }: { children: React.ReactNode }) {
-  const [scrollY, setScrollY] = useState(0)
-  useEffect(() => {
-    const onScroll = () => setScrollY(window.scrollY)
-    window.addEventListener("scroll", onScroll, { passive: true })
-    return () => window.removeEventListener("scroll", onScroll)
-  }, [])
+// src/features/analytics/ui/SearchInput.tsx (UI ONLY: props in, events out)
+export interface SearchInputProps {
+  value: string;
+  onChange: (next: string) => void;
+  isPending?: boolean;
+}
 
+export function SearchInput({ value, onChange, isPending = false }: SearchInputProps) {
   return (
-    <div>
-      <Indicator value={scrollY} />
-      {children}                    {/* same element reference each render → not re-rendered */}
+    <label className="flex items-center gap-2">
+      <span className="sr-only">Filter metrics</span>
+      <input
+        type="search"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Filter metrics..."
+        aria-busy={isPending}
+      />
+    </label>
+  );
+}
+```
+
+```tsx
+// src/features/analytics/model/useMetricSearchViewModel.ts
+import { useDeferredValue, useState } from "react";
+import { filterMetrics, type MetricRow } from "../domain/filterMetrics";
+
+export function useMetricSearchViewModel(rows: readonly MetricRow[]) {
+  const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const filteredRows = filterMetrics(rows, deferredQuery);
+  const isStale = query !== deferredQuery;
+
+  return { query, setQuery, filteredRows, isStale };
+}
+```
+
+### Lifting Content Up (`children`)
+
+When state *must* live in a wrapper (e.g., scroll position or hover state), pass expensive subtrees as `children` so the parent owns their element identity:
+
+```tsx
+// src/shared/ui/ScrollFrame.tsx
+import { useState, type ReactNode } from "react";
+
+export function ScrollFrame({ children }: { children: ReactNode }) {
+  const [scrollTop, setScrollTop] = useState(0);
+  return (
+    <div onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)} className="h-96 overflow-auto">
+      <div aria-live="polite">Offset: {Math.round(scrollTop)}px</div>
+      {children}
     </div>
-  )
-}
-
-<ScrollTracker>
-  <ExpensiveTree />
-</ScrollTracker>
-```
-
-This is why [composition](../01-fundamentals/03-children-and-composition.md) is also a performance tool. (For scroll- or pointer-driven visuals, also consider avoiding React state entirely: CSS, `IntersectionObserver`, or a ref plus direct style updates.)
-
-## Fix 3: don't store what you can compute
-
-State that mirrors other state forces extra renders and bugs:
-
-```tsx
-// ✗ extra state + effect = an additional render pass every time
-const [items, setItems] = useState<Item[]>([])
-const [filtered, setFiltered] = useState<Item[]>([])
-useEffect(() => { setFiltered(items.filter(matches)) }, [items, query])
-
-// ✓ derive during render
-const filtered = items.filter(matches)           // wrap in useMemo only if it's measurably slow
-```
-
-Effects that only call `setState` in response to other state are a smell: [you might not need an effect](../03-hooks/03-you-might-not-need-an-effect.md).
-
-## Fix 4: keep component identity stable
-
-Two bugs that make React throw away and rebuild DOM (far costlier than a re-render):
-
-**Defining components inside components.**
-
-```tsx
-function Page() {
-  // ✗ a NEW component type on every render → React unmounts and remounts it each time
-  const Row = ({ item }: { item: Item }) => <li>{item.name}</li>
-  return <ul>{items.map((i) => <Row key={i.id} item={i} />)}</ul>
+  );
 }
 ```
 
-Declare components at module level (or pass render output, not a component).
+```text
+Output (Profiler behavior):
+Scrolling ScrollFrame updates `scrollTop` and re-renders ScrollFrame,
+while `children` keeps the same React element reference and is skipped.
+```
 
-**Unstable or index keys.**
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Defining components inside components** | Creates a new function reference every render, causing unmount + remount and losing all DOM/hook state. | Declare all components at module top level. |
+| **Using array index or `Math.random()` as `key`** | Unstable keys break reconciliation on insert/reorder or force full remounts. | Use stable domain IDs (`key={row.id}`). |
+| **Mirroring derived state with `useEffect` + `setState`** | Forces a redundant second render pass and risks out-of-sync UI. | Derive values directly during render in `model/` using `domain/` helpers. |
+| **Mutating props/arrays in-place (`items.sort()`)** | Breaks React immutability and causes React Compiler 1.0 bailouts. | Copy first (`[...items].sort(...)` or `items.toSorted(...)`). |
+| **Putting `useTransition` or `useQuery` inside `ui/`** | Violates layer boundaries and couples presentational views to scheduling/data. | Keep transitions and queries in `model/`; pass `isPending` boolean to `ui/`. |
+| **High-frequency `setState` on `mousemove` / `scroll`** | Triggers 60–120 React commits/sec for purely visual feedback. | Use `requestAnimationFrame` throttling or a `ref` + CSS custom property. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+- **Reconciliation & Element Identity**: React compares `prevElement.type === nextElement.type` and `key`. If a wrapper renders `{children}`, `prevProps.children === nextProps.children` by reference, so React bails out of reconciling that subtree immediately.
+- **Concurrent Lanes**: `useDeferredValue` and `startTransition` schedule updates on lower-priority **Transition Lanes** rather than the **Sync/Input Lane**. If the user types again, React interrupts the in-progress background render and restarts with the latest keystroke.
+- **Hidden Subtrees with `<Activity>` (React 19.2+)**: `<Activity mode={isOpen ? "visible" : "hidden"}>` preserves component state and pre-renders low-priority hidden tabs without blocking visible UI.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **React Compiler 1.0**: Automatically memoizes JSX subtrees and intermediate values, turning most "parent re-rendered" cascades into no-ops without manual `React.memo`.
+- **When Compiler Cannot Help**: The compiler does **not** reduce DOM size (you still need virtualization for thousands of rows) and does **not** make a 100 ms `domain/` calculation fast (you still need `useDeferredValue`, server pagination, or a Web Worker).
+- **CSS `content-visibility: auto`**: For long off-screen DOM sections that must stay mounted, `content-visibility: auto; contain-intrinsic-size: auto 120px;` lets the browser skip layout and paint work.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Never Remount Focused Inputs**: Unstable keys or inner-defined components unmount `<input>` elements on every keystroke, kicking keyboard and screen-reader users out of focus.
+- **Pending Feedback**: Expose `aria-busy={isStale}` or a subtle status indicator when `useDeferredValue` / `useTransition` is catching up so assistive tech users know results are updating.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+// src/features/analytics/domain/filterMetrics.test.ts
+import { describe, expect, it } from "vitest";
+import { filterMetrics } from "./filterMetrics";
+
+describe("filterMetrics", () => {
+  it("filters case-insensitively without mutating input", () => {
+    const input = [
+      { id: "1", label: "CPU Usage", value: 42 },
+      { id: "2", label: "Memory", value: 70 },
+    ];
+    expect(filterMetrics(input, "cpu")).toEqual([{ id: "1", label: "CPU Usage", value: 42 }]);
+    expect(input).toHaveLength(2);
+  });
+});
+```
 
 ```tsx
-{items.map((item, i) => <Row key={i} item={item} />)}            // ✗ breaks on reorder/insert
-{items.map((item) => <Row key={Math.random()} item={item} />)}   // ✗✗ remount every render
-{items.map((item) => <Row key={item.id} item={item} />)}         // ✓ stable identity
+// src/features/analytics/ui/SearchInput.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { SearchInput } from "./SearchInput";
+
+describe("SearchInput", () => {
+  it("calls onChange with typed value", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<SearchInput value="" onChange={onChange} />);
+    await user.type(screen.getByRole("searchbox"), "a");
+    expect(onChange).toHaveBeenCalledWith("a");
+  });
+});
 ```
 
-Remounting loses state, resets inputs and focus, and re-runs effects and DOM creation. See [lists and keys](../01-fundamentals/05-lists-and-keys.md).
+---
 
-Conversely, a deliberate `key` change is the correct way to reset a component ([state preservation and reset](../02-state-and-rendering/05-state-preservation-and-reset.md)).
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-## Fix 5: do less work per render
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Batching only inside React event handlers | Async callbacks (`setTimeout`, `fetch`) triggered multiple unbatched renders. |
+| **React 18** | Automatic batching everywhere; `useTransition` & `useDeferredValue` | Keep urgent input updates separate from expensive list renders. |
+| **React 19 (19.2–19.3)** | `<Activity>` (19.2+), React Compiler 1.0 auto-memoization | Drop defensive `useEffect` derived-state sync and redundant `memo` wrappers. |
 
-If a component is genuinely slow, find the work:
+---
 
-- **Heavy computation in the render body** (sorting/filtering 10,000 items, regex over large text, building big structures). Move it to the server, a Web Worker, or cache it with `useMemo` ([02](./02-memoization.md)).
-- **Creating large objects/arrays each render** that you then deep-compare.
-- **Rendering too many elements.** Thousands of rows are slow no matter how efficient each is. Paginate or [virtualize](./04-virtualization.md).
-- **Expensive children** rendered but not visible (hidden tabs, collapsed panels, off-screen sections). Don't render what isn't shown; conditionally render, or lazy-mount.
-- **Layout-heavy DOM**: deeply nested, thousands of nodes. Flatten.
+## 10. Security & Hardening
 
-For off-screen sections that must stay in the DOM, CSS can skip their layout and paint work:
+- **Safe Rendering**: Avoid `dangerouslySetInnerHTML` for "performance shortcuts" (e.g., injecting raw HTML strings for large tables); DOM sanitization overhead or XSS risks outweigh any gain—use virtualized JSX instead.
+- **No Unbounded DOM Growth**: Render-bombing (rendering 50,000 user-supplied rows) can freeze the tab (client-side DoS); enforce pagination or virtualization in `model/`/`ui/`.
 
-```css
-.card-list > li { content-visibility: auto; contain-intrinsic-size: auto 120px; }
-```
+---
 
-`content-visibility: auto` lets the browser skip rendering off-screen content until needed. Provide `contain-intrinsic-size` so the scrollbar and layout stay stable. It has accessibility and find-in-page implications, so test it.
+## 11. Real-World Case Study
 
-## Fix 6: keep urgent updates urgent
+**Scenario**: An e-commerce admin table stutters when toggling a sidebar filter drawer.
+- **Root Cause**: Drawer `isOpen` state lived in `AdminPage`, re-rendering 800 table rows on open/close, and each row used an inline `RowBadge` component defined inside `AdminTable`.
+- **Fix**: Moved `RowBadge` to module scope, moved `isOpen` into `FilterDrawer` (`model/`), and passed the table as `children` to the layout shell. Re-renders on drawer toggle dropped to only the drawer itself.
 
-Some updates are **urgent** (typing, clicking, pressing) and some can lag a moment (filtering a big list as you type). React's concurrent features let you mark the second kind as non-urgent so input stays responsive:
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does passing `children` prevent a wrapper's state change from re-rendering its child tree?</summary>
+
+The JSX `{children}` element is created in the *parent* component. When the wrapper's own state updates, the wrapper re-executes, but `props.children` is still the exact same object reference from the parent's last render, so React skips reconciling it.
+</details>
+
+<details>
+<summary>2. What is the difference between a slow re-render and a wasted re-render?</summary>
+
+A **wasted** re-render produces identical output (same DOM) when nothing relevant changed. A **slow** re-render takes noticeable CPU time (e.g., > 16 ms) due to heavy computation or huge DOM trees. Only wasted-and-slow or constant-and-large re-renders need optimization.
+</details>
+
+<details>
+<summary>3. Why is defining a component inside another component a severe performance bug?</summary>
+
+Each render creates a brand-new function reference (`prev.type !== next.type`), so React treats it as a completely different component type—unmounting the old DOM/state and remounting from scratch on every render.
+</details>
+
+<details>
+<summary>4. When should you use `useDeferredValue` vs. `useTransition`?</summary>
+
+Use `useTransition` when you control the `setState` call (e.g., switching tabs or filter buttons). Use `useDeferredValue` when you receive a value as a prop or from an input and want a derived view to lag behind urgent updates.
+</details>
+
+<details>
+<summary>5. Why is `useEffect` + `setState` for derived data an anti-pattern?</summary>
+
+It forces React to render with stale derived state, commit, run the effect, and immediately trigger a second render pass—doubling work and risking visual flicker. Derive values directly during render instead.
+</details>
+
+<details>
+<summary>6. Does React Compiler 1.0 eliminate the need for `useTransition` or virtualization?</summary>
+
+No. React Compiler 1.0 skips unchanged subtrees via memoization, but it cannot speed up an inherently expensive new calculation or shrink 10,000 DOM nodes.
+</details>
+
+<details>
+<summary>7. How does React 19.2's `<Activity>` help rendering performance?</summary>
+
+`<Activity mode="hidden">` hides a subtree while preserving its state and deprioritizing its updates, avoiding expensive unmount/remount cycles for tabs or off-screen panels.
+</details>
+
+<details>
+<summary>8. How do you handle 60fps scroll or pointer-driven animations without choking React?</summary>
+
+Keep high-frequency coordinates out of React `useState`; update a DOM `ref` style or CSS custom property inside `requestAnimationFrame`, or use CSS transitions / `motion/react` GPU-composited transforms (`transform`, `opacity`).
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Colocate Search State</summary>
+
+Refactor a page where `query` state re-renders `<StaticReport />` on every keystroke by moving `query` into a dedicated `SearchPanel` component.
 
 ```tsx
-const [query, setQuery] = useState("")
-const deferredQuery = useDeferredValue(query)       // lags behind `query` during heavy renders
+// Solution
+function SearchPanel({ onSearch }: { onSearch: (q: string) => void }) {
+  const [query, setQuery] = useState("");
+  return (
+    <input
+      value={query}
+      onChange={(e) => {
+        setQuery(e.target.value);
+        onSearch(e.target.value);
+      }}
+    />
+  );
+}
 
-<input value={query} onChange={(e) => setQuery(e.target.value)} />   {/* instant */}
-<BigResults query={deferredQuery} />                                 {/* catches up when React is idle */}
+export function ReportPage() {
+  return (
+    <>
+      <SearchPanel onSearch={() => {}} />
+      <StaticReport />
+    </>
+  );
+}
 ```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Replace Derived `useEffect` State</summary>
+
+Remove `useEffect` + `useState` for `total` and compute it during render.
 
 ```tsx
-const [isPending, startTransition] = useTransition()
-startTransition(() => setFilter(next))              // this update can be interrupted
+// Solution
+export function CartSummary({ prices }: { prices: readonly number[] }) {
+  const total = prices.reduce((sum, p) => sum + p, 0);
+  return <output>Total: ${total.toFixed(2)}</output>;
+}
 ```
+</details>
 
-This doesn't make the rendering *faster*; it keeps the UI responsive while expensive work happens. Details: [transitions](../15-concurrent-and-modern-react/01-transitions.md), [useDeferredValue](../15-concurrent-and-modern-react/02-useDeferredValue.md). It pairs best with fixing the underlying cost where you can.
+<details>
+<summary>Exercise 3 (Medium): Lift Expensive Content via `children`</summary>
 
-## Fix 7: batch and reduce updates
+Create a `HoverHighlight` wrapper that tracks `isHovered` without re-rendering `<ExpensiveCatalog />`.
 
-- React **batches** state updates inside event handlers, effects, timeouts, and promises (React 18+), so several `setState` calls produce one render.
-- Avoid **high-frequency `setState`** (every `mousemove`, every WebSocket message). Throttle, batch to once per animation frame, or keep the value in a ref and update the DOM directly for purely visual effects.
-- Don't `setState` in an effect to react to props/state ([above](#fix-3-dont-store-what-you-can-compute)).
+```tsx
+// Solution
+import { useState, type ReactNode } from "react";
 
-## Fix 8: only then, memoize
+export function HoverHighlight({ children }: { children: ReactNode }) {
+  const [hovered, setHovered] = useState(false);
+  return (
+    <section
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className={hovered ? "ring-2 ring-blue-500" : ""}
+    >
+      {children}
+    </section>
+  );
+}
+```
+</details>
 
-If a component is slow, re-renders unnecessarily, and restructuring isn't possible, [`memo`, `useMemo`, and `useCallback`](./02-memoization.md) apply. They're a **targeted tool**, not a default. The [React Compiler](../15-concurrent-and-modern-react/06-react-compiler.md) can apply much of this automatically, which shifts the guidance further toward "write straightforward code and fix measured problems".
+<details>
+<summary>Exercise 4 (Medium): Fix Inner Component Remount Bug</summary>
 
-## Things that are *not* usually the problem
+Move `RowItem` out of `UserList` so input focus inside rows is preserved across parent renders.
 
-- **Inline functions and objects as props** (`onClick={() => …}`, `style={{…}}`). They create new references each render, which only matters if the child is memoized or the value is in a dependency array. Otherwise the cost is negligible.
-- **Re-rendering small, cheap components.** Fast renders are fine.
-- **Using context at all.** The issue is *how often* the value changes and *how many* components consume it.
-- **StrictMode double rendering.** It's development-only.
-- **The virtual DOM itself.** Diffing is rarely the bottleneck; your component's own work or DOM size usually is.
+```tsx
+// Solution
+function RowItem({ name }: { name: string }) {
+  return (
+    <li>
+      <input defaultValue={name} aria-label={name} />
+    </li>
+  );
+}
 
-## DOM and layout performance
+export function UserList({ users }: { users: readonly { id: string; name: string }[] }) {
+  return (
+    <ul>
+      {users.map((u) => (
+        <RowItem key={u.id} name={u.name} />
+      ))}
+    </ul>
+  );
+}
+```
+</details>
 
-Even with perfect React code, the browser's work can dominate:
+<details>
+<summary>Exercise 5 (Hard): Urgent Input + Deferred Filter in `model/`</summary>
 
-- **Layout thrashing**: interleaving DOM reads (`offsetHeight`, `getBoundingClientRect`) and writes in a loop forces repeated synchronous layouts. Batch reads, then writes.
-- Animate **`transform` and `opacity`** (compositor-friendly) rather than `top`, `left`, `width`, `height` (layout).
-- Avoid giant DOM trees (thousands of nodes) and deep nesting.
-- `useLayoutEffect` blocks painting; keep it tiny ([useLayoutEffect](../03-hooks/08-useLayoutEffect.md)).
+Build a `useDeferredFilter` view-model hook that keeps typing urgent while deferring `domain/` filtering.
 
-## Common mistakes
+```ts
+// Solution
+import { useDeferredValue, useState } from "react";
 
-- **Reaching for `memo` before restructuring.**
-- **State placed too high**, so typing re-renders the page.
-- **Components defined inside components** (remount every render).
-- **Index or random keys**, causing remounts and state bugs.
-- **Mirrored/derived state kept with `useEffect` + `setState`.**
-- **Rendering thousands of DOM nodes** instead of paginating or virtualizing.
-- **Rendering hidden content** (inactive tabs/panels) eagerly.
-- **High-frequency `setState`** for scroll or pointer effects.
-- **Optimizing fast renders** while a slow one sits at the top of the Profiler's ranked chart.
-- **Measuring in dev mode** and over-trusting absolute numbers.
+export function useDeferredFilter<T>(items: readonly T[], predicate: (item: T, q: string) => boolean) {
+  const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const results = items.filter((item) => predicate(item, deferredQuery));
+  return { query, setQuery, results, isPending: query !== deferredQuery };
+}
+```
+</details>
 
-## Quick summary
+<details>
+<summary>Exercise 6 (Hard): Layered Tab Switch with `useTransition`</summary>
 
-- Re-renders happen from state, **parent re-renders**, or context; they're only a problem when slow or constant on big trees.
-- Fix in order: **move state down → lift content up (`children`) → derive instead of store → stable identity (keys, no inner components) → do less work (virtualize, don't render hidden) → defer non-urgent updates → memoize**.
-- Keep high-frequency updates out of React state when only visuals change.
-- Inline functions and small re-renders are rarely the culprit; measure to find the real one.
+Keep `ui/TabBar.tsx` pure and manage `startTransition` inside `model/useTabViewModel.ts`.
 
-## Next
+```tsx
+// Solution
+import { useState, useTransition } from "react";
 
-[02 — Memoization](./02-memoization.md)
+export function useTabViewModel(initialTab: string) {
+  const [tab, setTab] = useState(initialTab);
+  const [isPending, startTransition] = useTransition();
+  const selectTab = (next: string) => startTransition(() => setTab(next));
+  return { tab, isPending, selectTab };
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 00 — Profiling and Measuring](./00-profiling-and-measuring.md) | [Module Index](./README.md) | [Next: 02 — Memoization →](./02-memoization.md)

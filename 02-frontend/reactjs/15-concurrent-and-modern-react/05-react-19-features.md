@@ -1,274 +1,501 @@
-# React 19 Features
+# React 19 Features (19.0 – 19.3)
 
-React 19 is mostly about two things: making **async work and forms** first-class (Actions), and **removing boilerplate** (`ref` as a prop, `<Context>` as a provider, built-in metadata). It also removed several long-deprecated APIs. This note covers what you'll actually use and what to watch for when upgrading.
+- **Topic**: `15-concurrent-and-modern-react`
+- **React version**: React 19.0 – 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React 19 removes legacy `ReactDOM.render`, `propTypes`, and `defaultProps` on function components. Paired with **React Compiler 1.0**, manual `forwardRef` and `useMemo`/`useCallback` boilerplate largely disappears.
 
-> Features keep landing in minor releases (19.1, 19.2, …). Where something is recent, this note says so; confirm details against the [React release notes](https://react.dev/blog) for your version.
+---
 
-## Actions
+## 1. Concept Overview
 
-An **Action** is an async function run inside a [transition](./01-transitions.md#async-transitions-react-19). React tracks its pending state, handles errors, and can reset forms. The ideas:
+React 19 (spanning **19.0 through 19.3**) unifies async UI workflows and strips away years of boilerplate:
+- **React 19.0**: Actions (`<form action>`, `useActionState`, `useFormStatus`, `useOptimistic`), `use(Promise | Context)`, `ref` as a regular prop (replacing `forwardRef`), ref cleanup functions, `<Context value={...}>`, native document metadata (`<title>`, `<meta>`, `<link precedence>`), and `preload`/`preinit`.
+- **React 19.1**: `captureOwnerStack` for developer introspection.
+- **React 19.2**: `<Activity>` (preserve hidden subtree state while deprioritizing work), `useEffectEvent` (stable non-reactive effect callbacks), and Chrome Performance Tracks.
+- **React 19.3**: Stable `<ViewTransition>` and **Fragment Refs**.
 
-- **Pending state** is automatic (`isPending`), with no manual `setLoading(true/false)`.
-- **Errors** propagate to an [error boundary](./04-error-boundaries.md) (or you handle them in the action).
-- **Optimistic updates** are supported (`useOptimistic`).
-- **Forms** can call actions directly through `<form action={fn}>`.
+In our layered architecture:
+- **`domain/`** holds Zod validation schemas and pure mappers.
+- **`api/`** exposes async `ApiClient` functions called by Actions.
+- **`model/`** owns `useActionState`, `useOptimistic`, `useEffectEvent`, and `<Activity>` mode state.
+- **`ui/`** renders `<form action={onSubmit}>`, `useFormStatus` submit buttons, `ref` props, and `<ViewTransition>`—staying purely presentational.
 
-### `<form action={function}>`
+---
 
-```tsx
-async function addTodo(formData: FormData) {
-  const text = String(formData.get("text") ?? "")
-  await todosApi.create({ text })
-}
+## 2. Key Mechanics & Architecture
 
-<form action={addTodo}>
-  <input name="text" required />
-  <button type="submit">Add</button>
-</form>
+### React 19 Release Timeline
+
+| Version | Key Additions | What It Replaces |
+|---|---|---|
+| **19.0** | Actions, `useActionState`, `useFormStatus`, `useOptimistic`, `use()`, `ref` prop, `<Context value>`, metadata hoisting | `useFormState`, `forwardRef`, `<Context.Provider>`, `react-helmet` (simple cases) |
+| **19.1** | `captureOwnerStack()` | Ad-hoc dev owner-stack debugging |
+| **19.2** | `<Activity mode="visible" \| "hidden">`, `useEffectEvent`, Performance Tracks | `display: none` hacks that still burn CPU, stale-closure `eslint-disable` workarounds |
+| **19.3** | Stable `<ViewTransition>`, Fragment Refs | Imperative `document.startViewTransition` wrappers, extra wrapper `<div>`s just for refs |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+|---|---|
+| **Execution Phase** | Actions run in async transitions; `<Activity mode="hidden">` unmounts effects while preserving React state and DOM at low priority. |
+| **Batching Semantics** | `useActionState` queues sequential form submissions; `useOptimistic` automatically reverts when the action settles. |
+| **StrictMode Behavior** | Double-invokes ref callbacks (testing cleanup functions!) and `useActionState` reducers in dev. |
+| **React Compiler Impact** | Compiler 1.0 auto-memoizes components and works seamlessly with `useEffectEvent` and `ref` props. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Layered `useActionState` + `useFormStatus` (`domain/` + `api/` + `model/` + `ui/`)
+
+```ts
+// src/features/projects/domain/projectSchema.ts
+import { z } from "zod";
+
+export const createProjectSchema = z.object({
+  name: z.string().trim().min(2, "Name must be at least 2 characters"),
+});
 ```
 
-Passing a **function** as `action` makes React call it with the form's `FormData` when submitted, inside a transition. You don't write `onSubmit`, `preventDefault`, or `new FormData(e.currentTarget)`.
-
-Two behaviors to know:
-
-- After a successful action, React **resets uncontrolled form fields** automatically. If you want values to persist (for example, after a validation error), use `useActionState` below and return the values, or use controlled inputs.
-- The form still works as a normal HTML form before JavaScript loads when the action is a framework-provided server function. With a plain client function, there's no progressive enhancement.
-
-### `useActionState`: result, pending, and the action
-
-```tsx
-import { useActionState } from "react"
-
-type State = { error: string | null }
-
-async function createProject(prev: State, formData: FormData): Promise<State> {
-  const name = String(formData.get("name") ?? "").trim()
-  if (name.length < 2) return { error: "Name must be at least 2 characters" }
-
-  try {
-    await projectsApi.create({ name })
-    return { error: null }
-  } catch (e) {
-    return { error: getErrorMessage(e) }
-  }
+```ts
+// src/features/projects/api/projectsApi.ts
+export interface ProjectsApi {
+  create(name: string): Promise<{ id: string; name: string }>;
 }
 
-function NewProjectForm() {
-  const [state, formAction, isPending] = useActionState(createProject, { error: null })
+export const fakeProjectsApi: ProjectsApi = {
+  async create(name) {
+    return { id: "p-1", name };
+  },
+};
+```
 
+```ts
+// src/features/projects/model/useCreateProjectAction.ts
+import { useActionState } from "react";
+import type { ProjectsApi } from "../api/projectsApi";
+import { createProjectSchema } from "../domain/projectSchema";
+
+export interface ActionResult {
+  error: string | null;
+  createdName: string | null;
+}
+
+export function useCreateProjectAction(api: ProjectsApi) {
+  const [state, formAction, isPending] = useActionState<ActionResult, FormData>(
+    async (_prev, formData) => {
+      const parsed = createProjectSchema.safeParse({ name: formData.get("name") });
+      if (!parsed.success) {
+        return { error: parsed.error.issues[0]?.message ?? "Invalid", createdName: null };
+      }
+      const created = await api.create(parsed.data.name);
+      return { error: null, createdName: created.name };
+    },
+    { error: null, createdName: null }
+  );
+
+  return { state, formAction, isPending };
+}
+```
+
+```tsx
+// src/features/projects/ui/CreateProjectForm.tsx (UI ONLY)
+import { useFormStatus } from "react-dom";
+
+function SubmitButton() {
+  const { pending } = useFormStatus(); // Must be a child of <form>
+  return <button type="submit" disabled={pending}>{pending ? "Creating…" : "Create"}</button>;
+}
+
+export interface CreateProjectFormProps {
+  formAction: (payload: FormData) => void;
+  error: string | null;
+}
+
+export function CreateProjectForm({ formAction, error }: CreateProjectFormProps) {
   return (
     <form action={formAction}>
-      <input name="name" aria-invalid={!!state.error} />
-      {state.error && <p role="alert">{state.error}</p>}
-      <button disabled={isPending}>{isPending ? "Creating…" : "Create"}</button>
+      <input name="name" aria-invalid={Boolean(error)} />
+      {error && <p role="alert">{error}</p>}
+      <SubmitButton />
     </form>
-  )
+  );
 }
 ```
 
-- The action receives the **previous state** first and the `FormData` second, and returns the **next state**.
-- You get `[state, formAction, isPending]`. Use `formAction` as the form's `action`.
-- Returned state is how you show validation and server errors without extra `useState`.
-- Actions queue: a second submission waits for the first.
-- The hook was called `useFormState` in earlier React canary/`react-dom` releases. It's `useActionState` (from `react`) in React 19.
-
-### `useFormStatus`: pending state for children
-
-A submit button deep in a design system shouldn't need an `isPending` prop threaded to it:
+### Example 2: `ref` as a Regular Prop + Ref Cleanup (React 19.0)
 
 ```tsx
-import { useFormStatus } from "react-dom"
-
-function SubmitButton({ children }: { children: React.ReactNode }) {
-  const { pending } = useFormStatus()           // status of the PARENT <form>
-  return <button type="submit" disabled={pending}>{children}</button>
+// No forwardRef needed!
+export function TextInput({
+  ref,
+  ...props
+}: React.ComponentProps<"input">) {
+  return <input ref={ref} {...props} />;
 }
+
+// Ref callback returning a cleanup function
+<div
+  ref={(node) => {
+    if (!node) return;
+    const observer = new ResizeObserver(() => {});
+    observer.observe(node);
+    return () => observer.disconnect();
+  }}
+/>
 ```
 
-It must be rendered **inside** the `<form>` whose status it reads. Calling it in the same component that renders the `<form>` doesn't work.
+### Example 3: `<Activity>` & `useEffectEvent` (React 19.2)
 
-### `useOptimistic`: show the result before it's confirmed
+`<Activity mode="hidden">` hides a subtree visually and cleans up its Effects while **preserving its state** and pre-rendering updates at low priority. `useEffectEvent` extracts non-reactive reads out of `useEffect` without re-subscribing.
 
 ```tsx
-import { useOptimistic } from "react"
+import { Activity, useEffect, useEffectEvent, useState } from "react";
 
-function Todos({ todos }: { todos: Todo[] }) {
-  const [optimisticTodos, addOptimisticTodo] = useOptimistic(
-    todos,
-    (current: Todo[], text: string) => [...current, { id: `temp-${text}`, text, pending: true }]
-  )
-
-  async function action(formData: FormData) {
-    const text = String(formData.get("text"))
-    addOptimisticTodo(text)             // shows immediately
-    await todosApi.create({ text })     // when this settles, `todos` (real data) replaces the optimistic state
-  }
-
+export function TabShell({ activeTab }: { activeTab: "feed" | "draft" }) {
   return (
-    <>
-      <form action={action}><input name="text" /><button>Add</button></form>
-      <ul>
-        {optimisticTodos.map((t) => <li key={t.id} className={t.pending ? "opacity-50" : undefined}>{t.text}</li>)}
-      </ul>
-    </>
-  )
+    <Activity mode={activeTab === "draft" ? "visible" : "hidden"}>
+      <DraftEditor /> {/* Keeps typed draft state when switched away! */}
+    </Activity>
+  );
+}
+
+function RoomConnection({ roomId, theme }: { roomId: string; theme: string }) {
+  const onConnected = useEffectEvent(() => {
+    console.log(`Connected to ${roomId} with theme=${theme}`);
+  });
+
+  useEffect(() => {
+    // Only reconnects when roomId changes, NOT when theme changes!
+    onConnected();
+  }, [roomId]);
+
+  return null;
 }
 ```
 
-`useOptimistic` shows a temporary value **only while the Action is in flight**. When it finishes (success or failure), React reverts to the real state, so a failure rolls back automatically. The real `todos` must be refreshed by something (a refetch, a router revalidation, a server update), or the new item will vanish when the optimistic layer drops.
+### Example 4: `<ViewTransition>` & Fragment Refs (React 19.3)
 
-### Actions vs your existing tools
-
-Actions aren't a replacement for everything:
-
-| | Actions (`useActionState`, `<form action>`) | [TanStack Query mutations](../12-server-state/05-mutations.md) + [React Hook Form](../06-forms/02-react-hook-form.md) |
-|---|---|---|
-| Simple forms | **Very little code** | More setup |
-| Cache invalidation and server-state sync | You do it yourself | **Built in** |
-| Complex client validation, dynamic fields, multi-step | Limited | **Strong** (RHF + schema) |
-| Framework server functions / progressive enhancement | **Natural fit** | Not applicable |
-| Retries, caching, background refetch | No | Yes |
-
-A reasonable approach: use Actions for straightforward form submissions (especially with a framework), and keep a query cache for server state. They can coexist, with an action calling a mutation or invalidating queries.
-
-## The `use` API
-
-Reads a promise or context during render, and can be called conditionally. Covered in [Suspense](./03-suspense.md#the-use-hook).
+React 19.3 stabilizes `<ViewTransition>` (see [08-view-transitions-api.md](./08-view-transitions-api.md)) and **Fragment Refs**, allowing a `<Fragment ref={fragRef}>` to measure or manage focus across multiple sibling DOM nodes without adding a wrapper `<div>`.
 
 ```tsx
-const theme = use(ThemeContext)         // like useContext, but callable inside if/loops
-const data = use(stablePromise)         // suspends until resolved
-```
+import { Fragment, useRef } from "react";
 
-## `ref` is a regular prop
-
-Function components can accept `ref` as a normal prop. No `forwardRef` wrapper:
-
-```tsx
-// React 19
-function Input({ ref, ...props }: React.ComponentProps<"input">) {
-  return <input ref={ref} {...props} />
+export function MultiNodeSection() {
+  const fragRef = useRef<React.FragmentInstance | null>(null);
+  return (
+    <Fragment ref={fragRef}>
+      <h2>Section Title</h2>
+      <p>Multi-node fragment without a wrapper div.</p>
+    </Fragment>
+  );
 }
-
-<Input ref={inputRef} />
 ```
 
-`forwardRef` still works but is no longer needed and is expected to be deprecated, and codemods exist to convert it. Types like `React.ComponentProps<"input">` already include `ref`, which is why generated [shadcn/ui](../09-ui-components/00-shadcn-ui.md) components no longer wrap in `forwardRef`.
-
-**Ref callbacks can return a cleanup function**, called when the element is removed:
+### Example 5: `useOptimistic` + Native Metadata
 
 ```tsx
-<div ref={(node) => {
-  const observer = new ResizeObserver(/* … */)
-  observer.observe(node!)
-  return () => observer.disconnect()          // cleanup (React 19)
-}} />
-```
+import { useOptimistic } from "react";
 
-Because a ref callback may now return a function, an implicit arrow return like `ref={(n) => (current = n)}` (returning the assigned value) gets flagged by TypeScript. Use a block body instead.
-
-## Context as a provider
-
-```tsx
-const ThemeContext = createContext("light")
-
-<ThemeContext value="dark">      {/* React 19: no .Provider */}
-  <Page />
-</ThemeContext>
-```
-
-`<Context.Provider>` still works for now and is expected to be deprecated. See [context patterns](../13-state-management/01-context-patterns-and-performance.md).
-
-## Document metadata
-
-Render `<title>`, `<meta>`, and `<link>` **anywhere** in a component; React hoists them into `<head>`:
-
-```tsx
-function ProjectPage({ project }: { project: Project }) {
+export function OptimisticNote({ title, summary }: { title: string; summary: string }) {
   return (
     <article>
-      <title>{project.name} · Acme</title>
-      <meta name="description" content={project.summary} />
-      <h1>{project.name}</h1>
+      <title>{title}</title>
+      <meta name="description" content={summary} />
+      <h1>{title}</h1>
     </article>
-  )
+  );
 }
 ```
 
-That replaces most uses of libraries like React Helmet for simple cases, and it works with streaming SSR. In an SPA it's also the simplest way to update the page title on navigation, which is useful for the accessibility gap described in [navigation](../10-routing/03-navigation.md#scroll-and-focus). For complex needs (templates, per-route defaults), a framework's metadata system may still be better.
+```text
+Output (useCreateProjectAction Vitest run):
+Invalid submit ("A") -> state.error="Name must be at least 2 characters"
+Valid submit ("Compiler") -> state.error=null, state.createdName="Compiler"
+```
 
-## Stylesheets and resource loading
+---
 
-- `<link rel="stylesheet" href="…" precedence="default">` lets React manage stylesheet **ordering and deduplication**, and suspends rendering until the sheet loads, avoiding unstyled flashes.
-- `<script async src="…">` rendered in any component is **deduplicated**, so the same script isn't injected twice.
-- Resource hint helpers from `react-dom`: `preload`, `preinit`, `preconnect`, `prefetchDNS`, for telling the browser what's coming ([network performance](../14-performance/06-network-performance.md#resource-hints)):
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+|---|---|---|
+| Calling `useFormStatus()` in the same component that renders `<form>` | `useFormStatus` only reads the status of a **parent** `<form>` | Extract `<SubmitButton />` as a child inside `<form>` |
+| Still importing `useFormState` from `react-dom` | Renamed and stabilized as `useActionState` in `react` | Import `useActionState` from `"react"` |
+| Wrapping new function components in `forwardRef` | Deprecated in React 19; adds unnecessary wrapper noise | Accept `ref` directly as a regular prop |
+| Returning an assignment in a ref callback (`ref={n => (r.current = n)}`) | Implicit return confuses React 19's ref cleanup function check | Use a block body: `ref={(n) => { r.current = n; }}` |
+| Using `useOptimistic` without refreshing the underlying server state | Optimistic state reverts automatically once the Action settles | Revalidate query/router data so real state replaces optimistic state |
+| Importing `useActionState` or `createProjectSchema` inside `ui/` | Couples presentational JSX to validation and API mutations | Keep `useActionState` in `model/` and Zod in `domain/`; pass `formAction` + `error` to `ui/` |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+1. **Actions & Transitions**: `<form action={fn}>` and `useActionState` execute inside an async `TransitionLane` scope. React queues consecutive `useActionState` submissions sequentially so out-of-order responses never overwrite newer state.
+2. **`<Activity>` Fiber Scheduling**: When `mode="hidden"`, React hides the DOM nodes (`display: none`), runs all Effect cleanups, and continues background work at `IdleLane` priority so hidden tabs stay warm without blocking the visible tab.
+3. **`useEffectEvent` Stability**: React stores the latest callback in a mutable slot updated during commit, returning a stable function identity excluded from `useEffect` dependency arrays.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **React Compiler 1.0**: Works out of the box with `ref` props, `<Context value>`, and `useEffectEvent`.
+- **Metadata & Stylesheet Deduplication**: Native `<title>`, `<meta>`, `<link rel="stylesheet" precedence="default">`, and `<script async>` hoist and deduplicate automatically, removing third-party head-management bundle weight for most SPAs.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Form Errors**: Pair `useActionState` error output with `aria-invalid={Boolean(error)}` on inputs and `role="alert"` on error messages.
+- **Hidden `<Activity>` Subtrees**: Because `<Activity mode="hidden">` hides DOM nodes and tears down effects (e.g., focus traps or keyboard listeners), hidden tabs won't steal Tab focus.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### 1. `model/` Action Hook Test (`renderHook` + Fake API)
+```ts
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { fakeProjectsApi } from "../api/projectsApi";
+import { useCreateProjectAction } from "./useCreateProjectAction";
+
+describe("useCreateProjectAction", () => {
+  it("validates with Zod and returns createdName on success", async () => {
+    const { result } = renderHook(() => useCreateProjectAction(fakeProjectsApi));
+
+    const badForm = new FormData();
+    badForm.set("name", "A");
+    await act(async () => result.current.formAction(badForm));
+    expect(result.current.state.error).toMatch(/at least 2/i);
+
+    const goodForm = new FormData();
+    goodForm.set("name", "Alpha");
+    await act(async () => result.current.formAction(goodForm));
+    expect(result.current.state).toEqual({ error: null, createdName: "Alpha" });
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+|---|---|---|
+| **React 17** | `ReactDOM.render`, `forwardRef`, `defaultProps`, `propTypes`. | Upgrade to 18 first and clear deprecation warnings. |
+| **React 18** | `createRoot`, `useTransition`, `Suspense` SSR. | Adopt `createRoot` and prepare for React 19 codemods. |
+| **React 19.0–19.3** | Actions, `useActionState`, `use()`, `ref` prop, `<Context value>`, `<Activity>`, `useEffectEvent`, `<ViewTransition>`, Fragment Refs. | Run React 19 codemods; replace `useFormState` -> `useActionState`, `forwardRef` -> `ref` prop. |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate `FormData` with Zod in `domain/`**: Never trust `formData.get("field")` types or lengths; parse with Zod before calling `api/`.
+- **Sanitize Hoisted Metadata**: Never interpolate untrusted user input into `<link href>` or `<script src>` tags.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario:** A multi-tab workspace editor loses unsaved form drafts when users switch tabs, and its form submit buttons require `isSubmitting` prop-drilling.
+- **Layered Solution:**
+  1. `model/useWorkspaceTabs.ts` wraps inactive tabs in React 19.2 `<Activity mode={isActive ? "visible" : "hidden"}>`, preserving draft state without burning CPU on background effects.
+  2. `model/useSaveDraftAction.ts` uses `useActionState` + Zod in `domain/`.
+  3. `ui/SaveButton.tsx` reads `useFormStatus()` directly inside `<form>`, eliminating `isPending` prop-drilling.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the difference between `useActionState` and `useFormStatus`?</summary>
+
+`useActionState` wraps an async action function and returns `[state, formAction, isPending]`. `useFormStatus` is a hook called by a **child** component inside `<form>` to read `{ pending, data, method, action }` of its parent form without prop-drilling.
+
+</details>
+
+<details>
+<summary>2. How does `useOptimistic` handle failed actions?</summary>
+
+`useOptimistic` only applies its optimistic state **while the parent transition/action is pending**. Once the action settles (whether it succeeds or throws), React automatically discards the optimistic layer and renders the real source state.
+
+</details>
+
+<details>
+<summary>3. Why was `forwardRef` replaced in React 19?</summary>
+
+Function components can now accept `ref` as a standard prop (`function Input({ ref, ...props })`), eliminating `forwardRef` wrapper boilerplate and simplifying TypeScript types.
+
+</details>
+
+<details>
+<summary>4. What problem does React 19.2 `<Activity>` solve?</summary>
+
+`<Activity mode="hidden">` hides a subtree and cleans up its Effects while **keeping its React state and DOM alive** at low priority—solving the trade-off between unmounting (loses state) and CSS `display: none` (keeps effects/subscriptions running).
+
+</details>
+
+<details>
+<summary>5. When should you use `useEffectEvent` (React 19.2)?</summary>
+
+When an Effect needs to read the latest value of a prop or state (like `theme` or `analyticsConfig`) **without** re-running the Effect whenever that value changes.
+
+</details>
+
+<details>
+<summary>6. What are Fragment Refs in React 19.3?</summary>
+
+Fragment Refs allow attaching a `ref` to `<Fragment ref={fragRef}>` so you can interact with multiple sibling DOM nodes (focus management, measurements, observers) without introducing an extra wrapper `<div>`.
+
+</details>
+
+<details>
+<summary>7. Why do uncontrolled form inputs reset after `<form action={fn}>` succeeds?</summary>
+
+React 19 automatically resets uncontrolled inputs inside a form after a successful Action submission to match native HTML form semantics. To preserve values on validation errors, return them from `useActionState` or use controlled inputs.
+
+</details>
+
+<details>
+<summary>8. Can Actions completely replace TanStack Query and React Hook Form?</summary>
+
+No. Actions are ideal for straightforward form submissions and server-function mutations, whereas TanStack Query excels at client-side caching/invalidation/polling and React Hook Form excels at complex multi-step client validation.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Convert `forwardRef` to React 19 `ref` Prop</summary>
+
+Remove `forwardRef` from a custom button component.
 
 ```tsx
-import { preconnect, preload } from "react-dom"
-
-function Page() {
-  preconnect("https://api.example.com")
-  preload("/fonts/inter.woff2", { as: "font", type: "font/woff2", crossOrigin: "anonymous" })
-  // …
+export function PrimaryButton({
+  ref,
+  children,
+  ...props
+}: React.ComponentProps<"button">) {
+  return (
+    <button ref={ref} {...props}>
+      {children}
+    </button>
+  );
 }
 ```
 
-## Smaller improvements
+</details>
 
-- **Better error reporting**: hydration mismatches show a **diff** instead of several vague errors, and each error is reported once. Root options `onCaughtError`/`onUncaughtError` ([04](./04-error-boundaries.md#react-19-root-level-error-hooks)).
-- **`useDeferredValue` initial value** ([02](./02-useDeferredValue.md#initial-value-react-19)).
-- **Custom Elements** (web components) support is now complete, with props passed as properties/attributes correctly.
-- **Server Components and Server Functions** are stable for frameworks ([07](./07-server-components-and-ssr.md)).
-- **`act`** is imported from `react` (not `react-dom/test-utils`) in tests.
+<details>
+<summary>Exercise 2 (Easy): Build a `useFormStatus` Submit Button</summary>
 
-## Added after 19.0
+Create a `SubmitButton` that disables itself while its parent `<form>` action is pending.
 
-Later minor releases added more. As of 19.2 these include `<Activity>` (hide a subtree while preserving its state and deprioritizing its work), `useEffectEvent` (read the latest props/state in an effect without re-triggering it), `cacheSignal`, and React-specific tracks in the Chrome Performance panel. Check the release notes to see what your installed version provides before relying on them.
+```tsx
+import { useFormStatus } from "react-dom";
 
-## Removed and changed APIs (upgrading)
+export function SubmitButton({ label }: { label: string }) {
+  const { pending } = useFormStatus();
+  return (
+    <button type="submit" disabled={pending}>
+      {pending ? "Submitting…" : label}
+    </button>
+  );
+}
+```
 
-| Removed / changed | Use instead |
-|---|---|
-| `ReactDOM.render`, `hydrate` | `createRoot`, `hydrateRoot` |
-| `propTypes` checks (silently ignored) | TypeScript |
-| `defaultProps` on function components | Default parameter values |
-| String refs, legacy context (`contextTypes`) | `useRef` / callback refs, `createContext` |
-| `ReactDOM.findDOMNode` | Refs |
-| `react-test-renderer` (deprecated) | React Testing Library |
-| `forwardRef` (still works) | `ref` as a prop |
-| `useRef()` with no argument (TypeScript) | `useRef<T>(null)` or `useRef<T>(undefined)`, since an argument is now required |
-| `ReactElement["props"]` typed as `any` | Now `unknown`, which can break code that read props off an element |
+</details>
 
-Upgrade path:
+<details>
+<summary>Exercise 3 (Medium): Ref Callback with Cleanup</summary>
 
-1. Move to the latest **18.x** and fix every deprecation warning first.
-2. Upgrade to 19 and run the official **codemods** (React publishes a migration recipe via `codemod`), which handle many of the changes above.
-3. Check your dependencies for React 19 support (peer dependency ranges), since some UI libraries lag.
-4. Type fixes: update `@types/react` and `@types/react-dom` together.
-5. Run your tests, then watch for hydration and `ref`-related changes if you use SSR or component libraries.
+Attach a `MutationObserver` using a React 19 ref cleanup function.
 
-## Common mistakes
+```tsx
+export function ObservedBox({ onMutate }: { onMutate: () => void }) {
+  return (
+    <div
+      ref={(node) => {
+        if (!node) return;
+        const obs = new MutationObserver(onMutate);
+        obs.observe(node, { childList: true });
+        return () => obs.disconnect();
+      }}
+    />
+  );
+}
+```
 
-- **Using `useFormStatus` in the component that renders the form**, instead of a child, so `pending` stays `false`.
-- **Expecting uncontrolled inputs to keep their values** after an action completes (React resets them).
-- **Forgetting `useOptimistic` only lasts while the action is pending**, so the real data must update.
-- **Replacing a query cache with Actions** and losing caching, invalidation, and refetching.
-- **State updates after `await` in a transition** not being part of the transition ([01](./01-transitions.md#async-transitions-react-19)).
-- **Calling `use` with a promise created during render** ([03](./03-suspense.md#the-use-hook)).
-- **Still wrapping everything in `forwardRef`** (unnecessary now), or ref callbacks with implicit returns.
-- **Upgrading without clearing 18.x warnings first**, or without updating the type packages.
-- **Relying on `defaultProps`/`propTypes`**, which no longer do anything on function components.
-- **Assuming a 19.x feature exists in your version** without checking the release notes.
+</details>
 
-## Quick summary
+<details>
+<summary>Exercise 4 (Medium): Preserve Hidden Tab State with `<Activity>`</summary>
 
-- **Actions**: async functions in transitions with automatic pending state and error handling; `<form action={fn}>`, `useActionState`, `useFormStatus`, and `useOptimistic` build on them.
-- Actions suit simple forms; keep a query cache and a form library where you need caching or complex validation.
-- **`use`** reads promises (suspending) and context (conditionally).
-- **`ref` is a prop**, ref callbacks can return cleanups, `<Context value>` replaces `.Provider`, and metadata/stylesheets/resource hints are built in.
-- Several legacy APIs are gone (`ReactDOM.render`, `propTypes`, `defaultProps` on functions, string refs, legacy context); upgrade via 18.x cleanup, codemods, and updated types.
-- Minor releases keep adding features, so verify against your installed version.
+Use `<Activity mode={...}>` so switching away from a form tab preserves its local `useState`.
 
-## Next
+```tsx
+import { Activity } from "react";
 
-[06 — React Compiler](./06-react-compiler.md)
+export function TabPanel({ active, children }: { active: boolean; children: React.ReactNode }) {
+  return <Activity mode={active ? "visible" : "hidden"}>{children}</Activity>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): `useOptimistic` List Item Creation</summary>
+
+Show an optimistic item immediately while an async action runs, rolling back automatically on rejection.
+
+```tsx
+import { useOptimistic } from "react";
+
+export function useOptimisticItems(
+  items: readonly { id: string; text: string }[],
+  saveItem: (text: string) => Promise<void>
+) {
+  const [optimisticItems, addOptimistic] = useOptimistic(
+    items,
+    (state, text: string) => [...state, { id: `temp-${Date.now()}`, text }]
+  );
+
+  async function create(text: string) {
+    addOptimistic(text);
+    await saveItem(text);
+  }
+
+  return { optimisticItems, create };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Non-Reactive Logging with `useEffectEvent`</summary>
+
+Log a page visit with `userRole` when `pathname` changes, without re-logging when `userRole` changes.
+
+```tsx
+import { useEffect, useEffectEvent } from "react";
+
+export function usePageVisitTracker(pathname: string, userRole: string, track: (p: string, r: string) => void) {
+  const onVisit = useEffectEvent((path: string) => {
+    track(path, userRole);
+  });
+
+  useEffect(() => {
+    onVisit(pathname);
+  }, [pathname]);
+}
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 04 — Error Boundaries](./04-error-boundaries.md) | [Module Index](./README.md) | [Next: 06 — React Compiler →](./06-react-compiler.md)

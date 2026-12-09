@@ -11,7 +11,7 @@ This module provides an exhaustive engineering guide to building inclusive, lega
 - **Implement Flawless Focus Management**: Build focus traps for modals, restore focus to triggers on unmount, and implement roving `tabIndex` for composite toolbars.
 - **Support Screen Readers**: Verify compatibility across NVDA (Windows), JAWS (Windows), VoiceOver (macOS / iOS), and TalkBack (Android).
 - **Leverage Headless Accessible Primitives**: Use Radix UI and Adobe React Aria to eliminate manual focus trapping, pointer normalization, and modal layout shifts.
-- **Automate Accessibility in CI/CD**: Run `@axe-core/playwright` and `vitest-axe` scans on Pull Requests to block accessibility regressions before release.
+- **Automate Accessibility in CI/CD**: Run `@axe-core/playwright` and `axe-core` (Vitest 5.1) scans on Pull Requests to block accessibility regressions before release.
 - **Comply with WCAG 2.2 Standards**: Satisfy color contrast ratios (4.5:1), target size minimums (24x24px), and keyboard trap prevention.
 
 ---
@@ -26,7 +26,7 @@ This module provides an exhaustive engineering guide to building inclusive, lega
 | 03 | [03-screen-readers.md](./03-screen-readers.md) | Testing matrix (NVDA, VoiceOver, JAWS), virtual cursor, AccName algorithm | Screen Readers |
 | 04 | [04-accessibility-checklist.md](./04-accessibility-checklist.md) | WCAG 2.2 AA audit checklist, contrast, target sizes, motion preferences | Compliance |
 | 05 | [05-accessible-radix-and-react-aria.md](./05-accessible-radix-and-react-aria.md) | Headless primitives: Radix UI, Adobe React Aria, Ark UI, compound a11y | Headless Primitives |
-| 06 | [06-testing-accessibility-playwright.md](./06-testing-accessibility-playwright.md) | Automated E2E testing with `@axe-core/playwright` and `vitest-axe` | Automated Testing |
+| 06 | [06-testing-accessibility-playwright.md](./06-testing-accessibility-playwright.md) | Automated E2E testing with `@axe-core/playwright` and `axe-core` (Vitest 5.1) | Automated Testing |
 
 ---
 
@@ -35,7 +35,7 @@ This module provides an exhaustive engineering guide to building inclusive, lega
 | Layer | Tools | Scope | Catches |
 | :--- | :--- | :--- | :--- |
 | **Linting** | `eslint-plugin-jsx-a11y` | Static Code | Missing alt tags, invalid roles, bad tabIndex |
-| **Unit** | `vitest` + `vitest-axe` | Virtual DOM | Missing form labels, invalid ARIA attributes |
+| **Unit** | `vitest` + `axe-core` | Virtual DOM | Missing form labels, invalid ARIA attributes |
 | **End-to-End**| `playwright` + `@axe-core/playwright` | Real Browser | True CSS contrast, keyboard focus trap, Tab flow |
 | **Manual** | NVDA / VoiceOver | Human User | Logical reading flow, pronunciation, UX clarity |
 
@@ -54,7 +54,7 @@ This module provides an exhaustive engineering guide to building inclusive, lega
 
 1. **Focus Trap Modal**: Build a modal dialog that traps `Tab` navigation strictly within its boundaries and closes on `Escape`.
 2. **Roving TabIndex Toolbar**: Implement a rich text toolbar where `ArrowLeft` and `ArrowRight` move active focus across buttons.
-3. **Radix Popover Verification**: Use `@radix-ui/react-popover` and assert with `vitest-axe` that the rendered DOM has zero violations.
+3. **Radix Popover Verification**: Use `@radix-ui/react-popover` and assert with `axe-core` in Vitest that the rendered DOM has zero violations.
 4. **Playwright Contrast Audit**: Write an automated Playwright test that verifies color contrast across both light mode and dark mode.
 5. **Live Status Announcer**: Implement a polite `aria-live` status container that announces order completion to screen readers without stealing visual focus.
 

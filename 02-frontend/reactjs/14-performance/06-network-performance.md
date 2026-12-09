@@ -1,226 +1,414 @@
 # Network Performance
 
-Even a lean app waits on the network: HTML, JavaScript, CSS, fonts, images, and API calls all cross the wire. Network performance is about three things: **fewer requests**, **smaller requests**, and **starting the important ones earlier**. It also includes making slow things *feel* fast.
+- **Topic**: `14-performance`
+- **React version**: React 19+ (`preload`/`preinit`, `<Suspense>`, Transitions)
+- **Tested with**: React 19.3, TanStack Query v5.108, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Vite emits content-hashed filenames for immutable CDN caching and adds `modulepreload` hints automatically; React 19 provides native `preload()` / `preinit()` resource APIs.
 
-(For JavaScript size specifically see [05](./05-bundle-optimization.md); for avoiding data-fetching chains see [waterfalls](../12-server-state/01-fetching-data.md#waterfalls).)
+---
 
-## Know where the time goes
+## 1. Concept Overview
 
-Open the Network panel ([profiling](./00-profiling-and-measuring.md#network-panel)) with caching disabled and throttling on. For each important request, DevTools breaks the time into phases:
+Even a tiny bundle waits on the network: HTML, JS, CSS, fonts, images, and API calls all cross the wire. Network performance comes down to three levers—**fewer requests**, **smaller requests**, and **starting critical requests earlier**—plus **perceived performance** so unavoidable latency feels fast.
 
 ```text
-Queueing → DNS → Connect (TCP/TLS) → Request sent → Waiting (TTFB) → Content download
+Queueing ──► DNS ──► TCP/TLS Connect ──► Request Sent ──► Waiting (TTFB) ──► Download
 ```
 
-| Slow phase | Typical cause | Fix |
-|---|---|---|
-| **Waiting (TTFB)** | Slow server/API, no CDN, cold start | Cache, CDN, faster backend |
-| **Content download** | Big payload, no compression | Compress, shrink, paginate |
-| **Connect** | New connection to a new origin | `preconnect`, fewer origins, HTTP/2/3 |
-| **Queueing/stalled** | Too many parallel requests (HTTP/1.1), priorities | HTTP/2, fewer requests |
+In our layered architecture:
+- **`api/`** owns `ApiClient` interfaces, `AbortSignal` cancellation, `queryOptions` (`staleTime`, `gcTime`), and parallel fetching.
+- **`model/`** owns route-level prefetching, debounced search queries, and `keepPreviousData` / optimistic updates.
+- **`ui/`** renders layout-matched skeletons, `fetchPriority="high"` hero images, and pure event callbacks (`onPrefetchIntent`).
 
-Also look at the **shape** of the waterfall. A staircase means requests that wait on each other.
+---
 
-## HTTP caching
+## 2. Key Mechanics & Architecture
 
-The fastest request is the one never made. Caching is controlled by response headers.
+| Slow Phase (DevTools) | Typical Root Cause | Primary Fix |
+| :--- | :--- | :--- |
+| **Waiting (TTFB)** | Slow backend, cold start, no CDN | Edge/CDN caching, faster API, `stale-while-revalidate` |
+| **Content Download** | Uncompressed JSON, oversized payload | Brotli (`br`), pagination, sparse fields |
+| **Connect (DNS/TLS)** | Extra third-party origins | `<link rel="preconnect">`, self-host fonts/assets |
+| **Waterfall (Staircase)** | Sequential `await`s or fetch-on-mount chains | Route loaders, `Promise.all`, hover prefetching |
 
-### Static assets: cache forever
+### Technical Characteristics Table
 
-Vite emits files with **content hashes** (`index-a1b2c3.js`). If the content changes, the name changes, so old URLs can be cached "forever":
+| Characteristic | Details |
+| :--- | :--- |
+| **Execution Phase** | Resource hints (`preconnect`, `preload`) execute during HTML parse; `queryClient.prefetchQuery` runs on hover/route-match before render. |
+| **Batching Semantics** | TanStack Query v5 automatically deduplicates simultaneous identical `queryKey` fetches into one HTTP request. |
+| **StrictMode Behavior** | Dev `<StrictMode>` double-mounts effects; forwarding `AbortSignal` to `fetch` cancels redundant in-flight dev requests cleanly. |
+| **React Compiler Impact** | React Compiler 1.0 stabilizes `onPrefetchIntent` callbacks passed to `ui/` links without manual `useCallback`. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Layered `api/` Query Options with `AbortSignal` & `staleTime`
+
+```ts
+// src/features/projects/domain/project.ts
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  updatedAt: string;
+}
+```
+
+```ts
+// src/features/projects/api/projectQueries.ts
+import { keepPreviousData, queryOptions } from "@tanstack/react-query";
+import type { ProjectSummary } from "../domain/project";
+
+export interface ProjectApiClient {
+  list(search: string, signal?: AbortSignal): Promise<ProjectSummary[]>;
+  getById(id: string, signal?: AbortSignal): Promise<ProjectSummary>;
+}
+
+export const projectKeys = {
+  all: ["projects"] as const,
+  list: (search: string) => ["projects", "list", search] as const,
+  detail: (id: string) => ["projects", "detail", id] as const,
+};
+
+export const projectListQuery = (client: ProjectApiClient, search: string) =>
+  queryOptions({
+    queryKey: projectKeys.list(search),
+    queryFn: ({ signal }) => client.list(search, signal),
+    staleTime: 60_000,
+    gcTime: 5 * 60_000,
+    placeholderData: keepPreviousData,
+  });
+
+export const projectDetailQuery = (client: ProjectApiClient, id: string) =>
+  queryOptions({
+    queryKey: projectKeys.detail(id),
+    queryFn: ({ signal }) => client.getById(id, signal),
+    staleTime: 60_000,
+  });
+```
+
+### Hover Prefetching Without Coupling `ui/` to TanStack Query
+
+```tsx
+// src/features/projects/ui/ProjectLinkItem.tsx (UI ONLY — zero Query/Router imports)
+export interface ProjectLinkItemProps {
+  id: string;
+  name: string;
+  onPrefetch: (id: string) => void;
+  onOpen: (id: string) => void;
+}
+
+export function ProjectLinkItem({ id, name, onPrefetch, onOpen }: ProjectLinkItemProps) {
+  return (
+    <li>
+      <button
+        type="button"
+        onMouseEnter={() => onPrefetch(id)}
+        onFocus={() => onPrefetch(id)}
+        onClick={() => onOpen(id)}
+      >
+        {name}
+      </button>
+    </li>
+  );
+}
+```
+
+```tsx
+// src/features/projects/model/useProjectListViewModel.ts
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { projectDetailQuery, projectListQuery, type ProjectApiClient } from "../api/projectQueries";
+
+export function useProjectListViewModel(client: ProjectApiClient, search: string) {
+  const queryClient = useQueryClient();
+  const listQuery = useQuery(projectListQuery(client, search));
+
+  const prefetchProject = (id: string) => {
+    void queryClient.prefetchQuery(projectDetailQuery(client, id));
+  };
+
+  return {
+    projects: listQuery.data ?? [],
+    isFetching: listQuery.isFetching,
+    prefetchProject,
+  };
+}
+```
+
+### HTTP Caching & Resource Hints (`index.html` + CDN)
 
 ```http
+# Hashed JS/CSS assets (e.g. /assets/index-a1b2c3.js)
 Cache-Control: public, max-age=31536000, immutable
-```
 
-### `index.html`: never cache it for long
-
-`index.html` references the hashed files, so users must always get the latest to discover new ones:
-
-```http
+# index.html (must revalidate so users discover new chunk hashes)
 Cache-Control: no-cache
 ```
 
-(`no-cache` means "revalidate before using", not "don't store". With an `ETag` that's a cheap `304 Not Modified`.)
-
-This split, **immutable hashed assets + revalidated HTML**, is the standard SPA setup. Configure it on your host/CDN ([deployment](../19-production/02-deployment.md)). Mis-set caching is a classic cause of "users see the old version for days".
-
-### API responses
-
-For GET endpoints, HTTP caching still applies:
-
-- `Cache-Control: max-age=60` for data that can be a minute stale.
-- `ETag` / `Last-Modified` with conditional requests: the server answers `304` with no body when nothing changed.
-- `stale-while-revalidate=N`: serve stale data immediately while refreshing in the background.
-- Never cache user-specific or sensitive responses in shared caches (`Cache-Control: private` or `no-store`).
-
-In-app, the [TanStack Query cache](../12-server-state/04-caching-and-synchronization.md) (`staleTime`) is usually your main client-side lever, working alongside HTTP caching.
-
-## Compression
-
-Text assets (HTML, JS, CSS, JSON, SVG) compress dramatically.
-
-- **Brotli** (`br`) beats gzip by roughly 15–25% on text, and gzip is the universal fallback.
-- Check the response header `content-encoding: br` (or `gzip`) in the Network panel. If it's missing, enable it at the CDN/server.
-- **Don't** compress already-compressed formats (JPEG, PNG, WebP, video, woff2).
-- Compress API JSON responses too. Large JSON payloads often compress 5–10×.
-
-## HTTP/2 and HTTP/3
-
-Modern protocols **multiplex** many requests over one connection, which removes the old HTTP/1.1 "six connections per host" bottleneck. Most CDNs enable HTTP/2/3 by default. Consequences:
-
-- Old advice like bundling everything into one file, domain sharding, and CSS sprites is largely obsolete or harmful.
-- Moderate numbers of chunks are fine, but each request still costs something, so don't create hundreds.
-- Prefer **one origin** (or few) to avoid extra connection setup.
-
-## Resource hints
-
-Tell the browser what's coming so it can start early. Use them **sparingly**: each one competes for bandwidth and priority.
-
 ```html
-<!-- Open the connection (DNS + TCP + TLS) to an origin you WILL use soon -->
+<!-- index.html -->
 <link rel="preconnect" href="https://api.example.com" crossorigin />
-
-<!-- Cheaper: just resolve DNS for an origin you MIGHT use -->
-<link rel="dns-prefetch" href="https://analytics.example.com" />
-
-<!-- Fetch a resource needed for the CURRENT page, at high priority -->
 <link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
-
-<!-- Fetch a resource likely needed for a FUTURE navigation, at low priority -->
-<link rel="prefetch" href="/assets/reports-9f8e7d.js" />
-
-<!-- Preload an ES module and its dependencies -->
-<link rel="modulepreload" href="/assets/index-a1b2c3.js" />
 ```
 
-| Hint | Use for |
-|---|---|
-| `preconnect` | Your API origin or CDN, when requests to it start early |
-| `dns-prefetch` | Third-party origins used later |
-| `preload` | Critical resources discovered late (fonts, the LCP image) |
-| `prefetch` | Next-page chunks/data during idle time |
-| `modulepreload` | Module chunks (Vite adds these for static imports automatically) |
+```text
+Output (Network behavior):
+1. Hovering ProjectLinkItem calls prefetchProject(id), warming TanStack Query cache before click.
+2. Typing fast aborts previous in-flight `client.list` requests via `AbortSignal`.
+3. `placeholderData: keepPreviousData` keeps existing rows visible instead of flashing empty.
+```
 
-Pitfalls: preloading things that aren't used (the browser warns in the console), preloading too many resources (starves the important ones), and forgetting `crossorigin` on font preloads (the file gets downloaded twice).
+---
 
-You can set priority on individual elements, too:
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Long `max-age` on `index.html`** | Users stay stuck on stale HTML referencing old chunk hashes. | Set `Cache-Control: no-cache` on `index.html` and `immutable` on hashed assets. |
+| **Missing `crossorigin` on font `<link rel="preload">`** | Browser fetches the font twice (anonymous preload + CORS font request). | Always add `crossorigin` to font preloads. |
+| **Fetching inside `ui/` list items (N+1 waterfall)** | Triggers one HTTP request per row on mount. | Batch-fetch in `api/`/`model/` and pass plain data props to `ui/`. |
+| **Preloading too many non-critical assets** | Competes with LCP image and main JS for bandwidth. | Preload only 1–2 critical fonts or the LCP image. |
+| **Firing un-debounced, un-canceled search requests** | Out-of-order responses overwrite newer results. | Debounce input in `model/` and forward `AbortSignal` in `api/`. |
+| **Caching user-specific API responses in shared CDNs** | Leaks private data across users. | Use `Cache-Control: private` or `no-store` for authenticated endpoints. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+- **React 19 Resource Hints (`preload`, `preinit`)**: `import { preload, preinit } from "react-dom"` lets components/containers declaratively inject `<link rel="preload">` or `<link rel="stylesheet">` hoisted to `<head>` with deduplication.
+- **TanStack Query `gcTime` vs. `staleTime`**: `staleTime` controls how long cached data is considered fresh (skipping network refetches); `gcTime` (formerly `cacheTime` in v4) controls how long inactive cache entries stay in memory before garbage collection.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **HTTP/2 & HTTP/3 Multiplexing**: Requests share one connection, making old HTTP/1.1 hacks (domain sharding, sprites, single-giant-bundle) counterproductive.
+- **Compression**: Verify `content-encoding: br` (Brotli) or `gzip` on HTML, JS, CSS, SVG, and API JSON; never re-compress binary formats (`woff2`, `avif`, `webp`).
+- **Perceived Speed**: Combine layout-matched skeletons, `keepPreviousData`, and optimistic mutations so 400 ms network latency feels instantaneous.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Skeletons & Status Announcements**: Mark loading skeletons with `aria-busy="true"` and provide a polite `aria-live="polite"` region when background updates complete.
+- **Offline / Slow Network Resilience**: Surface clear retry actions (`onRetry`) in `ui/` error banners rather than silent spinners when `navigator.onLine` or requests fail.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+// src/features/projects/model/useProjectListViewModel.test.tsx
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { ReactNode } from "react";
+import type { ProjectApiClient } from "../api/projectQueries";
+import { useProjectListViewModel } from "./useProjectListViewModel";
+
+describe("useProjectListViewModel", () => {
+  it("loads projects via injected ApiClient fake", async () => {
+    const fakeClient: ProjectApiClient = {
+      list: vi.fn().mockResolvedValue([{ id: "1", name: "Roadmap", updatedAt: "2026-12-01" }]),
+      getById: vi.fn(),
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useProjectListViewModel(fakeClient, ""), { wrapper });
+    await waitFor(() => expect(result.current.projects).toHaveLength(1));
+    expect(result.current.projects[0].name).toBe("Roadmap");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React / Query Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + Query v4** | `cacheTime`, positional args, manual `<head>` tags | Upgrade to single-object Query v5 API (`gcTime`, `placeholderData: keepPreviousData`). |
+| **React 18 + Query v5** | Concurrent transitions + `useSuspenseQuery` | Replace `suspense: true` in `useQuery` with `useSuspenseQuery`. |
+| **React 19 (19.3)** | Native `preload`/`preinit` from `react-dom`; `<link precedence>` | Hoist critical stylesheets and font preloads cleanly without third-party head managers. |
+
+---
+
+## 10. Security & Hardening
+
+- **Private Cache Headers**: Never cache authenticated or PII responses with `Cache-Control: public`; enforce `private, no-store` on sensitive endpoints.
+- **Trusted Origins Only**: Only add `preconnect` for origins you control or strictly trust; every third-party origin adds DNS/TLS latency and privacy exposure.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A project portal felt sluggish when navigating between list and detail views on mobile 4G.
+- **Root Cause**: `staleTime` defaulted to `0` (refetching on every back-navigation), detail fetches started only *after* lazy route mount, and search fired a request per keystroke without `AbortSignal`.
+- **Fix**: Added `staleTime: 60_000`, `placeholderData: keepPreviousData`, `AbortSignal` forwarding in `api/`, and hover `prefetchQuery` wired through `model/`. Perceived navigation became near-instant.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why should `index.html` use `Cache-Control: no-cache` while JS/CSS chunks use `immutable`?</summary>
+
+Hashed JS/CSS filenames change whenever their content changes, so they can be cached for a year (`max-age=31536000, immutable`). `index.html` has a fixed URL and points to those hashed chunks, so browsers must revalidate it (`no-cache`) to discover new deploys.
+</details>
+
+<details>
+<summary>2. What is the difference between `preload`, `prefetch`, and `preconnect`?</summary>
+
+`preconnect` opens DNS + TCP + TLS early to an origin. `preload` fetches a high-priority resource needed for the *current* page (like a critical font or LCP image). `prefetch` fetches a low-priority resource likely needed for a *future* navigation.
+</details>
+
+<details>
+<summary>3. Why does forgetting `crossorigin` on a font preload cause double downloads?</summary>
+
+Fonts are always fetched in CORS mode by CSS `@font-face`. A `<link rel="preload" as="font">` without `crossorigin` uses non-CORS credentials mode, so the browser treats them as two different requests and downloads the font twice.
+</details>
+
+<details>
+<summary>4. How does `staleTime` differ from `gcTime` in TanStack Query v5?</summary>
+
+`staleTime` determines how long cached data is considered fresh (avoiding background refetches). `gcTime` (formerly `cacheTime`) determines how long inactive query data remains in memory before garbage collection.
+</details>
+
+<details>
+<summary>5. How do you eliminate request waterfalls in React apps?</summary>
+
+Hoist fetches to route loaders or parent containers, run independent requests in parallel (`Promise.all` / `useQueries`), avoid nested fetch-on-mount components, and prefetch data alongside lazy chunks on hover/focus.
+</details>
+
+<details>
+<summary>6. Why should `api/` functions accept and forward `AbortSignal`?</summary>
+
+Forwarding `AbortSignal` lets TanStack Query and the browser cancel superseded requests (like rapid search-as-you-type or unmounted views), saving bandwidth and preventing race conditions.
+</details>
+
+<details>
+<summary>7. What is `stale-while-revalidate` in HTTP caching?</summary>
+
+`Cache-Control: max-age=60, stale-while-revalidate=300` lets the browser/CDN serve a slightly stale response immediately for instant UX while asynchronously refreshing it in the background.
+</details>
+
+<details>
+<summary>8. How does `keepPreviousData` improve perceived performance?</summary>
+
+In TanStack Query v5, `placeholderData: keepPreviousData` keeps the previous page or search results visible while the next queryKey fetches, preventing jarring blank states or skeleton flashes.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Configure Font Preload & API Preconnect</summary>
+
+Write the `<head>` tags to preconnect to `https://api.myapp.com` and preload `/fonts/app.woff2`.
 
 ```html
-<img src="/hero.webp" fetchpriority="high" alt="…" />          <!-- the LCP image -->
-<img src="/below-fold.webp" loading="lazy" fetchpriority="low" alt="…" />
+<!-- Solution -->
+<link rel="preconnect" href="https://api.myapp.com" crossorigin />
+<link rel="preload" href="/fonts/app.woff2" as="font" type="font/woff2" crossorigin />
 ```
+</details>
 
-## Images and fonts
+<details>
+<summary>Exercise 2 (Easy): Forward `AbortSignal` in an `ApiClient` Method</summary>
 
-Usually the heaviest bytes on the page. Covered in detail in [05 — Images](./05-bundle-optimization.md#images) and [Fonts](./05-bundle-optimization.md#fonts). The network-level essentials:
+Update a `fetchProjects` method so TanStack Query can cancel stale requests.
 
-- Serve correctly sized, modern-format images from a CDN.
-- `fetchpriority="high"` and **no lazy loading** for the LCP image; `loading="lazy"` for the rest.
-- Always include dimensions to prevent layout shift.
-- Preload at most the one or two critical fonts, and use `font-display: swap`.
+```ts
+// Solution
+export async function fetchProjects(query: string, signal?: AbortSignal) {
+  const res = await fetch(`/api/projects?q=${encodeURIComponent(query)}`, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+```
+</details>
 
-## Cut the API cost
+<details>
+<summary>Exercise 3 (Medium): Parallel Fetching in `api/`</summary>
 
-### Request less
+Replace two sequential `await` calls with `Promise.all` for a dashboard loader.
 
-- **Cache** with TanStack Query: sensible `staleTime`, no refetch on every mount ([04](../12-server-state/04-caching-and-synchronization.md#choosing-staletime)).
-- **Deduplicate**: identical simultaneous requests share one fetch (built into the query cache).
-- **Debounce** search-as-you-type so you don't fire a request per keystroke ([search state](../10-routing/06-search-filter-and-url-state.md#debounced-search-input)).
-- **Cancel** outdated requests by forwarding `AbortSignal` ([TanStack Query](../12-server-state/03-tanstack-query.md#the-query-function-context)).
-- Don't poll faster than the data changes. Prefer push where freshness matters ([realtime](../11-api-integration/06-realtime-communication.md)).
-- Avoid fetching on every render or inside loops (the N+1 request pattern: one request per list item).
+```ts
+// Solution
+export async function loadDashboardSummary(api: { getStats: () => Promise<unknown>; getAlerts: () => Promise<unknown> }) {
+  const [stats, alerts] = await Promise.all([api.getStats(), api.getAlerts()]);
+  return { stats, alerts };
+}
+```
+</details>
 
-### Request smaller
+<details>
+<summary>Exercise 4 (Medium): `queryOptions` with `keepPreviousData` & `staleTime`</summary>
 
-- **Paginate** ([pagination](../12-server-state/07-pagination-and-infinite-queries.md)) instead of returning entire collections.
-- **Select fields**: return what the screen needs (sparse fieldsets, a GraphQL query, a purpose-built endpoint). Large nested payloads that the UI barely uses waste bandwidth and parse time.
-- Compress responses (above).
-- Avoid sending the same large blob repeatedly. Use `ETag`/conditional requests.
+Create a paginated `queryOptions` factory that avoids skeleton flashes on page change.
 
-### Request earlier and in parallel
+```ts
+// Solution
+import { keepPreviousData, queryOptions } from "@tanstack/react-query";
 
-- Eliminate **waterfalls**: fetch at the route level with [loaders](../10-routing/05-route-data-loading.md) or hoisted queries, not nested fetch-on-mount components.
-- Start independent requests together; avoid sequential `await`s ([parallel fetching](../12-server-state/01-fetching-data.md#parallel-fetching)).
-- **Prefetch** what the user is likely to need next (hover on a link, the next page of results):
+export const usersPageQuery = (page: number, fetchPage: (p: number, s?: AbortSignal) => Promise<unknown>) =>
+  queryOptions({
+    queryKey: ["users", page] as const,
+    queryFn: ({ signal }) => fetchPage(page, signal),
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): React 19 `preload` Inside a `model/` Container</summary>
+
+Use `preload` from `react-dom` to hint a hero image when a feature container mounts.
 
 ```tsx
-<Link to={`/projects/${id}`} onMouseEnter={() => queryClient.prefetchQuery(projectQuery(id))}>
+// Solution
+import { preload } from "react-dom";
+
+export function HeroContainer() {
+  preload("/images/hero-main.avif", { as: "image", fetchPriority: "high" });
+  return <img src="/images/hero-main.avif" width={1200} height={600} alt="Dashboard" />;
+}
 ```
+</details>
 
-- Prefer one well-designed endpoint over three chained calls when the server can combine them.
+<details>
+<summary>Exercise 6 (Hard): Test `prefetchQuery` Wiring in `model/`</summary>
 
-### Fewer round trips to the server
+Write a Vitest test verifying `prefetchProject` populates the `QueryClient` cache.
 
-API latency is often dominated by **distance and number of round trips**. Place APIs near users (regions, edge), reuse connections, and combine calls where it makes sense.
+```ts
+// Solution
+import { QueryClient } from "@tanstack/react-query";
+import { expect, it, vi } from "vitest";
+import { projectDetailQuery, type ProjectApiClient } from "./projectQueries";
 
-## Perceived performance
+it("warms the query cache on prefetch", async () => {
+  const qc = new QueryClient();
+  const fake: ProjectApiClient = {
+    list: vi.fn(),
+    getById: vi.fn().mockResolvedValue({ id: "p1", name: "Core", updatedAt: "2026-12-01" }),
+  };
+  await qc.prefetchQuery(projectDetailQuery(fake, "p1"));
+  expect(qc.getQueryData(["projects", "detail", "p1"])).toEqual({
+    id: "p1",
+    name: "Core",
+    updatedAt: "2026-12-01",
+  });
+});
+```
+</details>
 
-A response that takes 600 ms can *feel* instant or slow depending on the UI.
+---
 
-- **Show something immediately**: [skeletons](../12-server-state/02-loading-and-error-states.md) that match the final layout, not blank screens or full-page spinners.
-- **Keep old content visible** while new content loads (`keepPreviousData`, transitions) instead of flashing empty.
-- **Optimistic updates** for frequent, low-risk writes ([06](../12-server-state/06-optimistic-updates.md)).
-- **Instant feedback**: disable and show progress on the clicked button right away.
-- **Stream** content when the server supports it (server rendering with Suspense, [SSR](../15-concurrent-and-modern-react/07-server-components-and-ssr.md)).
-- **Prioritize above-the-fold** content; defer the rest.
-- Avoid layout shift as things load (reserved space, image dimensions).
-
-## Offline and flaky networks
-
-Real users have slow, intermittent connections.
-
-- Handle failures gracefully with retry and clear messaging ([error handling](../11-api-integration/05-api-error-handling.md)).
-- Test with throttling and "Offline" in DevTools.
-- A **service worker** can cache the app shell and static assets so repeat visits load without the network, and enable offline reading. It adds real complexity (cache invalidation, update flows), so adopt it deliberately, ideally via a well-maintained tool, rather than hand-rolling it.
-- Don't assume `navigator.onLine` is accurate: a device can report "online" while having no actual connectivity.
-
-## Third-party requests
-
-Analytics, fonts from third-party CDNs, embeds, and widgets add DNS lookups, connections, and blocking scripts you don't control.
-
-- Self-host fonts and critical assets when possible (removes a connection and a point of failure).
-- Load non-essential scripts with `async`/`defer`, after interaction, or when visible.
-- `preconnect` only to third-party origins you genuinely need early.
-- Audit the Network panel's "Domain" column: every extra origin has a cost.
-
-## A practical checklist
-
-1. Static assets: hashed filenames, `immutable` long cache; `index.html` set to `no-cache`.
-2. Brotli/gzip enabled for text assets and API responses; HTTP/2 or 3 on.
-3. LCP image: right size and format, `fetchpriority="high"`, not lazy-loaded.
-4. Fonts: subset WOFF2, `font-display: swap`, at most one or two preloaded.
-5. `preconnect` to the API/CDN origin if requests start early.
-6. No data waterfalls; queries and loaders start in parallel; likely-next data prefetched.
-7. Search debounced; stale requests canceled; no polling faster than needed.
-8. Responses paginated and trimmed to what the UI uses.
-9. A good `staleTime` per query type to avoid pointless refetches.
-10. Skeletons and optimistic UI for the perceived-speed wins.
-
-## Common mistakes
-
-- **No long-term caching for hashed assets**, or caching `index.html` for long (users stuck on old versions).
-- **Uncompressed text responses** (missing `content-encoding`).
-- **Waterfalls**: chained fetches, nested fetch-on-mount components, lazy chunk then data.
-- **Preloading everything**, so the critical resources compete with the unimportant ones.
-- **Lazy-loading the LCP image** or leaving off `width`/`height`.
-- **Missing `crossorigin` on font preloads**, causing double downloads.
-- **Request per keystroke** with no debounce or cancellation.
-- **Over-fetching**: returning whole collections or huge nested objects for a small UI.
-- **Polling too frequently**, or when push would do.
-- **Many third-party origins and blocking scripts.**
-- **Testing only on fast office Wi-Fi.**
-- **Treating the Lighthouse network suggestions as the goal** instead of improving real user experience.
-
-## Quick summary
-
-- Reduce requests, shrink payloads, and **start important work earlier**, then make the remaining waiting feel fast.
-- **Cache aggressively**: hashed assets `immutable` for a year, `index.html` revalidated; use `ETag`, `stale-while-revalidate`, and the TanStack Query cache for API data.
-- **Compress** text (Brotli/gzip) and run HTTP/2 or 3; don't micro-bundle for HTTP/1.1.
-- Use **resource hints** (`preconnect`, `preload`, `prefetch`, `fetchpriority`) sparingly and correctly, especially for the LCP image and critical fonts.
-- Eliminate waterfalls, fetch in parallel, paginate and trim payloads, debounce, cancel, and prefetch on intent.
-- Invest in perceived performance (skeletons, kept content, optimistic UI) and in resilience on slow networks.
-
-## Next
-
-Continue to [15 — Concurrent and modern React](../15-concurrent-and-modern-react/README.md).
+**Navigation:** [← Previous: 05 — Bundle Optimization](./05-bundle-optimization.md) | [Module Index](./README.md) | [Next: 07 — React Compiler in Practice →](./07-react-compiler-in-practice.md)

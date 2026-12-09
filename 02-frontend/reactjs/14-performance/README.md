@@ -23,10 +23,10 @@ Always start with [00 — Profiling and measuring](./00-profiling-and-measuring.
 
 - **Profile with Scientific Rigor**: Use Chrome DevTools, React DevTools Profiler, and Core Web Vitals (LCP, INP, CLS) to isolate bottlenecks.
 - **Eliminate Wasted Renders**: Restructure component state, colocate state, and implement composition patterns before reaching for memoization.
-- **Understand Manual vs Auto Memoization**: Master `memo`, `useMemo`, and `useCallback`, understanding when they prevent re-renders versus when they add useless memory overhead.
-- **Master the React Compiler**: Configure `babel-plugin-react-compiler` and `eslint-plugin-react-compiler` to auto-memoize components and reactive scopes.
-- **Implement Virtualization**: Render 100,000+ items smoothly at 60fps using TanStack Virtual.
-- **Optimize Bundles & Code Splitting**: Split routes with `React.lazy`, analyze bundles with visualizers, and eliminate duplicate dependencies.
+- **Understand Manual vs Auto Memoization**: Master `memo`, `useMemo`, and `useCallback`, understanding when they help as targeted escape hatches versus when React Compiler 1.0 handles them automatically.
+- **Master React Compiler 1.0**: Configure `babel-plugin-react-compiler` and `eslint-plugin-react-hooks` (v7+) to auto-memoize components and reactive scopes.
+- **Implement Virtualization**: Render 100,000+ items smoothly at 60fps using TanStack Virtual 3.14.
+- **Optimize Bundles & Code Splitting**: Split routes with `React.lazy`, analyze Vite 8.4 (Rolldown) bundles with visualizers, and eliminate duplicate dependencies.
 - **Offload Compute with Web Workers**: Offload heavy CPU tasks (parsing, crypto, image processing) to Web Workers using Comlink to keep INP < 16ms.
 
 ---
@@ -40,7 +40,7 @@ Always start with [00 — Profiling and measuring](./00-profiling-and-measuring.
 | 02 | [02-memoization.md](./02-memoization.md) | `memo`, `useMemo`, `useCallback`: when they help, when they hurt | Manual Memoization |
 | 03 | [03-code-splitting-and-lazy-loading.md](./03-code-splitting-and-lazy-loading.md) | `import()`, `React.lazy`, route-level splitting, chunk recovery | Code Splitting |
 | 04 | [04-virtualization.md](./04-virtualization.md) | Rendering only what's visible, dynamic measurements | TanStack Virtual |
-| 05 | [05-bundle-optimization.md](./05-bundle-optimization.md) | Analyzing and shrinking bundles, tree shaking, lodash-es | Vite / Rollup |
+| 05 | [05-bundle-optimization.md](./05-bundle-optimization.md) | Analyzing and shrinking bundles, tree shaking, lodash-es | Vite 8.4 / Rolldown |
 | 06 | [06-network-performance.md](./06-network-performance.md) | Caching, compression, resource hints, modern image formats | Network & Assets |
 | 07 | [07-react-compiler-in-practice.md](./07-react-compiler-in-practice.md) | React Compiler, HIR dataflow, auto-memoization, ESLint rules, bailouts | React Compiler |
 | 08 | [08-web-workers-with-react.md](./08-web-workers-with-react.md) | Background multithreading, Comlink, zero-copy Transferable ArrayBuffers | Web Workers / Comlink |

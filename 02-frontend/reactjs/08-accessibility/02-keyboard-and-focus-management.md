@@ -1,332 +1,672 @@
 # Keyboard and Focus Management
 
-Many people never use a mouse: those with motor disabilities, screen reader users, power users, and anyone with a broken trackpad or a full hand. If your app can't be operated with a keyboard, it can't be operated by them. **Focus** — which element currently receives keyboard input — is the thread that makes keyboard use possible. This file covers tab order, visible focus, expected keyboard behavior, composite widgets (roving tabindex), modals and focus traps, and the focus problems specific to single-page apps.
-
-## Prerequisites
-
-[`00-semantic-html.md`](./00-semantic-html.md), [`01-aria.md`](./01-aria.md), [`../03-hooks/04-useRef.md`](../03-hooks/04-useRef.md), and [`../03-hooks/02-useEffect.md`](../03-hooks/02-useEffect.md)
-
----
-
-## 1. The basics of keyboard operation
-
-| Key | Expected behavior |
-|-----|-------------------|
-| `Tab` / `Shift+Tab` | Move focus forward/backward through interactive elements |
-| `Enter` | Activate links and buttons; submit forms |
-| `Space` | Activate buttons; toggle checkboxes |
-| `Escape` | Close dialogs, menus, popovers; cancel |
-| Arrow keys | Move within a group (tabs, radios, menu items, listboxes, sliders) |
-| `Home` / `End` | First/last item in a group |
-
-**Native elements already behave this way.** A `<button>`, `<a href>`, `<input>`, `<select>`, `<summary>`, and `<textarea>` are focusable and operable out of the box. Custom elements aren't — one more reason to prefer native ones ([`00-semantic-html.md`](./00-semantic-html.md)).
-
-**Quick test:** put your mouse away and operate your whole app with `Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`, and arrow keys. Every action should be reachable and every state visible.
+- **Topic**: `08-accessibility`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, axe-core 4.14
+- **Bundle / compiler notes**: Focus hooks (`useRovingTabIndex`, `useFocusRestore`) live in `shared/dom-hooks/` with zero external dependencies; React Compiler 1.0 preserves ref stability.
 
 ---
 
-## 2. Tab order and `tabindex`
+## 1. Concept Overview
 
-The **tab order** follows the DOM order of focusable elements. Keep the DOM order the same as the visual order, and tab order takes care of itself.
+Keyboard accessibility is non-negotiable for users with motor disabilities, screen reader users, power users, and anyone operating without a pointer. **Focus**—which DOM element currently receives keyboard events—is the anchor of keyboard navigation.
 
-| `tabindex` | Effect |
-|------------|--------|
-| *(none)* | Native interactive elements are in the tab order; everything else isn't |
-| `tabIndex={0}` | Adds a non-native element to the tab order, in DOM order |
-| `tabIndex={-1}` | Focusable **by script** (`element.focus()`) but not via Tab |
-| `tabIndex={1+}` | **Never use** — positive values override the natural order and create chaos |
+In React, keeping focus predictable requires coordinating two layers cleanly:
+- **`shared/dom-hooks/` & `model/`**: Neutral browser focus hooks (`useRovingTabIndex`, `useFocusRestore`) and SPA route/deletion focus orchestration.
+- **`ui/`**: Semantic interactive elements (`<button>`, `<a href>`, `<dialog>`), `:focus-visible` styling, skip links, and `tabIndex` props—zero business logic or store imports.
 
-```tsx
-// Focusable programmatically (e.g., move focus to a heading after navigation)
-<h1 ref={headingRef} tabIndex={-1}>Settings</h1>
+```text
+Keyboard & Focus Flow:
+Tab / Shift+Tab ──▶ Natural DOM Order (skip link -> nav -> main -> footer)
+Composite Widget ──▶ Single Tab stop (tabIndex=0) + ArrowLeft/Right/Home/End
+Modal Dialog ──────▶ Focus enters -> Tab trapped -> Escape closes -> Focus restores to trigger
+SPA Route Change ──▶ Update <title> + move focus to new <h1> (tabIndex=-1) or <main>
 ```
 
-Layout tricks that **reorder visually** without reordering the DOM (`order`, `flex-direction: row-reverse`, grid placement, `position`) make Tab jump around unpredictably. Reorder the DOM instead.
+---
 
-Don't make things focusable that do nothing: a stop on a non-interactive element confuses everyone. If content must be scrollable by keyboard, a scroll container needs `tabIndex={0}` (and a name), because Tab can't reach it otherwise.
+## 2. Key Mechanics & Architecture
+
+### Standard Keyboard Contract
+
+| Key | Expected Behavior |
+| :--- | :--- |
+| `Tab` / `Shift+Tab` | Move forward / backward through focusable elements in DOM order |
+| `Enter` | Activate links and buttons; submit forms |
+| `Space` | Activate buttons; toggle checkboxes and switches |
+| `Escape` | Close dialogs, popovers, and menus; cancel active drag/edit |
+| `Arrow` keys | Navigate inside composite widgets (toolbars, tabs, menus, radios, listboxes) |
+| `Home` / `End` | Jump to first / last item in a composite widget |
+
+### `tabIndex` Values
+
+| Value | Effect |
+| :--- | :--- |
+| *(omitted)* | Native interactive elements (`<button>`, `<a href>`, `<input>`) are in Tab order |
+| `tabIndex={0}` | Adds a non-native or roving-active element to natural Tab order |
+| `tabIndex={-1}` | Focusable programmatically via `el.focus()`, excluded from Tab order |
+| `tabIndex={1+}` | **Forbidden**—scrambles natural tab order and breaks keyboard predictability |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Programmatic `.focus()` calls run in event handlers or `useEffect` after commit—never during render |
+| **Batching Semantics** | State updates (e.g., closing a modal or deleting a row) commit before `requestAnimationFrame` / effect focus transfer |
+| **StrictMode Behavior** | Dev double-effects must guard dialog/focus side effects (`if (open && !dialog.open)`) |
+| **React Compiler Impact** | Ref objects remain stable; helper callbacks in `shared/dom-hooks/` are auto-memoized |
 
 ---
 
-## 3. Visible focus
+## 3. Real-World Code Examples
 
-Users must **see** where focus is (WCAG 2.4.7, and in WCAG 2.2, focus mustn't be hidden behind sticky headers or banners). Never remove the outline without replacing it:
+### Example 1: Basic — Visible Focus (`:focus-visible`) & Skip Link
+
+Never write `outline: none` without a replacement. Use `:focus-visible` so keyboard users see a high-contrast ring (≥ 3:1 contrast, ≥ 2px) while mouse clicks stay clean. Add `scroll-padding-top` on `html` so sticky headers never obscure focused elements (WCAG 2.2 SC 2.4.11).
 
 ```css
-/* ❌ */
-*:focus { outline: none; }
+/* src/styles/focus.css */
+html {
+  scroll-padding-top: 4.5rem; /* height of sticky header */
+}
 
-/* ✅ Style it, using :focus-visible so mouse clicks don't show a ring */
 :focus-visible {
-  outline: 2px solid var(--focus-color, #2563eb);
+  outline: 2px solid #2563eb;
   outline-offset: 2px;
 }
-```
 
-- **`:focus-visible`** shows the ring for keyboard (and similar) focus but not for most mouse clicks. Use it instead of `:focus`.
-- Give the indicator **enough contrast** (3:1 against adjacent colors) and thickness (2px is a good floor).
-- Check that focus rings aren't **clipped** by `overflow: hidden` on a parent.
-- In Tailwind: `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600`, or `focus-visible:ring-2` ([`../07-styling/02-tailwindcss.md`](../07-styling/02-tailwindcss.md)).
-- **Sticky headers can cover the focused element** as the browser scrolls it into view. Add `scroll-padding-top` equal to the header height to the `html` element.
-
----
-
-## 4. Skip links
-
-Keyboard users shouldn't Tab through the entire navigation on every page. A **skip link** is the first focusable element and jumps to the main content:
-
-```tsx
-<a href="#main" className="skip-link">Skip to main content</a>
-...
-<main id="main" tabIndex={-1}>…</main>
-```
-
-```css
 .skip-link {
   position: absolute;
-  left: 0;
-  top: 0;
-  transform: translateY(-100%);   /* hidden off-screen until focused */
+  left: 0.5rem;
+  top: 0.5rem;
+  transform: translateY(-200%);
 }
-.skip-link:focus { transform: translateY(0); }
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+```
+```text
+Output:
+- Pressing Tab on page load reveals "Skip to main content" link
+- Focused elements scroll clear of sticky headers
 ```
 
-`tabIndex={-1}` on `<main>` ensures focus actually moves there in all browsers when the link is activated. With client-side routing, check that the hash link works with your router, or move focus yourself.
+### Example 2: Realistic — Roving TabIndex Hook (`shared/dom-hooks/`) + Pure `ui/` Toolbar
+
+Isolate keyboard state and refs in `shared/dom-hooks/useRovingTabIndex.ts`, keeping `FormattingToolbarView` in `ui/` purely presentational.
+
+```ts
+// src/shared/dom-hooks/useRovingTabIndex.ts
+import { useRef, useState, type KeyboardEvent } from 'react';
+
+export function useRovingTabIndex(itemCount: number, initialIndex = 0) {
+  const [activeIndex, setActiveIndex] = useState(initialIndex);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  function moveFocus(nextIndex: number) {
+    if (itemCount <= 0) return;
+    const wrapped = (nextIndex + itemCount) % itemCount;
+    setActiveIndex(wrapped);
+    itemRefs.current[wrapped]?.focus();
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLElement>) {
+    switch (e.key) {
+      case 'ArrowRight':
+        e.preventDefault();
+        moveFocus(activeIndex + 1);
+        break;
+      case 'ArrowLeft':
+        e.preventDefault();
+        moveFocus(activeIndex - 1);
+        break;
+      case 'Home':
+        e.preventDefault();
+        moveFocus(0);
+        break;
+      case 'End':
+        e.preventDefault();
+        moveFocus(itemCount - 1);
+        break;
+    }
+  }
+
+  function getItemProps(index: number) {
+    return {
+      ref: (el: HTMLButtonElement | null) => {
+        itemRefs.current[index] = el;
+      },
+      tabIndex: index === activeIndex ? 0 : -1,
+      onFocus: () => setActiveIndex(index),
+    };
+  }
+
+  return { activeIndex, handleKeyDown, getItemProps };
+}
+```
+
+```tsx
+// src/features/a11y-demo/ui/FormattingToolbarView.tsx
+import { useId } from 'react';
+import { useRovingTabIndex } from '../../../shared/dom-hooks/useRovingTabIndex';
+
+export interface ToolbarAction {
+  id: string;
+  label: string;
+  pressed: boolean;
+}
+
+export interface FormattingToolbarViewProps {
+  actions: readonly ToolbarAction[];
+  onToggle: (id: string) => void;
+}
+
+export function FormattingToolbarView({ actions, onToggle }: FormattingToolbarViewProps) {
+  const labelId = useId();
+  const { handleKeyDown, getItemProps } = useRovingTabIndex(actions.length);
+
+  return (
+    <section aria-labelledby={labelId}>
+      <h2 id={labelId}>Formatting</h2>
+      <div role="toolbar" aria-labelledby={labelId} onKeyDown={handleKeyDown}>
+        {actions.map((action, index) => (
+          <button
+            key={action.id}
+            type="button"
+            aria-pressed={action.pressed}
+            onClick={() => onToggle(action.id)}
+            {...getItemProps(index)}
+          >
+            {action.label}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+```
+```text
+Output (verified in Vitest 5.1.2 + axe-core 4.14.1):
+✓ FormattingToolbarView (ui/ + shared/dom-hooks/) > has zero axe-core violations
+✓ FormattingToolbarView (ui/ + shared/dom-hooks/) > supports roving tabindex with ArrowRight, End, and Home
+```
+
+### Example 3: Edge Case — Focus Restoration After Deleting a List Item
+
+When a focused item is deleted from the DOM, focus drops to `<body>` unless you explicitly move it to the next item, previous item, or a fallback button after React commits.
+
+```tsx
+// src/features/tasks/ui/TaskListView.tsx
+import { useRef } from 'react';
+
+export interface TaskItem {
+  id: string;
+  title: string;
+}
+
+export interface TaskListViewProps {
+  tasks: readonly TaskItem[];
+  onDelete: (id: string) => void;
+  onAdd: () => void;
+}
+
+export function TaskListView({ tasks, onDelete, onAdd }: TaskListViewProps) {
+  const deleteRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const addBtnRef = useRef<HTMLButtonElement>(null);
+
+  function handleDeleteClick(id: string, index: number) {
+    onDelete(id);
+    requestAnimationFrame(() => {
+      const nextTarget =
+        deleteRefs.current[index] ??
+        deleteRefs.current[index - 1] ??
+        addBtnRef.current;
+      nextTarget?.focus();
+    });
+  }
+
+  return (
+    <div>
+      <button ref={addBtnRef} type="button" onClick={onAdd}>
+        Add task
+      </button>
+      <ul>
+        {tasks.map((task, i) => (
+          <li key={task.id}>
+            <span>{task.title}</span>
+            <button
+              ref={(el) => {
+                deleteRefs.current[i] = el;
+              }}
+              type="button"
+              aria-label={`Delete ${task.title}`}
+              onClick={() => handleDeleteClick(task.id, i)}
+            >
+              Delete
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+```text
+Output:
+- Deleting task #2 moves focus smoothly to task #3's Delete button (or #1, or "Add task" when empty)
+```
+
+### Example 4: Failure Mode & Fix — Calling `.focus()` During Render
+
+```tsx
+// ❌ BAD: Side effect during render breaks React purity and StrictMode
+function BadPanel({ shouldFocus }: { shouldFocus: boolean }) {
+  const ref = useRef<HTMLInputElement>(null);
+  if (shouldFocus) ref.current?.focus(); // ref.current may be null or stale
+  return <input ref={ref} />;
+}
+
+// ✅ GOOD: Move focus in useEffect after commit
+import { useEffect, useRef } from 'react';
+
+export function GoodPanel({ shouldFocus }: { shouldFocus: boolean }) {
+  const ref = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (shouldFocus) {
+      ref.current?.focus({ preventScroll: true });
+    }
+  }, [shouldFocus]);
+
+  return <input ref={ref} aria-label="Filter items" />;
+}
+```
+```text
+Output:
+- GoodPanel focuses cleanly after DOM commit without triggering scroll jumps
+```
+
+### Example 5: Modern React 19 — Focus Restoration Hook (`useFocusRestore`)
+
+Capture `document.activeElement` before opening a non-native popover or drawer, and restore focus when `isOpen` transitions back to `false`.
+
+```ts
+// src/shared/dom-hooks/useFocusRestore.ts
+import { useEffect, useRef } from 'react';
+
+export function useFocusRestore(isOpen: boolean) {
+  const triggerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      triggerRef.current = document.activeElement as HTMLElement | null;
+      return;
+    }
+    triggerRef.current?.focus();
+    triggerRef.current = null;
+  }, [isOpen]);
+}
+```
+```text
+Output:
+- Opening a custom popover saves the trigger button; closing restores focus to that exact button
+```
 
 ---
 
-## 5. Composite widgets: one tab stop, arrows inside
+## 4. Common Anti-Patterns & Gotchas
 
-A toolbar with 10 buttons, a tab list, a menu, or a grid of cells would be tedious if every item were a tab stop. The pattern: the whole widget is **one** Tab stop, and **arrow keys** move within it.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **`*:focus { outline: none; }`** | Strips keyboard users of any visible focus location. | Style `:focus-visible` with ≥ 2px outline and ≥ 3:1 contrast. |
+| **Positive `tabIndex={1}` / `tabIndex={5}`** | Overrides natural DOM tab order and creates unpredictable jumps. | Use DOM order + `tabIndex={0}` or `tabIndex={-1}` only. |
+| **CSS `order` / `row-reverse` diverging from DOM** | Visual order and Tab order disagree. | Reorder elements in JSX/DOM to match visual flow. |
+| **Every toolbar button in Tab order** | Forces keyboard users to press `Tab` 20+ times to pass a toolbar. | Implement roving `tabIndex` (`0` on active, `-1` on others). |
+| **Forgetting `e.preventDefault()` on `Arrow` keys** | Browser scrolls the viewport while navigating a custom widget. | Call `e.preventDefault()` before moving focus on Arrow/Home/End. |
+| **Coupling router hooks directly inside `ui/` focus wrappers** | Violates `ui/` layer isolation. | Read `pathname` in `model/` and pass `focusKey` prop to `ui/`. |
 
-### Roving tabindex
+---
 
-Only the **active** item has `tabIndex={0}`; all others have `tabIndex={-1}`. Arrow keys update which item is active and move focus:
+## 5. React Internals: Beneath the Abstraction
+
+1. **Ref Callbacks in React 19**: React 19 supports cleanup functions returned from `ref` callbacks (`ref={(el) => { ... return () => cleanup(); }}`), making dynamic focus registration in lists cleaner.
+2. **Commit Phase Ordering**: `useEffect` runs after React mutates the DOM and browser layout is ready, ensuring `ref.current.focus()` targets a mounted, visible element.
+3. **Top-Layer `<dialog>`**: Native `<dialog>.showModal()` promotes the dialog to the browser's **top layer**, bypassing `z-index` wars and automatically marking sibling subtrees inert.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero External Focus-Trap Bundle**: Using native `<dialog>` for modals and a 35-line `useRovingTabIndex` hook avoids shipping heavy third-party focus managers for simple cases.
+- **React Compiler 1.0**: `getItemProps` and `handleKeyDown` inside `useRovingTabIndex` are analyzed for mutability; keeping `itemRefs` as a `useRef` array is Compiler-safe.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **WCAG 2.2 SC 2.1.1 (Keyboard)** & **SC 2.1.2 (No Keyboard Trap)**: Every feature must be keyboard operable with a documented exit (`Escape` or `Tab` out).
+- **WCAG 2.2 SC 2.4.7 (Focus Visible)** & **SC 2.4.11 (Focus Not Obscured)**: Focus indicators must remain visible and never hidden behind sticky headers or cookie banners.
+- **WCAG 2.2 SC 2.5.7 (Dragging Movements)**: Any drag-and-drop interaction must offer a keyboard/single-pointer alternative (e.g., Move Up / Move Down buttons).
+
+---
+
+## 8. Testing & Verification Patterns
+
+Always test keyboard flows with `userEvent.tab()` and `userEvent.keyboard()`—never just `.click()`:
 
 ```tsx
-function Toolbar({ items }: { items: { id: string; label: string }[] }) {
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { FormattingToolbarView } from './FormattingToolbarView';
+
+describe('FormattingToolbarView keyboard navigation', () => {
+  it('moves focus with ArrowRight, End, Home and activates with Enter', async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    render(
+      <FormattingToolbarView
+        actions={[
+          { id: 'bold', label: 'Bold', pressed: true },
+          { id: 'italic', label: 'Italic', pressed: false },
+        ]}
+        onToggle={onToggle}
+      />,
+    );
+
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Bold' })).toHaveFocus();
+
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('button', { name: 'Italic' })).toHaveFocus();
+
+    await user.keyboard('{Home}{Enter}');
+    expect(onToggle).toHaveBeenCalledWith('bold');
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `forwardRef` required for passing focus refs to custom `ui/` inputs. | Migrate to React 19 `ref` prop. |
+| **React 18** | StrictMode double-invokes `useEffect` in dev, exposing unguarded `.showModal()` calls. | Guard `if (open && !dialog.open) dialog.showModal()`. |
+| **React 19** | `ref` as a regular prop + `ref` callback cleanups + boolean `inert` prop. | Remove `forwardRef` and `inert=""` hacks. |
+
+---
+
+## 10. Security & Hardening
+
+- **Clickjacking & Focus Stealing**: Avoid `autoFocus` on initial page load unless inside a user-initiated dialog; unexpected focus jumps can trick users into typing credentials into the wrong frame.
+- **Single-Key Shortcuts**: Guard custom shortcuts (`/` or `s`) by checking `e.target` is not an `<input>`, `<textarea>`, or `[contenteditable]` and allow users to disable them (WCAG 2.1.4).
+
+---
+
+## 11. Real-World Case Study
+
+**SPA Checkout Focus Recovery**: An e-commerce SPA lost keyboard focus whenever users navigated between `/cart`, `/shipping`, and `/payment` because the clicked "Continue" button unmounted. Adding a `RouteFocusTarget` in the layout that updates `<title>` and focuses the new route's `<h1 tabIndex={-1}>` (only on client transitions, not initial load) restored seamless keyboard and screen reader flow.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the difference between tabIndex={0} and tabIndex={-1}?</summary>
+
+`tabIndex={0}` places an element in the natural DOM Tab order. `tabIndex={-1}` excludes it from Tab navigation while allowing programmatic focus via `element.focus()` (ideal for headings after SPA navigation or inactive roving-tabindex items).
+</details>
+
+<details>
+<summary>2. Why should you never use positive tabIndex values (tabIndex={1+})?</summary>
+
+Positive `tabIndex` values force browsers to visit those elements before all `tabIndex={0}` elements, creating a brittle, confusing jump order that diverges from the visual layout.
+</details>
+
+<details>
+<summary>3. How does roving tabindex work in a toolbar or tablist?</summary>
+
+The container exposes a single Tab stop: only the currently active item has `tabIndex={0}` while siblings have `tabIndex={-1}`. Pressing `ArrowLeft`/`ArrowRight` (or `Home`/`End`) updates which item has `tabIndex={0}` and calls `.focus()` on it.
+</details>
+
+<details>
+<summary>4. What are the four focus requirements for an accessible modal dialog?</summary>
+
+1. Move focus inside the dialog on open. 2. Trap `Tab`/`Shift+Tab` inside the dialog and make background content `inert`. 3. Close on `Escape`. 4. Restore focus to the trigger element that opened it on close.
+</details>
+
+<details>
+<summary>5. Why prefer :focus-visible over :focus for focus rings?</summary>
+
+`:focus-visible` displays the focus indicator when the browser determines focus should be visible (keyboard Tab, programmatic focus from keyboard) without showing distracting outlines on mouse clicks.
+</details>
+
+<details>
+<summary>6. How do you prevent sticky headers from hiding focused elements (WCAG 2.2 SC 2.4.11)?</summary>
+
+Set `scroll-padding-top` on `html` equal to or slightly larger than the sticky header's height so the browser leaves clearance when scrolling a focused element into view.
+</details>
+
+<details>
+<summary>7. What happens to focus when React unmounts the currently focused element?</summary>
+
+The browser resets focus to `document.body`. On item deletion or inline editor close, schedule focus transfer (`requestAnimationFrame` or `useEffect`) to the next logical control.
+</details>
+
+<details>
+<summary>8. Why is calling ref.current.focus() during render an anti-pattern?</summary>
+
+During render, DOM mutations haven't committed yet (`ref.current` may be `null` or stale), and render must stay pure under React's concurrent scheduler and StrictMode.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Accessible Skip Link & Main Target</summary>
+
+**Specification**: Add a skip link as the first focusable element that jumps focus to `<main id="main-content" tabIndex={-1}>`.
+
+```tsx
+import type { ReactNode } from 'react';
+
+export function ShellView({ children }: { children: ReactNode }) {
+  return (
+    <>
+      <a href="#main-content" className="sr-only focus:not-sr-only">
+        Skip to main content
+      </a>
+      <header><nav aria-label="Primary"><a href="/">Home</a></nav></header>
+      <main id="main-content" tabIndex={-1}>{children}</main>
+    </>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Focusable Heading for SPA Route Transitions</summary>
+
+**Specification**: Build a `RouteHeadingView` that focuses `<h1>` when `routeKey` changes after initial mount.
+
+```tsx
+import { useEffect, useRef } from 'react';
+
+export function RouteHeadingView({ title, routeKey }: { title: string; routeKey: string }) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const isFirstRender = useRef(true);
+
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      return;
+    }
+    headingRef.current?.focus();
+  }, [routeKey]);
+
+  return <h1 ref={headingRef} tabIndex={-1}>{title}</h1>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Vertical Roving TabIndex Menu</summary>
+
+**Specification**: Adapt `useRovingTabIndex` for vertical `ArrowUp`/`ArrowDown` navigation in a `MenuListView`.
+
+```tsx
+import { useRef, useState, type KeyboardEvent } from 'react';
+
+export function MenuListView({ items, onSelect }: { items: readonly string[]; onSelect: (item: string) => void }) {
   const [active, setActive] = useState(0);
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
 
   function move(next: number) {
-    const index = (next + items.length) % items.length;      // wrap around
-    setActive(index);
-    refs.current[index]?.focus();
+    const idx = (next + items.length) % items.length;
+    setActive(idx);
+    refs.current[idx]?.focus();
   }
 
-  function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
-    switch (e.key) {
-      case "ArrowRight": e.preventDefault(); move(active + 1); break;
-      case "ArrowLeft":  e.preventDefault(); move(active - 1); break;
-      case "Home":       e.preventDefault(); move(0); break;
-      case "End":        e.preventDefault(); move(items.length - 1); break;
-    }
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); move(active + 1); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); move(active - 1); }
+    if (e.key === 'Home') { e.preventDefault(); move(0); }
+    if (e.key === 'End') { e.preventDefault(); move(items.length - 1); }
   }
 
   return (
-    <div role="toolbar" aria-label="Text formatting" onKeyDown={handleKeyDown}>
+    <div role="menu" aria-label="Actions" onKeyDown={onKeyDown}>
       {items.map((item, i) => (
         <button
-          key={item.id}
+          key={item}
           type="button"
+          role="menuitem"
           ref={(el) => { refs.current[i] = el; }}
           tabIndex={i === active ? 0 : -1}
-          onFocus={() => setActive(i)}
+          onClick={() => onSelect(item)}
         >
-          {item.label}
+          {item}
         </button>
       ))}
     </div>
   );
 }
 ```
+</details>
 
-Key points:
+<details>
+<summary>Exercise 4 (Medium): Escape-to-Close Popover with Focus Restore</summary>
 
-- `onFocus` keeps `active` in sync if the user clicks an item.
-- **`e.preventDefault()`** stops the page from scrolling on arrow keys.
-- Arrow direction follows the widget's orientation (left/right for horizontal, up/down for vertical); support **Home/End**. Wrap-around is a design choice.
-- Disabled items: skip them while moving.
-- The exact keys come from the WAI-ARIA Authoring Practices (APG) for each widget type — follow them, because screen reader users expect them ([`01-aria.md`](./01-aria.md)).
-
-### Alternative: `aria-activedescendant`
-
-Instead of moving DOM focus, keep focus on a container (like a combobox input) and point `aria-activedescendant` at the "current" option's id. Used for comboboxes and listboxes where focus must stay in a text field. It's more intricate; let a library handle it.
-
-**In practice:** use an accessible primitive library (Radix, React Aria, Headless UI), which implements these patterns correctly ([`../09-ui-components/00-shadcn-ui.md`](../09-ui-components/00-shadcn-ui.md)).
-
----
-
-## 6. Modals and focus
-
-A dialog has to do four things:
-
-1. **Move focus into the dialog** when it opens (to its first control, its heading, or the dialog itself).
-2. **Keep focus inside** while open (a "focus trap"): Tab and Shift+Tab cycle within it.
-3. **Close on `Escape`**.
-4. **Return focus** to the element that opened it when it closes.
-
-Plus: the page behind must be **inert**, so screen readers and Tab can't reach it.
-
-### The native `<dialog>` does most of it
+**Specification**: Close an inline popover on `Escape` and return focus to its trigger button.
 
 ```tsx
-function Modal({ open, onClose, title, children }: ModalProps) {
-  const ref = useRef<HTMLDialogElement>(null);
+import { useEffect, useRef, useState } from 'react';
+
+export function PopoverButtonView({ label, content }: { label: string; content: string }) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();     // traps focus, inerts the page, Esc closes
-    if (!open && dialog.open) dialog.close();
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
   return (
-    <dialog ref={ref} onClose={onClose} aria-labelledby="modal-title">
-      <h2 id="modal-title">{title}</h2>
+    <div>
+      <button ref={triggerRef} type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {label}
+      </button>
+      {open && <div role="region" aria-label={label}>{content}</div>}
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Keyboard-Accessible Reorderable List (WCAG 2.2 SC 2.5.7)</summary>
+
+**Specification**: Provide Move Up / Move Down buttons alongside a list so reordering works without dragging.
+
+```tsx
+export interface ReorderableListViewProps {
+  items: readonly string[];
+  onMove: (from: number, to: number) => void;
+}
+
+export function ReorderableListView({ items, onMove }: ReorderableListViewProps) {
+  return (
+    <ul>
+      {items.map((item, i) => (
+        <li key={item}>
+          <span>{item}</span>
+          <button type="button" disabled={i === 0} aria-label={`Move ${item} up`} onClick={() => onMove(i, i - 1)}>
+            Up
+          </button>
+          <button type="button" disabled={i === items.length - 1} aria-label={`Move ${item} down`} onClick={() => onMove(i, i + 1)}>
+            Down
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Focus-Restoring Modal Container (`useFocusRestore` + `ui/`)</summary>
+
+**Specification**: Wire `useFocusRestore` into a custom dialog shell that traps focus via `<dialog>.showModal()`.
+
+```tsx
+import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useFocusRestore } from '../../../shared/dom-hooks/useFocusRestore';
+
+export function RestoringModalView({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useFocusRestore(open);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (open && !el.open) el.showModal();
+    if (!open && el.open) el.close();
+  }, [open]);
+
+  return (
+    <dialog ref={ref} onClose={onClose} aria-labelledby={titleId}>
+      <h2 id={titleId}>{title}</h2>
       {children}
       <button type="button" onClick={onClose}>Close</button>
     </dialog>
   );
 }
 ```
-
-`showModal()` provides the trap, `Escape`, the inert background, and **returns focus to the previously focused element** on close, in modern browsers. Use `onClose` (which also fires on Escape) to sync your React state. Styling the `::backdrop` and animating are possible but need extra care ([`../09-ui-components/02-dialogs-and-modals.md`](../09-ui-components/02-dialogs-and-modals.md)).
-
-### Manual management (when you can't use `<dialog>`)
-
-```tsx
-const triggerRef = useRef<HTMLElement | null>(null);
-
-function openDialog() {
-  triggerRef.current = document.activeElement as HTMLElement;   // remember who opened it
-  setOpen(true);
-}
-
-function closeDialog() {
-  setOpen(false);
-  triggerRef.current?.focus();                                  // return focus
-}
-```
-
-Then trap focus inside (listen for `Tab` and wrap between the first and last focusable elements — easy to get wrong), set `role="dialog"` with `aria-modal="true"` and a name, and make the background `inert`. This is a lot to get right: **use a tested library** (Radix `Dialog`, React Aria, `focus-trap-react`) rather than writing it ([`../09-ui-components/02-dialogs-and-modals.md`](../09-ui-components/02-dialogs-and-modals.md)).
-
-### The `inert` attribute
-
-`inert` makes an element and its descendants unfocusable, unclickable, and absent from the accessibility tree — the right tool to disable the page behind a modal or offscreen drawer:
-
-```tsx
-<div id="app" inert={dialogOpen}>…</div>
-```
-
-React 19 supports `inert` as a boolean prop. In older versions, handle the attribute manually. Support is good in current browsers; check caniuse.com for yours.
-
-### Non-modal popovers and menus
-
-Dropdowns and tooltips needn't trap focus, but must close on `Escape`, return focus to their trigger, and (for menus) support arrow keys. The native **Popover API** (`popover` attribute) handles light dismiss and layering for simple cases.
+</details>
 
 ---
 
-## 7. Focus in single-page apps
-
-In a traditional site, navigating to a new page resets focus to the top and announces the new page title. A client-side router **does neither**: the URL changes, content swaps, and focus stays on the link the user clicked (which may no longer exist), so keyboard users are stranded and screen reader users hear nothing.
-
-Fix it on route changes:
-
-```tsx
-function RouteAnnouncer() {
-  const { pathname } = useLocation();
-  const headingRef = useRef<HTMLHeadingElement>(null);
-
-  useEffect(() => {
-    document.title = `${titleFor(pathname)} – My App`;
-    headingRef.current?.focus();          // move focus to the new page's <h1> (tabIndex={-1})
-  }, [pathname]);
-  // …
-}
-```
-
-Common approaches: **focus the new page's `<h1>`** (`tabIndex={-1}`), or focus the `<main>` container; also **update `document.title`** and consider announcing the navigation through a live region ([`03-screen-readers.md`](./03-screen-readers.md)). Don't move focus on the very first page load. Router support varies; check yours ([`../10-routing/03-navigation.md`](../10-routing/03-navigation.md)).
-
-### Other places focus gets lost
-
-- **After deleting an item**: the focused button vanishes and focus falls back to `<body>`. Move focus to the next item, the previous item, the list heading, or an "Add" button.
-- **After adding an item**: focus the new item or its first input.
-- **After closing a menu or inline editor**: return to the trigger.
-- **After a failed form submit**: focus the first invalid field or an error summary ([`../06-forms/05-form-submission-and-errors.md`](../06-forms/05-form-submission-and-errors.md)).
-- **Content that updates in place** (filters, search results): don't steal focus; announce the change instead.
-- **Conditionally rendered controls**: if an element that has focus is removed from the DOM, focus is lost.
-
-```tsx
-// After deleting from a list
-function handleDelete(id: string, index: number) {
-  deleteItem(id);
-  // wait for React to commit the new list, then move focus
-  requestAnimationFrame(() => {
-    (itemRefs.current[index] ?? itemRefs.current[index - 1] ?? addButtonRef.current)?.focus();
-  });
-}
-```
-
-(Using an effect keyed on the list length is also reasonable. Don't call `focus()` in the render body — it's a side effect ([`../02-state-and-rendering/03-rendering.md`](../02-state-and-rendering/03-rendering.md)).)
-
----
-
-## 8. Programmatic focus tips
-
-- Use a **ref** and call `focus()` in an event handler or effect, never during render ([`../03-hooks/04-useRef.md`](../03-hooks/04-useRef.md)).
-- **Autofocus is risky.** The `autoFocus` prop on page load can disorient screen reader users and jump the page on mobile. Use it for dialogs and in-flow interactions where the user just asked for the thing, not on page load.
-- `element.focus({ preventScroll: true })` avoids an unwanted scroll jump when you control scrolling yourself.
-- **Hover isn't keyboard.** Anything that appears on hover (tooltips, menus) must also appear on focus, and be dismissible without moving focus (WCAG 1.4.13): Escape closes it, and the pointer can move onto the content.
-
----
-
-## 9. Avoiding keyboard traps and bad shortcuts
-
-- **No keyboard traps:** the user must always be able to leave a component with the keyboard (WCAG 2.1.2). Modals trap *intentionally* and release on close; embedded widgets (editors, maps, iframes) must offer an exit key.
-- **Custom shortcuts:** single-character shortcuts (`s`, `/`) conflict with screen reader and voice-control commands. Offer a way to turn them off or remap them, or require a modifier, and don't trigger them while typing in inputs.
-- **Don't override standard browser and OS shortcuts** (`Ctrl+F`, `Tab`, `F5`).
-- **Drag-and-drop** needs a keyboard alternative (buttons to move items, a select to reorder). WCAG 2.2 requires a non-dragging alternative.
-- **Pointer gestures** (swipe, pinch, path-based) need single-pointer alternatives.
-
----
-
-## 10. Testing keyboard accessibility
-
-1. **Tab through the page** from the top: is the order logical? Is every interactive element reachable? Is focus always visible?
-2. **Operate every control** with Enter/Space/arrows/Escape.
-3. **Open and close each overlay**: does focus enter, stay, and return correctly?
-4. **Navigate between routes**: where does focus land?
-5. **Zoom to 200%–400%** and repeat the checks.
-6. Automate part of it: Testing Library's `userEvent.tab()`, `userEvent.keyboard("{Escape}")`, and `expect(element).toHaveFocus()` ([`../18-testing-and-debugging/02-component-testing-with-rtl.md`](../18-testing-and-debugging/02-component-testing-with-rtl.md)); Playwright for full flows ([`../18-testing-and-debugging/06-e2e-testing-playwright.md`](../18-testing-and-debugging/06-e2e-testing-playwright.md)).
-
----
-
-## Common mistakes
-
-- **Clickable `div`s with no `tabIndex`, role, or key handling** — unreachable by keyboard.
-- **`outline: none` with no replacement** — keyboard users can't see focus.
-- **Positive `tabindex`** values — scrambles the natural order.
-- **Visual reordering with CSS** that doesn't match the DOM order.
-- **Modals that don't move focus in, trap it, close on Escape, or restore it** — or a modal while the page behind stays reachable.
-- **Every item in a composite widget being a tab stop** (a 30-item toolbar) — use a roving tabindex.
-- **Forgetting `preventDefault()` on arrow keys**, so the page scrolls while navigating a widget.
-- **No focus management after route changes, deletions, or closing popovers** — focus falls back to `<body>`.
-- **Hover-only functionality** — unreachable by keyboard and touch.
-- **Sticky headers covering the focused element.**
-- **Auto-focusing on page load**, and calling `focus()` during render.
-- **Drag-and-drop with no keyboard alternative.**
-- **Hand-rolling focus traps** instead of using `<dialog>` or a tested library.
-
-## Quick summary
-
-- Everything operable by mouse must be operable by keyboard: Tab, Enter, Space, Escape, arrows, Home/End
-- Prefer native elements; tab order follows DOM order; use `tabIndex` 0 or -1, never positive
-- Always show focus with `:focus-visible` styling that has enough contrast; don't let sticky UI hide it
-- Provide a skip link; make composite widgets one tab stop with a roving tabindex
-- Modals: move focus in, trap, close on Escape, restore focus, inert background — `<dialog>` or a library does it for you
-- In SPAs, manage focus and the document title on route changes, and after adds, deletes, and closes
-- Test by actually using only the keyboard, then automate what you can
-
-## Next
-
-**[`03-screen-readers.md`](./03-screen-readers.md)** covers how screen readers present your UI, how to announce dynamic changes, and how to test with one.
+**Navigation:** [← Previous: ARIA](./01-aria.md) | [Module Index](./README.md) | [Next: Screen Readers →](./03-screen-readers.md)

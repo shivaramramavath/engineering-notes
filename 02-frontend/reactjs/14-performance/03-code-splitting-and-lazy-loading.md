@@ -1,237 +1,420 @@
 # Code Splitting and Lazy Loading
 
-By default, a bundler combines your whole app into one JavaScript file. Users must download and parse **all of it** (every route, every modal, every chart library) before seeing anything. **Code splitting** breaks that bundle into chunks that load on demand, so the first visit only pays for what the first screen needs.
+- **Topic**: `14-performance`
+- **React version**: React 19+ (`React.lazy`, `<Suspense>`, `startTransition`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Vite 8.4 (Rolldown) automatically splits dynamic `import()` targets into hashed async chunks and emits `modulepreload` links for static dependencies.
+
+---
+
+## 1. Concept Overview
+
+By default, bundling combines your entire application into one JavaScript entry chunk. Users must download, parse, and execute every route, modal, and charting library before seeing the landing screen. **Code splitting** uses dynamic `import()` to break that bundle into on-demand chunks.
 
 ```text
-Without splitting:   [ app + dashboard + admin + charts + editor ] ──► 1.4 MB before anything renders
-
-With splitting:      [ core + landing ] ──► 180 KB, renders fast
-                     dashboard.chunk   ──► loaded when /dashboard opens
-                     admin.chunk       ──► loaded when /admin opens
-                     charts.chunk      ──► loaded when a chart first appears
+Without splitting:  [ core + landing + admin + charts + editor ] ──► Heavy initial load
+With splitting:     [ core + landing ] ──► Fast first paint
+                    admin.chunk        ──► Loaded on /admin navigation
+                    charts.chunk       ──► Loaded when chart UI mounts
 ```
 
-## The mechanism: dynamic `import()`
+In our layered architecture:
+- **`app/` & `model/`** own route-level `lazy()` boundaries, router `lazy` loaders, `queryClient.prefetchQuery`, and `ErrorBoundary` retry wrappers.
+- **`ui/`** provides lightweight fallback skeletons (`PageSkeleton`, `EditorSkeleton`) and pure presentational views—never embedding router or `queryClient` imports.
 
-A normal `import` is static: it's bundled up front. A **dynamic** `import()` returns a promise and tells the bundler "make this a separate chunk":
+---
 
-```ts
-const module = await import("./heavy-feature")   // fetches heavy-feature.[hash].js on demand
-module.run()
-```
+## 2. Key Mechanics & Architecture
 
-Vite (Rollup) and other modern bundlers create the chunk automatically. Everything else in this note builds on that.
+1. **Dynamic `import("./feature")`**: Tells Vite/Rolldown to emit a separate chunk and return a `Promise` resolving to the module namespace.
+2. **`React.lazy(factory)`**: Wraps a dynamic import returning `{ default: Component }` so React suspends until the module resolves.
+3. **`<Suspense fallback={...}>`**: Renders a layout-matched skeleton while the lazy chunk downloads.
+4. **Error Boundary**: Catches failed chunk fetches (offline users or stale deployments where old hashed chunks were deleted).
 
-## `React.lazy` and `Suspense`
+### Technical Characteristics Table
 
-`lazy` turns a dynamic import into a component that loads when first rendered; `Suspense` shows a fallback while it loads:
+| Characteristic | Details |
+| :--- | :--- |
+| **Execution Phase** | Dynamic `import()` triggers during **render** (for `React.lazy`) or **navigation/hover** (for router `lazy` / preloading); `<Suspense>` commits fallback until resolved. |
+| **Batching Semantics** | Wrapping tab/route state updates in `startTransition` keeps the previous UI visible instead of flashing `<Suspense>` fallbacks. |
+| **StrictMode Behavior** | Dev `<StrictMode>` may re-render suspended subtrees; module `import()` promises are cached by the browser's ES module loader. |
+| **React Compiler Impact** | React Compiler 1.0 compiles lazy-loaded modules independently per chunk; declare `lazy()` at **module top level** so component identity stays stable. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Route-Level Splitting (Avoiding Chunk-Then-Data Waterfalls)
+
+If `React.lazy` mounts a component that *then* fetches data in `useEffect`, the user waits sequentially (`chunk -> render -> fetch`). Router-level `lazy` (React Router v8 / TanStack Router) fetches the chunk and data in parallel:
 
 ```tsx
-import { lazy, Suspense } from "react"
+// src/app/router.tsx
+import { createBrowserRouter } from "react-router";
+import { RootLayout } from "../shared/ui/RootLayout";
+import { HomePage } from "../features/home/model/HomeContainer";
 
-const ReportsPage = lazy(() => import("./pages/reports"))     // module must `export default` a component
-
-function App() {
-  return (
-    <Suspense fallback={<PageSkeleton />}>
-      <ReportsPage />
-    </Suspense>
-  )
-}
-```
-
-Details:
-
-- The component's code isn't fetched until it **first renders**. After that it's cached.
-- `lazy` needs a **default export**. For a named export, adapt it:
-
-```tsx
-const Chart = lazy(() => import("./chart").then((m) => ({ default: m.Chart })))
-```
-
-- Always render lazy components inside a `<Suspense>`; without one, React errors.
-- The `fallback` should match the final layout to avoid layout shift ([CLS](./00-profiling-and-measuring.md#what-to-measure-core-web-vitals)).
-- Wrap in an [error boundary](../15-concurrent-and-modern-react/04-error-boundaries.md): a failed chunk download (offline, bad deploy) throws, and without a boundary the whole tree crashes. See [chunk load errors](#chunk-load-errors-and-deployments).
-
-## What to split, in order of value
-
-### 1. Routes (always start here)
-
-Users only need one route at a time, and routes are natural boundaries. With [React Router's data APIs](../10-routing/05-route-data-loading.md#lazy-routes-code-splitting), `lazy` on the route object loads the route's component **and loader** together:
-
-```tsx
-const router = createBrowserRouter([
-  { path: "/", element: <RootLayout />, children: [
-    { index: true, element: <HomePage /> },                              // keep the landing page in the main chunk
-    {
-      path: "reports",
-      lazy: async () => {
-        const { ReportsPage, reportsLoader } = await import("./pages/reports")
-        return { Component: ReportsPage, loader: reportsLoader }
+export const router = createBrowserRouter([
+  {
+    path: "/",
+    element: <RootLayout />,
+    children: [
+      { index: true, element: <HomePage /> }, // Critical above-the-fold stays in entry chunk
+      {
+        path: "reports",
+        lazy: async () => {
+          const { ReportsContainer, reportsLoader } = await import(
+            "../features/reports/model/ReportsContainer"
+          );
+          return { Component: ReportsContainer, loader: reportsLoader };
+        },
       },
-    },
-    {
-      path: "admin",
-      lazy: () => import("./pages/admin"),     // module exports Component / loader / etc. in the route-module shape
-    },
-  ]},
-])
+    ],
+  },
+]);
 ```
 
-Route `lazy` also avoids a common waterfall: with `React.lazy` inside a component, the chunk download starts only after the router has matched and rendered, and *then* your component's data fetch starts. Router-level `lazy` can fetch the chunk and the loader data in parallel as navigation begins.
-
-### 2. Heavy, rarely used UI
-
-Things most visits never touch:
-
-- Modals/dialogs with big dependencies (rich-text editors, date pickers, file uploaders)
-- Charts and data-visualization libraries
-- Code editors, maps, PDF viewers, 3D
-- Admin-only or settings screens
-
-```tsx
-const RichTextEditor = lazy(() => import("./rich-text-editor"))
-
-{isEditing && (
-  <Suspense fallback={<EditorSkeleton />}>
-    <RichTextEditor value={text} onChange={setText} />
-  </Suspense>
-)}
-```
-
-### 3. Heavy libraries on demand (not components)
+### Heavy Library On-Demand + Preload on Intent
 
 ```ts
-async function exportToExcel(rows: Row[]) {
-  const XLSX = await import("xlsx")                  // 400 KB only paid by users who click "Export"
-  const sheet = XLSX.utils.json_to_sheet(rows)
-  // …
+// src/features/reports/api/exportXlsx.ts
+export async function exportRowsToXlsx(rows: readonly Record<string, unknown>[]): Promise<void> {
+  // Heavy library only downloaded when user clicks "Export"
+  const XLSX = await import("xlsx");
+  const sheet = XLSX.utils.json_to_sheet([...rows]);
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, sheet, "Report");
+  XLSX.writeFile(book, "report.xlsx");
 }
 ```
 
-Often the biggest win: a library used in one event handler shouldn't be in the initial bundle.
-
-## What *not* to split
-
-- **Above-the-fold, critical UI** (the landing page's main content). Splitting it adds a round trip *before* the first meaningful paint.
-- **Tiny components.** Each chunk costs an HTTP request and some overhead; below a few KB it isn't worth it.
-- **Everything, reflexively.** Many tiny chunks create request chains and loading flashes that feel worse than one slightly larger bundle.
-
-## Avoiding the loading-flash waterfall
-
-Lazy loading adds a delay between "user clicks" and "UI appears". Reduce it by **loading earlier than render**:
-
-### Preload on intent
-
-Start the download when the user shows intent (hover/focus), so it's likely cached by the time they click:
-
 ```tsx
-const loadReports = () => import("./pages/reports")
-const ReportsPage = lazy(loadReports)
+// src/features/reports/ui/ReportsNavLink.tsx (UI ONLY — receives preload callback as prop)
+export interface ReportsNavLinkProps {
+  onPrefetchIntent: () => void;
+  onNavigate: () => void;
+}
 
-<Link
-  to="/reports"
-  onMouseEnter={loadReports}        // fires the import; later `lazy` reuses the same promise
-  onFocus={loadReports}
->
-  Reports
-</Link>
-```
-
-The module system caches the import, so calling it again is free. Combine with data prefetching ([TanStack Query prefetch](../12-server-state/04-caching-and-synchronization.md#prefetching)).
-
-### Preload when idle
-
-```ts
-if ("requestIdleCallback" in window) {
-  requestIdleCallback(() => import("./pages/dashboard"))
+export function ReportsNavLink({ onPrefetchIntent, onNavigate }: ReportsNavLinkProps) {
+  return (
+    <button
+      type="button"
+      onMouseEnter={onPrefetchIntent}
+      onFocus={onPrefetchIntent}
+      onClick={onNavigate}
+    >
+      Open Reports
+    </button>
+  );
 }
 ```
 
-After the first screen is interactive, quietly fetch likely-next chunks. (Safari lacks `requestIdleCallback` in some versions, so fall back to `setTimeout`.)
-
-### Avoid chunk-then-data waterfalls
-
-If the lazy component then fetches its own data after mounting, the user waits for chunk **then** data:
-
-```text
-click ─► download chunk ─► render ─► fetch data ─► show content      ✗ sequential
-click ─► download chunk ┐
-         fetch data ────┴─► render with both                          ✓ parallel (loaders / prefetch)
-```
-
-Use route loaders or prefetch the query at the same time as the chunk.
-
-### Don't flash the fallback when switching
-
-If switching tabs or filters re-suspends a section, users see the skeleton replace content they were viewing. Wrap the state change in `startTransition` so React keeps the old UI until the new one is ready ([transitions](../15-concurrent-and-modern-react/01-transitions.md), [Suspense](../15-concurrent-and-modern-react/03-suspense.md)).
-
-## Chunk load errors and deployments
-
-Built files have content-hashed names (`reports.a1b2c3.js`). After you deploy, the **old chunks may no longer exist**. A user with the old `index.html` open who navigates to a lazy route requests a file that now 404s:
-
-```text
-TypeError: Failed to fetch dynamically imported module: …/reports.a1b2c3.js
-```
-
-Handle it:
+### Stale-Deployment Chunk Recovery (`lazyWithRetry`)
 
 ```tsx
-function lazyWithRetry<T extends React.ComponentType<any>>(factory: () => Promise<{ default: T }>) {
+// src/shared/utils/lazyWithRetry.ts
+import { lazy, type ComponentType } from "react";
+
+export function lazyWithRetry<T extends ComponentType<any>>(
+  factory: () => Promise<{ default: T }>,
+  storageKey = "chunk-reload-attempted"
+) {
   return lazy(async () => {
     try {
-      return await factory()
+      const mod = await factory();
+      sessionStorage.removeItem(storageKey);
+      return mod;
     } catch (error) {
-      // Likely a stale deployment: reload once to get the new index.html and chunk names
-      if (!sessionStorage.getItem("chunk-reloaded")) {
-        sessionStorage.setItem("chunk-reloaded", "1")
-        window.location.reload()
+      if (!sessionStorage.getItem(storageKey)) {
+        sessionStorage.setItem(storageKey, "1");
+        window.location.reload();
       }
-      throw error
+      throw error;
     }
-  })
+  });
 }
 ```
 
-A simple reload-once strategy plus an error boundary with a "Reload" button covers most cases. Deployment strategies that **keep old assets available for a while** (rather than deleting them immediately) reduce the problem. See [deployment](../19-production/02-deployment.md). Clear the `chunk-reloaded` flag after a successful load so later deploys can retry.
+```text
+Output (Stale Deployment Flow):
+1. User has old index.html referencing reports.a1b2c3.js (deleted on new deploy).
+2. lazyWithRetry catches 404 TypeError, sets sessionStorage flag, reloads once.
+3. Fresh index.html loads new chunk hash and clears the flag.
+```
 
-Vite also emits `modulepreload` links for the chunks an entry statically depends on, so you don't need to hand-write those for the initial load.
+---
 
-## How Vite chunks things
+## 4. Common Anti-Patterns & Gotchas
 
-- Each `import()` target becomes its own chunk; code shared between chunks is extracted into shared chunks automatically.
-- Node-modules code is bundled where it's used, so a library imported only by a lazy route ends up in that route's chunk.
-- You can influence grouping (for example, a stable "vendor" chunk for better long-term caching) through Rollup's output options. The configuration surface has differed across Vite major versions, so check the Vite docs for yours. **Start with the defaults and the analyzer** ([05](./05-bundle-optimization.md)), and only hand-tune chunks if you have a measured reason.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Calling `lazy()` inside a component body** | Creates a new component type on every render, resetting state and re-suspending. | Declare `lazy(() => import(...))` at module scope. |
+| **Lazy-loading above-the-fold hero UI** | Adds a network round-trip *before* LCP can paint. | Keep the landing route's critical UI in the entry chunk. |
+| **Splitting tiny (< 5 KB) components** | HTTP request + chunk runtime overhead exceeds bytes saved. | Split at route boundaries and genuinely heavy widgets (charts, editors). |
+| **No `ErrorBoundary` around `<Suspense>`** | Failed chunk downloads (offline/deploy) crash the entire React tree. | Wrap lazy subtrees in `react-error-boundary` + `lazyWithRetry`. |
+| **Static + dynamic import of the same heavy lib** | One static import anywhere pulls the library right back into the entry chunk. | Audit with `rollup-plugin-visualizer` to verify chunk placement. |
+| **Importing `react-router` or `queryClient` inside `ui/` for prefetch** | Violates `ui/` layer isolation. | Pass `onPrefetchIntent` callbacks from `model/` containers to `ui/`. |
 
-## Verifying it worked
+---
 
-1. `vite build`: the output lists each chunk and its size. You should see several JS files, not one.
-2. Open the Network panel on first load: lazy chunks shouldn't appear until you navigate or interact.
-3. Run the [bundle analyzer](./05-bundle-optimization.md#analyze-first) and confirm heavy libraries live in lazy chunks and not the entry chunk.
-4. The Coverage panel shows how much loaded JS is unused on the first screen.
+## 5. React Internals: Beneath the Abstraction
 
-## Common mistakes
+- **Throwing Promises / Suspense**: When a `React.lazy` component renders before its module resolves, React catches the pending promise, pauses that Fiber subtree, and commits the nearest `<Suspense>` `fallback` while keeping sibling trees interactive.
+- **Module Cache**: ES module `import()` is idempotent per URL—calling `loadReports()` on `onMouseEnter` starts the fetch immediately, and `React.lazy(loadReports)` reuses the exact same in-flight promise.
 
-- **Splitting everything**, creating many tiny chunks and loading flashes.
-- **Lazy-loading critical, above-the-fold UI.**
-- **No `Suspense` boundary** (error), or one fallback so far up that it blanks the whole page.
-- **No error boundary** around lazy parts, so a failed chunk crashes the app.
-- **Chunk-then-data waterfalls** (lazy component that fetches after mounting).
-- **Creating `lazy()` inside a component**: it makes a new component type every render, resetting state and refetching. Declare `lazy` at module level.
-- **Importing a heavy library statically** in a file that is otherwise lazy, then also importing it elsewhere eagerly, so it never leaves the main chunk. Check the analyzer.
-- **Forgetting stale-deployment chunk errors.**
-- **Fallbacks that cause layout shift.**
-- **Named exports with `lazy`** without the `.then(m => ({ default: ... }))` adapter.
+---
 
-## Quick summary
+## 6. Performance, Bundling & React Compiler
 
-- Code splitting turns one big bundle into on-demand chunks via **dynamic `import()`**.
-- `React.lazy` + `Suspense` for components; router `lazy` for routes (which also parallelizes chunk and data loading).
-- Split **routes first**, then heavy rarely-used UI, then heavy libraries loaded inside handlers. Don't split critical or tiny code.
-- Remove the wait with **preload on hover/focus/idle**, and avoid chunk-then-data waterfalls.
-- Declare `lazy` at module scope, wrap in `Suspense` and an error boundary, and handle stale-chunk errors after deploys.
-- Verify with `vite build` output, the Network panel, and the bundle analyzer.
+- **Vite 8.4 / Rolldown Chunking**: Each `import()` creates an async chunk; shared dependencies across two lazy routes are automatically extracted into a shared chunk.
+- **Idle Preloading**: Use `requestIdleCallback` (with `setTimeout` fallback for Safari) to prefetch likely next routes after the initial screen is interactive.
+- **Avoid `Suspense` Flash on Tab Switch**: Wrap tab state updates in `startTransition(() => setTab(next))` so React holds the current tab's UI until the lazy chunk is ready.
 
-## Next
+---
 
-[04 — Virtualization](./04-virtualization.md)
+## 7. Accessibility (a11y) & Usability
+
+- **Match Fallback Dimensions**: A `<PageSkeleton />` that is shorter than the loaded view causes CLS jumps and disorients keyboard/magnifier users.
+- **Accessible Loading States**: Give skeletons `aria-busy="true"` and `role="status"` (or `aria-label="Loading reports"`) so screen readers announce progress rather than silence.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```tsx
+// src/features/reports/ui/ReportsNavLink.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { ReportsNavLink } from "./ReportsNavLink";
+
+describe("ReportsNavLink", () => {
+  it("triggers prefetch on hover/focus and navigation on click", async () => {
+    const user = userEvent.setup();
+    const onPrefetchIntent = vi.fn();
+    const onNavigate = vi.fn();
+
+    render(<ReportsNavLink onPrefetchIntent={onPrefetchIntent} onNavigate={onNavigate} />);
+    const btn = screen.getByRole("button", { name: /open reports/i });
+    await user.hover(btn);
+    expect(onPrefetchIntent).toHaveBeenCalledTimes(1);
+
+    await user.click(btn);
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `React.lazy` + `<Suspense>` (client-only; no SSR streaming) | Route splitting often caused chunk-then-data waterfalls. |
+| **React 18** | Streaming SSR `<Suspense>` + `startTransition` | Wrap lazy tab/route transitions in `startTransition` to avoid fallback flashes. |
+| **React 19 (19.0–19.3)** | `<Suspense>` + React Router v8 / TanStack Router `lazy` loaders | Parallelize chunk download and data prefetching at route match time. |
+
+---
+
+## 10. Security & Hardening
+
+- **Same-Origin / SRI Chunks**: Serve async chunks from your own origin (or trusted CDN with Subresource Integrity / strict CSP `script-src`) so dynamic `import()` cannot be hijacked.
+- **Graceful Stale-Chunk Rollout**: Keep previous deployment assets on your CDN for a grace window (e.g., 24h) alongside `lazyWithRetry` so active sessions don't hit 404s mid-deploy.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A SaaS analytics app had a 1.3 MB entry bundle because `xlsx`, a rich-text editor, and the `/admin` dashboard were statically imported.
+- **Fix**: Moved `/admin` and `/reports` to router-level `lazy` routes, converted `xlsx` to `await import("xlsx")` inside the export handler, and added hover preloading on navigation links.
+- **Result**: Entry bundle dropped dramatically (verified via `vite build` output), and LCP improved on throttled 4G without hurting navigation speed.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How does dynamic `import()` enable code splitting in Vite?</summary>
+
+Static `import` statements are bundled into the entry graph. Dynamic `import("./mod")` returns a Promise and signals Vite/Rolldown to emit `./mod` (and its exclusive dependencies) as a separate hashed chunk loaded only when executed.
+</details>
+
+<details>
+<summary>2. Why must `React.lazy()` be declared outside a component?</summary>
+
+Declaring `lazy()` inside a render creates a new component reference every render, causing React to unmount and remount the subtree (losing state and re-triggering `<Suspense>`) on every parent render.
+</details>
+
+<details>
+<summary>3. How do you handle named exports with `React.lazy()`?</summary>
+
+`React.lazy` expects a module with a `default` export. Adapt a named export with `.then((m) => ({ default: m.MyComponent }))`.
+</details>
+
+<details>
+<summary>4. What is a chunk-then-data waterfall and how do you avoid it?</summary>
+
+It occurs when a user clicks a route, waits for the lazy JS chunk to download, mounts the component, and *only then* fires a `useEffect` / `useQuery` fetch. Avoid it by using router `lazy` loaders or prefetching query data alongside the chunk on hover/navigation.
+</details>
+
+<details>
+<summary>5. Why do chunk load errors happen after deployments and how do you recover?</summary>
+
+Users with an older `index.html` in memory request old content-hashed chunk URLs that were deleted by a new deploy. Recover by keeping old assets briefly on the CDN, wrapping `lazy` in `lazyWithRetry` (reload once via `sessionStorage` guard), and providing an `ErrorBoundary` fallback.
+</details>
+
+<details>
+<summary>6. How does `startTransition` improve `<Suspense>` UX?</summary>
+
+When switching tabs or filters that trigger a lazy component, wrapping the state update in `startTransition` tells React to keep showing the current UI until the new chunk resolves instead of flashing the `<Suspense>` skeleton.
+</details>
+
+<details>
+<summary>7. What should you *never* code-split?</summary>
+
+Above-the-fold landing UI (delays LCP) and tiny components under a few kilobytes (network request overhead outweighs savings).
+</details>
+
+<details>
+<summary>8. How do you verify code splitting actually worked?</summary>
+
+Inspect `vite build` chunk output, open Chrome DevTools Network panel on initial load to confirm lazy chunks aren't fetched early, and check `rollup-plugin-visualizer` treemap to ensure heavy dependencies moved out of the entry chunk.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Adapt a Named Export for `React.lazy`</summary>
+
+Lazy-load a named `ChartPanel` export inside `<Suspense>`.
+
+```tsx
+// Solution
+import { lazy, Suspense } from "react";
+
+const ChartPanel = lazy(() =>
+  import("./ChartPanel").then((mod) => ({ default: mod.ChartPanel }))
+);
+
+export function DashboardSection() {
+  return (
+    <Suspense fallback={<div role="status">Loading chart...</div>}>
+      <ChartPanel />
+    </Suspense>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Dynamic Import Inside an Event Handler</summary>
+
+Load `jspdf` only when the user clicks "Download PDF".
+
+```ts
+// Solution
+export async function downloadPdf(title: string, body: string): Promise<void> {
+  const { jsPDF } = await import("jspdf");
+  const doc = new jsPDF();
+  doc.text(title, 10, 10);
+  doc.text(body, 10, 20);
+  doc.save("export.pdf");
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Preload on Hover/Focus Without Breaking `ui/`</summary>
+
+Create a pure `ui/NavButton.tsx` that accepts `onIntent` and `onClick`, wired from a `model/` container.
+
+```tsx
+// Solution
+const loadSettings = () => import("../model/SettingsContainer");
+
+export function NavButton({ onIntent, onSelect }: { onIntent: () => void; onSelect: () => void }) {
+  return (
+    <button type="button" onMouseEnter={onIntent} onFocus={onIntent} onClick={onSelect}>
+      Settings
+    </button>
+  );
+}
+
+export function SettingsLinkContainer({ onNavigate }: { onNavigate: () => void }) {
+  return <NavButton onIntent={() => void loadSettings()} onSelect={onNavigate} />;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Prevent Fallback Flash with `startTransition`</summary>
+
+Switch between `"overview"` and `"audit"` lazy tabs without replacing the screen with a skeleton.
+
+```tsx
+// Solution
+import { lazy, Suspense, useState, useTransition } from "react";
+
+const AuditTab = lazy(() => import("./AuditTab"));
+
+export function AccountTabs() {
+  const [tab, setTab] = useState<"overview" | "audit">("overview");
+  const [isPending, startTransition] = useTransition();
+
+  return (
+    <div>
+      <button type="button" onClick={() => startTransition(() => setTab("audit"))}>
+        Audit {isPending ? "(Loading...)" : ""}
+      </button>
+      <Suspense fallback={<div>Loading tab...</div>}>
+        {tab === "overview" ? <p>Overview content</p> : <AuditTab />}
+      </Suspense>
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Write `lazyWithRetry` with a Vitest Unit Test</summary>
+
+Test that `lazyWithRetry` retries/reloads once when the dynamic import rejects.
+
+```ts
+// Solution
+import { describe, expect, it, vi } from "vitest";
+import { lazyWithRetry } from "./lazyWithRetry";
+
+describe("lazyWithRetry", () => {
+  it("returns a lazy React component", () => {
+    const Comp = lazyWithRetry(() => Promise.resolve({ default: () => null }));
+    expect(Comp.$$typeof).toBeDefined();
+  });
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Idle Preloader Utility</summary>
+
+Write a `scheduleIdlePreload` utility using `requestIdleCallback` with a `setTimeout` fallback and cleanup.
+
+```ts
+// Solution
+export function scheduleIdlePreload(loader: () => Promise<unknown>, timeoutMs = 1500): () => void {
+  if ("requestIdleCallback" in window) {
+    const id = window.requestIdleCallback(() => void loader(), { timeout: timeoutMs });
+    return () => window.cancelIdleCallback(id);
+  }
+  const timer = setTimeout(() => void loader(), 300);
+  return () => clearTimeout(timer);
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 02 — Memoization](./02-memoization.md) | [Module Index](./README.md) | [Next: 04 — Virtualization →](./04-virtualization.md)

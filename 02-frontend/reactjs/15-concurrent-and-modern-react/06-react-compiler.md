@@ -1,179 +1,426 @@
-# React Compiler
+# React Compiler 1.0
 
-The React Compiler is a **build-time tool that automatically memoizes your components and values**. It analyzes your code and inserts the equivalent of `memo`, `useMemo`, and `useCallback` where it can prove they're safe and useful, so you don't have to write them by hand ([memoization](../14-performance/02-memoization.md)).
+- **Topic**: `15-concurrent-and-modern-react`
+- **React version**: React 19+ (Compiler 1.0 Stable; supports React 17/18 via `react-compiler-runtime`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `babel-plugin-react-compiler` runs at build time with minimal runtime overhead (`react/compiler-runtime` in React 19). Compiler diagnostics are built into `eslint-plugin-react-hooks` (`^7.1.1+`); standalone `eslint-plugin-react-compiler` is deprecated.
 
-Its goal is to make the *default* way of writing React (plain, straightforward components) fast, instead of making you manually optimize.
+---
 
-> The compiler is a separate package that moves faster than React itself. The setup steps below are the shape of it, but confirm exact package names, options, and ESLint integration in the [React Compiler docs](https://react.dev/learn/react-compiler) for your versions.
+## 1. Concept Overview
 
-## What it does
+**React Compiler 1.0** is a build-time optimizing compiler that **automatically memoizes your components, values, and JSX**. Instead of manually wrapping expressions in `useMemo`, callbacks in `useCallback`, and components in `memo()`, you write plain, idiomatic React and the compiler inserts fine-grained memoization wherever it proves safety via static data-flow and mutability analysis.
 
-Without it, a re-rendering parent re-renders every child, and you memoize by hand to stop it:
-
-```tsx
-// Manual
-const visible = useMemo(() => items.filter(matches(query)), [items, query])
-const onSelect = useCallback((id: string) => select(id), [select])
-const Row = memo(RowImpl)
+```text
+Plain TSX/TS  ──►  React Compiler 1.0 (Babel/HIR pass)  ──►  Fine-grained memo cache ($[0], $[1]…)
+                   ├─ Checks Rules of React & purity
+                   └─ Skips unsafe components (surfaced by eslint-plugin-react-hooks)
 ```
 
-With the compiler, you write:
+In our layered architecture:
+- **`domain/`** pure functions are safe and fast to call inside `model/` or `ui/` transforms.
+- **`model/`** hooks return stable `{ state, actions }` objects and callbacks automatically without manual `useCallback` clutter.
+- **`ui/`** presentational components skip unnecessary re-renders automatically when their props haven't changed—even when paired with `useDeferredValue`.
 
-```tsx
-function List({ items, query }: Props) {
-  const visible = items.filter(matches(query))
-  const onSelect = (id: string) => select(id)
-  return visible.map((item) => <Row key={item.id} item={item} onSelect={onSelect} />)
-}
-```
+---
 
-and the compiler produces code that **caches `visible`, `onSelect`, and the JSX** keyed by their inputs, recomputing only when an input changes. It can even memoize in places hand-written hooks can't, like after an early return or inside conditionals.
+## 2. Key Mechanics & Architecture
 
-Under the hood it caches values in a per-component memo cache and skips work when the inputs are the same. It's **fine-grained**: individual values and JSX elements within a component, not just whole components.
+1. **Fine-Grained Value & JSX Memoization**: Unlike `React.memo` (which only caches the whole component output), the compiler memoizes individual expressions, callbacks, and JSX elements inside a component—even **after early returns or inside conditionals**.
+2. **ESLint Integration**: In ESLint 10 flat config (`eslint.config.js`), `eslint-plugin-react-hooks` (`^7.1.1`) includes the React Compiler rules in its `recommended` preset. Any Rules-of-React violation (mutating props, reading `ref.current` during render) is flagged directly in your editor.
+3. **Incremental Adoption**: Use `compilationMode: "annotation"` with `"use memo"` to opt in per component, or `"use no memo"` as a temporary escape hatch to opt out a legacy component while fixing violations.
 
-## Setup (Vite)
+### Technical Characteristics Table
 
-```bash
-npm install -D babel-plugin-react-compiler
-```
+| Characteristic | Behavior |
+|---|---|
+| **Execution Phase** | Build-time AST -> HIR (High-level Intermediate Representation) -> memo-cache codegen; zero extra runtime diffing. |
+| **Batching Semantics** | Caches values in a per-Fiber `useMemoCache` slot array (`$[i]`) keyed by `Object.is` dependency checks. |
+| **StrictMode Behavior** | Double-renders in dev still verify purity; compiled components skip redundant work when inputs match. |
+| **React Compiler Impact** | Replaces ~90% of manual `useMemo`, `useCallback`, and `memo()` usage; preserves existing manual hooks safely. |
 
-With `@vitejs/plugin-react`, add the Babel plugin:
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Vite 8 + ESLint 10 Setup
 
 ```ts
 // vite.config.ts
-import { defineConfig } from "vite"
-import react from "@vitejs/plugin-react"
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [
     react({
-      babel: { plugins: [["babel-plugin-react-compiler", {}]] },
+      babel: {
+        plugins: [["babel-plugin-react-compiler", {}]],
+      },
     }),
   ],
-})
+});
 ```
 
-Notes:
+```js
+// eslint.config.js (ESLint 10 Flat Config)
+import reactHooks from "eslint-plugin-react-hooks";
 
-- The compiler runs as a **Babel plugin** and must come **first** in the Babel plugin list.
-- Newer Vite templates and plugin versions may offer a more direct option, so check the docs for what your template uses.
-- It's designed for React 19. For **React 17/18** it also works with a small runtime package (`react-compiler-runtime`) and a `target` option in the config.
-- Next.js, Expo, and other frameworks have their own switches (often a single config flag).
+export default [
+  reactHooks.configs.flat.recommended,
+];
+```
 
-### ESLint
+### Example 2: Plain Layered Code Auto-Memoized (`domain/` + `model/` + `ui/`)
 
-Install the React Hooks ESLint plugin version that includes compiler-powered rules. Those rules flag code the compiler can't safely optimize (and Rules-of-React violations), so you find problems before they silently disable optimization. The rule packaging has changed over time (a standalone `eslint-plugin-react-compiler`, later folded into `eslint-plugin-react-hooks`), so follow the current docs.
+```ts
+// src/features/tasks/domain/filterTasks.ts
+export interface Task {
+  readonly id: string;
+  readonly title: string;
+  readonly done: boolean;
+}
 
-## It relies on the Rules of React
+export function filterTasks(tasks: readonly Task[], showDone: boolean): readonly Task[] {
+  return showDone ? tasks : tasks.filter((t) => !t.done);
+}
+```
 
-The compiler is only correct for code that follows the [Rules of React](../03-hooks/00-hook-rules.md):
+```ts
+// src/features/tasks/model/useTasksViewModel.ts
+import { useState } from "react";
+import { filterTasks, type Task } from "../domain/filterTasks";
 
-- **Components and hooks are pure**: same inputs, same output, with no side effects during render.
-- **Don't mutate props, state, or values from hooks** (or objects you've already passed to JSX or hooks).
-- **Follow the Rules of Hooks** (call them at the top level, in the same order).
+export function useTasksViewModel(tasks: readonly Task[]) {
+  const [showDone, setShowDone] = useState(false);
+  // Compiler 1.0 auto-memoizes `visibleTasks` and `toggleShowDone`
+  const visibleTasks = filterTasks(tasks, showDone);
+  const toggleShowDone = () => setShowDone((prev) => !prev);
 
-If code breaks the rules, the compiler **skips** that component (the best case) or, if the violation isn't detectable, can produce behavior that differs from what you expect. This is [the same purity](./00-concurrent-rendering.md#what-this-means-for-how-you-write-components) that concurrent rendering requires.
+  return { showDone, visibleTasks, toggleShowDone };
+}
+```
 
 ```tsx
-function Bad({ items }: { items: Item[] }) {
-  items.sort(byDate)            // ✗ mutates a prop: unsafe to memoize, may be skipped
-  return <List items={items} />
+// src/features/tasks/ui/TaskListView.tsx (UI ONLY — zero manual memo())
+export interface TaskListViewProps {
+  visibleTasks: readonly { id: string; title: string }[];
+  showDone: boolean;
+  onToggleShowDone: () => void;
 }
 
-function Good({ items }: { items: Item[] }) {
-  const sorted = items.toSorted(byDate)    // ✓ new array
-  return <List items={sorted} />
+export function TaskListView({
+  visibleTasks,
+  showDone,
+  onToggleShowDone,
+}: TaskListViewProps) {
+  return (
+    <section>
+      <button type="button" onClick={onToggleShowDone}>
+        {showDone ? "Hide completed" : "Show completed"}
+      </button>
+      <ul>
+        {visibleTasks.map((t) => (
+          <li key={t.id}>{t.title}</li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 ```
 
-## Adopting it incrementally
-
-You don't need to go all-in at once.
-
-- **Opt-in mode** (`compilationMode: "annotation"`): only compile components/hooks marked with the `"use memo"` directive:
+### Example 3: Incremental Opt-In / Opt-Out Directives
 
 ```tsx
-function Heavy() {
-  "use memo"
-  // …
+function HeavyChart({ points }: { points: readonly number[] }) {
+  "use memo"; // Opt-in when compilationMode: "annotation"
+  return <svg>{/* ... */}</svg>;
+}
+
+function LegacyWidget({ data }: { data: { items: string[] } }) {
+  "use no memo"; // Temporary escape hatch while refactoring impure mutation
+  return <div>{data.items.length}</div>;
 }
 ```
 
-- **Opt-out**: in normal mode, exclude a specific component or hook that misbehaves with `"use no memo"`:
+### Example 4: Failure Mode & Fix — Mutating Props Breaks Compilation
 
 ```tsx
-function Legacy() {
-  "use no memo"      // temporary escape hatch: leave it uncompiled while you fix the root cause
-  // …
+// BAD: Mutates prop array -> eslint-plugin-react-hooks flags it, compiler skips component
+function BadSortedList({ items }: { items: string[] }) {
+  items.sort();
+  return <ul>{items.map((x) => <li key={x}>{x}</li>)}</ul>;
+}
+
+// GOOD: Pure copy via toSorted() -> compiler safely memoizes output
+function GoodSortedList({ items }: { items: readonly string[] }) {
+  const sorted = items.toSorted();
+  return <ul>{sorted.map((x) => <li key={x}>{x}</li>)}</ul>;
 }
 ```
 
-- **Directory scoping**: the config can restrict which source files are compiled, so you can roll it out folder by folder.
-- Treat `"use no memo"` as a **debugging and migration tool**, not a permanent fix. Find and fix the underlying rule violation when you can.
+```text
+Output (React DevTools & ESLint check):
+BadSortedList  -> ESLint react-hooks/immutability error; DevTools shows NO "Memo ✨" badge
+GoodSortedList -> ESLint 0 errors; DevTools shows "Memo ✨" badge
+```
 
-## Verifying it's working
+---
 
-- **React DevTools** marks compiled components with a **"Memo ✨"** badge in the component tree.
-- In the [Profiler](../14-performance/00-profiling-and-measuring.md#react-devtools-profiler), compiled components that don't need to re-render show as not rendered.
-- The Babel plugin can be configured to log components it skipped and why, which is useful when adopting it on an existing codebase.
-- **Measure** a before/after on a real interaction. The compiler removes *unnecessary* work; it doesn't speed up an inherently slow render.
+## 4. Common Anti-Patterns & Gotchas
 
-## What changes in the code you write
+| Bad Practice | Root Cause | Clean Solution |
+|---|---|---|
+| Installing deprecated `eslint-plugin-react-compiler` | Merged into `eslint-plugin-react-hooks` (`^7.1.1+`) | Use `eslint-plugin-react-hooks` flat recommended config |
+| Mutating props, state, or hook return values during render | Violates Rules of React; compiler skips optimization or produces stale UI | Use immutable methods (`toSorted()`, spread) in `domain/` |
+| Reading or writing `ref.current` during render | Refs are mutable escape hatches outside React's data flow | Access `ref.current` only inside event handlers or `useEffect` |
+| Leaving `"use no memo"` permanently across the codebase | Disables compiler optimization indefinitely | Treat `"use no memo"` as a temporary migration marker and fix the root cause |
+| Assuming Compiler fixes O(n) 10,000-row lists or Context cascades | Compiler only skips *unnecessary* re-renders when inputs are unchanged | Use virtualization (`@tanstack/react-virtual`) and colocate/split Context |
+| Putting `babel-plugin-react-compiler` after other Babel transforms | Compiler must analyze original React/JSX semantics first | Always place `babel-plugin-react-compiler` **first** in Babel plugins |
 
-- **Stop writing `useMemo`, `useCallback`, and `memo` by default.** Write plain code, and add manual memoization only where profiling shows a need the compiler didn't cover.
-- **Existing manual memoization still works.** You don't have to rip it out. The compiler works alongside it, though removing redundant memoization over time simplifies code.
-- **Keep manual `useMemo`/`useCallback` where the exact referential identity matters**, for example a value used as an effect dependency where you need precise control, or one passed to a non-React library that compares by reference.
-- **Rules of React become more important**, since purity is now what makes the optimization safe.
-- Keep `useDeferredValue`'s heavy child memoized. The compiler usually does it, but confirm in the Profiler ([02](./02-useDeferredValue.md#it-needs-memo-to-do-anything)).
+---
 
-## What it doesn't do
+## 5. React Internals: Beneath the Abstraction
 
-- **It doesn't fix slow algorithms or huge renders.** A 10,000-row list still needs [virtualization](../14-performance/04-virtualization.md); a heavy computation is still heavy the first time.
-- **It doesn't remove re-renders caused by context.** A component reading a changing context still re-renders ([context performance](../13-state-management/01-context-patterns-and-performance.md)).
-- **It doesn't make network requests, bundles, or images faster.**
-- **It can't fix impure code.** It will skip it.
-- **It doesn't replace state placement.** Moving state down ([rendering performance](../14-performance/01-rendering-performance.md#fix-1-move-state-down-colocate)) is still the best fix and works with or without it.
+1. **HIR & SSA Form**: The compiler lowers Babel AST into a High-level Intermediate Representation (HIR) in Static Single Assignment (SSA) form, tracking every value's alias and mutability scope.
+2. **Reactive Scopes**: Expressions that depend on reactive inputs (props, state, hook results) are grouped into reactive scopes.
+3. **`useMemoCache` (`c(n)`)**: Each compiled component calls `const $ = _c(n)` (a lightweight hook storing an array on the Fiber's memoizedState). If `c0 !== a || c1 !== b`, it recomputes and updates `$[i]`; otherwise it returns the cached reference. See [Compiler Transforms Internals](../17-react-internals/05-compiler-transforms-internals.md).
 
-## Gotchas and troubleshooting
+---
 
-- **A component isn't compiled** → check the ESLint output and the plugin's logging. Common causes: mutation of props/state, reading/writing refs during render, calling hooks conditionally, or patterns the compiler doesn't support yet.
-- **A component behaves differently once compiled** → almost always an unnoticed Rules-of-React violation (hidden mutation, reading a mutable value during render). Add `"use no memo"` to confirm, then fix the cause.
-- **Third-party libraries** whose hooks return objects/functions that mutate or change identity in non-standard ways can interact badly with automatic memoization (stale UI is the symptom). Check the library's issue tracker and docs for compiler guidance, and opt the affected component out if needed.
-- **Effects with missing dependencies** become more visible, because the compiler assumes your code is correct. Keep `exhaustive-deps` clean.
-- **Build time** increases slightly because of the extra analysis pass.
-- **Debugging**: compiled output is harder to read, so use source maps and the DevTools badge rather than reading the generated code.
+## 6. Performance, Bundling & React Compiler
 
-## Should you adopt it?
+- **DevTools Verification**: Look for the **"Memo ✨"** badge next to component names in React DevTools and confirm skipped renders in the Profiler.
+- **No Bundle Bloat**: Compiled output adds minimal slot checks (`if ($[0] !== x)`) and eliminates verbose `useMemo`/`useCallback` dependency arrays.
+- **When Manual `useMemo`/`useCallback` Still Applies**: Keep manual hooks only when an external non-React library requires strict referential stability across compiler-skipped boundaries or when profiling proves a specific gap.
 
-| Situation | Suggestion |
-|---|---|
-| New project on React 19 | Enable it from the start, with ESLint rules on |
-| Existing app with lots of manual memoization | Enable it incrementally; keep existing hooks; remove ones you can verify are redundant |
-| App with Rules-of-React violations | Fix those first (lint will tell you where), or use opt-in mode |
-| Heavy reliance on libraries with unusual patterns | Test carefully; use opt-out for affected components |
-| Pre-18 React | Upgrade first |
+---
 
-## Common mistakes
+## 7. Accessibility (a11y) & Usability
 
-- **Enabling it and ignoring the ESLint warnings**, so violations quietly disable optimization.
-- **Believing it fixes all performance problems** and skipping profiling.
-- **Leaving `"use no memo"` everywhere** as a permanent workaround.
-- **Mutating props, state, or hook results** and expecting memoization to work.
-- **Deleting all manual memoization at once** without measuring, especially effect dependencies.
-- **Reading or writing `ref.current` during render.**
-- **Expecting it to stop context-driven re-renders.**
-- **Putting the Babel plugin in the wrong position**, or using a stale plugin/React version combination.
-- **Skipping the Profiler check**, so you don't know whether it's actually applied.
+- **Focus & Ref Safety**: Because React Compiler keeps callback and JSX identities stable, child components won't unnecessarily re-mount or lose focus during parent state updates.
+- **Semantic Purity**: Pure presentational `ui/` components compile cleanly, ensuring ARIA state (`aria-expanded`, `aria-busy`) always stays in sync with props.
 
-## Quick summary
+---
 
-- The compiler **automatically memoizes** components, values, and JSX at build time, so plain code gets the benefits of `memo`/`useMemo`/`useCallback`.
-- Install the Babel plugin (and the ESLint rules); verify with the **"Memo ✨"** badge and the Profiler.
-- It's safe only for code that follows the **Rules of React**; violating code is skipped or misbehaves.
-- Adopt incrementally with **`"use memo"`** (opt-in) and **`"use no memo"`** (opt-out, a temporary escape hatch).
-- Write simpler code, keep manual memoization only where precise identity control or measured gaps demand it.
-- It removes unnecessary work; it doesn't fix slow renders, large lists, context re-renders, or network cost.
+## 8. Testing & Verification Patterns
 
-## Next
+### 1. Verifying Compiled Component Behavior (Vitest + RTL)
+Compiled components behave identically to uncompiled ones for pure code—test behavior and props, not internal memo cache slots.
 
-[07 — Server Components and SSR](./07-server-components-and-ssr.md)
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { TaskListView } from "./TaskListView";
+
+describe("TaskListView", () => {
+  it("renders tasks and toggles completed filter", async () => {
+    const onToggle = vi.fn();
+    render(
+      <TaskListView
+        visibleTasks={[{ id: "1", title: "Enable Compiler 1.0" }]}
+        showDone={false}
+        onToggleShowDone={onToggle}
+      />
+    );
+    expect(screen.getByText("Enable Compiler 1.0")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Show completed" }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+|---|---|---|
+| **React 17 / 18** | Manual `memo()`, `useMemo()`, `useCallback()`; Compiler usable via `react-compiler-runtime` + `target: "18"`. | Fix `eslint-plugin-react-hooks` warnings before enabling Compiler. |
+| **React 19.0–19.1** | Compiler RC / beta alongside `react/compiler-runtime`. | Adopt `babel-plugin-react-compiler` in Vite/Next.js. |
+| **React 19.2–19.3** | **React Compiler 1.0 (Stable)**; ESLint rules merged into `eslint-plugin-react-hooks` `^7.1.1`. | Remove `eslint-plugin-react-compiler`; stop writing default `useMemo`/`useCallback`. |
+
+---
+
+## 10. Security & Hardening
+
+- **No Eval / Dynamic Codegen**: React Compiler 1.0 is an ahead-of-time static Babel transform—it introduces zero `eval()` or runtime code generation, keeping strict CSP (`script-src 'self'`) intact.
+- **Immutability Prevents Shared-State Bugs**: Enforcing immutability at lint/compile time prevents accidental cross-component mutation of user or session objects.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario:** A 400-component enterprise CRM had `useMemo` and `useCallback` wrapped around nearly every variable, yet still suffered dropped frames because one un-memoized inline object prop broke `React.memo` on a data grid.
+- **Layered Solution:**
+  1. Enabled `eslint-plugin-react-hooks` `^7.1.1` flat config and fixed 14 prop-mutation violations in `ui/` and `model/`.
+  2. Added `babel-plugin-react-compiler` (Compiler 1.0) in `vite.config.ts`.
+  3. Verified `"Memo ✨"` badges in React DevTools Profiler—unnecessary grid row re-renders dropped to zero without manual `memo()` maintenance.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What does React Compiler 1.0 actually memoize?</summary>
+
+It performs fine-grained, build-time memoization of values, callbacks, and JSX elements inside components and hooks—even inside conditionals or after early returns—using a per-Fiber `useMemoCache` (`_c(n)`).
+
+</details>
+
+<details>
+<summary>2. Does React Compiler 1.0 replace `eslint-plugin-react-hooks`?</summary>
+
+No—the compiler rules are **merged into** `eslint-plugin-react-hooks` (`^7.1.1+`), replacing the deprecated standalone `eslint-plugin-react-compiler` package.
+
+</details>
+
+<details>
+<summary>3. What happens when a component violates the Rules of React?</summary>
+
+The compiler safely **skips** optimizing that component (and ESLint flags the violation) rather than risking broken memoization.
+
+</details>
+
+<details>
+<summary>4. Can you use React Compiler 1.0 on React 18?</summary>
+
+Yes, by installing `react-compiler-runtime` and configuring `target: "18"` in the Babel plugin options, though React 19 includes the runtime natively.
+
+</details>
+
+<details>
+<summary>5. How do `"use memo"` and `"use no memo"` differ?</summary>
+
+`"use memo"` opts a specific component/hook into compilation when running in `compilationMode: "annotation"`. `"use no memo"` is a temporary opt-out escape hatch when all-in compilation hits a legacy violation.
+
+</details>
+
+<details>
+<summary>6. Does React Compiler eliminate re-renders caused by changing React Context?</summary>
+
+No. When a Context value changes, every consumer reading that Context still re-renders. Split contexts or use Zustand/state selectors in `model/` to avoid broad Context updates.
+
+</details>
+
+<details>
+<summary>7. Should you delete all existing `useMemo` and `useCallback` calls immediately?</summary>
+
+No. Existing manual memoization works fine alongside the compiler. Remove redundant ones gradually after verifying with ESLint and the Profiler.
+
+</details>
+
+<details>
+<summary>8. How do you verify React Compiler is active on a component?</summary>
+
+Open React DevTools—compiled components display a **"Memo ✨"** badge, and the Profiler shows them skipping renders when inputs haven't changed.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Fix a Prop Mutation for Compiler Safety</summary>
+
+Rewrite `SortedTags` without mutating `tags`.
+
+```tsx
+export function SortedTags({ tags }: { tags: readonly string[] }) {
+  const sorted = tags.toSorted((a, b) => a.localeCompare(b));
+  return <ul>{sorted.map((t) => <li key={t}>{t}</li>)}</ul>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Remove Redundant Manual Memoization</summary>
+
+Simplify a component that overuses `useMemo` and `useCallback` for React Compiler 1.0.
+
+```tsx
+export function PriceSummary({ prices, onCheckout }: { prices: readonly number[]; onCheckout: (total: number) => void }) {
+  const total = prices.reduce((sum, p) => sum + p, 0);
+  return <button onClick={() => onCheckout(total)}>Pay ${total}</button>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Fix a Render-Time `ref.current` Read</summary>
+
+Move a render-time `ref.current` read into an effect or state so the compiler can optimize the component.
+
+```tsx
+import { useEffect, useRef, useState } from "react";
+
+export function WidthBadge() {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+
+  useEffect(() => {
+    if (boxRef.current) setWidth(boxRef.current.offsetWidth);
+  }, []);
+
+  return <div ref={boxRef}>Width: {width}px</div>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Configure ESLint 10 + Vite 8 for Compiler 1.0</summary>
+
+Write the minimal `vite.config.ts` plugin array with `babel-plugin-react-compiler` first.
+
+```ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react({ babel: { plugins: [["babel-plugin-react-compiler", {}]] } })],
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Incremental Opt-Out with `"use no memo"`</summary>
+
+Isolate a legacy mutating widget with `"use no memo"` while keeping its parent compiled.
+
+```tsx
+export function LegacyWrapper({ items }: { items: string[] }) {
+  "use no memo";
+  items.reverse();
+  return <span>{items[0]}</span>;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify Compiler-Friendly `useDeferredValue` Consumer</summary>
+
+Build a `ui/` list component that receives `deferredQuery` from `model/` with zero manual `React.memo`.
+
+```tsx
+export function DeferredResultsView({ items }: { items: readonly { id: string; label: string }[] }) {
+  return (
+    <ul>
+      {items.map((item) => (
+        <li key={item.id}>{item.label}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 05 — React 19 Features](./05-react-19-features.md) | [Module Index](./README.md) | [Next: 07 — Server Components and SSR →](./07-server-components-and-ssr.md)

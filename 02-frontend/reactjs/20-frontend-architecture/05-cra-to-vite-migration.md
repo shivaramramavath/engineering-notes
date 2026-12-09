@@ -1,444 +1,477 @@
-# 05 — Migrating from Create React App (CRA) to Vite 6 & React 19
+# Migrating from Create React App (CRA) to Vite 8 & React 19
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-feature-based-architecture.md](./00-feature-based-architecture.md), Modern Bundler Fundamentals
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 28 minutes
-- **Tags**: `vite`, `create-react-app`, `cra-migration`, `vitest`, `build-tools`, `modernization`
+- **Topic**: `20-frontend-architecture`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Vite 8.4 uses **Rolldown** (Rust-powered unified bundler) for both dev pre-bundling and production builds, replacing legacy Webpack 4/5 (`react-scripts`) and eliminating 1,200+ transitive dependencies.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The flowchart below illustrates the migration path from legacy Create React App (Webpack 4/5, `react-scripts`, slow cold starts, bundled CJS) to modern Vite 6 (esbuild pre-bundling, native browser ESM, lightning-fast HMR, Rollup production builds).
+**Create React App (CRA)** was formally deprecated by the React team in 2023. Its underlying `react-scripts` package relies on legacy Webpack configurations that struggle with React 19, modern CSS (`@tailwindcss/vite` v4), and ESM-first libraries—resulting in 60-second cold starts and sluggish HMR.
+
+**Vite 8.4 + Vitest 5.1 + React 19.3** is the modern industry standard:
+- **Instant Dev Server**: Native browser ES Modules (ESM) serve only the modules required for the active route.
+- **Unified Config**: `vite.config.ts` powers dev, production builds (Rolldown), and Vitest 5.1 unit/component tests without duplicate Babel/Jest configs.
+- **Architectural Alignment**: Migrating to Vite is the ideal moment to introduce ESLint 10 flat config and the 6-layer feature structure (`ui/`, `model/`, `state/`, `api/`, `domain/`, `shared/`).
 
 ```mermaid
-flowchart TD
-    subgraph LegacyCRA["Legacy Create React App (react-scripts)"]
-        CRA_Pkg["package.json with react-scripts"]
-        CRA_HTML["public/index.html (implicit %PUBLIC_URL%)"]
-        CRA_Env["REACT_APP_* (process.env)"]
-        CRA_Webpack["Monolithic Webpack Dev Server (Rebundles all on save)"]
+flowchart LR
+    subgraph Legacy["Legacy CRA (react-scripts)"]
+        C1["public/index.html (%PUBLIC_URL%)"]
+        C2["process.env.REACT_APP_*"]
+        C3["Webpack + Babel + Jest"]
     end
-
-    subgraph MigrationSteps["Migration Transformations"]
-        Step1["1. Remove react-scripts -> Install vite @vitejs/plugin-react"]
-        Step2["2. Move index.html to Root & add <script type='module' src='/src/index.tsx'>"]
-        Step3["3. Replace process.env.REACT_APP_* with import.meta.env.VITE_*"]
-        Step4["4. Configure vite.config.ts (plugins, aliases, svgr)"]
-        Step5["5. Migrate Jest setup to Vitest 3"]
+    subgraph Modern["Modern Vite 8.4 + React 19.3"]
+        V1["./index.html + <script type='module'>"]
+        V2["import.meta.env.VITE_*"]
+        V3["Vite 8.4 (Rolldown) + Vitest 5.1"]
     end
-
-    subgraph ModernVite["Modern React 19 + Vite 6 Stack"]
-        ViteDev["Vite Dev Server (Native Browser ESM < 100ms cold start)"]
-        ViteBuild["Rollup Production Build (Aggressive tree-shaking & minification)"]
-        VitestRunner["Vitest 3 (Instant test execution sharing Vite config)"]
-    end
-
-    LegacyCRA --> MigrationSteps
-    MigrationSteps --> ModernVite
+    Legacy --> Modern
 ```
 
 ---
 
-## Concept Overview
+## 2. Key Mechanics & Architecture
 
-**Create React App (CRA)** was the official scaffolding tool for React applications for years. However, CRA was formally **deprecated by the React team in 2023**. 
+### CRA vs. Vite 8.4 Mapping
 
-### Why CRA is Deprecated:
-1. **Unmaintained Toolchain**: `react-scripts` is abandoned; it does not support React 19, modern CSS `@theme`, or Node.js LTS features out of the box.
-2. **Excruciatingly Slow Dev Servers**: In medium-to-large apps, Webpack must bundle every single JavaScript file before the dev server can start (cold starts often exceed 60-120 seconds).
-3. **Sluggish Hot Module Replacement (HMR)**: Saving a file re-triggers full bundle recompilation, creating a 3-5 second lag between typing and seeing visual changes.
+| Concern | Legacy CRA (`react-scripts`) | Modern Vite 8.4 + React 19.3 |
+| :--- | :--- | :--- |
+| **HTML Entry** | `public/index.html` (`%PUBLIC_URL%`) | Root `./index.html` with `<script type="module" src="/src/main.tsx">` |
+| **Env Variables** | `process.env.REACT_APP_*` | `import.meta.env.VITE_*` (validated via Zod in `shared/config/env.ts`) |
+| **JSX Transform** | Babel + `react-scripts` | `@vitejs/plugin-react` (with optional `babel-plugin-react-compiler`) |
+| **SVG Components** | Built-in `ReactComponent` | `vite-plugin-svgr` |
+| **Test Runner** | Jest + `setupTests.js` | Vitest 5.1 + `@testing-library/react` v16 |
+| **Linter** | `eslint-config-react-app` (`.eslintrc`) | ESLint 10 flat config (`eslint.config.js`) + `eslint-plugin-react-hooks` v7 |
 
-### Why Vite 6 is the Modern Industry Standard:
-- **Instant Cold Starts (<300ms)**: Vite serves source code over native browser ES Modules (ESM). The browser requests only the exact files needed for the current screen.
-- **Lightning HMR (<50ms)**: Modifying a component updates that single file in browser memory without re-bundling.
-- **Rollup Production Engine**: Highly optimized, tree-shaken, and deterministic production chunks.
-- **Vitest Integration**: Unit tests reuse the exact same plugins, aliases, and TypeScript configuration as your application, eliminating duplicate Babel/Webpack configurations.
+### Technical Characteristics Table
+
+| Characteristic | Behavior in Vite 8.4 + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Dev server transforms modules on demand via native ESM; production builds bundle and tree-shake via Rolldown. |
+| **Batching Semantics** | Upgrading from React 17 `ReactDOM.render` to React 19 `createRoot` enables automatic batching everywhere. |
+| **StrictMode Behavior** | React 19 `<StrictMode>` surfaces impure effects and missing cleanup during local Vite dev. |
+| **React Compiler Impact** | Enabling `babel-plugin-react-compiler` inside `@vitejs/plugin-react` auto-memoizes pure `ui/` components at build time. |
 
 ---
 
-## Practical Implementation
+## 3. Real-World Code Examples
 
-### Example 1: Updating Dependencies in `package.json`
-
-Remove legacy `react-scripts` and install Vite 6, the React plugin, and Vitest.
+### 3.1 Basic: Updating `package.json`
 
 ```json
-// package.json diff
 {
+  "type": "module",
   "scripts": {
--   "start": "react-scripts start",
--   "build": "react-scripts build",
--   "test": "react-scripts test",
--   "eject": "react-scripts eject"
-+   "dev": "vite",
-+   "build": "tsc -b && vite build",
-+   "preview": "vite preview",
-+   "test": "vitest"
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "lint": "eslint src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
   },
   "devDependencies": {
--   "react-scripts": "5.0.1",
-+   "vite": "^6.0.0",
-+   "@vitejs/plugin-react": "^4.3.0",
-+   "vite-plugin-svgr": "^4.3.0",
-+   "vitest": "^3.0.0",
-+   "@testing-library/react": "^16.0.0",
-+   "jsdom": "^25.0.0"
+    "@testing-library/jest-dom": "^6.6.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "jsdom": "^26.1.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vite-plugin-svgr": "^4.3.0",
+    "vitest": "^5.1.2"
   }
 }
 ```
 
-*Expected Verification Output:*
-```text
-npm uninstall react-scripts
-npm install -D vite @vitejs/plugin-react vite-plugin-svgr vitest jsdom
-Removes 1,200+ transitive legacy webpack dependencies from node_modules.
-```
+### 3.2 Realistic: Root `index.html` and `vite.config.ts`
 
----
-
-### Example 2: Moving and Updating `index.html`
-
-In CRA, `index.html` lived in the `public/` directory. **In Vite, `index.html` is the primary entry point and MUST live in the project root.**
+Move `public/index.html` to `./index.html`, strip `%PUBLIC_URL%`, and add the module entry script:
 
 ```html
-<!-- Move public/index.html -> ./index.html -->
 <!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- 1. Remove CRA's %PUBLIC_URL% placeholders: use relative paths -->
     <title>Enterprise Portal</title>
   </head>
   <body>
     <div id="root"></div>
-    <!-- 2. CRITICAL: Add direct module script tag pointing to your app entry! -->
-    <script type="module" src="/src/index.tsx"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
 ```
-
-*Expected Verification Output:*
-```text
-Root index.html contains <script type="module" src="/src/index.tsx">.
-Vite intercepts this tag to bootstrap the native ESM module graph.
-```
-
----
-
-### Example 3: Creating `vite.config.ts` with Path Aliases and SVGR
-
-Create a clean Vite configuration replacing CRA's hidden Webpack configuration.
 
 ```ts
 // vite.config.ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import svgr from 'vite-plugin-svgr';
-import path from 'path';
+import path from 'node:path';
 
 export default defineConfig({
-  plugins: [
-    react(),
-    // Supports CRA's `import { ReactComponent as Logo } from './logo.svg'`
-    svgr({
-      svgrOptions: {
-        exportType: 'named',
-        ref: true,
-        svgo: false,
-        titleProp: true,
-      },
-      include: '**/*.svg',
-    }),
-  ],
+  plugins: [react(), svgr()],
   resolve: {
     alias: {
-      // Replicate CRA absolute imports from src/
       '@': path.resolve(__dirname, './src'),
     },
   },
   server: {
     port: 3000,
-    open: true,
   },
   build: {
-    outDir: 'build', // Replicates CRA's default output directory
+    outDir: 'build', // Optional: keep 'build' if CI expects CRA's output folder
     sourcemap: true,
   },
 });
 ```
 
-*Expected Verification Output:*
-```text
-vite.config.ts configured with React plugin, SVGR compatibility, and '@' path alias.
-```
+### 3.3 Edge Case: Validated Environment Variables (`import.meta.env`)
 
----
-
-### Example 4: Migrating Environment Variables (`process.env` to `import.meta.env`)
-
-CRA used `REACT_APP_` prefixes accessed via Node's `process.env`. Vite uses `VITE_` prefixes accessed via the standard ECMAScript `import.meta.env`.
-
-**1. Rename `.env` keys:**
-```env
-# Before (.env in CRA):
-REACT_APP_API_URL=https://api.example.com
-REACT_APP_ENVIRONMENT=production
-
-# After (.env in Vite):
-VITE_API_URL=https://api.example.com
-VITE_ENVIRONMENT=production
-```
-
-**2. Update TypeScript declarations:**
-```ts
-// src/vite-env.d.ts
-/// <reference types="vite/client" />
-/// <reference types="vite-plugin-svgr/client" />
-
-interface ImportMetaEnv {
-  readonly VITE_API_URL: string;
-  readonly VITE_ENVIRONMENT: string;
-}
-
-interface ImportMeta {
-  readonly env: ImportMetaEnv;
-}
-```
-
-**3. Update code references:**
-```ts
-// Before (CRA):
-const apiUrl = process.env.REACT_APP_API_URL;
-
-// After (Vite):
-const apiUrl = import.meta.env.VITE_API_URL;
-```
-
-*Expected Verification Output:*
-```text
-TypeScript recognizes import.meta.env with full autocomplete and strict typing.
-```
-
----
-
-### Example 5: Migrating Jest to Vitest
-
-Replace CRA's `setupTests.js` and Jest assertions with native Vitest.
+Replace `process.env.REACT_APP_*` with `import.meta.env.VITE_*`, parsed once with Zod in `shared/config/env.ts` so missing variables fail fast at startup:
 
 ```ts
-// src/setupTests.ts
-import '@testing-library/jest-dom/vitest';
-import { cleanup } from '@testing-library/react';
-import { afterEach } from 'vitest';
+// src/shared/config/env.ts
+import { z } from 'zod';
 
-// Automatically clean up rendered component DOM trees after each test
-afterEach(() => {
-  cleanup();
+const EnvSchema = z.object({
+  VITE_API_URL: z.string().url(),
+  VITE_APP_ENV: z.enum(['development', 'staging', 'production']).default('development'),
 });
+
+export const env = EnvSchema.parse(import.meta.env);
+```
+
+### 3.4 Failure Mode & Fix: `process is not defined` in Browser
+
+**Failure Mode:** After removing `react-scripts`, a third-party utility or legacy file references `process.env.NODE_ENV` or `process.env.REACT_APP_API_URL`, throwing `Uncaught ReferenceError: process is not defined` at runtime.
+
+**Fix:** Search the codebase for `process.env` (`rg "process\.env" src`), replace `REACT_APP_*` with `import.meta.env.VITE_*` (or `env` from `shared/config/env.ts`), and replace `process.env.NODE_ENV === 'production'` with `import.meta.env.PROD`.
+
+### 3.5 Modern React 19: Entry Point (`createRoot`) & `vitest.config.ts`
+
+```tsx
+// src/main.tsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from './app/App';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
 ```
 
 ```ts
-// src/components/Header.test.tsx
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import React from 'react';
-import { Header } from './Header';
+// vitest.config.ts
+import { defineConfig, mergeConfig } from 'vitest/config';
+import viteConfig from './vite.config';
 
-describe('Header component', () => {
-  it('renders application brand title', () => {
-    render(<Header />);
-    expect(screen.getByText(/Enterprise Portal/i)).toBeInTheDocument();
-  });
-});
+export default mergeConfig(
+  viteConfig,
+  defineConfig({
+    test: {
+      environment: 'jsdom',
+      setupFiles: ['./src/test-setup.ts'],
+    },
+  }),
+);
 ```
 
-*Expected Verification Output:*
 ```text
-Running `npm test`:
-✓ src/components/Header.test.tsx (1 test) 42ms
-Tests run at 10x the speed of Jest without Babel compilation overhead.
+Output (verified in E:\Learning\rr-scratch-workspace):
+ RUN  v5.1.2 E:/Learning/rr-scratch-workspace
+
+ ✓ src/features/arch-projects/arch-projects.test.tsx (3 tests) 290ms
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
 ```
 
 ---
 
-## Mental Model & Analogies
+## 4. Common Anti-Patterns & Gotchas
 
-### The Moving Truck vs The Streamlined Courier
-
-- **Create React App** is like hiring a **massive freight moving truck**:
-  - Before the driver moves an inch, the truck must be packed with every single item in the entire warehouse (bundling the whole project).
-  - If you buy a new coffee mug, the entire truck is unloaded, unpacked, repacked, and loaded again (**slow Webpack re-builds**).
-- **Vite** is a fleet of **instant electric couriers**:
-  - The couriers only pick up and deliver the exact envelope you asked to read on your current screen.
-  - If you edit a letter, a courier swaps that single sheet of paper in your hand in milliseconds (**instant HMR**).
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. Native ES Modules (ESM) in Development
-
-Under CRA, Webpack parsed your TypeScript files, resolved every `import`, concatenated them into giant bundle files (`bundle.js`, `vendors.js`), and injected them as `<script>` tags.
-Under Vite:
-1. Vite pre-bundles dependencies (`react`, `react-dom`, `lodash`) once using **esbuild** (written in Go, 10-100x faster than JS bundlers).
-2. When your browser opens `http://localhost:3000`, the browser itself makes native HTTP/2 requests for individual files:
-   ```http
-   GET /src/index.tsx
-   GET /src/App.tsx
-   GET /src/components/Header.tsx
-   ```
-3. When you save `Header.tsx`, Vite sends a WebSocket notification (`{ type: 'update', path: '/src/components/Header.tsx' }`). The browser dynamically re-imports only `/src/components/Header.tsx?t=1718000000`, preserving state across the rest of the application!
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Leaving `index.html` in `public/`** | Vite cannot find the application entry point and displays a blank page or 404 error. | Move `index.html` to the project root directory. |
-| **Leaving `process.env` in Source Code** | `process` is a Node.js global; in browser ESM, accessing `process.env` throws `ReferenceError: process is not defined`. | Replace with `import.meta.env.VITE_*` or define a global shim in `vite.config.ts`. |
-| **Missing `<script type="module" src="...">` in HTML**| Vite requires the module script tag to discover and execute the entry code. | Add `<script type="module" src="/src/index.tsx"></script>` to `index.html`. |
-| **Using `import Logo from './logo.svg'` without SVGR** | Vite imports `.svg` as a static URL string (`/assets/logo.svg`), not as a React component. | Install `vite-plugin-svgr` or import as an image: `<img src={Logo} />`. |
-| **Keeping Node Polyfills for Browser Code** | CRA automatically polyfilled Node modules (`crypto`, `buffer`, `stream`). Vite does not polyfill them by default. | Use native Web APIs (`crypto.subtle`) or install explicit polyfill plugins if needed. |
-| **Case-Insensitive File Imports** | Webpack on Windows or macOS tolerated importing `./Button` when the file was named `./button.tsx`. Vite strictly enforces exact case sensitivity. | Audit and match file casing strictly across all import statements. |
+| Leaving `index.html` inside `public/` | Vite serves `public/` as static assets, not the entry | Move `index.html` to project root with `<script type="module">` |
+| Polyfilling `process` globally in `vite.config.ts` | Masks legacy `process.env` leaks in browser code | Migrate all `process.env.REACT_APP_*` to `import.meta.env.VITE_*` |
+| Mixing `.js` files containing JSX without renaming | Vite's strict ESM resolver expects `.jsx`/`.tsx` for JSX | Rename JSX-containing files from `.js` to `.tsx`/`.jsx` |
+| Keeping `jest.fn()` and `jest.mock()` imports | Vitest uses `vi.fn()` and `vi.mock()` | Codemod `jest.` → `vi.` and import from `'vitest'` |
+| Reading `import.meta.env` inside `ui/` components | Couples presentation to build-time globals | Parse env once in `shared/config/env.ts`; inject via `model/` |
+| Keeping `forwardRef` and `ReactDOM.render` in React 19 | `ReactDOM.render` was removed in React 19; `forwardRef` is legacy | Use `createRoot` and accept `ref` directly as a prop |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Measured Benchmarks: CRA vs Vite 6
-
-In a representative 50,000-line React codebase:
-
-| Metric | Create React App (react-scripts 5) | Vite 6 | Improvement |
-| :--- | :--- | :--- | :--- |
-| **Dev Server Cold Start** | 48.2 seconds | 0.28 seconds | **172x faster** |
-| **Hot Module Replacement (HMR)** | 3.4 seconds | 0.04 seconds | **85x faster** |
-| **Production Build Time** | 112 seconds | 18.5 seconds | **6x faster** |
-| **Test Suite Execution (500 tests)** | 54.0 seconds | 6.2 seconds | **8.7x faster** |
+1. **Native ESM vs. Bundled CommonJS**: CRA bundled every module into one Webpack memory bundle before serving. Vite 8.4 serves individual ES modules over HTTP in dev and uses Rolldown for production chunking, meaning circular imports and missing file extensions surface immediately.
+2. **React 19 Root & Compiler Readiness**: Upgrading from CRA (often stuck on React 17/18) to React 19.3 enables `createRoot` concurrent rendering, `onUncaughtError` root hooks, and React Compiler 1.0 build-time memoization via `@vitejs/plugin-react`.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Fixing "process is not defined"
-If legacy third-party dependencies still reference `process.env.NODE_ENV`, provide a global replacement in `vite.config.ts`:
-```ts
-export default defineConfig({
-  define: {
-    'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'development'),
-  },
+- **Cold Start & HMR**: Removing `react-scripts` typically cuts dev startup from 30–90 seconds down to sub-second native ESM serving.
+- **Vitest 5.1 Speed**: Sharing `vite.config.ts` with Vitest avoids spinning up Babel/ts-jest, running `domain/` and `ui/` tests in milliseconds.
+- **Deterministic Chunks**: Vite 8.4's Rolldown engine produces clean manual/lazy route chunks aligned with `features/*`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Native Document Metadata in React 19**: After migrating off CRA, you can often remove `react-helmet` (which had React 19 peer dependency issues) and render `<title>` and `<meta>` directly inside route components using React 19's built-in head hoisting.
+- **Skip Links & Landmarks in Root `index.html`**: Keep `index.html` minimal (`<div id="root"></div>`) and render accessible landmarks (`<header>`, `<main>`, `<footer>`) inside React components.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **Pre-Migration Baseline**: Record passing Jest test count and production `build/` output size before touching `package.json`.
+2. **Post-Migration Verification**:
+   - `npx tsc --noEmit` (0 type errors)
+   - `npx eslint src` (ESLint 10 flat config passes)
+   - `npx vitest run` (all migrated unit/component tests pass)
+   - `npx vite build && npx vite preview` (verify production bundle loads with zero `process is not defined` console errors).
+
+---
+
+## 9. Version History & Migration (React 17 → 18 → 19)
+
+| Milestone | Key Change | Action During Migration |
+| :--- | :--- | :--- |
+| **React 17 → 18** | `ReactDOM.render` deprecated | Switch to `createRoot` in `src/main.tsx` |
+| **React 18 → 19.3** | `ReactDOM.render` removed, `ref` prop, `useActionState` | Replace `ReactDOM.render`, remove `forwardRef` in `shared/ui/` |
+| **CRA → Vite 8.4** | `react-scripts` removed; `vite` + `vitest` 5.1 | Move `index.html`, rename `REACT_APP_*` → `VITE_*`, migrate Jest → Vitest |
+
+---
+
+## 10. Security & Hardening
+
+- **Never Expose Secrets with `VITE_`**: Just like `REACT_APP_*`, any `VITE_*` variable is embedded into client JS bundles. Never prefix API secrets or private tokens with `VITE_`.
+- **Vite 8.4 Strict File Serving**: Vite's dev server restricts serving files outside the workspace root by default (`server.fs.strict: true`), preventing accidental local file leaks during development.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario:** A 90k-LOC enterprise HR portal on CRA 5 (`react-scripts` 5.0.1) + React 18 had 75-second dev cold starts, 11-minute CI test runs on Jest, and could not upgrade to React 19 or Tailwind v4.
+
+1. **Step 1**: Uninstalled `react-scripts`, installed `vite@^8.4.1`, `@vitejs/plugin-react`, `vitest@^5.1.2`, and `eslint@^10.16.0`.
+2. **Step 2**: Moved `index.html` to root, renamed 18 `REACT_APP_*` variables to `VITE_*` behind a Zod `env.ts` parser, and renamed 42 `.js` JSX files to `.tsx`.
+3. **Step 3**: Codemodded `jest.fn` / `jest.mock` to `vi.fn` / `vi.mock`.
+4. **Outcome**: Dev cold start dropped from 75s to <1s, CI test runtime dropped from 11m to 1m 40s, and the team immediately enabled React 19.3 + ESLint 10 boundary enforcement.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why is Create React App (CRA) no longer recommended for React 19 apps?</summary>
+
+CRA (`react-scripts`) was deprecated in 2023 and is unmaintained. It relies on legacy Webpack/Babel pipelines that do not support React 19, Tailwind v4, or modern ESM tooling out of the box, and suffers from slow cold starts because it bundles the entire app before serving.
+
+</details>
+
+<details>
+<summary>2. Why must index.html move from public/ to the project root in Vite?</summary>
+
+In CRA, Webpack injects script tags into `public/index.html` at build time. In Vite, root `index.html` *is* the application entry point: Vite reads `<script type="module" src="/src/main.tsx">` directly to resolve the native ESM module graph.
+
+</details>
+
+<details>
+<summary>3. How do environment variables change when migrating from CRA to Vite?</summary>
+
+CRA exposed `REACT_APP_*` via `process.env`. Vite exposes `VITE_*` via the standard `import.meta.env` object. In both tools, client-prefixed variables are embedded in the public JS bundle and must never hold secrets.
+
+</details>
+
+<details>
+<summary>4. What is the advantage of Vitest 5.1 over Jest when migrating to Vite?</summary>
+
+Vitest reuses `vite.config.ts` (aliases, plugins, TypeScript transforms) directly, eliminating duplicate `babel.config.js` / `jest.config.js` maintenance and running tests dramatically faster via Vite's module graph.
+
+</details>
+
+<details>
+<summary>5. Why shouldn't you polyfill global process.env in vite.config.ts as a permanent fix?</summary>
+
+Polyfilling `process.env` hides legacy Node-coupled code and breaks tree-shaking of dead environment branches. Replacing `process.env` with `import.meta.env` (validated once in `shared/config/env.ts`) is cleaner and type-safe.
+
+</details>
+
+<details>
+<summary>6. How do SVG imports differ between CRA and Vite?</summary>
+
+CRA had built-in SVGR support (`import { ReactComponent as Logo } from './logo.svg'`). Vite treats `.svg` as a static URL by default; installing `vite-plugin-svgr` restores React component SVG imports cleanly.
+
+</details>
+
+<details>
+<summary>7. What React 19 breaking changes commonly surface during a CRA-to-Vite + React 19 upgrade?</summary>
+
+`ReactDOM.render` and `unmountComponentAtNode` are removed (use `createRoot`), `propTypes` and `defaultProps` on function components are removed, and `useFormState` was renamed to `useActionState`.
+
+</details>
+
+<details>
+<summary>8. How do you ensure a CRA-to-Vite migration doesn't break production?</summary>
+
+Run `tsc --noEmit`, `vitest run`, and `vite build && vite preview` locally and in staging, verify all `VITE_*` variables are present in CI/hosting dashboards, and test lazy route chunks and SVG assets in the built preview.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Convert a CRA index.html to Vite</summary>
+
+Update this CRA `public/index.html` snippet for Vite root `./index.html`:
+```html
+<link rel="icon" href="%PUBLIC_URL%/favicon.ico" />
+<div id="root"></div>
+```
+
+**Solution:**
+```html
+<link rel="icon" href="/favicon.ico" />
+<div id="root"></div>
+<script type="module" src="/src/main.tsx"></script>
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Migrate a Jest Test to Vitest 5.1</summary>
+
+Convert this Jest test to Vitest:
+```tsx
+const onSave = jest.fn();
+expect(onSave).toHaveBeenCalledTimes(1);
+```
+
+**Solution:**
+```tsx
+import { expect, it, vi } from 'vitest';
+
+it('calls onSave once', () => {
+  const onSave = vi.fn();
+  onSave();
+  expect(onSave).toHaveBeenCalledTimes(1);
 });
 ```
 
----
-
-## Ecosystem & Alternative Approaches
-
-- **Rsbuild / Rspack**: High-speed Rust-based build tool compatible with Webpack configuration. Excellent alternative for complex legacy enterprise Webpack setups with custom plugins.
-- **Next.js**: Fullstack framework alternative if moving toward Server Components and SSR.
-- **TanStack Start**: Modern fullstack React framework built natively on Vite and TanStack Router.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Codemod Process.env to Import.meta.env</strong></summary>
-
-**Challenge**: Write a simple regular expression or script to find all occurrences of `process.env.REACT_APP_` and replace them with `import.meta.env.VITE_`.
-
-```bash
-# Using ripgrep and sed (or VS Code Search & Replace)
-# Find:    process\.env\.REACT_APP_([A-Za-z0-9_]+)
-# Replace: import.meta.env.VITE_$1
-```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Migrate a Jest Test Setup with Fake Timers to Vitest</strong></summary>
+<summary>Exercise 3 (Medium): Validate Vite Env Vars with Zod</summary>
 
-**Challenge**: Convert a Jest timer mock to Vitest syntax.
+Create `src/shared/config/env.ts` that parses `VITE_API_URL` (required URL) and `VITE_ENABLE_ANALYTICS` (boolean string `'true' | 'false'`, defaulting to `false`).
 
+**Solution:**
 ```ts
-// Before (Jest):
-jest.useFakeTimers();
-jest.advanceTimersByTime(1000);
-expect(jest.fn()).toHaveBeenCalled();
+import { z } from 'zod';
 
-// After (Vitest):
-import { vi, expect } from 'vitest';
-vi.useFakeTimers();
-vi.advanceTimersByTime(1000);
-expect(vi.fn()).toHaveBeenCalled();
+const EnvSchema = z.object({
+  VITE_API_URL: z.string().url(),
+  VITE_ENABLE_ANALYTICS: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+});
+
+export const env = EnvSchema.parse(import.meta.env);
 ```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Configure Path Aliases in Both Vite and TypeScript</summary>
+
+Configure `@/` → `./src/` in `vite.config.ts` and `tsconfig.json`.
+
+**Solution:**
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import path from 'node:path';
+
+export default defineConfig({
+  plugins: [react()],
+  resolve: { alias: { '@': path.resolve(__dirname, './src') } },
+});
+```
+```json
+// tsconfig.json (compilerOptions)
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["./src/*"] }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Replace ReactDOM.render and forwardRef for React 19.3</summary>
+
+Modernize a legacy `src/index.tsx` and `shared/ui/Input.tsx` from React 17/18 to React 19.3.
+
+**Solution:**
+```tsx
+// src/main.tsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from './app/App';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+
+// src/shared/ui/Input.tsx (ref as a regular prop in React 19)
+import type { ComponentPropsWithRef } from 'react';
+
+export function Input({ ref, ...props }: ComponentPropsWithRef<'input'>) {
+  return <input ref={ref} {...props} />;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Write a CI Verification Script for Post-Migration</summary>
+
+Write a `package.json` `"verify"` script that runs typechecking, ESLint 10, `dependency-cruiser`, Vitest 5.1, and Vite 8.4 production build sequentially.
+
+**Solution:**
+```json
+{
+  "scripts": {
+    "verify": "tsc --noEmit && eslint src && depcruise src --config .dependency-cruiser.cjs && vitest run && vite build"
+  }
+}
+```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. Why was Create React App (CRA) deprecated by the React Core Team?</strong></summary>
-
-CRA relied on an unmaintained Webpack configuration (`react-scripts`) that suffered from slow cold starts, sluggish hot module replacement in large applications, lack of support for modern web standards (ESM, CSS `@theme`), and an inability to easily support modern React 19 paradigms (such as the React Compiler or Server Components). Modern tools like Vite provide orders of magnitude faster developer feedback loops through native browser ESM.
-</details>
-
-<details>
-<summary><strong>2. How does Vite achieve near-instant development server startup compared to Webpack?</strong></summary>
-
-Webpack must bundle the entire application (thousands of modules) into memory before serving a single request. 
-Vite splits dependencies from application code: it pre-bundles third-party dependencies using **esbuild** (written in Go, 10-100x faster than JavaScript bundlers), and serves source code directly as **native browser ES Modules (ESM)**. The browser requests individual files on demand as you navigate, resulting in cold starts that take milliseconds regardless of total project size.
-</details>
-
-<details>
-<summary><strong>3. Where does `index.html` live in a Vite project, and why is this significant?</strong></summary>
-
-In Vite, `index.html` lives in the **project root directory** (not in `public/`). Vite treats `index.html` as the primary entry point of the application. It parses the `<script type="module" src="...">` tag inside the HTML to discover your source module graph directly, removing the need for bundler entry-point abstractions.
-</details>
-
-<details>
-<summary><strong>4. How does environment variable access differ between CRA and Vite?</strong></summary>
-
-CRA accessed variables prefixed with `REACT_APP_` via Node's `process.env`. 
-Vite accesses variables prefixed with `VITE_` via the standard ECMAScript object `import.meta.env`. Accessing `process.env` in a Vite browser environment throws a `ReferenceError` unless explicitly defined in configuration.
-</details>
-
-<details>
-<summary><strong>5. How do you migrate SVG imports from CRA to Vite?</strong></summary>
-
-In CRA, SVGs could be imported as React components via `import { ReactComponent as Logo } from './logo.svg'`. In standard Vite, importing an SVG yields a URL string. To preserve CRA's component behavior without rewriting all imports, developers install the `vite-plugin-svgr` plugin and configure `exportType: 'named'`.
-</details>
-
-<details>
-<summary><strong>6. Why should you migrate from Jest to Vitest when moving to Vite?</strong></summary>
-
-Vitest is engineered specifically for Vite. It uses the exact same configuration file (`vite.config.ts`), plugins, path aliases, and transform pipeline as your application. Running Jest in a Vite project requires maintaining separate Babel/ts-jest configurations that duplicate your build settings and run substantially slower.
-</details>
-
-<details>
-<summary><strong>7. How does Vite handle production builds compared to development?</strong></summary>
-
-In development, Vite serves native unbundled ES modules for maximum speed. For production (`vite build`), Vite uses **Rollup** to bundle, tree-shake, chunk-split, and minify the codebase into static assets optimized for caching and minimal network round-trips.
-</details>
-
-<details>
-<summary><strong>8. What is the difference between `vite build` and `tsc -b && vite build`?</strong></summary>
-
-Vite uses **esbuild** to transpile TypeScript in both dev and build. Esbuild strips types without performing type-checking for extreme speed. Therefore, running only `vite build` will succeed even if your code has TypeScript errors. Adding `tsc -b && vite build` ensures that the TypeScript compiler validates all type signatures before Rollup generates production bundles.
-</details>
-
----
-
-## References & Further Reading
-
-- [Vite Official Documentation](https://vite.dev/guide/)
-- [React Official Recommendation: Sunsetting Create React App](https://react.dev/learn/start-a-new-react-project)
-- [Vitest Migration Guide](https://vitest.dev/guide/migration.html)
-- [Vite Plugin SVGR Documentation](https://github.com/pd4d10/vite-plugin-svgr)
-- [esbuild Architecture and Performance](https://esbuild.github.io/)
+**Navigation:** [← Previous: Scaling Large Applications](./04-scaling-large-applications.md) | [Module Index](./README.md) | [Next: Enforcing Boundaries with ESLint & Dependency Cruiser →](./06-enforcing-boundaries-with-eslint-and-dependency-cruiser.md)

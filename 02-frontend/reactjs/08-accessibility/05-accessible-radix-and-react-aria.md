@@ -1,116 +1,102 @@
-# Accessible Primitives: Radix UI, React Aria & Modern A11y Engines
+# Accessible Primitives: Radix UI & React Aria
 
 - **Topic**: `08-accessibility`
 - **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0, Radix UI 1.1+, React Aria 3.30+
-- **Bundle / compiler notes**: Compares Radix UI, Adobe React Aria, and Ark UI; implements WCAG 2.2 AA compliant headless accessibility patterns.
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, axe-core 4.14
+- **Bundle / compiler notes**: Radix UI packages tree-shake per primitive (~3–5 KB gzipped each); React Aria Components support granular imports. React Compiler 1.0 memoizes `ui/` wrappers cleanly.
 
 ---
 
 ## 1. Concept Overview
 
-Building interactive UI components that fully comply with **W3C WAI-ARIA Authoring Practices Guide (APG)** and **WCAG 2.2 AA** standards is notoriously difficult:
-- A modal dialog must trap keyboard focus, prevent background scrolling, close on `Escape`, and restore focus to the trigger on unmount.
-- A combobox must manage `aria-activedescendant`, roving `tabIndex`, auto-scrolling to active options, and keyboard typeahead.
-- A menu must support arrow keys, sub-menu expansion on right arrow, and dismiss on left arrow or click-outside.
+Building complex interactive widgets—dialogs, comboboxes, dropdown menus, date pickers, sliders—that comply with the **W3C WAI-ARIA Authoring Practices Guide (APG)** and **WCAG 2.2 AA** from scratch is notoriously error-prone. Edge cases like nested `Escape` stacks, scrollbar-width lockouts, pointer normalization on iOS Safari, typeahead search, and `aria-activedescendant` synchronization cause subtle bugs.
 
-Attempting to code these behaviors from scratch in custom components inevitably results in subtle accessibility bugs (e.g. screen reader focus traps, broken touch target scaling, or hydration desync).
+**Headless Accessible Primitives** solve the accessibility state machine while giving your `ui/` layer 100% control over markup and CSS:
+1. **Radix UI (`@radix-ui/react-*`)**: Compound JSX components with `asChild` Slot composition; the foundation of **shadcn/ui**.
+2. **Adobe React Aria (`react-aria-components` / `react-aria`)**: Comprehensive cross-device pointer normalization, internationalized calendars, and strict APG compliance.
+3. **Ark UI (`@ark-ui/react`)**: State-machine-driven primitives powered by Zag.js.
 
-Instead of reinventing complex accessibility state machines, modern React engineering relies on **Accessible Headless Primitives**:
-1. **Radix UI (`@radix-ui/react-*`)**: Unstyled, accessible component primitives powered by compound components and the `asChild` Slot pattern. The foundation of **shadcn/ui**.
-2. **Adobe React Aria (`react-aria` / `react-aria-components`)**: The most comprehensive accessibility library in the ecosystem, providing hooks and components for cross-device pointer normalization, internationalized date math, and strict screen reader testing.
-3. **Ark UI (`@ark-ui/react`)**: Headless primitives built on state machines (Zag.js), offering framework-agnostic accessibility logic.
-
+```text
+Layering with Headless Primitives:
+domain/  ──▶ Pure types & Zod schemas (e.g., AccountSettingsSchema)
+model/   ──▶ useSettingsViewModel() manages open state, mutations, and callbacks
+ui/      ──▶ Radix Dialog / React Aria components (ARIA, focus trap, styling ONLY)
 ```
-Accessiblity Engine Comparison:
-┌───────────────────────────────────────┬───────────────────────────────────────┐
-│ Radix UI                              │ Adobe React Aria                      │
-├───────────────────────────────────────┼───────────────────────────────────────┤
-│ • Compound Component Architecture     │ • Hook-Based / Headless Components    │
-│ • Powers shadcn/ui & Radix Themes     │ • Unsurpassed i18n & mobile touch a11y│
-│ • Slot (asChild) Composition          │ • Built-in Date/Time & Virtualization │
-│ • Lightweight, easy to style          │ • Strict W3C APG compliance testing   │
-└───────────────────────────────────────┴───────────────────────────────────────┘
-```
-
-### When to Use
-- Any interactive widget beyond simple buttons: Modals, Menus, Selects, Accordions, Tabs, Tooltips, Sliders, Popovers, Comboboxes.
-- Applications subject to legal compliance (ADA, Section 508, European Accessibility Act).
-- Fast-moving teams building on design systems like `shadcn/ui`.
-
-### When NOT to Use
-- Pure semantic HTML elements (`<button>`, `<a>`, `<input>`, `<details>`) that already have native browser accessibility.
-- Simple content layouts (headers, paragraphs, cards).
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Accessibility Challenges Solved by Primitives
-1. **Focus Trapping**: Automatically traps `Tab` and `Shift+Tab` strictly inside open dialogs, and wraps focus when reaching boundaries.
-2. **Focus Restoration**: When a modal or flyout closes, focus is returned to the exact trigger element that opened it.
-3. **Roving `tabIndex`**: Only one item in a composite widget (tabs, toolbar, radio group) has `tabIndex={0}`; all other items have `tabIndex={-1}`. Arrow keys move focus and update `tabIndex` dynamically.
-4. **Pointer Normalization**: Normalizes touch, pen, and mouse interactions (e.g. preventing iOS Safari double-tap zoom on fast clicks).
-5. **Escape Key Handling**: Hierarchical stacking so pressing `Escape` closes the top-most modal/popover first.
+### What Headless Primitives Automate
+
+1. **Focus Trapping & `inert`**: Traps `Tab`/`Shift+Tab` inside modals and hides background DOM from screen readers.
+2. **Focus Restoration**: Returns focus to the exact trigger element when a dialog or popover closes.
+3. **Roving `tabIndex`**: Manages `tabIndex={0}` vs. `tabIndex={-1}` and Arrow/Home/End navigation in toolbars, tabs, and menus.
+4. **Pointer Normalization**: Eliminates iOS Safari double-tap issues and distinguishes touch/pen/mouse press states.
+5. **Dismissal Stacking**: Pressing `Escape` closes only the top-most nested overlay.
 
 ### Technical Characteristics Table
-| Feature | Radix UI | Adobe React Aria | Ark UI (Zag) |
+
+| Feature | Radix UI | React Aria Components | Ark UI (Zag.js) |
 | :--- | :--- | :--- | :--- |
-| **API Style** | Compound JSX Components | Hooks + Components | State Machine Components |
-| **Styling Model** | Headless (`asChild`) | Headless (`className` render props) | Headless |
-| **i18n & Date Support**| Basic (rely on browser) | Unrivaled (built-in calendars) | Good |
-| **Bundle Footprint** | ~3–5KB per primitive | ~8–12KB per primitive | ~5–7KB per primitive |
-| **Community Standard** | Default for `shadcn/ui` | Enterprise design systems | Cross-framework teams |
+| **API Style** | Compound JSX (`Root`, `Trigger`, `Content`) | Headless Components + Hooks | State-Machine Compound Components |
+| **Composition** | `asChild` Slot | Render props (`className={({ isSelected }) => ...}`) | `asChild` prop |
+| **i18n & Dates** | Basic | Industry-leading (`@internationalized/date`) | Good |
+| **Bundle Size** | ~3–5 KB / primitive | ~8–12 KB / primitive | ~5–7 KB / primitive |
+| **React 19 `ref` Prop** | Supported | Supported | Supported |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern — Radix UI Accessible Dialog
-Building a WCAG 2.2 compliant modal dialog with focus trapping, portal rendering, and screen reader announcements.
+### Example 1: Basic — Radix UI Dialog in `ui/` (Props-Driven)
+
+Keep `Dialog` strictly in `ui/`, receiving `open`, `onOpenChange`, and `onConfirm` from `model/`. Always include `Dialog.Title` (or `sr-only` title) so screen readers announce the dialog's purpose.
 
 ```tsx
-import React from 'react';
+// src/features/settings/ui/ConfirmResetDialogView.tsx
 import * as Dialog from '@radix-ui/react-dialog';
 
-export function AccessibleModal() {
+export interface ConfirmResetDialogViewProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: () => void;
+}
+
+export function ConfirmResetDialogView({
+  open,
+  onOpenChange,
+  onConfirm,
+}: ConfirmResetDialogViewProps) {
   return (
-    <Dialog.Root>
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Trigger asChild>
-        <button className="px-4 py-2 bg-zinc-900 text-white rounded text-sm font-semibold">
-          Open Settings
+        <button type="button" className="rounded bg-zinc-900 px-4 py-2 text-sm text-white">
+          Reset workspace
         </button>
       </Dialog.Trigger>
-
       <Dialog.Portal>
-        {/* Backdrop overlay */}
-        <Dialog.Overlay className="fixed inset-0 bg-black/50 backdrop-blur-sm animate-fade-in" />
-
-        {/* Dialog content with focus trap */}
-        <Dialog.Content className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white p-6 rounded-2xl shadow-2xl max-w-md w-full border focus:outline-none">
+        <Dialog.Overlay className="fixed inset-0 bg-black/50" />
+        <Dialog.Content className="fixed top-1/2 left-1/2 w-full max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl bg-white p-6 shadow-xl">
           <Dialog.Title className="text-lg font-bold text-zinc-900">
-            Account Preferences
+            Reset workspace?
           </Dialog.Title>
-          <Dialog.Description className="text-xs text-zinc-500 mt-1 mb-4">
-            Manage your account notification channels and security settings.
+          <Dialog.Description className="mt-1 text-sm text-zinc-600">
+            This clears local draft preferences and cannot be undone.
           </Dialog.Description>
-
-          <div className="space-y-3 mb-6">
-            <label className="block text-xs font-semibold">
-              Email Notifications
-              <input type="checkbox" defaultChecked className="ml-2" />
-            </label>
-          </div>
-
-          <div className="flex justify-end gap-2">
+          <div className="mt-6 flex justify-end gap-2">
             <Dialog.Close asChild>
-              <button className="px-3 py-1.5 border rounded text-xs">Cancel</button>
-            </Dialog.Close>
-            <Dialog.Close asChild>
-              <button className="px-3 py-1.5 bg-blue-600 text-white rounded text-xs font-semibold">
-                Save Changes
+              <button type="button" className="rounded border px-3 py-1.5 text-sm">
+                Cancel
               </button>
             </Dialog.Close>
+            <button
+              type="button"
+              onClick={onConfirm}
+              className="rounded bg-red-600 px-3 py-1.5 text-sm text-white"
+            >
+              Confirm reset
+            </button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>
@@ -118,210 +104,128 @@ export function AccessibleModal() {
   );
 }
 ```
+```text
 Output:
-```
-// Renders accessible modal dialog:
-// 1. Focus moves automatically into dialog on open.
-// 2. Tab key is trapped strictly within the dialog.
-// 3. Escape key closes dialog.
-// 4. Focus restores to "Open Settings" button on close.
+- Opening moves focus inside Dialog.Content, traps Tab, inerts background, and restores focus to "Reset workspace" on Escape/Cancel
 ```
 
-### Example 2: Production / Real-World Integration — React Aria Accessible Slider
-Using Adobe React Aria for complex touch, mouse, and keyboard accessible range sliders.
+### Example 2: Realistic — Layered `model/` + `ui/` Tabs with React Aria Components
+
+`model/` owns URL/tab state; `ui/` renders `react-aria-components` `<Tabs>` with zero router imports.
 
 ```tsx
-import React, { useRef } from 'react';
-import { useSlider, useSliderThumb } from 'react-aria';
-import { useSliderState } from 'react-stately';
+// src/features/account/ui/AccountTabsView.tsx
+import { Tab, TabList, TabPanel, Tabs } from 'react-aria-components';
 
-export function AccessibleVolumeSlider({ label = 'Volume' }: { label?: string }) {
-  const trackRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+export interface AccountTabsViewProps {
+  selectedTab: string;
+  onSelectTab: (key: string) => void;
+}
 
-  const state = useSliderState({
-    defaultValue: [50],
-    minValue: 0,
-    maxValue: 100,
-    step: 1,
-    numberFormatter: new Intl.NumberFormat(),
-  });
-
-  const { groupProps, trackProps, labelProps, outputProps } = useSlider(
-    { label },
-    state,
-    trackRef
-  );
-
-  const { thumbProps, inputProps } = useSliderThumb(
-    { index: 0, trackRef, inputRef },
-    state
-  );
-
+export function AccountTabsView({ selectedTab, onSelectTab }: AccountTabsViewProps) {
   return (
-    <div {...groupProps} className="flex flex-col gap-1 w-64 p-4 border rounded-xl">
-      <div className="flex justify-between text-xs font-semibold">
-        <label {...labelProps}>{label}</label>
-        <output {...outputProps}>{state.getThumbValueLabel(0)}%</output>
-      </div>
-
-      <div
-        {...trackProps}
-        ref={trackRef}
-        className="relative w-full h-2 bg-zinc-200 rounded-full cursor-pointer"
-      >
-        <div
-          {...thumbProps}
-          style={{ left: `${state.getThumbPercent(0) * 100}%` }}
-          className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 bg-indigo-600 rounded-full shadow focus:outline-none focus:ring-2 focus:ring-indigo-400"
-        >
-          {/* Hidden accessible input for screen readers & keyboard arrow navigation */}
-          <input ref={inputRef} {...inputProps} />
-        </div>
-      </div>
-    </div>
+    <Tabs selectedKey={selectedTab} onSelectionChange={(key) => onSelectTab(String(key))}>
+      <TabList aria-label="Account settings" className="flex gap-2 border-b">
+        <Tab id="profile" className="px-3 py-2 text-sm aria-selected:border-b-2 aria-selected:font-semibold">
+          Profile
+        </Tab>
+        <Tab id="security" className="px-3 py-2 text-sm aria-selected:border-b-2 aria-selected:font-semibold">
+          Security
+        </Tab>
+      </TabList>
+      <TabPanel id="profile" className="pt-4 text-sm">Profile details</TabPanel>
+      <TabPanel id="security" className="pt-4 text-sm">Security keys</TabPanel>
+    </Tabs>
   );
 }
 ```
+```text
 Output:
-```
-// Accessible slider: responds to mouse dragging, mobile touch events,
-// and keyboard arrows (Left/Right/Home/End) with live output announcements.
+- ArrowLeft/ArrowRight switches tabs automatically with roving tabindex and linked aria-labelledby/aria-controls
 ```
 
-### Example 3: Edge Case / Radix UI Roving Focus Toolbar
-Building an accessible formatting toolbar where Arrow keys move focus across buttons.
+### Example 3: Edge Case — Radix Toolbar with Roving Focus & `aria-label`
 
 ```tsx
-import React from 'react';
+// src/features/editor/ui/EditorToolbarView.tsx
 import * as Toolbar from '@radix-ui/react-toolbar';
 
-export function RichTextToolbar() {
+export interface EditorToolbarViewProps {
+  activeStyles: string[];
+  onStylesChange: (styles: string[]) => void;
+}
+
+export function EditorToolbarView({ activeStyles, onStylesChange }: EditorToolbarViewProps) {
   return (
-    <Toolbar.Root
-      aria-label="Text Formatting"
-      className="flex gap-1 p-2 border rounded-lg bg-zinc-50 max-w-xs"
-    >
-      <Toolbar.ToggleGroup type="multiple" aria-label="Styles" className="flex gap-1">
-        <Toolbar.ToggleItem
-          value="bold"
-          aria-label="Bold"
-          className="px-2.5 py-1 text-xs font-bold border rounded data-[state=on]:bg-zinc-900 data-[state=on]:text-white"
-        >
+    <Toolbar.Root aria-label="Text formatting" className="flex gap-1 rounded border p-1">
+      <Toolbar.ToggleGroup
+        type="multiple"
+        aria-label="Font styles"
+        value={activeStyles}
+        onValueChange={onStylesChange}
+        className="flex gap-1"
+      >
+        <Toolbar.ToggleItem value="bold" aria-label="Bold" className="px-2 py-1 text-xs">
           B
         </Toolbar.ToggleItem>
-        <Toolbar.ToggleItem
-          value="italic"
-          aria-label="Italic"
-          className="px-2.5 py-1 text-xs italic border rounded data-[state=on]:bg-zinc-900 data-[state=on]:text-white"
-        >
+        <Toolbar.ToggleItem value="italic" aria-label="Italic" className="px-2 py-1 text-xs">
           I
         </Toolbar.ToggleItem>
-        <Toolbar.ToggleItem
-          value="underline"
-          aria-label="Underline"
-          className="px-2.5 py-1 text-xs underline border rounded data-[state=on]:bg-zinc-900 data-[state=on]:text-white"
-        >
-          U
-        </Toolbar.ToggleItem>
       </Toolbar.ToggleGroup>
-
-      <Toolbar.Separator className="w-px bg-zinc-300 mx-1" />
-
-      <Toolbar.Button className="px-2 py-1 text-xs border rounded">
-        Link
-      </Toolbar.Button>
     </Toolbar.Root>
   );
 }
 ```
+```text
 Output:
-```
-// Only the active button has tabIndex=0; ArrowLeft and ArrowRight move focus seamlessly.
+- Toolbar exposes 1 Tab stop; ArrowLeft/ArrowRight moves focus between Bold and Italic
 ```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Omitting `Dialog.Title` or `Dialog.Description` in Radix UI modal dialogs.
+### Example 4: Failure Mode & Fix — Omitting `Dialog.Title` or Forgetting `asChild`
 
 ```tsx
-// ❌ WRONG: Missing Dialog.Title triggers console warning and accessibility failure!
-export function InaccessibleDialog() {
-  return (
-    <Dialog.Root>
-      <Dialog.Trigger>Open</Dialog.Trigger>
-      <Dialog.Portal>
-        <Dialog.Content>
-          {/* ⚠️ CONSOLE WARNING: `Dialog.Content` requires a `Dialog.Title` for the component
-              to be accessible for screen reader users. */}
-          <p>Please confirm your action.</p>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
+// ❌ BAD: Missing Dialog.Title causes runtime a11y warning; nested <button> without asChild breaks HTML
+<Dialog.Trigger>
+  <button type="button">Open</button> {/* Invalid: <button> inside <button>! */}
+</Dialog.Trigger>
 
-// ✅ REMEDIATION: Always include Dialog.Title (or wrap with visually-hidden if unstyled)!
-import * as VisuallyHidden from '@radix-ui/react-visually-hidden';
-
-export function AccessibleDialog() {
-  return (
-    <Dialog.Root>
-      <Dialog.Trigger>Open</Dialog.Trigger>
-      <Dialog.Portal>
-        <Dialog.Content>
-          <Dialog.Title className="sr-only">Confirmation Dialog</Dialog.Title>
-          <p>Please confirm your action.</p>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
+// ✅ GOOD: Use asChild so Trigger merges props onto your <button>, and include Dialog.Title
+<Dialog.Trigger asChild>
+  <button type="button">Open</button>
+</Dialog.Trigger>
+```
+```text
+Output:
+- Avoids nested interactive elements (<button><button>) and ensures aria-labelledby resolves to Dialog.Title
 ```
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Accessible Dropdown Menu with keyboard typeahead search, icons, and keyboard shortcuts.
+### Example 5: Modern React 19 — Accessible Dropdown Menu with Typeahead
 
 ```tsx
-import React from 'react';
+// src/features/projects/ui/ProjectMenuView.tsx
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 
-export function UserActionsDropdown() {
+export interface ProjectMenuViewProps {
+  onRename: () => void;
+  onArchive: () => void;
+}
+
+export function ProjectMenuView({ onRename, onArchive }: ProjectMenuViewProps) {
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
-        <button className="px-3 py-1.5 border rounded-md text-xs font-semibold">
-          Options ▼
+        <button type="button" className="rounded border px-3 py-1.5 text-xs font-medium">
+          Project actions
         </button>
       </DropdownMenu.Trigger>
-
       <DropdownMenu.Portal>
-        <DropdownMenu.Content
-          sideOffset={5}
-          className="bg-white border rounded-xl shadow-xl p-1.5 min-w-[160px] animate-scale-in"
-        >
-          <DropdownMenu.Item
-            onSelect={() => console.log('Edit profile')}
-            className="p-2 text-xs rounded hover:bg-zinc-100 cursor-pointer focus:bg-zinc-100 focus:outline-none flex justify-between"
-          >
-            <span>Edit Profile</span>
-            <span className="text-zinc-400">⌘E</span>
+        <DropdownMenu.Content sideOffset={6} className="min-w-40 rounded-lg border bg-white p-1 shadow-lg">
+          <DropdownMenu.Item onSelect={onRename} className="rounded px-2 py-1.5 text-xs focus:bg-zinc-100 focus:outline-none">
+            Rename
           </DropdownMenu.Item>
-
-          <DropdownMenu.Item
-            onSelect={() => console.log('Duplicate item')}
-            className="p-2 text-xs rounded hover:bg-zinc-100 cursor-pointer focus:bg-zinc-100 focus:outline-none flex justify-between"
-          >
-            <span>Duplicate</span>
-            <span className="text-zinc-400">⌘D</span>
-          </DropdownMenu.Item>
-
-          <DropdownMenu.Separator className="h-px bg-zinc-200 my-1" />
-
-          <DropdownMenu.Item
-            onSelect={() => console.log('Delete item')}
-            className="p-2 text-xs rounded hover:bg-red-50 text-red-600 cursor-pointer focus:bg-red-50 focus:outline-none"
-          >
-            Delete Item
+          <DropdownMenu.Separator className="my-1 h-px bg-zinc-200" />
+          <DropdownMenu.Item onSelect={onArchive} className="rounded px-2 py-1.5 text-xs text-red-600 focus:bg-red-50 focus:outline-none">
+            Archive
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -329,9 +233,9 @@ export function UserActionsDropdown() {
   );
 }
 ```
+```text
 Output:
-```
-// Menu supports arrow down/up, Escape to close, and typeahead (typing "D" jumps directly to Duplicate).
+- Supports ArrowUp/ArrowDown, Escape to close, and typeahead ("A" jumps to Archive)
 ```
 
 ---
@@ -340,66 +244,57 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Omitting `Dialog.Title` in modals** | Screen readers announce modal with no accessible name. | Always provide `Dialog.Title` (use `sr-only` if visually hidden). |
-| **Implementing custom focus traps with `onKeyDown`** | Highly prone to edge cases (iframes, shadow DOM, shift-tab leaks). | Use battle-tested primitives (Radix Dialog, React Aria `useFocusTrap`). |
-| **Using `div` with `onClick` instead of button primitive** | Lacks `Space` and `Enter` key triggers and `role="button"`. | Use `<button>` or Radix primitive with `asChild`. |
-| **Forgetting to unmount portals on page leave** | Leaks detached DOM nodes in `<body />`. | Primitives automatically manage Portal lifecycle. |
-| **Hardcoding `aria-expanded` manually** | Easily desynchronizes with React internal state. | Let the headless primitive manage `aria-expanded` automatically. |
-| **Ignoring mobile touch target sizes (< 44px)** | Fails WCAG 2.2 Target Size minimums. | Enforce minimum 44x44px touch targets on interactive controls. |
+| **Omitting `Dialog.Title` in Radix Dialog** | Modal lacks an accessible name for screen readers. | Always render `Dialog.Title` (use `sr-only` if visually hidden). |
+| **Wrapping `<button>` inside `<Dialog.Trigger>` without `asChild`** | Renders invalid `<button><button>` markup. | Add `asChild` on `Trigger` and `Close`. |
+| **Hand-rolling focus traps with `onKeyDown`** | Fails on iframes, Shadow DOM, `Shift+Tab` wraps, and nested modals. | Use Radix `Dialog` or React Aria `FocusScope`. |
+| **Hardcoding `aria-expanded` on primitive triggers** | Fights internal primitive state. | Let Radix/React Aria manage `aria-expanded` automatically. |
+| **Hiding `:focus-visible` with `focus:outline-none` and no replacement** | Leaves keyboard users blind to menu/dialog focus. | Style `focus-visible:ring-2` or `data-[focused]:ring-2`. |
+| **Calling `useMutation` inside `DropdownMenu.Item` in `ui/`** | Couples `ui/` primitive to server state. | Pass `onArchive` callback prop from `model/`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-1. **Portal Mounting**: Radix UI renders components into `document.body` via `createPortal`.
-2. **Scroll Locking**: When `<Dialog.Overlay>` mounts, Radix injects `overflow: hidden` onto `document.body` and computes the browser scrollbar width to prevent layout shifts.
-3. **Focus Scope**: Radix creates a `FocusScope` stack. When multiple nested modals open, the active `FocusScope` intercepts all focus events and redirects focus if user attempts to Tab out of bounds.
+1. **Portals & Focus Scopes**: Radix `Dialog.Portal` renders into `document.body` via `createPortal` while React preserves event bubbling through the React Fiber tree.
+2. **Slot (`asChild`) Merging**: Radix's `Slot` merges `ref`, `onClick`, `aria-*`, and `data-state` props onto the child element without adding wrapper DOM nodes.
+3. **Scroll Locking**: When modal overlays mount, primitives lock `document.body` scrolling and compensate for scrollbar width to prevent layout shift.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Bundle Efficiency**: Radix primitives are individually packaged (e.g. `@radix-ui/react-dialog` is ~3KB gzipped).
-- **React Compiler**: The React Compiler memoizes Radix compound components cleanly, avoiding re-renders of modal contents while parent components update.
+- **Granular Imports**: Install only needed `@radix-ui/react-*` packages (or use `radix-ui` unified tree-shakeable entry) so Vite 8 bundles only used primitives.
+- **React Compiler 1.0**: Thin `ui/` wrappers around Radix/React Aria are auto-memoized; avoid inline object allocations in heavy lists.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **WCAG 2.2 AA Compliance**: Automatically fulfills SC 2.1.1 (Keyboard), SC 2.1.2 (No Keyboard Trap), SC 2.4.3 (Focus Order), and SC 2.4.7 (Focus Visible).
-- **Live Regions**: Primitives provide built-in `aria-live` announcements for dynamic toasts and screen reader alerts.
+- **Data Attributes for Styling**: Radix exposes `data-state="open|closed"` and `data-disabled`; React Aria exposes `data-selected`, `data-focus-visible`, and `data-pressed` so styling stays synced with ARIA states.
+- **WCAG 2.2 Compliance**: Handles SC 2.1.1 (Keyboard), SC 2.1.2 (No Keyboard Trap), SC 2.4.3 (Focus Order), and SC 4.1.2 (Name, Role, Value).
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing Radix UI components with Vitest and `@testing-library/react`:
+Test primitive-based `ui/` components by role and keyboard events (not internal `data-*` implementation details):
 
 ```tsx
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { AccessibleModal } from './AccessibleModal';
+import { describe, expect, it, vi } from 'vitest';
+import { ConfirmResetDialogView } from './ConfirmResetDialogView';
 
-describe('AccessibleModal with Radix UI', () => {
-  it('opens dialog on trigger click and traps focus', async () => {
+describe('ConfirmResetDialogView', () => {
+  it('opens on click, exposes dialog title, and closes on Escape', async () => {
     const user = userEvent.setup();
-    render(<AccessibleModal />);
-
-    const trigger = screen.getByRole('button', { name: /open settings/i });
-    await user.click(trigger);
-
-    // Dialog title is present and accessible
-    const dialog = screen.getByRole('dialog');
-    expect(dialog).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /account preferences/i })).toBeInTheDocument();
-
-    // Closing modal via Cancel button
-    const cancelBtn = screen.getByRole('button', { name: /cancel/i });
-    await user.click(cancelBtn);
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    const onOpenChange = vi.fn();
+    render(
+      <ConfirmResetDialogView open={true} onOpenChange={onOpenChange} onConfirm={vi.fn()} />,
+    );
+    expect(screen.getByRole('dialog', { name: 'Reset workspace?' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });
 ```
@@ -410,79 +305,73 @@ describe('AccessibleModal with Radix UI', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17** | Custom focus traps and modals frequently caused SSR hydration warnings. | Portals required manual DOM attachment. |
-| **React 18** | Radix UI and React Aria matured into industry standard headless primitives. | Adopted by shadcn/ui. |
-| **React 19** | Full compatibility with React 19 native refs and React Transitions. | Direct import and native ref prop support. |
+| **React 17** | `forwardRef` required for custom triggers passed to `asChild`. | Wrap custom `ui/` buttons with `forwardRef` in React <19. |
+| **React 18** | `useId()` replaced random IDs in Radix/React Aria for SSR hydration parity. | Upgrade primitive packages to v18+ compatible versions. |
+| **React 19** | `ref` as a regular prop works natively with `asChild` Slot merging. | Remove `forwardRef` from custom `ui/` triggers. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Clickjacking Prevention**: Ensure modal overlays cannot be bypassed by malicious pointer events or zero-opacity overlays.
-2. **Sanitizing Dialog Content**: Ensure text rendered inside `Dialog.Title` or `Dialog.Description` is free from unescaped user HTML.
+- **Sanitized Content**: Render plain text in `Dialog.Title` and `DropdownMenu.Item`; never pass untrusted HTML.
+- **Overlay Clickjacking**: Ensure `Dialog.Overlay` blocks pointer events to background controls and cannot be bypassed via `pointer-events: none`.
 
 ---
 
 ## 11. Real-World Case Study
 
-### shadcn/ui: The Global Standard for Design Systems
-
-The explosive popularity of **shadcn/ui** is built almost entirely on **Radix UI** primitives combined with **Tailwind CSS**.
-- **Radix UI** provides bulletproof, battle-tested WAI-ARIA accessibility, keyboard navigation, and focus trapping.
-- **Tailwind CSS** provides utility-first visual styling.
-- Instead of installing a rigid component library, developers copy copy-pasteable accessible primitives into their project's codebase, giving them total ownership and zero accessibility compromises.
+**shadcn/ui Architecture**: Design systems built on **shadcn/ui** combine **Radix UI** primitives for WAI-ARIA behavior with **Tailwind CSS v4** for styling. Keeping those primitives inside `src/shared/ui/` ensures every feature's `ui/` layer gets compliant modals, selects, and popovers while `model/` and `domain/` remain completely decoupled.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why should developers use headless primitives (like Radix UI or React Aria) instead of building custom modals and dropdowns?</summary>
+<summary>1. Why use headless primitives (Radix UI, React Aria) instead of writing custom modals and dropdowns?</summary>
 
-Implementing WAI-ARIA compliant components from scratch requires solving dozens of complex edge cases: focus trapping, focus restoration, roving tabindex, escape key stacks, scrollbar locking, touch vs mouse pointer normalization, and screen reader announcements. Headless primitives solve all of these accessibility challenges out-of-the-box while giving developers 100% control over CSS styles and HTML markup.
+They handle complex WAI-ARIA APG requirements—focus trapping, focus restoration, roving tabindex, escape stacking, scrollbar locking, and touch/mouse normalization—while leaving 100% of markup and CSS under your control.
 </details>
 
 <details>
-<summary>2. What is "roving tabindex", and how do accessibility primitives implement it?</summary>
+<summary>2. How does Radix UI's asChild prop work?</summary>
 
-Roving tabindex is a keyboard navigation pattern for composite widgets (toolbars, menus, tabs). The currently focused item has `tabIndex={0}`, while all sibling items have `tabIndex={-1}`. Pressing the `Tab` key skips past the widget to the next interactive page element. Inside the widget, Arrow keys change which item has `tabIndex={0}` and focus it dynamically.
+`asChild` uses Radix's `Slot` utility to merge trigger props (`ref`, `onClick`, `aria-expanded`, `aria-controls`) directly onto your child element instead of wrapping it in an extra `<button>`.
 </details>
 
 <details>
-<summary>3. Why does Radix UI require a `Dialog.Title` inside every `Dialog.Content`?</summary>
+<summary>3. Why does Radix Dialog warn if Dialog.Title is missing?</summary>
 
-Under WCAG guidelines, every modal dialog must have an accessible name announced by screen readers upon opening. Radix UI links `Dialog.Content` to `Dialog.Title` via `aria-labelledby`. If omitted, screen reader users are disoriented because they hear a dialog open without knowing what it is for.
+Every `role="dialog"` needs an accessible name via `aria-labelledby`. Omitting `Dialog.Title` leaves screen reader users without context when focus enters the modal.
 </details>
 
 <details>
-<summary>4. What is the difference between Radix UI and Adobe React Aria?</summary>
+<summary>4. How do Radix UI and Adobe React Aria differ?</summary>
 
-- **Radix UI**: Uses compound components and the `asChild` Slot pattern. Focused on headless UI components for fast styling with Tailwind CSS (foundation of shadcn/ui).
-- **Adobe React Aria**: Offers both hooks (`useButton`, `useSelect`) and components. Provides the deepest internationalization (date pickers with localized calendars), mobile touch normalization, and strict platform compliance in the industry.
+Radix UI emphasizes lightweight compound components with `asChild` (powering shadcn/ui). React Aria offers both hooks and components with deep internationalization (localized calendars/numbers) and strict cross-platform pointer normalization.
 </details>
 
 <details>
-<summary>5. How does focus trapping work in accessible dialogs?</summary>
+<summary>5. What happens when Escape is pressed with nested Radix dialogs open?</summary>
 
-When a modal opens, the focus manager queries all focusable elements inside the modal. When the user presses `Tab` on the last focusable element, the focus manager intercepts the event and redirects focus to the first element. Conversely, pressing `Shift+Tab` on the first element redirects focus to the last element.
+Radix maintains an internal dismissable layer stack so `Escape` closes only the top-most dialog, leaving parent dialogs open.
 </details>
 
 <details>
-<summary>6. How does Radix UI prevent background scrolling when a modal opens?</summary>
+<summary>6. How do headless primitives work with React Server Components (RSC)?</summary>
 
-Radix applies `overflow: hidden` to `document.body` and calculates the scrollbar width (padding the body right by that exact pixel amount) so the page does not horizontally shift when the scrollbar disappears.
+Interactive primitives use state, effects, and portals, so they must live in `'use client'` modules, while server-rendered data can be passed as `children` or props.
 </details>
 
 <details>
-<summary>7. What happens if a user presses the Escape key inside nested dialogs?</summary>
+<summary>7. Why should you prefer React Aria or Radix over native &lt;select&gt; for custom comboboxes?</summary>
 
-Radix UI maintains an internal dialog stack. Pressing `Escape` dispatches the close event only to the top-most active dialog, leaving parent dialogs open until their own `Escape` keypress occurs.
+Native `<select>` cannot support searchable typeahead filtering, multi-column option cards, or custom async loading states—all of which headless combobox/listbox primitives support accessibly.
 </details>
 
 <details>
-<summary>8. Are headless primitives compatible with React Server Components (RSC)?</summary>
+<summary>8. How do you style open/selected states on headless primitives without duplicating ARIA state?</summary>
 
-The interactive triggers and modals require client interactivity (event listeners, portals, state) and must be marked with `'use client'`. However, their contents can render server-fetched data seamlessly.
+Target the exposed `data-state="open"` / `aria-selected="true"` attributes (or React Aria's render-prop flags) directly in Tailwind (`data-[state=open]:rotate-180`, `aria-selected:font-semibold`).
 </details>
 
 ---
@@ -492,20 +381,20 @@ The interactive triggers and modals require client interactivity (event listener
 <details>
 <summary>Exercise 1 (Easy): Radix Popover Info Card</summary>
 
-**Specification**: Build an accessible popover that triggers on button click and closes on escape or click-outside.
+**Specification**: Build an accessible info popover using `@radix-ui/react-popover` with `asChild` on the trigger.
 
 ```tsx
-import React from 'react';
 import * as Popover from '@radix-ui/react-popover';
 
-export function InfoPopover() {
+export function InfoPopoverView({ text }: { text: string }) {
   return (
     <Popover.Root>
-      <Popover.Trigger className="px-2 py-1 text-xs border rounded">Info</Popover.Trigger>
+      <Popover.Trigger asChild>
+        <button type="button" className="rounded border px-2 py-1 text-xs">Info</button>
+      </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content className="p-3 bg-white border rounded shadow-lg text-xs max-w-xs">
-          Helpful context info here.
-          <Popover.Arrow className="fill-white" />
+        <Popover.Content sideOffset={4} className="max-w-xs rounded border bg-white p-3 text-xs shadow-md">
+          {text}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
@@ -517,19 +406,26 @@ export function InfoPopover() {
 <details>
 <summary>Exercise 2 (Easy): Radix Accordion FAQ</summary>
 
-**Specification**: Create a 2-item accordion with animated chevron rotation on expand.
+**Specification**: Create a single-open collapsible FAQ accordion with `@radix-ui/react-accordion`.
 
 ```tsx
-import React from 'react';
 import * as Accordion from '@radix-ui/react-accordion';
 
-export function FaqAccordion() {
+export function FaqAccordionView({ items }: { items: readonly { id: string; q: string; a: string }[] }) {
   return (
-    <Accordion.Root type="single" collapsible className="w-64 border rounded divide-y">
-      <Accordion.Item value="q1" className="p-2">
-        <Accordion.Trigger className="w-full flex justify-between text-xs font-bold">What is React 19? <span>▼</span></Accordion.Trigger>
-        <Accordion.Content className="text-xs text-zinc-500 pt-1">The latest major release.</Accordion.Content>
-      </Accordion.Item>
+    <Accordion.Root type="single" collapsible className="divide-y rounded border">
+      {items.map((item) => (
+        <Accordion.Item key={item.id} value={item.id} className="p-3">
+          <Accordion.Header>
+            <Accordion.Trigger className="flex w-full justify-between text-left text-sm font-medium">
+              {item.q}
+            </Accordion.Trigger>
+          </Accordion.Header>
+          <Accordion.Content className="pt-2 text-xs text-zinc-600">
+            {item.a}
+          </Accordion.Content>
+        </Accordion.Item>
+      ))}
     </Accordion.Root>
   );
 }
@@ -537,26 +433,36 @@ export function FaqAccordion() {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Accessible Toast Notification System</summary>
+<summary>Exercise 3 (Medium): Controlled Radix Switch in `ui/`</summary>
 
-**Specification**: Build a toast system with `@radix-ui/react-toast` announcing status updates politely to screen readers.
+**Specification**: Build a props-only `SettingSwitchView` wrapping `@radix-ui/react-switch` with a `<label htmlFor={useId()}>`.
 
 ```tsx
-import React, { useState } from 'react';
-import * as Toast from '@radix-ui/react-toast';
+import * as Switch from '@radix-ui/react-switch';
+import { useId } from 'react';
 
-export function ToastDemo() {
-  const [open, setOpen] = useState(false);
-
+export function SettingSwitchView({
+  label,
+  checked,
+  onCheckedChange,
+}: {
+  label: string;
+  checked: boolean;
+  onCheckedChange: (next: boolean) => void;
+}) {
+  const id = useId();
   return (
-    <Toast.Provider swipeDirection="right">
-      <button onClick={() => setOpen(true)} className="border px-3 py-1 text-xs">Notify</button>
-      <Toast.Root open={open} onOpenChange={setOpen} className="bg-zinc-900 text-white p-3 rounded text-xs fixed bottom-4 right-4">
-        <Toast.Title className="font-bold">Message Sent</Toast.Title>
-        <Toast.Description>Your note has been saved.</Toast.Description>
-      </Toast.Root>
-      <Toast.Viewport />
-    </Toast.Provider>
+    <div className="flex items-center gap-3">
+      <label htmlFor={id} className="text-sm">{label}</label>
+      <Switch.Root
+        id={id}
+        checked={checked}
+        onCheckedChange={onCheckedChange}
+        className="h-6 w-11 rounded-full bg-zinc-300 data-[state=checked]:bg-blue-600"
+      >
+        <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-white transition-transform data-[state=checked]:translate-x-5" />
+      </Switch.Root>
+    </div>
   );
 }
 ```
@@ -565,49 +471,57 @@ export function ToastDemo() {
 <details>
 <summary>Exercise 4 (Medium): React Aria Checkbox Group</summary>
 
-**Specification**: Implement an accessible checkbox group using Adobe React Aria.
+**Specification**: Implement a multi-select framework picker using `react-aria-components` `<CheckboxGroup>`.
 
 ```tsx
-import React from 'react';
-import { useCheckboxGroup, useCheckboxGroupItem } from 'react-aria';
-import { useCheckboxGroupState } from 'react-stately';
+import { Checkbox, CheckboxGroup, Label } from 'react-aria-components';
 
-export function AriaCheckboxGroup() {
-  const state = useCheckboxGroupState({ defaultValue: ['react'] });
-  const { groupProps, labelProps } = useCheckboxGroup({ label: 'Frameworks' }, state);
-
+export function FrameworkGroupView({
+  value,
+  onChange,
+}: {
+  value: string[];
+  onChange: (next: string[]) => void;
+}) {
   return (
-    <div {...groupProps} className="p-3 border rounded max-w-xs">
-      <span {...labelProps} className="text-xs font-bold block mb-2">Frameworks</span>
-      <label className="text-xs flex items-center gap-1"><input type="checkbox" checked={state.isSelected('react')} onChange={() => state.toggleValue('react')} /> React</label>
-      <label className="text-xs flex items-center gap-1"><input type="checkbox" checked={state.isSelected('vue')} onChange={() => state.toggleValue('vue')} /> Vue</label>
-    </div>
+    <CheckboxGroup value={value} onChange={onChange} className="flex flex-col gap-1">
+      <Label className="text-sm font-semibold">Frameworks</Label>
+      <Checkbox value="react">React</Checkbox>
+      <Checkbox value="vue">Vue</Checkbox>
+    </CheckboxGroup>
   );
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Radix UI Combobox / Select with Virtualized Options</summary>
+<summary>Exercise 5 (Hard): Controlled Radix Select with Empty State</summary>
 
-**Specification**: Build a select component supporting 1,000 items with accessible keyboard navigation and typeahead.
+**Specification**: Render a `@radix-ui/react-select` component accepting `options` and `value`/`onValueChange` props.
 
 ```tsx
-import React from 'react';
 import * as Select from '@radix-ui/react-select';
 
-export function BigSelect({ items }: { items: string[] }) {
+export function RoleSelectView({
+  options,
+  value,
+  onValueChange,
+}: {
+  options: readonly { value: string; label: string }[];
+  value: string;
+  onValueChange: (val: string) => void;
+}) {
   return (
-    <Select.Root>
-      <Select.Trigger className="border p-2 rounded text-xs w-48 flex justify-between">
-        <Select.Value placeholder="Select item..." />
+    <Select.Root value={value} onValueChange={onValueChange}>
+      <Select.Trigger aria-label="User role" className="rounded border px-3 py-1.5 text-sm">
+        <Select.Value placeholder="Choose role" />
       </Select.Trigger>
       <Select.Portal>
-        <Select.Content className="bg-white border rounded shadow-xl max-h-48 overflow-y-auto p-1">
+        <Select.Content className="rounded border bg-white p-1 shadow-lg">
           <Select.Viewport>
-            {items.map((it) => (
-              <Select.Item key={it} value={it} className="p-1.5 text-xs rounded hover:bg-zinc-100 cursor-pointer focus:bg-zinc-100 focus:outline-none">
-                <Select.ItemText>{it}</Select.ItemText>
+            {options.map((opt) => (
+              <Select.Item key={opt.value} value={opt.value} className="rounded px-2 py-1 text-sm focus:bg-zinc-100">
+                <Select.ItemText>{opt.label}</Select.ItemText>
               </Select.Item>
             ))}
           </Select.Viewport>
@@ -620,27 +534,29 @@ export function BigSelect({ items }: { items: string[] }) {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Accessible Multi-Tab Wizard with URL Sync</summary>
+<summary>Exercise 6 (Hard): Thin `model/` Container Wiring URL-Synced Tabs</summary>
 
-**Specification**: Build a multi-step tabbed settings panel using Radix Tabs synchronized with browser URL search parameters.
+**Specification**: Connect `AccountTabsView` (from Example 2) to a `model/` container using URL search params without leaking router hooks into `ui/`.
 
 ```tsx
-import React, { useState } from 'react';
-import * as Tabs from '@radix-ui/react-tabs';
+// src/features/account/model/AccountTabsContainer.tsx
+import { useSearchParams } from 'react-router';
+import { AccountTabsView } from '../ui/AccountTabsView';
 
-export function UrlSyncedTabs() {
-  const [tab, setTab] = useState('account');
+export function AccountTabsContainer() {
+  const [params, setParams] = useSearchParams();
+  const selectedTab = params.get('tab') ?? 'profile';
 
   return (
-    <Tabs.Root value={tab} onValueChange={setTab} className="p-4 border rounded max-w-md">
-      <Tabs.List className="flex border-b mb-3">
-        <Tabs.Trigger value="account" className="px-3 py-1.5 text-xs font-semibold data-[state=active]:border-b-2 data-[state=active]:border-black">Account</Tabs.Trigger>
-        <Tabs.Trigger value="billing" className="px-3 py-1.5 text-xs font-semibold data-[state=active]:border-b-2 data-[state=active]:border-black">Billing</Tabs.Trigger>
-      </Tabs.List>
-      <Tabs.Content value="account" className="text-xs text-zinc-600">Account settings content</Tabs.Content>
-      <Tabs.Content value="billing" className="text-xs text-zinc-600">Billing details content</Tabs.Content>
-    </Tabs.Root>
+    <AccountTabsView
+      selectedTab={selectedTab}
+      onSelectTab={(next) => setParams({ tab: next })}
+    />
   );
 }
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Accessibility Checklist](./04-accessibility-checklist.md) | [Module Index](./README.md) | [Next: Testing Accessibility with Playwright →](./06-testing-accessibility-playwright.md)
