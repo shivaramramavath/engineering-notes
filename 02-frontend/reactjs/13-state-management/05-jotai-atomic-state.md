@@ -1,517 +1,432 @@
-# 05 — Jotai & Atomic State Management in React
+# Jotai & Atomic State Management (v2)
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-choosing-state-management.md](./00-choosing-state-management.md), [01-context-patterns-and-performance.md](./01-context-patterns-and-performance.md), React Hooks
-- **Difficulty**: Intermediate / Advanced
-- **Estimated Read Time**: 27 minutes
-- **Tags**: `jotai`, `atomic-state`, `atoms`, `recoil`, `fine-grained-reactivity`, `state-management`
+- **Topic**: `13-state-management`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Jotai v2
+- **Bundle / compiler notes**: ~3 KB min+gzip (`jotai` core). Tree-shakeable `jotai/utils` (`atomWithStorage`, `atomFamily`). React Compiler 1.0 auto-memoizes components, while Jotai atoms provide fine-grained graph subscriptions.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below contrasts a monolithic global store (where components subscribe to slices via selectors) with Jotai's bottom-up atomic architecture (where small, independent atom primitives compose into a dependency graph).
+Traditional stores (Zustand, Redux Toolkit) are **top-down**: state lives in a centralized object, and components subscribe via selectors. **Jotai** takes a **bottom-up atomic approach**: state is split into tiny, independent **atoms** that compose into a reactive dependency graph (DAG).
+
+An `atom(initialValue)` is not the state itself—it is a **definition/key** evaluated against a Jotai store. Components subscribe to exact atoms, so updating `priceAtom` only re-renders components reading `priceAtom` or atoms derived from it.
 
 ```mermaid
 flowchart TD
-    subgraph MonolithicModel["Monolithic Store Model (Zustand / Redux)"]
-        Store["Centralized Store Object<br/>{ user, cart, theme, ui, filters }"]
-        CompA["CartComponent<br/>useStore(s => s.cart)"]
-        CompB["ThemeToggle<br/>useStore(s => s.theme)"]
-        Store --> CompA
-        Store --> CompB
-    end
-
-    subgraph AtomicModel["Jotai Atomic State Dependency Graph"]
-        Atom1["priceAtom = atom(20)"]
-        Atom2["quantityAtom = atom(3)"]
-        DerivedAtom["totalAtom = atom(get => get(priceAtom) * get(quantityAtom))"]
-        TaxAtom["taxAtom = atom(get => get(totalAtom) * 0.08)"]
-        
-        Atom1 --> DerivedAtom
-        Atom2 --> DerivedAtom
-        DerivedAtom --> TaxAtom
-
-        CartUI["CartSummary<br/>useAtomValue(taxAtom)"]
-        TaxAtom --> CartUI
-    end
+    A1["state/ priceAtom = atom(20)"] --> D1["state/ subtotalAtom = atom(get => get(priceAtom) * get(qtyAtom))"]
+    A2["state/ qtyAtom = atom(3)"] --> D1
+    D1 --> D2["state/ totalWithTaxAtom = atom(get => get(subtotalAtom) * 1.08)"]
+    D2 -->|"useAtomValue in model/"| VM["model/ useCheckoutViewModel"]
+    VM -->|"plain props"| UI["ui/ CheckoutSummary (Zero Jotai imports!)"]
 ```
+
+In our layered architecture:
+- **`state/`**: Defines primitive atoms, derived read-only atoms, write-only action atoms, and `createStore()` factories.
+- **`model/`**: Calls `useAtomValue`, `useSetAtom`, or `useAtom` inside view-model hooks (`useCheckoutViewModel`).
+- **`ui/`**: Pure presentational components receiving plain props and callbacks—**never** importing `jotai` or atom objects.
 
 ---
 
-## Concept Overview
+## 2. Key Mechanics & Architecture
 
-Traditional state management tools (Redux, Zustand) follow a **top-down monolithic store** model. State is defined inside a centralized repository, and components subscribe to specific branches using selector functions.
+### Atomic Graph vs Monolithic Store
 
-Jotai (Japanese for *state*) adopts a **bottom-up atomic architecture** inspired by Recoil:
-1. **Atoms as State Definitions**: An atom is not a state holder; it is an immutable definition/config object created outside React via `atom(initialValue)`.
-2. **Bottom-Up Composition**: Atoms can read from and write to other atoms, forming a reactive dependency graph (directed acyclic graph or DAG).
-3. **No Top-Level Provider Required**: By default, Jotai uses an implicit root store (`getDefaultStore()`). Components consume atoms via `useAtom(myAtom)` without wrapping the entire application in `<Provider>`.
-4. **Zero-Selector Re-render Optimization**: Components only re-render if the specific atoms they read produce new values. If `atomA` changes, components subscribed only to `atomB` never re-render.
-
-### Core Differences: Zustand vs Jotai
-
-| Dimension | Zustand (Monolithic) | Jotai (Atomic) |
+| Dimension | Zustand v5 (Monolithic) | Jotai v2 (Atomic) |
 | :--- | :--- | :--- |
-| **Mental Model** | Single store with actions | Decentralized graph of atomic units |
-| **State Declaration**| `create((set) => ({ count: 0, inc: () => ... }))` | `export const countAtom = atom(0)` |
-| **Selector Syntax** | Required (`useStore((s) => s.count)`) | Inherent per atom (`useAtomValue(countAtom)`) |
-| **Derived State** | In-store getters or custom selectors | Read-only derived atoms (`atom(get => ...)`) |
-| **Async State** | Handled inside action functions | Async atoms natively integrate with Suspense |
-| **Scoping** | Global singleton (Context needed for per-tree instances) | Native `<Provider>` allows scoping atom subtrees |
+| **State Declaration** | Single `create((set) => ({ ... }))` | Independent `atom(initialValue)` cells |
+| **Subscription Granularity** | Selector function `(s) => s.field` | Inherent per atom (`useAtomValue(myAtom)`) |
+| **Derived State** | Computed in selectors or `domain/` | First-class derived atoms (`atom((get) => ...)`) |
+| **Async & Suspense** | Handled inside actions or TanStack Query | Async read atoms integrate natively with `<Suspense>` |
+| **Subtree Scoping** | Requires `createStore` + Context | Built-in `<Provider store={createStore()}>` |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Atom reads subscribe via React `useReducer`/store listeners and evaluate derived DAG nodes lazily during **Render Phase**. |
+| **Batching Semantics** | Multiple `set()` calls inside a write atom or React event handler are batched into one render pass. |
+| **StrictMode Behavior** | Double-invokes component bodies and Suspense-throwing async atoms in dev; keep read atoms pure and idempotent. |
+| **React Compiler Impact** | Auto-memoizes `ui/` and `model/` return objects; Jotai's dependency graph already isolates which components re-render. |
 
 ---
 
-## Practical Implementation
+## 3. Real-World Code Examples
 
-### Example 1: Primitive and Read-Only Derived Atoms
+### Example 1 (Basic): Primitive & Derived Atoms in `state/`
 
-```tsx
-// src/atoms/counterAtoms.ts
-import { atom } from 'jotai';
+```ts
+// features/pricing/state/pricingAtoms.ts
+import { atom } from "jotai";
 
-// 1. Primitive atom
-export const countAtom = atom(0);
+export const priceAtom = atom(20);
+export const quantityAtom = atom(1);
 
-// 2. Read-only derived atom (computed reactively)
-export const doubleCountAtom = atom((get) => get(countAtom) * 2);
+// Read-only derived atom: automatically recomputes when priceAtom or quantityAtom changes
+export const subtotalAtom = atom((get) => get(priceAtom) * get(quantityAtom));
 
-// 3. Derived boolean atom
-export const isEvenAtom = atom((get) => get(countAtom) % 2 === 0);
+// Write-only action atom: encapsulates state transitions without subscribing callers to reads
+export const incrementQtyAtom = atom(null, (get, set) => {
+  set(quantityAtom, get(quantityAtom) + 1);
+});
 ```
 
-```tsx
-// src/components/CounterView.tsx
-import React from 'react';
-import { useAtom, useAtomValue } from 'jotai';
-import { countAtom, doubleCountAtom, isEvenAtom } from '../atoms/counterAtoms';
+### Example 2 (Realistic): `model/` View-Model Hook + Pure `ui/` Component
 
-export function CounterDisplay() {
-  const count = useAtomValue(countAtom);
-  const double = useAtomValue(doubleCountAtom);
-  const isEven = useAtomValue(isEvenAtom);
+Using `useSetAtom(incrementQtyAtom)` in `model/` avoids subscribing to `quantityAtom` when a component only dispatches updates:
 
-  return (
-    <div className="p-4 border rounded shadow-sm bg-white space-y-2">
-      <p className="text-xl font-bold">Count: {count}</p>
-      <p className="text-gray-600">Double: {double}</p>
-      <p className="text-sm font-semibold text-blue-600">
-        Status: {isEven ? 'Even Number' : 'Odd Number'}
-      </p>
-    </div>
-  );
-}
+```ts
+// features/pricing/model/usePricingViewModel.ts
+import { useAtomValue, useSetAtom } from "jotai";
+import { incrementQtyAtom, priceAtom, quantityAtom, subtotalAtom } from "../state/pricingAtoms";
 
-export function CounterControls() {
-  const [, setCount] = useAtom(countAtom);
+export function usePricingViewModel() {
+  const price = useAtomValue(priceAtom);
+  const quantity = useAtomValue(quantityAtom);
+  const subtotal = useAtomValue(subtotalAtom);
+  const onIncrement = useSetAtom(incrementQtyAtom);
 
-  return (
-    <div className="flex gap-2 mt-2">
-      <button
-        onClick={() => setCount((c) => c + 1)}
-        className="px-4 py-2 bg-blue-600 text-white rounded font-medium hover:bg-blue-700"
-      >
-        Increment
-      </button>
-      <button
-        onClick={() => setCount((c) => c - 1)}
-        className="px-4 py-2 bg-gray-200 text-gray-800 rounded font-medium hover:bg-gray-300"
-      >
-        Decrement
-      </button>
-    </div>
-  );
+  return { price, quantity, subtotal, onIncrement };
 }
 ```
 
-*Expected Verification Output:*
-```text
-Clicking "Increment":
-  - countAtom updates to 1.
-  - doubleCountAtom recomputes to 2.
-  - isEvenAtom recomputes to false.
-  - CounterControls DOES NOT re-render (only calls setCount updater).
-```
-
----
-
-### Example 2: Write-Only and Action Atoms
-
-Atoms can encapsulate side-effects, validation, and multi-atom orchestrations without exposing raw setters.
-
 ```tsx
-// src/atoms/cartAtoms.ts
-import { atom } from 'jotai';
-
-export interface CartItem {
-  id: string;
-  name: string;
+// features/pricing/ui/PricingCard.tsx — pure UI, zero Jotai imports
+type PricingCardProps = {
   price: number;
+  quantity: number;
+  subtotal: number;
+  onIncrement: () => void;
+};
+
+export function PricingCard({ price, quantity, subtotal, onIncrement }: PricingCardProps) {
+  return (
+    <section aria-label="Order pricing">
+      <p>Unit Price: ${price.toFixed(2)}</p>
+      <p>Quantity: {quantity}</p>
+      <p>Subtotal: ${subtotal.toFixed(2)}</p>
+      <button type="button" onClick={onIncrement}>Add one</button>
+    </section>
+  );
 }
-
-export const cartItemsAtom = atom<CartItem[]>([]);
-
-// Write-only action atom for adding items
-export const addItemActionAtom = atom(
-  null, // First argument null signifies write-only
-  (get, set, newItem: CartItem) => {
-    const currentItems = get(cartItemsAtom);
-    set(cartItemsAtom, [...currentItems, newItem]);
-  }
-);
-
-// Write-only action atom for clearing the cart
-export const clearCartActionAtom = atom(null, (_get, set) => {
-  set(cartItemsAtom, []);
-});
-
-// Read-only derived atom for total cost
-export const cartTotalAtom = atom((get) => {
-  const items = get(cartItemsAtom);
-  return items.reduce((sum, item) => sum + item.price, 0);
-});
 ```
 
-*Expected Verification Output:*
-```text
-Dispatching addItemActionAtom:
-  - Appends item immutably to cartItemsAtom.
-  - cartTotalAtom updates automatically.
-```
-
----
-
-### Example 3: Async Atoms with React 19 Suspense
-
-Jotai async atoms return Promises. When read by `useAtomValue`, they natively suspend the component until the promise resolves.
+### Example 3 (Edge Case): `atomWithStorage` & Scoped `<Provider>` for Multi-Instance Widgets
 
 ```tsx
-// src/atoms/userAtoms.ts
-import { atom } from 'jotai';
+// features/filters/state/filterAtoms.ts
+import { createStore } from "jotai";
+import { atomWithStorage } from "jotai/utils";
 
-export interface UserProfile {
-  id: string;
-  username: string;
-  email: string;
-}
+export const compactModeAtom = atomWithStorage("ui-compact-mode", false);
 
-export const selectedUserIdAtom = atom<string>('user-1');
+// Factory for isolated widget instances or SSR requests
+export const createFilterStore = () => createStore();
+```
 
-// Async derived atom: automatically re-fetches when selectedUserIdAtom changes
-export const userProfileAtom = atom(async (get): Promise<UserProfile> => {
-  const userId = get(selectedUserIdAtom);
-  const response = await fetch(`https://jsonplaceholder.typicode.com/users/1`);
-  if (!response.ok) throw new Error('Failed to load user profile');
-  return response.json();
+### Example 4 (Failure Mode & Fix): Mutating Array Atom In-Place vs Immutable Replacement
+
+```ts
+// FAILURE MODE: mutating array in place keeps the same reference, so subscribers never update!
+// set(tagsAtom, (prev) => { prev.push("react"); return prev; });
+
+// FIX: return a new array reference
+import { atom } from "jotai";
+
+export const tagsAtom = atom<string[]>([]);
+export const addTagAtom = atom(null, (get, set, tag: string) => {
+  const prev = get(tagsAtom);
+  if (!prev.includes(tag)) set(tagsAtom, [...prev, tag]);
 });
 ```
 
-```tsx
-// src/components/AsyncUserProfile.tsx
-import React, { Suspense } from 'react';
-import { useAtomValue } from 'jotai';
-import { userProfileAtom } from '../atoms/userAtoms';
-
-function UserContent() {
-  // Automatically suspends if promise is pending!
-  const user = useAtomValue(userProfileAtom);
-
-  return (
-    <div className="p-4 bg-white border rounded">
-      <h3 className="font-bold text-lg">{user.username}</h3>
-      <p className="text-gray-600">{user.email}</p>
-    </div>
-  );
-}
-
-export function AsyncUserProfile() {
-  return (
-    <Suspense fallback={<div className="p-4 animate-pulse">Loading profile...</div>}>
-      <UserContent />
-    </Suspense>
-  );
-}
-```
-
-*Expected Verification Output:*
 ```text
-Component suspends cleanly inside Suspense boundary.
-Displays fallback until fetch completes -> Seamlessly renders user data.
+Output:
+- priceAtom = 20, quantityAtom = 1 => subtotalAtom = 20
+- Calling onIncrement() updates quantityAtom to 2 => subtotalAtom recomputes to 40
 ```
 
 ---
 
-### Example 4: Parametric State with `atomFamily`
+## 4. Common Anti-Patterns & Gotchas
 
-`atomFamily` from `jotai/utils` memoizes parameterized atoms (e.g. per-row or per-card state) to prevent redundant atom allocations.
-
-```tsx
-// src/atoms/todoFamily.ts
-import { atom } from 'jotai';
-import { atomFamily } from 'jotai/utils';
-
-export interface TodoItem {
-  id: string;
-  text: string;
-  completed: boolean;
-}
-
-// Parametric atom family indexed by ID
-export const todoItemFamily = atomFamily((id: string) =>
-  atom<TodoItem>({
-    id,
-    text: `Todo item ${id}`,
-    completed: false,
-  })
-);
-```
-
-```tsx
-// src/components/TodoRow.tsx
-import React from 'react';
-import { useAtom } from 'jotai';
-import { todoItemFamily } from '../atoms/todoFamily';
-
-export function TodoRow({ todoId }: { todoId: string }) {
-  // Subscribes ONLY to the atom for this specific todoId!
-  const [todo, setTodo] = useAtom(todoItemFamily(todoId));
-
-  const toggle = () => {
-    setTodo((prev) => ({ ...prev, completed: !prev.completed }));
-  };
-
-  return (
-    <div className="flex items-center gap-3 p-2 border-b">
-      <input type="checkbox" checked={todo.completed} onChange={toggle} />
-      <span className={todo.completed ? 'line-through text-gray-400' : 'text-gray-800'}>
-        {todo.text}
-      </span>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Toggling checkbox on TodoRow 1:
-  - Updates only todoItemFamily('1').
-  - TodoRow 2 and TodoRow 3 NEVER re-render!
-```
-
----
-
-### Example 5: Scoped Subtrees with Jotai `<Provider>`
-
-While Jotai operates provider-less by default, wrapping a component subtree in `<Provider>` isolates atom state locally (e.g., duplicate modal dialogs or isolated tab instances).
-
-```tsx
-// src/components/MultiWorkspaceView.tsx
-import React from 'react';
-import { Provider } from 'jotai';
-import { CounterDisplay, CounterControls } from './CounterView';
-
-export function MultiWorkspaceView() {
-  return (
-    <div className="grid grid-cols-2 gap-6 p-6">
-      {/* Workspace A: Isolated store instance */}
-      <Provider>
-        <div className="p-4 border-2 border-blue-500 rounded">
-          <h2 className="font-bold text-blue-700 mb-2">Workspace Alpha</h2>
-          <CounterDisplay />
-          <CounterControls />
-        </div>
-      </Provider>
-
-      {/* Workspace B: Isolated store instance */}
-      <Provider>
-        <div className="p-4 border-2 border-green-500 rounded">
-          <h2 className="font-bold text-green-700 mb-2">Workspace Beta</h2>
-          <CounterDisplay />
-          <CounterControls />
-        </div>
-      </Provider>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Incrementing Workspace Alpha increments count in Alpha to 1.
-Workspace Beta remains at 0. Both subtrees operate independently using the same atom definitions!
-```
-
----
-
-## Mental Model & Analogies
-
-### The Spreadsheet Formula Cell Analogy
-
-Think of Jotai as a **Microsoft Excel Spreadsheet**:
-- A primitive atom `countAtom = atom(10)` is cell `A1 = 10`.
-- A derived atom `taxAtom = atom(get => get(countAtom) * 0.1)` is cell `B1 = A1 * 0.1`.
-- If you edit cell `A1`, Excel does not recalculate the whole spreadsheet; it traces the dependency graph and recalculates only dependent cells (`B1`).
-- React components are users observing individual cells. If cell `C5` changes, the user watching `B1` is never notified.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. WeakMap-Based Storage
-
-Atoms are lightweight config objects (`{ init, read, write }`). The actual runtime values are stored inside an internal store object using a JavaScript `WeakMap<Atom, AtomState>`.
-- If an atom definition is garbage collected, its state and subscriptions inside the WeakMap are automatically purged, preventing memory leaks.
-- When an atom's value changes, Jotai traverses its topological dependency graph to identify which derived atoms are dirty and marks their dependent React Fiber nodes for re-render.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Defining `atom()` Inside a Component Body** | Re-allocates a brand-new atom reference on every render pass, resetting state. | Always define atoms outside component bodies in module scope. |
-| **Using `useAtom` when only Reading Data** | Triggers component re-renders even when the component only needed the setter or only read values. | Use `useAtomValue(atom)` for read-only and `useSetAtom(atom)` for write-only. |
-| **Mutating Object State Inside Atoms Directly** | Violates immutability; Jotai cannot detect shallow equality changes, skipping updates. | Always return new object/array copies (`{ ...prev, key: value }`). |
-| **Circular Atom Dependencies** | `atomA` reads `atomB` which reads `atomA`, causing an infinite calculation loop. | Keep the atom dependency graph strictly acyclic (DAG). |
-| **Neglecting `atomFamily.remove(key)` on Dynamic Lists**| Parametric atoms accumulate in memory forever even after items are deleted. | Call `todoItemFamily.remove(id)` when deleting entities. |
-| **Using Jotai as a Server-State Query Cache** | Lacks built-in cache deduplication, window focus refetching, and background retries. | Use TanStack Query for server state; keep Jotai for client-only reactive state. |
+| **Importing `useAtom` / `priceAtom` inside `ui/`** | Couples presentational JSX to Jotai atoms and global store state. | Read/write atoms in `model/use*ViewModel.ts` and pass plain props to `ui/`. |
+| **Creating `atom(...)` inside a component render body** | Allocates a brand-new atom reference on every render, resetting state and leaking memory. | Define atoms at module scope (`state/`) or memoize/store them in a `WeakMap`/`atomFamily`. |
+| **Mutating object/array atoms in place** | Jotai compares atom values by `Object.is`; same reference skips re-renders. | Always return new objects/arrays (`[...prev, item]`). |
+| **Using `useAtom` when only reading or only writing** | `useAtom` subscribes to value changes even if you only need `set`. | Use `useAtomValue` for reads and `useSetAtom` (or write-only atoms) for writes. |
+| **Replacing TanStack Query with async Jotai atoms** | Async atoms lack `staleTime`, retry policies, and mutation invalidation out of the box. | Keep server data in TanStack Query (or `jotai-tanstack-query`) and atoms for client UI state. |
+| **Sharing Jotai's default global store across SSR requests** | Module-level default store leaks state between concurrent server requests. | Wrap each request in `<Provider store={createStore()}>`. |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Fine-Grained Atom Splitting
+Jotai's runtime maintains a `WeakMap<Atom, AtomState>` inside each `Store` instance:
+1. Atoms themselves hold **zero mutable state**—they are lightweight descriptor objects (`{ read, write, init }`).
+2. When `store.get(derivedAtom)` runs, Jotai tracks every `get(depAtom)` call as a dependency edge in the store's DAG.
+3. Updating a primitive atom marks only its transitive dependents stale and notifies mounted React subscribers, avoiding full-tree Context propagation.
 
-Instead of one monolithic atom:
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Lazy Evaluation**: Derived atoms only compute when mounted/read by at least one active subscriber.
+- **No Selector Overhead**: Because each atom is its own subscription unit, you don't need `useShallow` or `createSelector` for independent fields.
+- **Bundle Size**: `jotai` core is ~3 KB min+gzip; `jotai/utils` is tree-shaken by Vite 8 so you only pay for utilities you import.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Suspense Fallbacks for Async Atoms**: Always wrap async-atom subtrees in `<Suspense fallback={<LoadingSkeleton />}>` and an ErrorBoundary so screen readers announce loading states (`aria-busy="true"`) rather than blank content.
+- **Persisted Preferences**: Sync `atomWithStorage` accessibility flags (e.g., `reducedMotionAtom`) cleanly in `model/` without layout flicker.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Use `createStore()` in Vitest so every test runs against an isolated, zero-leak store:
+
 ```ts
-// Bad: Updating theme re-renders components that only care about sidebar
-const uiSettingsAtom = atom({ theme: 'dark', isSidebarOpen: false });
+// features/pricing/state/pricingAtoms.test.ts
+import { createStore } from "jotai";
+import { describe, expect, it } from "vitest";
+import { incrementQtyAtom, priceAtom, quantityAtom, subtotalAtom } from "./pricingAtoms";
 
-// Good: Separate atoms guarantee zero wasted re-renders
-const themeAtom = atom<'light' | 'dark'>('dark');
-const sidebarOpenAtom = atom<boolean>(false);
+describe("pricingAtoms", () => {
+  it("computes subtotal from price and quantity", () => {
+    const store = createStore();
+    store.set(priceAtom, 15);
+    store.set(incrementQtyAtom);
+
+    expect(store.get(quantityAtom)).toBe(2);
+    expect(store.get(subtotalAtom)).toBe(30);
+  });
+});
 ```
 
 ---
 
-## Edge Cases & Debugging
+## 9. Version History & Migration (Jotai v1 / React 17 → Jotai v2 / React 19)
 
-### Debugging with Redux DevTools
-Jotai includes native Redux DevTools integration for inspecting atom changes:
+| Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **Jotai v1 (React 17–18)** | Provider-less default store; `useAtom` / `useUpdateAtom` | `useUpdateAtom` / `useAtomValue` moved from `jotai/utils` into core in v2. |
+| **Jotai v2 (React 18–19)** | `createStore()` first-class API; `useAtomValue` & `useSetAtom` in core; TypeScript-first | Replace `useUpdateAtom` with `useSetAtom`; use `createStore()` + `<Provider store={store}>` for SSR and tests. |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate `atomWithStorage` data**: `localStorage` can be edited by users or extensions; pass a custom storage validator (Zod v4) to `atomWithStorage` before trusting rehydrated values.
+- **Avoid storing tokens in `atomWithStorage`**: Keep auth credentials in `HttpOnly` cookies or memory-only atoms.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A collaborative design canvas had 200+ floating inspector controls (opacity, X/Y coordinates, stroke width, blend mode) that lagged when stored in a single Context.
+
+**Solution**:
+1. Modeled each tool property as an independent Jotai atom in `state/canvasAtoms.ts`, with derived `selectionBoundsAtom` computing bounding boxes.
+2. Exposed per-panel `model/` hooks (`useStrokeViewModel`, `usePositionViewModel`) so dragging a shape only re-rendered the X/Y coordinate inputs.
+3. Kept `ui/` slider and numeric input components 100% pure and reusable across panels.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the difference between an atom definition and its value in Jotai?</summary>
+An `atom(0)` is just an immutable configuration object (like a key). The actual runtime value lives inside a Jotai `Store` (`WeakMap<Atom, AtomState>`), which allows multiple `<Provider store={...}>` trees to hold independent values for the same atom definition.
+</details>
+
+<details>
+<summary>2. Why should you prefer useSetAtom over useAtom when a component only writes?</summary>
+`useAtom` subscribes the component to value changes, causing re-renders whenever the atom updates. `useSetAtom` returns only the stable setter function, so write-only components never re-render when the atom changes.
+</details>
+
+<details>
+<summary>3. Why must you never call atom() inside a React component body?</summary>
+Calling `atom()` during render creates a new atom identity on every re-render, losing previous state and causing infinite loops or memory leaks. Define atoms at module scope or manage dynamic atoms with `atomFamily` / `WeakMap`.
+</details>
+
+<details>
+<summary>4. How do derived atoms work in Jotai?</summary>
+Passing a reader function `atom((get) => get(a) + get(b))` creates a read-only derived atom. Jotai tracks every `get()` call dynamically and recomputes the derived value lazily only when its dependencies change.
+</details>
+
+<details>
+<summary>5. What is a write-only action atom and why is it useful?</summary>
+`atom(null, (get, set, payload) => { ... })` has `null` as its read value and encapsulates multi-atom updates or business rules in `state/`, keeping action logic testable outside React.
+</details>
+
+<details>
+<summary>6. How do you prevent state leaks between Vitest tests or SSR requests in Jotai?</summary>
+Instantiate an isolated store with `createStore()`. In tests, call `store.get()` / `store.set()` directly or wrap hooks in `<Provider store={createStore()}>`. In SSR, create one store per request.
+</details>
+
+<details>
+<summary>7. How does Jotai compare to Zustand for large forms or interconnected UI?</summary>
+Jotai excels when dozens of small values have complex derived relationships (DAG) and dynamic scoping. Zustand excels when you want one cohesive store with explicit actions, Redux DevTools, and simple out-of-React `getState()` access.
+</details>
+
+<details>
+<summary>8. How do you enforce ui/ layer purity when using Jotai?</summary>
+Keep all atom definitions in `state/`, call `useAtomValue` / `useSetAtom` exclusively inside `model/use*ViewModel.ts` hooks, and pass plain values and callbacks to `ui/` components.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Create a temperature converter using primitive and derived atoms</summary>
+
+Define `celsiusAtom = atom(0)` and a derived `fahrenheitAtom` (`c * 9 / 5 + 32`).
+
+**Solution:**
 ```ts
-import { useAtomDevtools } from 'jotai-devtools';
-import { countAtom } from './counterAtoms';
+import { atom } from "jotai";
 
-export function DevToolsContainer() {
-  useAtomDevtools(countAtom, { name: 'countAtom' });
-  return null;
+export const celsiusAtom = atom(0);
+export const fahrenheitAtom = atom((get) => (get(celsiusAtom) * 9) / 5 + 32);
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Create a write-only reset atom</summary>
+
+Create `resetFiltersAtom` that resets `searchAtom` to `""` and `pageAtom` to `1`.
+
+**Solution:**
+```ts
+import { atom } from "jotai";
+
+export const searchAtom = atom("");
+export const pageAtom = atom(1);
+export const resetFiltersAtom = atom(null, (_get, set) => {
+  set(searchAtom, "");
+  set(pageAtom, 1);
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Build a model/ hook and pure ui/ SearchHeader</summary>
+
+Wrap `searchAtom` and `resetFiltersAtom` in `model/useSearchViewModel.ts` and render `ui/SearchHeader.tsx` with zero Jotai imports.
+
+**Solution:**
+```ts
+// model/useSearchViewModel.ts
+import { useAtom, useSetAtom } from "jotai";
+import { resetFiltersAtom, searchAtom } from "../state/filterAtoms";
+
+export function useSearchViewModel() {
+  const [query, onQueryChange] = useAtom(searchAtom);
+  const onReset = useSetAtom(resetFiltersAtom);
+  return { query, onQueryChange, onReset };
+}
+```
+```tsx
+// ui/SearchHeader.tsx
+export function SearchHeader({
+  query,
+  onQueryChange,
+  onReset,
+}: {
+  query: string;
+  onQueryChange: (q: string) => void;
+  onReset: () => void;
+}) {
+  return (
+    <div>
+      <input value={query} onChange={(e) => onQueryChange(e.target.value)} aria-label="Search" />
+      <button type="button" onClick={onReset}>Reset</button>
+    </div>
+  );
 }
 ```
 
----
-
-## Ecosystem & Alternative Approaches
-
-- **Zustand**: Best when you prefer a centralized store with unified actions and middleware.
-- **Recoil**: The original atomic library created by Meta. Recoil is largely inactive, and the community has overwhelmingly migrated to Jotai.
-- **Valtio**: Proxy-based state management by the same author (Daishi Kato), using mutable syntax (`state.count++`) transformed into immutable updates.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Persist Atom to `localStorage` with `atomWithStorage`</strong></summary>
-
-**Challenge**: Create an atom that synchronizes automatically with `localStorage`.
-
-```ts
-import { atomWithStorage } from 'jotai/utils';
-
-// Automatically loads from localStorage on boot and syncs writes across tabs
-export const themePreferenceAtom = atomWithStorage<'light' | 'dark'>('app_theme', 'light');
-```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Debounced Search Input Atom</strong></summary>
+<summary>Exercise 4 (Medium): Write an isolated Vitest test using createStore()</summary>
 
-**Challenge**: Create an atom that stores raw input immediately, but exposes a derived debounced search query.
+Verify `resetFiltersAtom` resets both `searchAtom` and `pageAtom` without touching React.
 
+**Solution:**
 ```ts
-import { atom } from 'jotai';
+import { createStore } from "jotai";
+import { expect, it } from "vitest";
+import { pageAtom, resetFiltersAtom, searchAtom } from "./filterAtoms";
 
-export const rawSearchInputAtom = atom('');
-export const debouncedSearchAtom = atom('');
+it("resets search and page", () => {
+  const store = createStore();
+  store.set(searchAtom, "react");
+  store.set(pageAtom, 4);
+  store.set(resetFiltersAtom);
+  expect(store.get(searchAtom)).toBe("");
+  expect(store.get(pageAtom)).toBe(1);
+});
+```
 
-export const updateSearchActionAtom = atom(
-  null,
-  (_get, set, text: string) => {
-    set(rawSearchInputAtom, text);
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Create a writable derived atom for two-way Celsius/Fahrenheit sync</summary>
+
+Extend `fahrenheitAtom` so writing a Fahrenheit value updates `celsiusAtom`.
+
+**Solution:**
+```ts
+import { atom } from "jotai";
+
+export const celsiusAtom = atom(0);
+export const fahrenheitAtom = atom(
+  (get) => (get(celsiusAtom) * 9) / 5 + 32,
+  (_get, set, nextFahrenheit: number) => {
+    set(celsiusAtom, ((nextFahrenheit - 32) * 5) / 9);
   }
 );
 ```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Scope a multi-instance widget with Provider + createStore()</summary>
+
+Render two independent `<CounterWidget />` trees that do not share `countAtom` state.
+
+**Solution:**
+```tsx
+import { atom, createStore, Provider, useAtom } from "jotai";
+
+const countAtom = atom(0);
+
+function CounterInner() {
+  const [count, setCount] = useAtom(countAtom);
+  return <button onClick={() => setCount((c) => c + 1)}>{count}</button>;
+}
+
+export function DualWidgets() {
+  return (
+    <>
+      <Provider store={createStore()}><CounterInner /></Provider>
+      <Provider store={createStore()}><CounterInner /></Provider>
+    </>
+  );
+}
+```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is the fundamental difference between Zustand and Jotai?</strong></summary>
-
-Zustand uses a centralized, top-down monolithic store pattern where components use selector functions to extract slices of state. Jotai uses a decentralized, bottom-up atomic model where state consists of small independent units (`atoms`) that compose into a dependency graph. Jotai requires no selectors for re-render optimization—subscribing to an atom only re-renders the component when that specific atom updates.
-</details>
-
-<details>
-<summary><strong>2. Why can Jotai be used without wrapping the React application in a `<Provider>`?</strong></summary>
-
-By default, Jotai binds atoms to an implicit global default store (`getDefaultStore()`). Unless developers explicitly wrap a subtree in `<Provider>` to scope or isolate state, all `useAtom` calls across the component tree communicate with this shared default store.
-</details>
-
-<details>
-<summary><strong>3. How does Jotai handle asynchronous operations?</strong></summary>
-
-Jotai supports async atoms natively. If a derived atom's read function returns a `Promise`, Jotai integrates directly with React Suspense. When a component reads the atom via `useAtomValue`, the component suspends until the promise resolves, rendering fallback UI at the nearest `<Suspense>` boundary.
-</details>
-
-<details>
-<summary><strong>4. Why must atoms be defined outside React component bodies?</strong></summary>
-
-Atoms are config objects containing identity references. If declared inside a component function, a new atom object with a new memory reference is instantiated on every render, resetting its stored state and detaching previous subscriptions.
-</details>
-
-<details>
-<summary><strong>5. What is the purpose of `atomFamily` in Jotai?</strong></summary>
-
-`atomFamily` creates a memoized lookup table of atoms indexed by an argument (such as an entity ID). It enables fine-grained per-item reactivity in lists, ensuring that updating an item in row 5 only re-renders row 5, without re-rendering the parent list or sibling rows.
-</details>
-
-<details>
-<summary><strong>6. How does Jotai prevent memory leaks when dynamically creating atoms?</strong></summary>
-
-Jotai uses JavaScript `WeakMap` objects internally to associate atom definitions with runtime states. When an atom is no longer referenced anywhere in code, it is eligible for garbage collection, and its associated state in the store is reclaimed automatically.
-</details>
-
-<details>
-<summary><strong>7. When should you use `useSetAtom` instead of `useAtom`?</strong></summary>
-
-When a component only triggers an action or updates an atom's value (such as a submit button or reset toggle) and never reads the value itself, using `useSetAtom` returns only the setter function. This guarantees the component will **never re-render** when the atom's value changes.
-</details>
-
-<details>
-<summary><strong>8. Can Jotai replace TanStack Query for server data fetching?</strong></summary>
-
-No. While Jotai can perform async fetches, it lacks dedicated server-state capabilities like background window-focus revalidation, automatic retry backoffs, mutation rollbacks, request deduplication, and stale-time garbage collection. The standard enterprise architecture pairs TanStack Query for server state with Jotai for client UI state.
-</details>
-
----
-
-## References & Further Reading
-
-- [Jotai Official Documentation](https://jotai.org/)
-- [Jotai GitHub Repository](https://github.com/pmndrs/jotai)
-- [Daishi Kato's Blog: How Jotai Works Internally](https://blog.axlight.com/)
-- [Jotai DevTools Documentation](https://jotai.org/docs/extensions/devtools)
-- [React 19 Suspense Specification](https://react.dev/reference/react/Suspense)
+**Navigation:** [← Previous: 04 — Redux Toolkit](./04-redux-toolkit.md) | [Module Index](./README.md) | [Next: 06 — State Machines & Statecharts with XState v5 →](./06-xstate-and-state-machines.md)

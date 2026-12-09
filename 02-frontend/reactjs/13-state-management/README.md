@@ -41,6 +41,20 @@ Once server data lives in a [query cache](../12-server-state/README.md), URL sta
 | 05 | [05-jotai-atomic-state.md](./05-jotai-atomic-state.md) | Decentralized atomic state, derived atoms, async atoms, Suspense | Jotai v2 |
 | 06 | [06-xstate-and-state-machines.md](./06-xstate-and-state-machines.md) | Finite state machines, statecharts, actor model, eliminating invalid states | XState v5 |
 | 07 | [07-signals-vs-react-state.md](./07-signals-vs-react-state.md) | Fine-grained reactivity vs VDOM reconciliation, Preact Signals, React Compiler | Signals / React 19 |
+| 08 | [08-creating-and-typing-stores.md](./08-creating-and-typing-stores.md) | Curried `create<T>()(...)`, TypeScript inference, store factories | Zustand v5 |
+| 09 | [09-selectors-and-rerender-control.md](./09-selectors-and-rerender-control.md) | Atomic selectors, `useShallow`, preventing unnecessary re-renders | Zustand v5 |
+| 10 | [10-actions-and-colocation.md](./10-actions-and-colocation.md) | Colocated vs external actions, immutable updates, `set`/`get` | Zustand v5 |
+| 11 | [11-derived-state-in-zustand.md](./11-derived-state-in-zustand.md) | Computed selectors in `model/`, avoiding redundant stored state | Zustand v5 |
+| 12 | [12-slices-pattern.md](./12-slices-pattern.md) | Composing modular domain slices with `StateCreator` | Zustand v5 |
+| 13 | [13-zustand-middleware-persist-devtools-immer.md](./13-zustand-middleware-persist-devtools-immer.md) | Composing `devtools`, `persist`, and `immer` middleware cleanly | Zustand v5 |
+| 14 | [14-async-actions-and-side-effects.md](./14-async-actions-and-side-effects.md) | Async flows, cancellation, error handling, and TanStack Query boundary | Zustand v5 |
+| 15 | [15-using-stores-outside-react.md](./15-using-stores-outside-react.md) | `createStore` (`zustand/vanilla`), `getState`, `setState`, `subscribeWithSelector` | Zustand v5 |
+| 16 | [16-store-per-request-and-context-for-ssr-and-tests.md](./16-store-per-request-and-context-for-ssr-and-tests.md) | React 19 `<Context value={store}>` + `use()` + `useStore` for SSR & isolated tests | Zustand v5 / React 19 |
+| 17 | [17-resetting-and-testing-stores.md](./17-resetting-and-testing-stores.md) | `getInitialState()`, `replace: true` reset, Vitest auto-reset & layered tests | Zustand v5 / Vitest 5 |
+| 18 | [18-persistence-migration-and-a-storage-interface.md](./18-persistence-migration-and-a-storage-interface.md) | `StoragePort` (`StateStorage`), `partialize`, `version`/`migrate` with Zod v4 | Zustand v5 / Zod v4 |
+| 19 | [19-stores-behind-interfaces.md](./19-stores-behind-interfaces.md) | Dependency Inversion (`AuthStorePort`), `useSyncExternalStore`, fake ports | Architecture / DIP |
+| 20 | [20-selector-pitfalls-and-cross-tab-sync.md](./20-selector-pitfalls-and-cross-tab-sync.md) | Fixing v5 infinite-loop selectors + echo-free `BroadcastChannel` sync | Zustand v5 / Browser |
+| 21 | [21-ui-state-stores-done-right.md](./21-ui-state-stores-done-right.md) | Modals, toasts, wizards, and never copying server data into Zustand | Architecture / UI |
 
 ---
 

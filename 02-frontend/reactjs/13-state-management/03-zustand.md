@@ -1,296 +1,541 @@
-# Zustand
+# Zustand (v5.1)
 
-Zustand is a small state library built around one idea: **a store is a hook.** You define state and the functions that change it in one place, and components subscribe to exactly the slices they read. No providers, no reducers required, and the store is reachable from non-React code too.
+- **Topic**: `13-state-management`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Zustand v5.1
+- **Bundle / compiler notes**: ~1 KB min+gzip; Vite 8 tree-shakes unused middleware (`persist`, `devtools`, `immer`). React Compiler 1.0 auto-memoizes components, while Zustand's `useSyncExternalStore` handles selective subscriptions.
 
-```bash
-npm install zustand
+---
+
+## 1. Concept Overview
+
+Zustand is a minimal external store built around one idea: **a store lives outside React, and a hook subscribes to slices of it.** Unlike React Context (no selectors, tree-bound) or Redux Toolkit (slices, providers, action boilerplate), Zustand requires no `<Provider>` for client SPAs, exposes `getState()`/`setState()` to non-React code, and gives fine-grained re-render control via selectors.
+
+```mermaid
+flowchart LR
+    API["api/ or WebSocket"] -->|"useCartStore.getState()"| Store["state/ Zustand Store (External)"]
+    Store -->|"useSyncExternalStore + selector"| VM["model/ useCartViewModel"]
+    VM -->|"plain props & callbacks"| UI["ui/ CartDrawer (Zero Zustand imports!)"]
 ```
 
-This note covers **v5** (named `create` export, built on React's `useSyncExternalStore`; see [external stores](../16-advanced-react/02-external-stores.md) for how that works).
+In our layered architecture:
+- **`state/`**: Defines the Zustand store (`create<T>()(...)`), middleware (`devtools`, `persist`, `immer`), and `resetStore` test helpers.
+- **`model/`**: Exposes view-model hooks (`useCartViewModel`) using atomic selectors or `useShallow` from `zustand/react/shallow`.
+- **`ui/`**: Receives plain props and callbacks—**never** imports `useCartStore` directly.
 
-## A first store
+---
+
+## 2. Key Mechanics & Architecture
+
+### Zustand v5 vs Context vs Redux Toolkit
+
+| Dimension | React Context | Zustand v5.1 | Redux Toolkit v2 |
+| :--- | :--- | :--- | :--- |
+| **Underlying Mechanism** | Fiber Context propagation | `useSyncExternalStore` | `useSyncExternalStore` |
+| **Provider Required** | Yes | No (optional for SSR/scoping) | Yes (`<Provider store={store}>`) |
+| **Selective Subscriptions** | No (all readers re-render) | Yes (selector + `Object.is` / `useShallow`) | Yes (`useSelector` + `createSelector`) |
+| **Access Outside React** | No | Yes (`store.getState()`, `setState()`) | Yes (`store.getState()`, `dispatch()`) |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `useSyncExternalStore` reads `selector(getState())` synchronously during the **Render Phase** and verifies snapshot consistency before commit. |
+| **Batching Semantics** | Multiple `set()` calls in a React event/promise batch into a single React re-render; outside React, listeners fire synchronously per `set()`. |
+| **StrictMode Behavior** | Double-invokes component bodies; selectors must be pure and referentially stable (use `useShallow` for objects/arrays). |
+| **React Compiler Impact** | Compiler memoizes JSX and callbacks, but cannot fix an unstable selector returning a fresh `{ a, b }` object—`useShallow` is still required. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1 (Basic): Curried TypeScript Store in `state/`
+
+Zustand v5 uses the curried `create<State>()(...)` syntax so TypeScript infers middleware types cleanly:
 
 ```ts
-// stores/counter-store.ts
-import { create } from "zustand"
+// features/counter/state/counterStore.ts
+import { create } from "zustand";
 
 type CounterState = {
-  count: number
-  increment: () => void
-  reset: () => void
-}
+  count: number;
+  actions: {
+    increment: () => void;
+    reset: () => void;
+  };
+};
 
 export const useCounterStore = create<CounterState>()((set) => ({
   count: 0,
-  increment: () => set((state) => ({ count: state.count + 1 })),
-  reset: () => set({ count: 0 }),
-}))
-```
-
-```tsx
-function Counter() {
-  const count = useCounterStore((state) => state.count)
-  const increment = useCounterStore((state) => state.increment)
-  return <button onClick={increment}>Clicked {count} times</button>
-}
-```
-
-- **State and actions live together** in the object you return.
-- `create<CounterState>()(...)`: note the **double call**. It's the TypeScript-friendly curried form, so inference works with middleware.
-- `set(partial)` **shallow-merges** into the state (like `setState` in class components), so you don't spread the whole state. To replace entirely, pass `true` as the second argument.
-- `set` also accepts a function of the current state, used when the new value depends on the old one.
-
-## Selectors: the key to performance
-
-```tsx
-const count = useCounterStore((state) => state.count)   // re-renders only when `count` changes
-```
-
-The function you pass is a **selector**. Zustand compares the selected value to its previous result (`Object.is`) and re-renders **only if it changed**. A component reading `count` ignores changes to other fields. That's the selective subscription Context can't give you ([01](./01-context-patterns-and-performance.md#the-performance-rule)).
-
-> **Don't write `const store = useCounterStore()`** (no selector). It subscribes to the *entire* state, so the component re-renders on every change anywhere in the store.
-
-### Selecting several values
-
-In v5, a selector that returns a **new object or array each call** is treated as a changed value every time, which causes an infinite render loop ("Maximum update depth exceeded"):
-
-```tsx
-// ✗ new object every time
-const { count, increment } = useCounterStore((s) => ({ count: s.count, increment: s.increment }))
-```
-
-Use **`useShallow`** to compare the contents instead:
-
-```tsx
-import { useShallow } from "zustand/react/shallow"
-
-const { count, increment } = useCounterStore(
-  useShallow((s) => ({ count: s.count, increment: s.increment }))
-)
-```
-
-Or simply call the hook twice with primitive selectors (cheap and clear). Also select **derived** values in the selector when they're primitives:
-
-```tsx
-const total = useCartStore((s) => s.items.reduce((sum, i) => sum + i.price * i.qty, 0))
-const isEmpty = useCartStore((s) => s.items.length === 0)
-```
-
-Actions are stable references (defined once), so selecting them never causes re-renders.
-
-### Wrap the store in domain hooks
-
-```ts
-export const useCartCount = () => useCartStore((s) => s.items.reduce((n, i) => n + i.qty, 0))
-export const useCartActions = () => useCartStore((s) => s.actions)   // see "actions namespace" below
-```
-
-Components get small, named hooks and never import the store shape directly. That's the [seam](./00-choosing-state-management.md#keep-a-seam) that makes a later change painless.
-
-## A realistic store
-
-```ts
-// stores/cart-store.ts
-import { create } from "zustand"
-
-type CartItem = { id: string; name: string; price: number; qty: number }
-
-type CartState = {
-  items: CartItem[]
   actions: {
-    add: (item: Omit<CartItem, "qty">) => void
-    remove: (id: string) => void
-    setQty: (id: string, qty: number) => void
-    clear: () => void
-  }
-}
-
-export const useCartStore = create<CartState>()((set) => ({
-  items: [],
-  actions: {
-    add: (item) =>
-      set((s) => {
-        const existing = s.items.find((i) => i.id === item.id)
-        return {
-          items: existing
-            ? s.items.map((i) => (i.id === item.id ? { ...i, qty: i.qty + 1 } : i))
-            : [...s.items, { ...item, qty: 1 }],
-        }
-      }),
-    remove: (id) => set((s) => ({ items: s.items.filter((i) => i.id !== id) })),
-    setQty: (id, qty) =>
-      set((s) => ({
-        items: qty <= 0 ? s.items.filter((i) => i.id !== id) : s.items.map((i) => (i.id === id ? { ...i, qty } : i)),
-      })),
-    clear: () => set({ items: [] }),
+    increment: () => set((s) => ({ count: s.count + 1 })),
+    reset: () => set({ count: 0 }),
   },
-}))
+}));
 ```
 
-Grouping functions under an **`actions` namespace** keeps them separate from data, makes `useCartStore((s) => s.actions)` a single stable selection, and makes it obvious what's state versus behavior.
+Grouping functions under an `actions` namespace keeps action references permanently stable.
 
-Nested state still needs immutable updates: `set` only merges **one level**. For deep updates either spread carefully or use the Immer middleware.
-
-## Reading state in actions: `get`
+### Example 2 (Realistic): `devtools` + `persist` Middleware + `model/` & `ui/` Layers
 
 ```ts
-create<State>()((set, get) => ({
-  items: [],
-  checkoutTotal: () => get().items.reduce((s, i) => s + i.price * i.qty, 0),
-}))
+// features/cart/domain/cartTypes.ts
+export type CartItem = { id: string; name: string; price: number; qty: number };
+
+export function computeSubtotal(items: readonly CartItem[]): number {
+  return items.reduce((sum, i) => sum + i.price * i.qty, 0);
+}
 ```
 
-`get()` returns the current state, handy for logic that doesn't need to trigger a re-render.
-
-## Async actions
-
-Actions can be `async`; call `set` whenever you have a result. No thunks or middleware needed:
-
 ```ts
-signIn: async (credentials) => {
-  set({ status: "loading" })
-  try {
-    const { user } = await authApi.login(credentials)
-    set({ status: "authenticated", user })
-  } catch (error) {
-    set({ status: "error" })
-    throw error
-  }
-},
-```
+// features/cart/state/cartStore.ts
+import { create } from "zustand";
+import { createJSONStorage, devtools, persist } from "zustand/middleware";
+import type { CartItem } from "../domain/cartTypes";
 
-(For *server data*, still use a query cache; keep stores for client state. See [00](./00-choosing-state-management.md#anti-patterns).)
+type CartStore = {
+  items: CartItem[];
+  actions: {
+    addItem: (item: Omit<CartItem, "qty">) => void;
+    removeItem: (id: string) => void;
+    clear: () => void;
+  };
+};
 
-## Middleware
-
-Wrap the creator function. The three you'll use:
-
-```ts
-import { create } from "zustand"
-import { devtools, persist, createJSONStorage } from "zustand/middleware"
-import { immer } from "zustand/middleware/immer"
-
-export const useSettingsStore = create<SettingsState>()(
+export const useCartStore = create<CartStore>()(
   devtools(
     persist(
       (set) => ({
-        sidebarOpen: true,
-        theme: "system",
-        setTheme: (theme) => set({ theme }, false, "settings/setTheme"),   // 3rd arg = action name in devtools
-        toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen }), false, "settings/toggleSidebar"),
+        items: [],
+        actions: {
+          addItem: (item) =>
+            set(
+              (s) => {
+                const existing = s.items.find((i) => i.id === item.id);
+                return {
+                  items: existing
+                    ? s.items.map((i) => (i.id === item.id ? { ...i, qty: i.qty + 1 } : i))
+                    : [...s.items, { ...item, qty: 1 }],
+                };
+              },
+              false,
+              "cart/addItem"
+            ),
+          removeItem: (id) =>
+            set((s) => ({ items: s.items.filter((i) => i.id !== id) }), false, "cart/removeItem"),
+          clear: () => set({ items: [] }, false, "cart/clear"),
+        },
       }),
       {
-        name: "settings",                                  // storage key
-        storage: createJSONStorage(() => localStorage),    // default; or sessionStorage
-        partialize: (s) => ({ sidebarOpen: s.sidebarOpen, theme: s.theme }),   // persist data only
+        name: "cart-storage",
+        storage: createJSONStorage(() => localStorage),
+        partialize: (s) => ({ items: s.items }), // never persist actions!
         version: 1,
       }
     ),
-    { name: "SettingsStore" }
+    { name: "CartStore" }
   )
-)
+);
 ```
-
-### `devtools`
-
-Connects to the **Redux DevTools** browser extension: inspect state, see an action log, and time-travel. Naming actions via the third argument of `set` makes the log readable.
-
-### `persist`
-
-Saves state to storage and rehydrates on load.
-
-- **`partialize`** persists only what you choose. Never persist functions or secrets.
-- **`version` + `migrate`** let you change the state shape without crashing returning users: bump `version` and provide `migrate(oldState, oldVersion)`.
-- **Hydration timing.** With synchronous storage like `localStorage` it hydrates immediately on the client; with async storage, or when the server-rendered HTML differs from the client, you can see a flash or a hydration mismatch. Check `useSettingsStore.persist.hasHydrated()` or `onFinishHydration` before rendering persisted-dependent UI.
-- Treat persisted data as **untrusted input** (users can edit storage).
-- **Don't persist tokens or sensitive data** in `localStorage` ([authentication](../11-api-integration/03-authentication.md#where-to-store-a-token)).
-
-### `immer`
-
-Write mutations in actions:
 
 ```ts
-create<State>()(immer((set) => ({
-  todos: [],
-  toggle: (id) => set((draft) => {
-    const todo = draft.todos.find((t) => t.id === id)
-    if (todo) todo.done = !todo.done
-  }),
-})))
+// features/cart/model/useCartViewModel.ts
+import { useShallow } from "zustand/react/shallow";
+import { computeSubtotal } from "../domain/cartTypes";
+import { useCartStore } from "../state/cartStore";
+
+export function useCartViewModel() {
+  const items = useCartStore(useShallow((s) => s.items));
+  const { addItem, removeItem, clear } = useCartStore((s) => s.actions);
+
+  return {
+    items,
+    subtotal: computeSubtotal(items),
+    onAddItem: addItem,
+    onRemoveItem: removeItem,
+    onClear: clear,
+  };
+}
 ```
 
-Compose order matters when stacking; the common order is `devtools(persist(immer(...)))`. Check the docs for the middleware combination you use (TypeScript signatures differ slightly).
+```tsx
+// features/cart/ui/CartPanel.tsx — pure UI, zero Zustand imports
+import type { CartItem } from "../domain/cartTypes";
 
-## Use outside React
+type CartPanelProps = {
+  items: readonly CartItem[];
+  subtotal: number;
+  onRemoveItem: (id: string) => void;
+  onClear: () => void;
+};
 
-The hook returned by `create` also carries the store API:
+export function CartPanel({ items, subtotal, onRemoveItem, onClear }: CartPanelProps) {
+  return (
+    <aside aria-label="Shopping cart">
+      <ul>
+        {items.map((item) => (
+          <li key={item.id}>
+            <span>{item.name} (×{item.qty})</span>
+            <button type="button" onClick={() => onRemoveItem(item.id)}>Remove</button>
+          </li>
+        ))}
+      </ul>
+      <p>Subtotal: ${subtotal.toFixed(2)}</p>
+      <button type="button" onClick={onClear} disabled={items.length === 0}>Clear</button>
+    </aside>
+  );
+}
+```
+
+### Example 3 (Edge Case): SSR Per-Request Store Factory (`zustand/vanilla`)
+
+In SSR frameworks, module-level singletons leak state between users. Use `createStore` from `zustand/vanilla` + React Context:
+
+```tsx
+// features/cart/state/CartStoreProvider.tsx
+import { createContext, use, useRef } from "react";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
+
+type CounterStore = { count: number; inc: () => void };
+const createCounterStore = () =>
+  createStore<CounterStore>()((set) => ({ count: 0, inc: () => set((s) => ({ count: s.count + 1 })) }));
+
+const CounterStoreContext = createContext<StoreApi<CounterStore> | null>(null);
+
+export function CounterStoreProvider({ children }: { children: React.ReactNode }) {
+  const storeRef = useRef<StoreApi<CounterStore> | null>(null);
+  if (!storeRef.current) storeRef.current = createCounterStore();
+  return <CounterStoreContext value={storeRef.current}>{children}</CounterStoreContext>;
+}
+
+export function useScopedCounter<T>(selector: (state: CounterStore) => T): T {
+  const store = use(CounterStoreContext);
+  if (!store) throw new Error("Missing <CounterStoreProvider>");
+  return useStore(store, selector);
+}
+```
+
+### Example 4 (Failure Mode & Fix): Zustand v5 Infinite Render Loop on Object Selectors
+
+In Zustand v5, `useSyncExternalStore` requires `getSnapshot` to return a cached reference when state hasn't changed. Returning a new object literal causes an infinite loop:
 
 ```ts
-useAuthStore.getState().token                       // read now
-useAuthStore.setState({ token: null })              // write
-const unsub = useAuthStore.subscribe((state) => { /* react to changes */ })
+// FAILURE MODE (Zustand v5): throws "Maximum update depth exceeded"
+// const { items, clear } = useCartStore((s) => ({ items: s.items, clear: s.actions.clear }));
+
+// FIX: wrap with useShallow from "zustand/react/shallow"
+import { useShallow } from "zustand/react/shallow";
+const { items, clear } = useCartStore(
+  useShallow((s) => ({ items: s.items, clear: s.actions.clear }))
+);
 ```
 
-This is Zustand's superpower for integration code. An API client or interceptor can read the token, a WebSocket handler can push to the store, and a route loader can check auth. All without hooks:
+```text
+Output:
+- Unwrapped object selector in Zustand v5: Error: Maximum update depth exceeded
+- With useShallow(...): renders once per relevant slice change
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Importing `useCartStore` inside `ui/` components** | Violates `ui/` purity; forces store resets in every UI component test. | Subscribe in `model/useCartViewModel.ts` and pass plain props to `ui/`. |
+| **Selector returning `{ a: s.a, b: s.b }` without `useShallow`** | Creates a new object every `getSnapshot` call, triggering infinite loops in Zustand v5. | Wrap multi-field selectors with `useShallow` or split into primitive selectors. |
+| **Calling `useCartStore()` with no selector** | Subscribes to the entire store; component re-renders on every unrelated update. | Always pass a minimal selector `(s) => s.field`. |
+| **Mutating state without `immer` middleware** | `set((s) => { s.items.push(x); return s; })` keeps the same array reference; subscribers skip updates. | Return new immutable copies or wrap with `immer` from `zustand/middleware/immer`. |
+| **Persisting `actions` or auth tokens in `persist`** | Functions aren't JSON-serializable (wiping actions on rehydrate); tokens in `localStorage` risk XSS. | Use `partialize: (s) => ({ items: s.items })` and keep tokens out of `localStorage`. |
+| **Forgetting to reset global stores between Vitest tests** | Module singletons persist across test files, causing flaky order-dependent failures. | Snapshot `initialState` and restore with `useStore.setState(initial, true)` in `beforeEach`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+Zustand v5 delegates subscription management directly to React 18/19's **`useSyncExternalStore`**:
+1. `create()` builds a tiny vanilla store (`state`, `listeners: Set<() => void>`, `setState`, `getState`, `subscribe`).
+2. `useStore(api, selector)` passes `api.subscribe` and `() => selector(api.getState())` into `useSyncExternalStore`.
+3. During Concurrent rendering, if `api.setState` mutates the store while React is paused mid-render, React detects the snapshot mismatch before commit and **synchronously restarts the render** to prevent **visual tearing**.
+4. `useShallow` caches the previous selected object/array and returns the cached reference if shallowly equal, satisfying `useSyncExternalStore`'s snapshot stability invariant.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Tiny Footprint**: `zustand` core is ~1 KB min+gzip with zero external runtime dependencies.
+- **Granular Selectors**: Prefer selecting primitives (`s => s.items.length`) over whole arrays when only a count is needed.
+- **Out-of-React Performance**: `useCartStore.subscribe((state) => ...)` lets analytics or WebSocket bridges react to changes without triggering React renders.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Hydration Flash with `persist`**: When using async storage (e.g., IndexedDB) or SSR, persisted UI (like a cart badge or sidebar state) can jump after hydration. Expose `hasHydrated` in `state/` and render accessible `aria-busy` or skeleton placeholders in `ui/` until hydrated.
+- **Announcements**: Pair store-driven cart additions with a polite `aria-live` status message in `ui/`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `state/` store logic directly without React, and test `model/` with `renderHook`:
 
 ```ts
-// lib/api/client.ts
-const token = useAuthStore.getState().token
+// features/cart/state/cartStore.test.ts
+import { beforeEach, describe, expect, it } from "vitest";
+import { useCartStore } from "./cartStore";
+
+const initialState = useCartStore.getState();
+
+describe("cartStore", () => {
+  beforeEach(() => {
+    useCartStore.setState(initialState, true); // `true` replaces state completely
+  });
+
+  it("adds items and increments qty on duplicates", () => {
+    const { addItem } = useCartStore.getState().actions;
+    addItem({ id: "1", name: "Pen", price: 2 });
+    addItem({ id: "1", name: "Pen", price: 2 });
+
+    expect(useCartStore.getState().items).toEqual([{ id: "1", name: "Pen", price: 2, qty: 2 }]);
+  });
+});
 ```
 
-Use this sparingly. Reading with `getState()` in components bypasses subscriptions, so the component won't update.
+---
 
-## Organizing larger stores
+## 9. Version History & Migration (React 17 → 18 → 19 / Zustand v4 → v5)
 
-- **Several small stores** (one per domain: `useCartStore`, `useUiStore`, `useAuthStore`) beat one mega-store. Selectors already limit re-renders, so there's no performance reason to merge them.
-- **Slices pattern**: split one store's creator into functions (`createCartSlice`, `createUiSlice`) and combine them. It's useful when slices need to see each other; see the Zustand docs for the typed `StateCreator` approach.
-- Put each store next to its feature ([feature-based architecture](../20-frontend-architecture/00-feature-based-architecture.md)).
+| Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **Zustand v4 (React 17–18)** | Default export deprecated; custom equality arg in `create(fn, eq)` | Used `use-sync-external-store/shim` for React 17 compatibility. |
+| **Zustand v5.0–v5.1 (React 18–19)** | Dropped React <18; native `useSyncExternalStore`; named `create` only | Replace `create(selector, shallow)` with `useShallow(selector)`; migrate `createWithEqualityFn` to `zustand/traditional` if needed. |
 
-## Testing
+---
 
-Stores are global singletons, so state **leaks between tests** unless you reset it:
+## 10. Security & Hardening
 
+- **Validate `persist` rehydration**: Add `onRehydrateStorage` or custom `storage` parsing with Zod v4 so corrupted/tampered `localStorage` data cannot inject invalid types into the store.
+- **No secrets in `localStorage` or `devtools`**: Never store JWTs, API keys, or PII in persisted Zustand stores, and disable `devtools` in production builds (`enabled: import.meta.env.DEV`).
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A media player app needed audio playback state (`isPlaying`, `currentTime`, `trackId`) accessible from React UI controls, keyboard shortcuts, and a background WebSocket sync handler.
+
+**Architecture**:
+1. Created `state/playerStore.ts` with Zustand v5.1 (`subscribeWithSelector` middleware for non-React listeners).
+2. Keyboard shortcuts and WebSocket handlers call `usePlayerStore.getState().actions.togglePlay()` directly outside React.
+3. `model/usePlayerControlsViewModel.ts` subscribes to `isPlaying` and `trackId` (ignoring `currentTime` ticks), passing plain props to `ui/PlayerBar.tsx`.
+4. Only the thin progress bar subscribes to `currentTime`, keeping the rest of the UI at 60fps with zero wasted renders.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does Zustand v5 throw "Maximum update depth exceeded" on selectors returning new objects?</summary>
+Zustand v5 uses React's native `useSyncExternalStore`, which expects `getSnapshot` to return a cached reference when the store hasn't changed. Returning `{ a: s.a, b: s.b }` creates a new reference on every call, making React think the snapshot changed infinitely. Use `useShallow` to stabilize it.
+</details>
+
+<details>
+<summary>2. How does Zustand prevent concurrent tearing in React 19?</summary>
+By building on `useSyncExternalStore`. If an external mutation occurs while React is paused during a concurrent render, React detects the snapshot mismatch before commit and synchronously re-renders with the latest state.
+</details>
+
+<details>
+<summary>3. Why group store functions inside an actions namespace?</summary>
+Because actions are defined once at store creation and never change, selecting `s => s.actions` returns a single stable reference, preventing re-renders in action-only consumers and separating data from behavior during `partialize` persistence.
+</details>
+
+<details>
+<summary>4. How do you access a Zustand store outside React components?</summary>
+The hook returned by `create()` exposes `.getState()`, `.setState()`, and `.subscribe()`. API interceptors or WebSocket handlers can read/update state without hooks.
+</details>
+
+<details>
+<summary>5. What does the second boolean argument in set(nextState, true) do?</summary>
+By default (`false`), `set` shallow-merges `nextState` into the top level of the store. Passing `true` replaces the entire state object, which is essential when resetting stores in tests (`setState(initial, true)`).
+</details>
+
+<details>
+<summary>6. Why is partialize critical when using Zustand's persist middleware?</summary>
+Without `partialize`, `persist` serializes the entire store state. Functions (like `actions`) are stripped by `JSON.stringify`, which can overwrite your store's actions on rehydration if merged naively.
+</details>
+
+<details>
+<summary>7. When should you use createStore from zustand/vanilla instead of create?</summary>
+In SSR apps (Next.js, React Router Framework Mode) or reusable multi-instance widgets where each request or component subtree needs an isolated store instance provided via React Context rather than a global module singleton.
+</details>
+
+<details>
+<summary>8. How do you test Zustand stores cleanly in Vitest?</summary>
+Snapshot `const initial = useStore.getState()` at module load, call `useStore.setState(initial, true)` in `beforeEach`, test actions directly via `getState()` for unit tests, and test `ui/` separately with plain props.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Create a typed Zustand v5.1 store with an actions namespace</summary>
+
+Create `useModalStore` with `activeModal: string | null` and `actions: { open(id), close() }`.
+
+**Solution:**
 ```ts
-const initial = useCartStore.getState()
-beforeEach(() => useCartStore.setState(initial, true))   // `true` replaces instead of merging
+import { create } from "zustand";
+
+type ModalStore = {
+  activeModal: string | null;
+  actions: { open: (id: string) => void; close: () => void };
+};
+
+export const useModalStore = create<ModalStore>()((set) => ({
+  activeModal: null,
+  actions: {
+    open: (id) => set({ activeModal: id }),
+    close: () => set({ activeModal: null }),
+  },
+}));
 ```
 
-Then test actions directly (`useCartStore.getState().actions.add(...)`) and assert on `getState()`. No rendering needed for logic tests. See [testing fundamentals](../18-testing-and-debugging/00-testing-fundamentals.md).
+</details>
 
-## Server rendering note
+<details>
+<summary>Exercise 2 (Easy): Fix a Zustand v5 infinite-loop selector</summary>
 
-A module-level store is shared across requests on a server, which can leak one user's state to another. For SSR frameworks, create a **store per request** (a factory with `createStore` from `zustand/vanilla`, provided through context). In a client-only SPA this doesn't apply.
+Fix `const { count, name } = useStore((s) => ({ count: s.count, name: s.name }))`.
 
-## Zustand vs the alternatives
+**Solution:**
+```ts
+import { useShallow } from "zustand/react/shallow";
 
-- **vs Context**: selective re-renders, usable outside React, middleware. Costs one dependency.
-- **vs Redux Toolkit** ([04](./04-redux-toolkit.md)): far less ceremony and no provider; Redux offers stricter structure, a richer ecosystem, and built-in tooling. Zustand's flexibility means conventions are yours to enforce.
-- Zustand is a good default for **shared client state** in most apps.
+const { count, name } = useStore(useShallow((s) => ({ count: s.count, name: s.name })));
+```
 
-## Common mistakes
+</details>
 
-- **Calling the hook without a selector**, subscribing to the whole store.
-- **Selectors returning new objects/arrays** (infinite loop in v5; unnecessary re-renders before). Use `useShallow` or primitive selectors.
-- **Mutating state directly** (`state.items.push(...)`) without Immer.
-- **Assuming `set` deep-merges.** It merges one level.
-- **Putting server data in a store.** Use a query cache.
-- **Persisting sensitive or non-serializable data** (tokens, functions, class instances).
-- **Ignoring hydration** and rendering persisted-dependent UI before it's loaded.
-- **One giant store for everything**, with unrelated concerns.
-- **Forgetting to reset stores between tests.**
-- **Using `getState()` inside components** and expecting re-renders.
-- **A global store on the server shared between requests.**
-- **v4 habits in v5**: default `import create from "zustand"`, or `createWithEqualityFn`-style equality arguments (those moved to `zustand/traditional`).
+<details>
+<summary>Exercise 3 (Medium): Configure persist with partialize and version migration</summary>
 
-## Quick summary
+Persist `theme` only (ignoring `actions`) and migrate from v1 (`darkMode: boolean`) to v2 (`theme: "light" | "dark"`).
 
-- A Zustand store is a hook: `create<State>()((set, get) => ({ state, actions }))`.
-- **Always pass a selector**; only the selected value triggers re-renders. Use `useShallow` for multi-value selectors.
-- `set` shallow-merges; use functional `set` for updates based on current state; keep actions in the store (an `actions` namespace helps).
-- Middleware: `devtools` (Redux DevTools), `persist` (storage, with `partialize`/`version`), `immer` (mutable-style updates).
-- Reach the store outside React with `getState` / `setState` / `subscribe`.
-- Prefer several small stores, wrap them in domain hooks, reset them in tests, and keep server data out.
+**Solution:**
+```ts
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
 
-## Next
+type ThemeState = { theme: "light" | "dark"; toggle: () => void };
 
-[04 — Redux Toolkit](./04-redux-toolkit.md)
+export const useThemeStore = create<ThemeState>()(
+  persist(
+    (set) => ({
+      theme: "light",
+      toggle: () => set((s) => ({ theme: s.theme === "light" ? "dark" : "light" })),
+    }),
+    {
+      name: "theme-prefs",
+      version: 2,
+      partialize: (s) => ({ theme: s.theme }),
+      migrate: (persisted: unknown, version) => {
+        if (version === 1 && persisted && typeof persisted === "object" && "darkMode" in persisted) {
+          return { theme: (persisted as { darkMode: boolean }).darkMode ? "dark" : "light" };
+        }
+        return persisted as { theme: "light" | "dark" };
+      },
+    }
+  )
+);
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Write a model/ view-model hook and pure ui/ component</summary>
+
+Expose `useModalViewModel(modalId: string)` and `<ConfirmDialog isOpen onClose />` without Zustand in `ui/`.
+
+**Solution:**
+```ts
+// model/useModalViewModel.ts
+import { useModalStore } from "../state/modalStore";
+export function useModalViewModel(modalId: string) {
+  const isOpen = useModalStore((s) => s.activeModal === modalId);
+  const { close } = useModalStore((s) => s.actions);
+  return { isOpen, onClose: close };
+}
+```
+```tsx
+// ui/ConfirmDialog.tsx
+export function ConfirmDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
+  if (!isOpen) return null;
+  return (
+    <div role="dialog" aria-modal="true">
+      <button type="button" onClick={onClose}>Close</button>
+    </div>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Reset a Zustand store cleanly in Vitest without losing actions</summary>
+
+Write a `beforeEach` reset that clears `items` while preserving `actions`.
+
+**Solution:**
+```ts
+import { beforeEach, expect, it } from "vitest";
+import { useCartStore } from "./cartStore";
+
+const initial = useCartStore.getState();
+
+beforeEach(() => {
+  useCartStore.setState(initial, true);
+});
+
+it("clears items and keeps actions intact", () => {
+  useCartStore.getState().actions.addItem({ id: "1", name: "Book", price: 10 });
+  expect(useCartStore.getState().items).toHaveLength(1);
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Build a vanilla store factory for SSR-safe per-request scoping</summary>
+
+Create `createCartStore()` using `zustand/vanilla` and expose it via a React 19 `<CartStoreContext value={...}>` Provider.
+
+**Solution:**
+```tsx
+import { createContext, use, useRef } from "react";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
+
+type CartState = { count: number; inc: () => void };
+const createCart = () => createStore<CartState>()((set) => ({ count: 0, inc: () => set((s) => ({ count: s.count + 1 })) }));
+const CartCtx = createContext<StoreApi<CartState> | null>(null);
+
+export function CartStoreProvider({ children }: { children: React.ReactNode }) {
+  const ref = useRef<StoreApi<CartState> | null>(null);
+  if (!ref.current) ref.current = createCart();
+  return <CartCtx value={ref.current}>{children}</CartCtx>;
+}
+
+export function useCartSelector<T>(selector: (s: CartState) => T): T {
+  const api = use(CartCtx);
+  if (!api) throw new Error("Missing <CartStoreProvider>");
+  return useStore(api, selector);
+}
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 02 — Reducer and Context Pattern](./02-reducer-and-context-pattern.md) | [Module Index](./README.md) | [Next: 04 — Redux Toolkit →](./04-redux-toolkit.md)

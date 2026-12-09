@@ -1,113 +1,446 @@
-# 06 — State Machines & Statecharts with XState v5
+# State Machines & Statecharts with XState v5
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-choosing-state-management.md](./00-choosing-state-management.md), [02-reducer-and-context-pattern.md](./02-reducer-and-context-pattern.md)
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 29 minutes
-- **Tags**: `xstate`, `state-machines`, `statecharts`, `actor-model`, `finite-state-machines`, `react-19`
+- **Topic**: `13-state-management`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, XState v5
+- **Bundle / compiler notes**: ~15 KB min+gzip (`xstate` + `@xstate/react`). React Compiler 1.0 auto-memoizes `ui/` and `model/` wrappers; XState's `useSelector(actorRef, selector)` handles fine-grained snapshot subscriptions.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The statechart diagram below represents an authentication and onboarding workflow modeled as a Finite State Machine (FSM), illustrating finite states, transitions triggered by events, and guard conditions preventing impossible states.
+Most UI bugs in complex workflows (checkout, authentication, file uploaders, multi-step wizards) are not rendering errors—they are **impossible states**. Combining three booleans (`isLoading`, `isSuccess`, `isError`) creates $2^3 = 8$ combinations, allowing `{ isLoading: true, isError: true }`.
+
+A **Finite State Machine (FSM)** mathematically forbids impossible states:
+1. **Finite States**: The system is in **exactly one** active state at any time (`"idle"`, `"submitting"`, `"authenticated"`, `"error"`).
+2. **Explicit Events**: Transitions occur only in response to typed events (`SUBMIT`, `RETRY`, `LOGOUT`).
+3. **Guards**: Boolean conditions prevent invalid transitions at the machine boundary.
+4. **Actor Model (XState v5)**: Machines run as autonomous actors that invoke async services (`fromPromise`) and cancel stale work automatically on state exit.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Idle
-
-    Idle --> Submitting : SUBMIT [isValidForm]
-    Idle --> Idle : SUBMIT [!isValidForm]
-
-    state Submitting {
-        [*] --> InvokingAuthAPI
-        InvokingAuthAPI --> Success : Promise.resolve()
-        InvokingAuthAPI --> Failure : Promise.reject()
-    }
-
-    Failure --> Submitting : RETRY
-    Failure --> Idle : RESET
-
-    Success --> TwoFactorRequired : RES_2FA_REQUIRED
-    Success --> Authenticated : RES_OK
-
-    TwoFactorRequired --> Verifying2FA : SUBMIT_OTP
-    Verifying2FA --> Authenticated : OTP_VALID
-    Verifying2FA --> TwoFactorRequired : OTP_INVALID
-
-    Authenticated --> Idle : LOGOUT
-    Authenticated --> [*]
+    [*] --> idle
+    idle --> submitting : SUBMIT [hasCredentials]
+    submitting --> authenticated : xstate.done.actor.login
+    submitting --> error : xstate.error.actor.login
+    error --> submitting : RETRY
+    authenticated --> idle : LOGOUT
 ```
+
+In our layered architecture:
+- **`api/`**: Defines `AuthApiClient` interface + real/fake implementations.
+- **`state/`**: Defines the XState v5 machine (`setup({...}).createMachine(...)`) with injected actors.
+- **`model/`**: Runs `useMachine` or `useActorRef` + `useSelector` inside `useAuthViewModel`.
+- **`ui/`**: Pure presentational components receiving `status`, `errorMessage`, and `onSubmit`—**never** importing `xstate` or `@xstate/react`.
 
 ---
 
-## Concept Overview
+## 2. Key Mechanics & Architecture
 
-Most UI bugs in complex enterprise applications do not stem from rendering errors—they stem from **impossible states**.
-Consider standard boolean flags in a form or checkout component:
-```ts
-const [isLoading, setIsLoading] = useState(false);
-const [isSuccess, setIsSuccess] = useState(false);
-const [isError, setIsError] = useState(false);
-```
-With 3 boolean variables, there are $2^3 = 8$ possible combinations. It is mathematically possible to reach:
-```ts
-{ isLoading: true, isSuccess: true, isError: true } // IMPOSSIBLE & NONSENSICAL!
-```
-A **Finite State Machine (FSM)** mathematically constrains the system:
-1. **Finite States**: The system exists in exactly **one** state at any given moment (`idle`, `loading`, `success`, `error`). It is physically impossible to be in `loading` and `success` simultaneously.
-2. **Explicit Events**: State transitions can only occur when a defined event is dispatched (`SUBMIT`, `RESOLVE`, `REJECT`).
-3. **Guards**: Transitions only proceed if boolean guard conditions pass.
-4. **Context (Extended State)**: Quantitative data (user inputs, error messages, counters) lives in `context`, decoupled from the qualitative finite state.
+### `useReducer` vs XState v5
 
-In **XState v5**, state machines are modeled using the **Actor Model**, where machines run as autonomous actors communicating via message-passing events.
+| Dimension | `useReducer` + Context | XState v5 |
+| :--- | :--- | :--- |
+| **State Modeling** | Implicit (you enforce valid combos manually) | Explicit finite states + hierarchical/parallel statecharts |
+| **Side Effects / Cancellation** | Manual `AbortController` in `useEffect` / handlers | Built-in `invoke` actors auto-aborted on state exit |
+| **Visualizability** | Code-only | Bidirectional statechart visualization (Stately Studio) |
+| **Best For** | Carts, filters, medium workflows | Auth flows, checkout, media players, WebRTC, wizards |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `actorRef.send(event)` executes transitions synchronously; `@xstate/react` reads snapshots via `useSyncExternalStore` during **Render Phase**. |
+| **Batching Semantics** | Multiple React state updates triggered by actor notifications batch in React 19; machine transitions themselves are atomic. |
+| **StrictMode Behavior** | `useActorRef` / `useMachine` manages actor lifecycle across StrictMode mount/unmount/remount; ensure `fromPromise` actors honor `signal` for cleanup. |
+| **React Compiler Impact** | Auto-memoizes `ui/` components; use `useSelector(actorRef, ...)` in `model/` to avoid re-rendering on unrelated `context` updates. |
 
 ---
 
-## Practical Implementation
+## 3. Real-World Code Examples
 
-### Example 1: Defining a Machine with XState v5 `setup()` and `createMachine()`
+### Example 1 (Basic): Type-Safe `setup()` Machine with `assign` in `state/`
 
-XState v5 uses the type-safe `setup()` builder to define types, actions, and guards before compiling the machine.
+XState v5 introduces `setup({ types, actions, guards, actors })` for full TypeScript inference without typegen scripts:
 
 ```ts
-// src/machines/toggleMachine.ts
-import { setup } from 'xstate';
+// features/toggle/state/toggleMachine.ts
+import { assign, setup } from "xstate";
 
 export const toggleMachine = setup({
   types: {
     context: {} as { count: number },
-    events: {} as { type: 'TOGGLE' } | { type: 'RESET' },
+    events: {} as { type: "TOGGLE" } | { type: "RESET" },
   },
   actions: {
-    incrementCount: ({ context }) => {
-      console.log('Toggled! Previous count:', context.count);
-    },
+    incrementCount: assign({
+      count: ({ context }) => context.count + 1,
+    }),
+    resetCount: assign({ count: 0 }),
   },
 }).createMachine({
-  id: 'toggle',
-  initial: 'inactive',
-  context: {
-    count: 0,
-  },
+  id: "toggle",
+  initial: "inactive",
+  context: { count: 0 },
   states: {
     inactive: {
       on: {
-        TOGGLE: {
-          target: 'active',
-          actions: ['incrementCount', ({ context }) => ({ count: context.count + 1 })],
-        },
+        TOGGLE: { target: "active", actions: "incrementCount" },
       },
     },
     active: {
       on: {
-        TOGGLE: {
-          target: 'inactive',
+        TOGGLE: { target: "inactive" },
+        RESET: { target: "inactive", actions: "resetCount" },
+      },
+    },
+  },
+});
+```
+
+### Example 2 (Realistic): Layered Auth Machine (`api/` + `state/` + `model/` + `ui/`)
+
+```ts
+// features/auth/api/authClient.ts
+export interface AuthApiClient {
+  login: (input: { email: string; password: string }, signal: AbortSignal) => Promise<{ userId: string }>;
+}
+```
+
+```ts
+// features/auth/state/authMachine.ts
+import { assign, fromPromise, setup } from "xstate";
+import type { AuthApiClient } from "../api/authClient";
+
+type LoginInput = { email: string; password: string };
+
+export function createAuthMachine(authApi: AuthApiClient) {
+  return setup({
+    types: {
+      context: {} as { userId: string | null; errorMessage: string | null },
+      events: {} as
+        | { type: "SUBMIT"; email: string; password: string }
+        | { type: "LOGOUT" },
+    },
+    guards: {
+      hasCredentials: ({ event }) =>
+        event.type === "SUBMIT" && event.email.includes("@") && event.password.length >= 6,
+    },
+    actors: {
+      loginActor: fromPromise(({ input, signal }: { input: LoginInput; signal: AbortSignal }) =>
+        authApi.login(input, signal)
+      ),
+    },
+  }).createMachine({
+    id: "auth",
+    initial: "idle",
+    context: { userId: null, errorMessage: null },
+    states: {
+      idle: {
+        on: {
+          SUBMIT: { target: "submitting", guard: "hasCredentials" },
         },
-        RESET: {
-          target: 'inactive',
-          actions: ({ context }) => ({ count: 0 }),
+      },
+      submitting: {
+        invoke: {
+          src: "loginActor",
+          input: ({ event }) =>
+            event.type === "SUBMIT"
+              ? { email: event.email, password: event.password }
+              : { email: "", password: "" },
+          onDone: {
+            target: "authenticated",
+            actions: assign({
+              userId: ({ event }) => event.output.userId,
+              errorMessage: null,
+            }),
+          },
+          onError: {
+            target: "error",
+            actions: assign({
+              errorMessage: ({ event }) =>
+                event.error instanceof Error ? event.error.message : "Login failed",
+            }),
+          },
+        },
+      },
+      authenticated: {
+        on: {
+          LOGOUT: {
+            target: "idle",
+            actions: assign({ userId: null, errorMessage: null }),
+          },
+        },
+      },
+      error: {
+        on: {
+          SUBMIT: { target: "submitting", guard: "hasCredentials" },
+        },
+      },
+    },
+  });
+}
+```
+
+```ts
+// features/auth/model/useAuthViewModel.ts
+import { useMachine } from "@xstate/react";
+import { useMemo } from "react";
+import type { AuthApiClient } from "../api/authClient";
+import { createAuthMachine } from "../state/authMachine";
+
+export function useAuthViewModel(authApi: AuthApiClient) {
+  const machine = useMemo(() => createAuthMachine(authApi), [authApi]);
+  const [snapshot, send] = useMachine(machine);
+
+  return {
+    status: snapshot.value as "idle" | "submitting" | "authenticated" | "error",
+    userId: snapshot.context.userId,
+    errorMessage: snapshot.context.errorMessage,
+    onSubmit: (email: string, password: string) => send({ type: "SUBMIT", email, password }),
+    onLogout: () => send({ type: "LOGOUT" }),
+  };
+}
+```
+
+```tsx
+// features/auth/ui/LoginStatusPanel.tsx — pure UI, zero XState imports
+type LoginStatusPanelProps = {
+  status: "idle" | "submitting" | "authenticated" | "error";
+  userId: string | null;
+  errorMessage: string | null;
+  onLogout: () => void;
+};
+
+export function LoginStatusPanel({
+  status,
+  userId,
+  errorMessage,
+  onLogout,
+}: LoginStatusPanelProps) {
+  if (status === "authenticated") {
+    return (
+      <div>
+        <p>Signed in as {userId}</p>
+        <button type="button" onClick={onLogout}>Log out</button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      {status === "submitting" && <p aria-live="polite">Signing in...</p>}
+      {status === "error" && <p role="alert">{errorMessage}</p>}
+    </div>
+  );
+}
+```
+
+### Example 3 (Edge Case & Failure Mode): Ignoring `assign()` vs Returning New Context
+
+```ts
+// FAILURE MODE: mutating context directly in an action does not update snapshot!
+// actions: { badInc: ({ context }) => { context.count += 1; } }
+
+// FIX: always wrap context updates in assign(...)
+import { assign } from "xstate";
+const goodInc = assign({ count: ({ context }) => context.count + 1 });
+```
+
+```text
+Output:
+- toggleMachine starts in "inactive" with context { count: 0 }
+- send({ type: "TOGGLE" }) => state "active", context { count: 1 }
+- send({ type: "SUBMIT" }) while in "submitting" => ignored (prevents double-submit race!)
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Calling `useMachine` / `useActorRef` inside `ui/`** | Couples presentational JSX to XState actor lifecycles. | Run `useMachine` in `model/use*ViewModel.ts` and pass plain `status` + callbacks to `ui/`. |
+| **Ignoring `signal` in `fromPromise` actors** | Cancelled transitions still finish network requests in the background. | Pass `signal` from `fromPromise(({ input, signal }) => ...)` to `fetch` / `ApiClient`. |
+| **Using XState for simple booleans or server lists** | Over-engineers trivial toggles or duplicates TanStack Query caching. | Reserve XState for multi-state workflows with guards, timers, or cancellation. |
+| **Mutating `context` inside `actions` without `assign()`** | XState treats `context` as immutable; direct mutation breaks snapshots. | Always use `assign({ field: ({ context }) => ... })`. |
+| **Hardcoding `fetch()` inside `state/authMachine.ts`** | Prevents injecting fake `ApiClient` adapters in unit tests. | Pass `AuthApiClient` into `createAuthMachine(authApi)` or `.provide({ actors })`. |
+| **Reading `snapshot.value` via brittle string checks in `ui/`** | Leaks machine state-tree nesting into presentation components. | Map `snapshot.matches(...)` to clean UI props inside `model/`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+`@xstate/react` v4/v5 bridges XState actors to React 19 via **`useSyncExternalStore`**:
+1. `useActorRef(machine)` creates and starts an `Actor` instance (`createActor(machine).start()`), keeping it alive across StrictMode's simulated unmount/remount.
+2. `useSelector(actorRef, selector)` subscribes to `actorRef.subscribe(...)` and feeds `() => selector(actorRef.getSnapshot())` to React's `useSyncExternalStore`.
+3. When an actor exits a state with an active `invoke` (e.g., user cancels or navigates away), XState automatically invokes the `AbortController` `signal` passed to `fromPromise`, eliminating race conditions without manual `useEffect` cleanup.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Prefer `useActorRef` + `useSelector` over `useMachine` in large views**: `useMachine` re-renders on *every* state or context change. `useActorRef` never re-renders the caller; `useSelector(actorRef, s => s.value)` re-renders only when the selected slice changes.
+- **Bundle Size**: `xstate` + `@xstate/react` is ~15 KB min+gzip. Code-split heavy wizard routes with `React.lazy` so users only download the machine when entering the workflow.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Single-Source Status Announcements**: Because finite states (`"idle" | "submitting" | "error" | "authenticated"`) are mutually exclusive, `ui/` can render `aria-busy={status === "submitting"}` and `role="alert"` on `"error"` without conflicting banners.
+- **Preventing Double Submissions**: In `"submitting"`, ignoring `SUBMIT` events in the machine guarantees keyboard `Enter` mashing cannot trigger duplicate API calls.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test XState machines **without React** using `createActor` + `waitFor` and a fake `AuthApiClient`:
+
+```ts
+// features/auth/state/authMachine.test.ts
+import { describe, expect, it } from "vitest";
+import { createActor, waitFor } from "xstate";
+import type { AuthApiClient } from "../api/authClient";
+import { createAuthMachine } from "./authMachine";
+
+describe("authMachine", () => {
+  it("transitions from idle -> submitting -> authenticated", async () => {
+    const fakeApi: AuthApiClient = {
+      login: async () => ({ userId: "usr_42" }),
+    };
+
+    const actor = createActor(createAuthMachine(fakeApi)).start();
+    expect(actor.getSnapshot().value).toBe("idle");
+
+    actor.send({ type: "SUBMIT", email: "dev@example.com", password: "secret" });
+    expect(actor.getSnapshot().value).toBe("submitting");
+
+    const done = await waitFor(actor, (s) => s.matches("authenticated"));
+    expect(done.context.userId).toBe("usr_42");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (XState v4 → XState v5 / React 19)
+
+| Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **XState v4** | `Machine` / `createMachine` with generic typegen; `interpret()`; `services` | Required TypeScript typegen CLI for complex `assign` inference. |
+| **XState v5 (React 18–19)** | `setup({...}).createMachine(...)`; `createActor()`; `actors` replaces `services`; `fromPromise` | Replace `interpret(m)` with `createActor(m)`; replace `services` with `actors`; use `setup()` for native TS inference. |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate external events & persisted snapshots**: If restoring a machine snapshot (`actor.getPersistedSnapshot()`) from `sessionStorage`, validate `context` with Zod v4 before passing `{ snapshot }` to `createActor(machine, { snapshot })`.
+- **Guard transitions server-side too**: Machine guards (`hasCredentials`, `isAdmin`) prevent invalid UI transitions, but never replace backend authorization checks.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A fintech KYC verification flow suffered from race conditions when users clicked "Back" while an ID-upload request was in flight, causing stale responses to overwrite the next step.
+
+**Solution**:
+1. Replaced 6 `useState` flags with an XState v5 machine in `state/kycMachine.ts`.
+2. Injected `KycApiClient` via `fromPromise(({ input, signal }) => api.upload(input, signal))`.
+3. Clicking "Back" transitions out of `uploading`, which automatically triggers `signal.abort()`, cancelling the in-flight HTTP request.
+4. `model/useKycViewModel.ts` exposes `{ step, progress, error, onNext, onBack }` to pure `ui/` step components.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How do Finite State Machines eliminate "impossible states" in React?</summary>
+Instead of independent booleans (`isLoading`, `isSuccess`, `isError`) that allow $2^n$ combinations, an FSM enforces that the system is in **one** explicit state at a time, and only transitions on declared events that pass guard conditions.
+</details>
+
+<details>
+<summary>2. What is the difference between finite state and context in XState v5?</summary>
+Finite `state` (`"idle"`, `"submitting"`, `"error"`) represents the qualitative mode of the workflow. `context` holds quantitative extended data (e.g., `retryCount`, `errorMessage`, `userId`).
+</details>
+
+<details>
+<summary>3. Why did XState v5 introduce setup({...}).createMachine({...})?</summary>
+`setup()` allows TypeScript to infer `context`, `events`, `actions`, `guards`, and `actors` types natively without code-generation tools, catching misspelled action names or invalid event payloads at compile time.
+</details>
+
+<details>
+<summary>4. How does XState v5 handle async cancellation automatically?</summary>
+When an async service is invoked via `invoke: { src: "myActor" }` using `fromPromise`, XState passes an `AbortSignal` (`signal`). If the machine transitions out of that state before the promise resolves, XState automatically aborts the signal and ignores stale results.
+</details>
+
+<details>
+<summary>5. When should you prefer useActorRef + useSelector over useMachine?</summary>
+`useMachine` re-renders the component on every state or context change. `useActorRef` creates the actor without subscribing, letting `model/` hooks use `useSelector(actorRef, s => s.context.progress)` so only components reading `progress` re-render.
+</details>
+
+<details>
+<summary>6. How do you inject dependencies (like an ApiClient) into an XState v5 machine for testing?</summary>
+Wrap `setup(...).createMachine(...)` in a factory function `createAuthMachine(apiClient)` or override actors at runtime with `machine.provide({ actors: { loginActor: fakeActor } })`.
+</details>
+
+<details>
+<summary>7. Should you use XState for every piece of state in a React app?</summary>
+No. XState is overkill for simple toggles (use `useState`), server data caching (use TanStack Query), or simple shared client state (use Zustand/Context). Reserve it for complex, event-driven workflows where invalid transitions cause bugs.
+</details>
+
+<details>
+<summary>8. How do you keep XState out of your ui/ components?</summary>
+Keep machines in `state/`, run `useMachine` / `useActorRef` + `useSelector` inside `model/use*ViewModel.ts`, and pass plain strings/booleans and event callbacks (`onSubmit`, `onRetry`) to `ui/` components.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Model a traffic light machine with setup()</summary>
+
+Create `trafficMachine` cycling `green -> yellow -> red -> green` on `NEXT` event.
+
+**Solution:**
+```ts
+import { setup } from "xstate";
+
+export const trafficMachine = setup({
+  types: { events: {} as { type: "NEXT" } },
+}).createMachine({
+  id: "traffic",
+  initial: "green",
+  states: {
+    green: { on: { NEXT: "yellow" } },
+    yellow: { on: { NEXT: "red" } },
+    red: { on: { NEXT: "green" } },
+  },
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Add a guard preventing submission when retryCount >= 3</summary>
+
+Add `guard: ({ context }) => context.retryCount < 3` on a `RETRY` transition.
+
+**Solution:**
+```ts
+import { assign, setup } from "xstate";
+
+export const retryMachine = setup({
+  types: { context: {} as { retryCount: number }, events: {} as { type: "RETRY" } },
+  guards: { canRetry: ({ context }) => context.retryCount < 3 },
+}).createMachine({
+  initial: "failed",
+  context: { retryCount: 0 },
+  states: {
+    failed: {
+      on: {
+        RETRY: {
+          guard: "canRetry",
+          actions: assign({ retryCount: ({ context }) => context.retryCount + 1 }),
         },
       },
     },
@@ -115,543 +448,123 @@ export const toggleMachine = setup({
 });
 ```
 
-*Expected Verification Output:*
-```text
-Machine initializes in 'inactive' state with context { count: 0 }.
-Sending TOGGLE event transitions state to 'active' and increments count to 1.
-```
+</details>
 
----
+<details>
+<summary>Exercise 3 (Medium): Test a guarded machine transition with createActor in Vitest</summary>
 
-### Example 2: Consuming the Machine in React with `useActor`
+Verify that sending `RETRY` 4 times stops incrementing `retryCount` at 3.
 
-```tsx
-// src/components/ToggleSwitch.tsx
-import React from 'react';
-import { useActor } from '@xstate/react';
-import { toggleMachine } from '../machines/toggleMachine';
-
-export function ToggleSwitch() {
-  const [snapshot, send] = useActor(toggleMachine);
-
-  const isActive = snapshot.matches('active');
-  const count = snapshot.context.count;
-
-  return (
-    <div className="p-6 border rounded-lg max-w-sm bg-white shadow-sm space-y-4">
-      <div className="flex items-center justify-between">
-        <span className="font-semibold text-gray-700">System Status:</span>
-        <span className={`px-2 py-1 text-xs rounded font-bold ${
-          isActive ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'
-        }`}>
-          {snapshot.value.toString().toUpperCase()}
-        </span>
-      </div>
-
-      <p className="text-sm text-gray-500">Toggle count: {count}</p>
-
-      <div className="flex gap-2">
-        <button
-          onClick={() => send({ type: 'TOGGLE' })}
-          className="flex-1 py-2 px-4 bg-blue-600 text-white rounded font-medium hover:bg-blue-700"
-        >
-          {isActive ? 'Turn Off' : 'Turn On'}
-        </button>
-        <button
-          onClick={() => send({ type: 'RESET' })}
-          className="py-2 px-4 bg-gray-200 text-gray-700 rounded font-medium hover:bg-gray-300"
-        >
-          Reset
-        </button>
-      </div>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Render: System Status: INACTIVE (count 0).
-Click "Turn On": Transitions to ACTIVE (count 1). Button label changes to "Turn Off".
-Click "Reset": Returns to INACTIVE (count 0).
-```
-
----
-
-### Example 3: Re-render Optimization with `useSelector`
-
-In complex machines with extensive context, subscribing to the entire snapshot causes re-renders on every event. `useSelector` subscribes only to specific derived slices.
-
-```tsx
-// src/components/CountBadge.tsx
-import React from 'react';
-import { useSelector } from '@xstate/react';
-import type { ActorRefFrom } from 'xstate';
-import type { toggleMachine } from '../machines/toggleMachine';
-
-interface CountBadgeProps {
-  actorRef: ActorRefFrom<typeof toggleMachine>;
-}
-
-export function CountBadge({ actorRef }: CountBadgeProps) {
-  // Component re-renders ONLY when count changes!
-  const count = useSelector(actorRef, (snapshot) => snapshot.context.count);
-
-  return (
-    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
-      Count: {count}
-    </span>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Toggling between active/inactive without changing count causes ZERO re-renders in CountBadge.
-```
-
----
-
-### Example 4: Asynchronous Service Machine (Payment Checkout Flow)
-
-This machine invokes an asynchronous promise, handling retry limits, validation guards, and error recovery.
-
+**Solution:**
 ```ts
-// src/machines/checkoutMachine.ts
-import { setup, fromPromise, assign } from 'xstate';
+import { expect, it } from "vitest";
+import { createActor } from "xstate";
+import { retryMachine } from "./retryMachine";
 
-interface CheckoutContext {
-  cartId: string;
-  errorMessage: string | null;
-  retries: number;
+it("caps retries at 3", () => {
+  const actor = createActor(retryMachine).start();
+  for (let i = 0; i < 4; i++) actor.send({ type: "RETRY" });
+  expect(actor.getSnapshot().context.retryCount).toBe(3);
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Refactor a boolean-flag component into model/ + pure ui/</summary>
+
+Wrap `useActorRef` + `useSelector` in `model/useUploadViewModel.ts` and pass `{ status, onUpload }` to `ui/UploadButton.tsx`.
+
+**Solution:**
+```ts
+// model/useUploadViewModel.ts
+import { useActorRef, useSelector } from "@xstate/react";
+import { uploadMachine } from "../state/uploadMachine";
+
+export function useUploadViewModel() {
+  const actorRef = useActorRef(uploadMachine);
+  const status = useSelector(actorRef, (s) => s.value as "idle" | "uploading" | "done");
+  return { status, onUpload: () => actorRef.send({ type: "START" }) };
 }
+```
+```tsx
+// ui/UploadButton.tsx
+export function UploadButton({ status, onUpload }: { status: "idle" | "uploading" | "done"; onUpload: () => void }) {
+  return (
+    <button type="button" disabled={status === "uploading"} onClick={onUpload}>
+      {status === "uploading" ? "Uploading..." : "Upload"}
+    </button>
+  );
+}
+```
 
-export const checkoutMachine = setup({
-  types: {
-    context: {} as CheckoutContext,
-    events: {} as { type: 'SUBMIT' } | { type: 'RETRY' } | { type: 'CANCEL' },
-  },
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Abort an in-flight fromPromise actor on CANCEL</summary>
+
+Build a search machine that invokes `fromPromise` and aborts when `CANCEL` is sent.
+
+**Solution:**
+```ts
+import { fromPromise, setup } from "xstate";
+
+export const searchMachine = setup({
+  types: { events: {} as { type: "SEARCH"; q: string } | { type: "CANCEL" } },
   actors: {
-    processPayment: fromPromise(async ({ input }: { input: { cartId: string } }) => {
-      const res = await fetch(`/api/checkout/${input.cartId}`, { method: 'POST' });
-      if (!res.ok) throw new Error('Payment declined by payment gateway');
+    fetchResults: fromPromise(async ({ input, signal }: { input: { q: string }; signal: AbortSignal }) => {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(input.q)}`, { signal });
       return res.json();
     }),
   },
-  guards: {
-    canRetry: ({ context }) => context.retries < 3,
-  },
 }).createMachine({
-  id: 'checkout',
-  initial: 'idle',
-  context: {
-    cartId: 'cart_9982',
-    errorMessage: null,
-    retries: 0,
-  },
+  initial: "idle",
   states: {
-    idle: {
-      on: {
-        SUBMIT: 'processing',
-      },
-    },
-    processing: {
-      invoke: {
-        id: 'paymentService',
-        src: 'processPayment',
-        input: ({ context }) => ({ cartId: context.cartId }),
-        onDone: {
-          target: 'success',
-        },
-        onError: {
-          target: 'failure',
-          actions: assign({
-            errorMessage: ({ event }) => (event.error as Error).message,
-            retries: ({ context }) => context.retries + 1,
-          }),
-        },
-      },
-    },
-    failure: {
-      on: {
-        RETRY: {
-          guard: 'canRetry',
-          target: 'processing',
-        },
-        CANCEL: 'idle',
-      },
-    },
-    success: {
-      type: 'final',
-    },
-  },
-});
-```
-
-*Expected Verification Output:*
-```text
-Sending SUBMIT:
-  - Enters 'processing', invokes 'processPayment'.
-  - If network rejects -> Enters 'failure', retries increments to 1.
-  - Sending RETRY -> guard 'canRetry' evaluates (1 < 3) -> Re-enters 'processing'.
-  - On 3rd failure -> guard fails; RETRY button disabled in UI.
-```
-
----
-
-### Example 5: Multi-Step Wizard with History and Guarded Next
-
-```tsx
-// src/components/WizardContainer.tsx
-import React from 'react';
-import { useActor } from '@xstate/react';
-import { setup, assign } from 'xstate';
-
-const wizardMachine = setup({
-  types: {
-    context: {} as { step1Valid: boolean; step2Valid: boolean },
-    events: {} as
-      | { type: 'NEXT' }
-      | { type: 'PREV' }
-      | { type: 'SET_VALID'; step: 1 | 2; valid: boolean },
-  },
-  guards: {
-    isStep1Complete: ({ context }) => context.step1Valid,
-    isStep2Complete: ({ context }) => context.step2Valid,
-  },
-}).createMachine({
-  id: 'wizard',
-  initial: 'step1',
-  context: { step1Valid: false, step2Valid: false },
-  states: {
-    step1: {
-      on: {
-        NEXT: { guard: 'isStep1Complete', target: 'step2' },
-        SET_VALID: {
-          actions: assign({ step1Valid: ({ event }) => event.valid }),
-        },
-      },
-    },
-    step2: {
-      on: {
-        PREV: 'step1',
-        NEXT: { guard: 'isStep2Complete', target: 'step3' },
-        SET_VALID: {
-          actions: assign({ step2Valid: ({ event }) => event.valid }),
-        },
-      },
-    },
-    step3: {
-      on: {
-        PREV: 'step2',
-      },
-    },
-  },
-});
-
-export function WizardContainer() {
-  const [snapshot, send] = useActor(wizardMachine);
-
-  return (
-    <div className="p-6 max-w-md mx-auto border rounded shadow bg-white">
-      <div className="flex justify-between border-b pb-3 mb-4">
-        {['step1', 'step2', 'step3'].map((step, idx) => (
-          <span
-            key={step}
-            className={`font-semibold text-sm ${
-              snapshot.matches(step) ? 'text-blue-600 underline' : 'text-gray-400'
-            }`}
-          >
-            Step {idx + 1}
-          </span>
-        ))}
-      </div>
-
-      {snapshot.matches('step1') && (
-        <div>
-          <h4 className="font-bold mb-2">Step 1: Account Information</h4>
-          <label className="flex items-center gap-2 mb-4">
-            <input
-              type="checkbox"
-              checked={snapshot.context.step1Valid}
-              onChange={(e) => send({ type: 'SET_VALID', step: 1, valid: e.target.checked })}
-            />
-            <span>I accept terms and conditions</span>
-          </label>
-        </div>
-      )}
-
-      {snapshot.matches('step2') && (
-        <div>
-          <h4 className="font-bold mb-2">Step 2: Payment Method</h4>
-          <label className="flex items-center gap-2 mb-4">
-            <input
-              type="checkbox"
-              checked={snapshot.context.step2Valid}
-              onChange={(e) => send({ type: 'SET_VALID', step: 2, valid: e.target.checked })}
-            />
-            <span>Card verified</span>
-          </label>
-        </div>
-      )}
-
-      {snapshot.matches('step3') && (
-        <div>
-          <h4 className="font-bold text-green-600">Step 3: Confirmation & Complete</h4>
-          <p className="text-sm text-gray-600">Your configuration is ready to submit.</p>
-        </div>
-      )}
-
-      <div className="flex justify-between mt-6">
-        {!snapshot.matches('step1') && (
-          <button
-            onClick={() => send({ type: 'PREV' })}
-            className="px-4 py-1.5 border rounded text-sm hover:bg-gray-50"
-          >
-            Back
-          </button>
-        )}
-        {!snapshot.matches('step3') && (
-          <button
-            onClick={() => send({ type: 'NEXT' })}
-            className="ml-auto px-4 py-1.5 bg-blue-600 text-white rounded text-sm disabled:opacity-50"
-          >
-            Continue
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Clicking "Continue" on Step 1 while checkbox is unchecked: Nothing happens (guard blocks transition).
-Checking box and clicking "Continue": Transitions cleanly to Step 2.
-Clicking "Back" on Step 2 returns to Step 1 without data loss.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Subway Turnstile
-
-Consider a subway turnstile:
-- It has two finite states: **Locked** and **Unlocked**.
-- Inserting a coin transitions it from **Locked -> Unlocked**.
-- Pushing the turnstile transitions it from **Unlocked -> Locked**.
-- What happens if you push a Locked turnstile? Nothing happens.
-- What happens if you insert a coin into an Unlocked turnstile? The coin is either rejected or ignored.
-- **You cannot push your way into the subway when it is locked, and you cannot unlock it without a coin.** An XState machine guarantees that events that are illegal in the current state are physically ignored.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. Pure State Transition Functions
-
-Under the hood, an XState machine is a mathematical pure reducer function:
-```text
-(currentState, event) => nextState
-```
-Given the same state and event, it **always** produces the exact same next state without side-effects. Actions and actor invocations are registered as pure descriptors (effects) that the XState interpreter executes during transition commit.
-
-### 2. Statecharts vs Basic State Machines
-
-Traditional state machines suffer from **state explosion**: adding 3 independent modes to a 4-step wizard requires $3 \times 4 = 12$ separate states.
-**Statecharts** (invented by David Harel in 1987) solve this with:
-- **Hierarchical (Nested) States**: A state can contain child states.
-- **Parallel (Orthogonal) States**: Multiple sub-machines run concurrently within the same parent state.
-- **History States**: Remembers the last active child state when leaving and returning to a compound state.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Storing Finite State as Booleans in `context`** | Defeats the state machine by recreating impossible states inside context. | Model qualitative modes (`idle`, `loading`, `error`) as machine states, not context booleans. |
-| **Executing Side-Effects Directly in React Callbacks**| Bypasses the machine, causing state de-synchronization. | Dispatch an event (`send({ type: 'EVENT' })`) and declare side-effects in machine `actions` or `actors`. |
-| **Subscribing to Entire Snapshot in High-Frequency UI** | Causes components to re-render on every minor context update. | Use `useSelector(actorRef, selector)` to isolate subscriptions. |
-| **Over-Engineering Trivial Form Inputs** | Modeling every single text input character keystroke as an FSM state creates bloated machines. | Use standard React Hook Form or local `useState` for transient keystrokes; use XState for high-level workflow orchestration. |
-| **Mutating Context In-Place** | Breaks transition determinism and time-travel debugging. | Always use `assign({})` with pure functional return values. |
-| **Re-instantiating `createMachine` inside Components** | Recompiles the machine on every render, resetting state. | Define machines in separate `.ts` files outside component scope. |
-
----
-
-## Performance & Optimization
-
-### Actor Spawning for Dynamic Collections
-
-In large applications with hundreds of active entities (e.g. chat rooms, game sprites), instead of one giant machine, spawn child actors dynamically using `spawnChild`:
-```ts
-const parentMachine = setup({
-  actors: { todoMachine },
-}).createMachine({
-  // spawns child actor per item on demand
-});
-```
-
----
-
-## Edge Cases & Debugging
-
-### Visualizing Machines with Stately Inspector
-XState provides visual inspection tools to debug live state transitions:
-```ts
-import { createBrowserInspector } from '@statelyai/inspect';
-
-const inspector = createBrowserInspector({
-  autoStart: process.env.NODE_ENV === 'development',
-});
-
-// Pass inspector to useActor / createActor
-```
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **Robot**: A tiny (1KB) functional finite state machine library for simpler use cases.
-- **Zustand**: Best for general global data storage that does not require formal statechart verification.
-- **XState Stately Studio**: Visual web-based IDE that exports machines directly to TypeScript code.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Implement a Debounced Search Machine with XState</strong></summary>
-
-**Challenge**: Create an XState machine that delays transitioning from `typing` to `searching` by 500ms using built-in delayed transitions (`after: 500`).
-
-```ts
-import { setup } from 'xstate';
-
-export const searchMachine = setup({
-  types: {
-    events: {} as { type: 'TYPE'; query: string },
-    context: {} as { query: string },
-  },
-}).createMachine({
-  id: 'search',
-  initial: 'idle',
-  context: { query: '' },
-  states: {
-    idle: {
-      on: { TYPE: { target: 'typing' } },
-    },
-    typing: {
-      on: { TYPE: { target: 'typing' } },
-      after: {
-        500: 'searching', // Automatically fires after 500ms inactivity
-      },
-    },
+    idle: { on: { SEARCH: "searching" } },
     searching: {
-      // executes search API
-    },
-  },
-});
-```
-</details>
-
-<details>
-<summary><strong>Exercise 2: Type-Safe Event Discrimination</strong></summary>
-
-**Challenge**: Strictly type an event with a required payload and assert its presence inside an assign action.
-
-```ts
-import { setup, assign } from 'xstate';
-
-export const uploadMachine = setup({
-  types: {
-    context: {} as { file: File | null },
-    events: {} as { type: 'UPLOAD'; file: File },
-  },
-}).createMachine({
-  id: 'upload',
-  initial: 'idle',
-  context: { file: null },
-  states: {
-    idle: {
-      on: {
-        UPLOAD: {
-          target: 'uploading',
-          actions: assign({ file: ({ event }) => event.file }),
-        },
+      invoke: {
+        src: "fetchResults",
+        input: ({ event }) => ({ q: event.type === "SEARCH" ? event.q : "" }),
+        onDone: "idle",
+        onError: "idle",
       },
+      on: { CANCEL: "idle" }, // Exiting "searching" automatically aborts `signal`!
     },
-    uploading: {},
   },
 });
 ```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Override an actor in a test using machine.provide()</summary>
+
+Use `authMachine.provide({ actors: { loginActor: ... } })` to test the error state without touching the network.
+
+**Solution:**
+```ts
+import { expect, it } from "vitest";
+import { createActor, fromPromise, waitFor } from "xstate";
+import { createAuthMachine } from "./authMachine";
+
+it("enters error state when loginActor rejects", async () => {
+  const base = createAuthMachine({ login: async () => ({ userId: "1" }) });
+  const failing = base.provide({
+    actors: {
+      loginActor: fromPromise(async () => {
+        throw new Error("Invalid credentials");
+      }),
+    },
+  });
+  const actor = createActor(failing).start();
+  actor.send({ type: "SUBMIT", email: "a@b.com", password: "wrongpw" });
+  const snap = await waitFor(actor, (s) => s.matches("error"));
+  expect(snap.context.errorMessage).toBe("Invalid credentials");
+});
+```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What problem does a Finite State Machine solve in frontend architecture?</strong></summary>
-
-FSMs eliminate "impossible states" caused by uncoordinated boolean flags (e.g. `isLoading: true && isSuccess: true`). By constraining the application to exactly one finite state at a time and defining explicit legal transitions for each event, FSMs make state transitions deterministic, testable, and mathematically verifiable.
-</details>
-
-<details>
-<summary><strong>2. What is the difference between a Finite State Machine and a Statechart?</strong></summary>
-
-A Finite State Machine is a simple model of finite states and transitions. A **Statechart** extends FSMs with:
-1. **Hierarchy (Nested States)**: Substates inherit transitions from parent states.
-2. **Orthogonality (Parallel States)**: Independent machines execute concurrently.
-3. **History**: Remembering previous substates.
-4. **Extended State (Context)**: Storing non-finite quantitative data (strings, numbers, objects).
-</details>
-
-<details>
-<summary><strong>3. How does XState v5 handle asynchronous operations?</strong></summary>
-
-XState v5 uses the **Actor Model**. Asynchronous operations (Promises, Observables, Event Streams) are declared as actors using `fromPromise()` or `fromObservable()`. Inside a state, the machine invokes the actor using `invoke: { src: 'actorName', onDone: 'nextState', onError: 'errorState' }`.
-</details>
-
-<details>
-<summary><strong>4. Why should you use `useSelector` instead of `useActor` in performance-sensitive components?</strong></summary>
-
-`useActor` subscribes the component to the entire machine snapshot. Any transition or context update causes the component to re-render. `useSelector` takes a selector function and performs shallow comparison, re-rendering the component **only** when the specific selected value changes.
-</details>
-
-<details>
-<summary><strong>5. What is the role of `guards` in XState?</strong></summary>
-
-Guards are boolean conditional functions evaluated before a transition executes. If a guard evaluates to `false`, the transition is rejected, and the machine remains in its current state. They prevent illegal transitions (e.g., preventing a checkout transition if `cartTotal <= 0`).
-</details>
-
-<details>
-<summary><strong>6. How does XState support testing?</strong></summary>
-
-Because machines are pure state transition functions, developers can test transitions synchronously without mounting React components or simulating DOM events (`machine.transition('idle', { type: 'SUBMIT' })`). Furthermore, XState's `@xstate/test` can automatically generate model-based test paths covering 100% of state permutations.
-</details>
-
-<details>
-<summary><strong>7. When is XState overkill for a React application?</strong></summary>
-
-XState adds architectural overhead and steep learning curves. It is overkill for simple CRUD forms, basic toggle flags, static presentation pages, or standard server-state fetching (which is better handled by TanStack Query). It excels in complex multi-step wizards, authentication flows, audio/video players, and intricate drag-and-drop workflows.
-</details>
-
-<details>
-<summary><strong>8. What is the difference between actions and actors in XState v5?</strong></summary>
-
-**Actions** are fire-and-forget, synchronous side-effects that execute during a transition (e.g., logging, assigning context, triggering an alert). 
-**Actors** are independent, long-running processes that receive and send events over time (e.g., network promises, WebSocket listeners, child state machines).
-</details>
-
----
-
-## References & Further Reading
-
-- [XState v5 Official Documentation](https://stately.ai/docs/xstate)
-- [Stately Studio Visual Machine Builder](https://stately.ai/studio)
-- [David Harel: Statecharts - A Visual Formalism for Complex Systems (1987)](https://www.sciencedirect.com/science/article/pii/0167642387900359)
-- [Actor Model Architecture in XState](https://stately.ai/docs/actors)
-- [TkDodo: Finite State Machines in React](https://tkdodo.eu/blog/finite-state-machines)
+**Navigation:** [← Previous: 05 — Jotai & Atomic State](./05-jotai-atomic-state.md) | [Module Index](./README.md) | [Next: 07 — Signals vs React State →](./07-signals-vs-react-state.md)
