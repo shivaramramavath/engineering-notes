@@ -30,6 +30,24 @@ This module covers the architecture and lifecycle of server state in React appli
 | 07 | [07-pagination-and-infinite-queries.md](./07-pagination-and-infinite-queries.md) | Cursor pagination, `useInfiniteQuery`, page params, infinite lists | Pagination |
 | 08 | [08-tanstack-query-v5-suspense.md](./08-tanstack-query-v5-suspense.md) | Type-safe `useSuspenseQuery`, query key factories, React 19 transitions | Suspense & Types |
 | 09 | [09-ssr-hydration-prefetching.md](./09-ssr-hydration-prefetching.md) | `dehydrate`, `HydrationBoundary`, per-request QueryClients, streaming SSR | SSR & Hydration |
+| 10 | [10-query-key-factories.md](./10-query-key-factories.md) | Hierarchical `queryKey` factories, prefix invalidation, stable key tuples | Key Architecture |
+| 11 | [11-queryoptions-and-type-safe-reuse.md](./11-queryoptions-and-type-safe-reuse.md) | `queryOptions()`, `infiniteQueryOptions()`, sharing across hooks and loaders | Type-Safe Reuse |
+| 12 | [12-select-and-data-shaping.md](./12-select-and-data-shaping.md) | Derived slices with `select`, structural sharing, memoized transformations | Data Shaping |
+| 13 | [13-placeholderdata-initialdata-and-previous-data.md](./13-placeholderdata-initialdata-and-previous-data.md) | `initialData` vs `placeholderData`, `keepPreviousData`, cache seeding | Instant UI |
+| 14 | [14-dependent-and-parallel-queries.md](./14-dependent-and-parallel-queries.md) | `enabled` waterfalls, `useQueries`, `combine`, parallel fan-out | Query Orchestration |
+| 15 | [15-invalidation-vs-setquerydata-vs-refetch.md](./15-invalidation-vs-setquerydata-vs-refetch.md) | `invalidateQueries` vs `setQueryData` vs `refetchQueries` trade-offs | Cache Updates |
+| 16 | [16-prefetching-and-route-loaders.md](./16-prefetching-and-route-loaders.md) | `prefetchQuery`, `ensureQueryData`, hover intent, router loader integration | Prefetching |
+| 17 | [17-errors-and-retries.md](./17-errors-and-retries.md) | Exponential backoff, `retry` predicates, `throwOnError`, `<QueryErrorResetBoundary>` | Resilience |
+| 18 | [18-cancellation-and-abortsignal.md](./18-cancellation-and-abortsignal.md) | `AbortSignal` propagation, `cancelQueries`, race-free unmounts | Cancellation |
+| 19 | [19-polling-and-realtime-with-the-query-cache.md](./19-polling-and-realtime-with-the-query-cache.md) | `refetchInterval`, WebSocket/SSE cache patching via `setQueryData` | Realtime Sync |
+| 20 | [20-offline-networkmode-and-persistence.md](./20-offline-networkmode-and-persistence.md) | `networkMode`, paused mutations, `PersistQueryClientProvider`, dehydration | Offline & Storage |
+| 21 | [21-devtools-and-debugging.md](./21-devtools-and-debugging.md) | `@tanstack/react-query-devtools`, lazy prod inspector, cache states, observer counts | Debugging |
+| 22 | [22-testing-queries-and-mutations.md](./22-testing-queries-and-mutations.md) | Per-test `QueryClient`, fake `ApiClient`, MSW v2, `renderHook`, props-only `ui/` tests | Testing |
+| 23 | [23-query-hooks-layering.md](./23-query-hooks-layering.md) | `domain/` -> `api/` -> `queryOptions` -> `model/` view-models -> pure `ui/` | Architecture |
+| 24 | [24-server-state-anti-patterns.md](./24-server-state-anti-patterns.md) | `useState`/Zustand mirrors, unstable keys, `ui/` calling `useQuery`, in-place sorts | Anti-Patterns |
+| 25 | [25-migrating-v4-to-v5.md](./25-migrating-v4-to-v5.md) | Single-object API, `gcTime`, `isPending`, `useSuspenseQuery`, `throwOnError`, codemods | Migration |
+| 26 | [26-global-cache-events-and-meta.md](./26-global-cache-events-and-meta.md) | `QueryCache`/`MutationCache` global `onError`, typed `meta`, `Notifier` port | Global Events |
+| 27 | [27-typing-errors-select-and-rtk-swr-comparison.md](./27-typing-errors-select-and-rtk-swr-comparison.md) | `Register` `defaultError`, `select` generics, TanStack Query vs RTK Query vs SWR | Types & Comparison |
 
 ---
 

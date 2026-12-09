@@ -1,7 +1,7 @@
 # React Track Rewrite Progress (`RR_PROGRESS.md`)
 
 **Last Updated:** 2026-12-09  
-**Current Phase:** Phase 3 — Batch 4 (`12-server-state/`)
+**Current Phase:** Phase 3 — Batch 5 (`13-state-management/`)
 
 ## Checklist
 
@@ -11,7 +11,8 @@
 - [x] **Batch 1:** `00-setup/` (12 notes), `01-fundamentals/` (10 notes)
 - [x] **Batch 2:** `02-state-and-rendering/` (10 notes), `03-hooks/` (20 notes), `04-typescript-with-react/` (8 notes), `05-component-design/` (14 notes)
 - [x] **Batch 3:** `06-forms/` (25 notes: RHF v7.93 + Zod v4.6 + TanStack Form v1 + React 19 Actions)
-- [ ] **Batch 4:** `12-server-state/` (27+ TanStack Query v5 notes)
+- [x] **Batch 4:** `12-server-state/` (28 notes: TanStack Query v5.108 + RTK Query / SWR comparisons)
+- [ ] **Batch 5:** `13-state-management/` (22 notes: Zustand v5.1 + Jotai/RTK/XState/Signals)
 - [ ] **Batch 5:** `13-state-management/` (17+ Zustand v5 + Jotai/RTK/XState notes)
 - [ ] **Batch 6:** `20-frontend-architecture/`, `08-accessibility/`, `14-performance/`, `15-concurrent-and-modern-react/`
 - [ ] **Batch 7:** `25-browser-apis-in-react/` (NEW), `21-specializations/animation/` (Motion v15)

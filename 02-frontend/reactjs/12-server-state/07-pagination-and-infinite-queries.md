@@ -1,279 +1,472 @@
 # Pagination and Infinite Queries
 
-You rarely want to fetch ten thousand rows at once. Large lists arrive in **pages**, and the UI either lets users step through them (**pagination**) or keeps loading more as they scroll or click "Load more" (**infinite**). TanStack Query supports both, and the choice of API starts with the *server's* pagination scheme.
+- **Topic**: `12-server-state`
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, TanStack Query v5.108
+- **Bundle / compiler notes**: React Compiler 1.0 auto-memoizes flattened page arrays and pagination callbacks; Vite 8 tree-shakes unused `@tanstack/react-query` exports.
 
-## Offset vs cursor pagination
+---
 
-| | Offset / page-based | Cursor-based |
-|---|---|---|
-| Request | `?page=3&pageSize=20` or `?offset=40&limit=20` | `?cursor=abc123&limit=20` |
-| Response | Items + `total` | Items + `nextCursor` (and maybe `prevCursor`) |
-| Jump to page N | **Yes** | No (sequential only) |
-| Stable when data changes | **No**: inserts/deletes shift items, causing duplicates or gaps between pages | **Yes**: the cursor points at a position |
-| Performance on huge tables | Degrades with large offsets | Consistent |
-| Typical UI | Numbered pagination, tables | Feeds, infinite scroll, "Load more" |
+## 1. Concept Overview
 
-Use **page-based** for tables where users jump around and need totals; **cursor-based** for feeds and anything that changes while being browsed. You can still do infinite scroll over offset pagination, but you'll live with drift.
+Large datasets arrive in **pages**, and the UI either steps through numbered pages (**offset/page-based pagination**) or appends slices sequentially (**cursor-based infinite queries**). Choosing between `useQuery` with `placeholderData: keepPreviousData` and `useInfiniteQuery` starts with the server's pagination contract:
 
-## Page-based pagination
+| Dimension | Offset / Page-Based | Cursor-Based |
+| :--- | :--- | :--- |
+| **Request** | `?page=3&pageSize=20` | `?cursor=abc123&limit=20` |
+| **Response** | `items` + `total` | `items` + `nextCursor` |
+| **Jump to page N** | Yes | No (sequential only) |
+| **Stability on live writes** | No (inserts/deletes shift rows) | Yes (cursor anchors position) |
+| **Typical UI** | Admin tables, search results | Feeds, activity streams, chat |
 
-Make the page part of the **query key**: each page is its own cache entry.
+```mermaid
+flowchart LR
+    UI["ui/ (InfiniteFeedView)<br/>Pure props + callbacks only"]
+    Model["model/ (useProjectsPageVM / useFeedVM)<br/>useQuery(keepPreviousData) / useInfiniteQuery"]
+    State["state/ (URL page & filter params)"]
+    API["api/ (FeedApiClient + queryOptions)"]
+    Domain["domain/ (CursorPage, deduplicatePosts)"]
 
-```tsx
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+    UI -->|events| Model
+    Model -->|props| UI
+    Model --> State
+    Model --> API
+    Model --> Domain
+    API --> Domain
+```
 
-function ProjectsTable() {
-  const [page, setPage] = useState(1)
+In our layered architecture, **`ui/` never imports `@tanstack/react-query`**. Presentational components receive `posts`, `hasNextPage`, `isPlaceholderData`, and `onLoadMore` as plain props, while `model/` coordinates URL state, `api/` query options, and `domain/` deduplication. See [GLOSSARY.md](../GLOSSARY.md).
 
-  const { data, isPending, isError, isPlaceholderData } = useQuery({
-    queryKey: ["projects", "list", { page }],
-    queryFn: ({ signal }) => projectsApi.list({ page, pageSize: 20 }, signal),
-    placeholderData: keepPreviousData,
-  })
+---
 
-  if (isPending) return <TableSkeleton />
-  if (isError) return <ErrorState />
+## 2. Key Mechanics & Architecture
 
-  return (
-    <>
-      <div className={isPlaceholderData ? "opacity-60" : undefined}>
-        <ProjectTable rows={data.items} />
-      </div>
+1. **Page-Based (`placeholderData: keepPreviousData`)**: Each page is a distinct cache entry (`["feed", "page", { page }]`). Without `keepPreviousData`, changing `page` creates a cold cache key where `isPending` flips to `true`, flashing a skeleton on every click. `keepPreviousData` retains the prior page's data while `isPlaceholderData` is `true`, allowing `ui/` to dim rows and disable controls until the next page resolves.
+2. **Infinite (`useInfiniteQuery`)**: Stores a **single cache entry** containing `{ pages: TPage[], pageParams: TParam[] }`. In TanStack Query v5, `initialPageParam` is **required**, and `getNextPageParam(lastPage, allPages, lastPageParam)` must return `undefined` (not `null`) to signal `hasNextPage === false`.
+3. **Sequential Refetching & `maxPages`**: When an infinite query becomes stale and refetches, TanStack Query refetches **every loaded page sequentially** from `initialPageParam` to preserve cursor integrity. Use a deliberate `staleTime` and optionally `maxPages` (paired with `getPreviousPageParam`) to cap memory and network cost.
 
-      <Pagination
-        page={page}
-        pageCount={Math.ceil(data.total / 20)}
-        onPageChange={setPage}
-        disabled={isPlaceholderData}
-      />
-    </>
-  )
+### Technical Characteristics Table
+
+| Characteristic | Behavior in React 19 + TanStack Query v5.108 |
+| :--- | :--- |
+| **Execution Phase** | `useQuery` / `useInfiniteQuery` subscribe during render via `useSyncExternalStore`; fetches dispatch asynchronously. |
+| **Batching Semantics** | Page transitions and `fetchNextPage` state updates batch automatically inside React 19 concurrent renders. |
+| **StrictMode Behavior** | Double-mount in dev reuses the in-flight `QueryObserver` promise; `AbortSignal` cancels stale requests on unmount. |
+| **React Compiler Impact** | Eliminates manual `useMemo` around `data.pages.flatMap(...)` and `useCallback` around `onPageChange` handlers. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Layer 1: `domain/` & `api/` — Contracts, Deduplication, and Options
+
+```ts
+// features/feed/domain/feed.ts
+export interface Post {
+  readonly id: string;
+  readonly title: string;
+}
+export interface CursorPage {
+  readonly items: readonly Post[];
+  readonly nextCursor: string | null;
+}
+
+export function deduplicatePosts(pages: readonly CursorPage[]): Post[] {
+  const seen = new Set<string>();
+  return pages.flatMap((p) => p.items).filter((item) => !seen.has(item.id) && seen.add(item.id));
 }
 ```
 
-The key piece is **`placeholderData: keepPreviousData`**. Without it, changing `page` creates a new key with no data, so `isPending` flips to true and the table flashes to a skeleton on every click. With it, the previous page stays on screen (flagged `isPlaceholderData`) until the next arrives. Dim it and disable the controls meanwhile. (v4's `keepPreviousData: true` option is now this function, imported from the library.)
+```ts
+// features/feed/api/feedApi.ts
+import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query';
+import type { CursorPage, Post } from '../domain/feed';
 
-### Prefetch the next page
-
-```tsx
-const queryClient = useQueryClient()
-
-useEffect(() => {
-  if (!isPlaceholderData && data && page * 20 < data.total) {
-    queryClient.prefetchQuery({
-      queryKey: ["projects", "list", { page: page + 1 }],
-      queryFn: ({ signal }) => projectsApi.list({ page: page + 1, pageSize: 20 }, signal),
-    })
-  }
-}, [data, isPlaceholderData, page, queryClient])
-```
-
-Clicking "Next" is now instant because the cache already holds that page. Build the key with the same factory in both places so they match ([key factories](./03-tanstack-query.md#key-factories)).
-
-### Keep the page in the URL
-
-Page, filters, and sort are [URL state](../10-routing/06-search-filter-and-url-state.md), so refresh, sharing, and Back all work:
-
-```tsx
-const [searchParams, setSearchParams] = useSearchParams()
-const page = Math.max(1, Number(searchParams.get("page")) || 1)
-```
-
-**Reset to page 1 when filters change**, or users land on "page 7 of 2". Because filters are in the key, the new filter set simply loads a fresh entry.
-
-Also guard against out-of-range pages (a deleted last item can make the current page empty): if `data.items.length === 0 && page > 1`, step back.
-
-### With data tables
-
-For a [TanStack Table](../09-ui-components/07-data-tables.md#client-side-vs-server-side) driven by the server, hold `pagination` and `sorting` state, put them in the query key, set `manualPagination` and `manualSorting`, and pass `rowCount` from the response.
-
-## Infinite queries
-
-For feeds and "Load more", use `useInfiniteQuery`: one cache entry that holds **an array of pages**.
-
-```tsx
-import { useInfiniteQuery } from "@tanstack/react-query"
-
-type Page = { items: Post[]; nextCursor: string | null }
-
-function Feed() {
-  const {
-    data,
-    fetchNextPage,
-    hasNextPage,
-    isFetchingNextPage,
-    isPending,
-    isError,
-  } = useInfiniteQuery({
-    queryKey: ["posts", "feed"],
-    queryFn: ({ pageParam, signal }) => postsApi.feed({ cursor: pageParam }, signal),
-    initialPageParam: null as string | null,
-    getNextPageParam: (lastPage: Page) => lastPage.nextCursor ?? undefined,
-  })
-
-  if (isPending) return <FeedSkeleton />
-  if (isError) return <ErrorState />
-
-  const posts = data.pages.flatMap((page) => page.items)
-
-  return (
-    <>
-      {posts.map((post) => <PostCard key={post.id} post={post} />)}
-
-      <button onClick={() => fetchNextPage()} disabled={!hasNextPage || isFetchingNextPage}>
-        {isFetchingNextPage ? "Loading…" : hasNextPage ? "Load more" : "You're all caught up"}
-      </button>
-    </>
-  )
+export interface OffsetPage {
+  readonly items: readonly Post[];
+  readonly total: number;
 }
+
+export interface FeedApiClient {
+  listPage(params: { page: number; pageSize: number }, signal?: AbortSignal): Promise<OffsetPage>;
+  listCursor(params: { cursor: string | null; limit: number }, signal?: AbortSignal): Promise<CursorPage>;
+}
+
+export const feedKeys = {
+  all: ['feed'] as const,
+  page: (page: number) => [...feedKeys.all, 'page', { page }] as const,
+  infinite: (tag: string) => [...feedKeys.all, 'infinite', { tag }] as const,
+};
+
+export const feedQueries = {
+  page: (client: FeedApiClient, page: number, pageSize = 20) =>
+    queryOptions({ queryKey: feedKeys.page(page), queryFn: ({ signal }) => client.listPage({ page, pageSize }, signal), placeholderData: keepPreviousData, staleTime: 30_000 }),
+  infinite: (client: FeedApiClient, tag: string) =>
+    infiniteQueryOptions({ queryKey: feedKeys.infinite(tag), queryFn: ({ pageParam, signal }) => client.listCursor({ cursor: pageParam, limit: 20 }, signal), initialPageParam: null as string | null, getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined, staleTime: 60_000, maxPages: 10 }),
+};
 ```
 
-The three required pieces:
-
-- **`initialPageParam`** is the param for the first page (required in v5). It's `pageParam` in the first `queryFn` call.
-- **`getNextPageParam(lastPage, allPages, lastPageParam)`** returns the param for the next page, or **`undefined` to signal "no more"**. That's what makes `hasNextPage` false. Returning `null` does *not* stop it in v5 (return `undefined`; `null`/`undefined` handling has changed across versions, so be explicit).
-- **`queryFn`** receives `pageParam` and fetches that page.
-
-What you get: `data.pages` (array of page responses) and `data.pageParams`, `fetchNextPage`, `hasNextPage`, `isFetchingNextPage`, plus `fetchPreviousPage`/`getPreviousPageParam` for bidirectional lists (chat history).
-
-Flatten with `data.pages.flatMap(...)`, or use `select` to do it once and keep components simple:
+### Layer 2: `model/` — View-Model Hooks with Prefetching & Infinite Feed
 
 ```ts
-select: (data) => ({ ...data, posts: data.pages.flatMap((p) => p.items) })
-```
+// features/feed/model/useProjectsPageViewModel.ts
+import { useEffect } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { feedQueries, type FeedApiClient } from '../api/feedApi';
 
-### Offset-based infinite
-
-If the server only offers pages/offsets, compute the next param yourself:
-
-```ts
-initialPageParam: 1,
-getNextPageParam: (lastPage, allPages, lastPageParam) =>
-  lastPage.items.length === PAGE_SIZE ? lastPageParam + 1 : undefined,
-```
-
-(Or compare against `total` if the server returns it.)
-
-## Infinite scroll (auto-load)
-
-Trigger `fetchNextPage` when a **sentinel element** scrolls into view, using `IntersectionObserver`, not scroll listeners:
-
-```tsx
-function useIntersection(onIntersect: () => void, enabled: boolean) {
-  const ref = useRef<HTMLDivElement>(null)
-
+export function useProjectsPageViewModel(
+  client: FeedApiClient,
+  page: number,
+  onPageChange: (nextPage: number) => void,
+) {
+  const queryClient = useQueryClient();
+  const pageSize = 20;
+  const query = useQuery(feedQueries.page(client, page, pageSize));
   useEffect(() => {
-    const node = ref.current
-    if (!node || !enabled) return
-    const observer = new IntersectionObserver(
-      ([entry]) => { if (entry.isIntersecting) onIntersect() },
-      { rootMargin: "400px" }           // start loading before the user hits the bottom
-    )
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [onIntersect, enabled])
+    if (!query.isPlaceholderData && query.data && page * pageSize < query.data.total) {
+      void queryClient.prefetchQuery(feedQueries.page(client, page + 1, pageSize));
+    }
+  }, [client, page, query.data, query.isPlaceholderData, queryClient]);
+  useEffect(() => {
+    if (query.data && query.data.items.length === 0 && page > 1) onPageChange(page - 1);
+  }, [onPageChange, page, query.data]);
+  return {
+    items: query.data?.items ?? [], page,
+    pageCount: query.data ? Math.max(1, Math.ceil(query.data.total / pageSize)) : 1,
+    isInitialLoading: query.isPending, isTransitioning: query.isPlaceholderData, isError: query.isError, onPageChange,
+  };
+}
+```
 
-  return ref
+```ts
+// features/feed/model/useInfiniteFeedViewModel.ts
+import { useInfiniteQuery } from '@tanstack/react-query';
+import { feedQueries, type FeedApiClient } from '../api/feedApi';
+import { deduplicatePosts } from '../domain/feed';
+
+export function useInfiniteFeedViewModel(client: FeedApiClient, tag: string) {
+  const query = useInfiniteQuery(feedQueries.infinite(client, tag));
+  return {
+    posts: query.data ? deduplicatePosts(query.data.pages) : [],
+    isInitialLoading: query.isPending,
+    isError: query.isError,
+    hasNextPage: query.hasNextPage,
+    isFetchingNextPage: query.isFetchingNextPage,
+    onLoadMore: () => { if (query.hasNextPage && !query.isFetchingNextPage) void query.fetchNextPage(); },
+  };
+}
+```
+
+### Layer 3: `ui/` — Presentational View (Zero Query Imports)
+
+```tsx
+// features/feed/ui/InfiniteFeedView.tsx
+import type { Post } from '../domain/feed';
+import { useIntersection } from '../../../shared/dom-hooks/useIntersection';
+
+interface InfiniteFeedViewProps {
+  posts: readonly Post[];
+  isInitialLoading: boolean;
+  isError: boolean;
+  hasNextPage: boolean;
+  isFetchingNextPage: boolean;
+  onLoadMore: () => void;
 }
 
-// In Feed:
-const sentinel = useIntersection(fetchNextPage, hasNextPage && !isFetchingNextPage)
-// …
-<div ref={sentinel} aria-hidden />
+export function InfiniteFeedView({
+  posts, isInitialLoading, isError, hasNextPage, isFetchingNextPage, onLoadMore,
+}: InfiniteFeedViewProps) {
+  const sentinelRef = useIntersection(onLoadMore, hasNextPage && !isFetchingNextPage);
+
+  if (isInitialLoading) return <p role="status">Loading feed…</p>;
+  if (isError) return <p role="alert">Could not load feed.</p>;
+
+  return (
+    <section aria-label="Activity feed">
+      <ul className="divide-y">{posts.map((p) => <li key={p.id} className="py-3">{p.title}</li>)}</ul>
+      <div aria-live="polite" className="sr-only">{isFetchingNextPage ? 'Loading more posts' : `${posts.length} posts loaded`}</div>
+      <div ref={sentinelRef} aria-hidden="true" />
+      <button type="button" onClick={onLoadMore} disabled={!hasNextPage || isFetchingNextPage}>
+        {isFetchingNextPage ? 'Loading…' : hasNextPage ? 'Load more' : 'All caught up'}
+      </button>
+    </section>
+  );
+}
 ```
 
-- Gate on `hasNextPage && !isFetchingNextPage`, or the observer fires repeatedly and queues duplicate fetches.
-- Keep a visible **"Load more" button fallback**. Infinite scroll has real accessibility and usability costs: keyboard users can't reach the footer, screen reader users get unannounced content changes, and Back often loses scroll position. Consider a button, or announce loaded content in a polite live region.
+```text
+Output:
+- Page 1->2 click: previous rows stay visible (isTransitioning=true), zero skeleton flash, page 3 prefetched.
+- Infinite scroll: sentinel triggers onLoadMore once when hasNextPage && !isFetchingNextPage; duplicate IDs stripped.
+```
 
-## How refetching works with pages
+---
 
-When an infinite query goes stale and refetches, it **refetches every loaded page, sequentially**, starting from the first, to keep the cursors consistent. Ten loaded pages means ten requests. Mitigations:
+## 4. Common Anti-Patterns & Gotchas
 
-- Use a sensible `staleTime` so it doesn't happen on every focus/mount.
-- Set **`maxPages`** to cap how many pages stay in the cache (older ones are dropped; this requires `getPreviousPageParam` so they can be re-fetched when scrolling back).
-- Prefer cursor pagination so refetched pages stay consistent.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Importing `useInfiniteQuery` inside `ui/`** | Couples presentational JSX to TanStack Query cache and network lifecycle. | Keep `useInfiniteQuery` in `model/`; pass plain props to `ui/`. |
+| **Omitting `placeholderData: keepPreviousData`** | New page keys start empty, flipping `isPending` to `true` and flashing skeletons. | Set `placeholderData: keepPreviousData` in `queryOptions`. |
+| **Returning `null` from `getNextPageParam`** | In v5, only `undefined` signals "no next page"; `null` can keep `hasNextPage` truthy. | Always return `lastPage.nextCursor ?? undefined`. |
+| **Page or filter missing from `queryKey`** | All pages/filters overwrite the same cache entry. | Include `{ page, filter }` in the key factory (`feedKeys.page(page)`). |
+| **Not resetting to page 1 on filter change** | Users land on "page 7 of 2" with an empty table. | Reset `page` to `1` in the URL/filter action handler. |
+| **Calling `fetchNextPage()` without gating** | Observer fires repeatedly, queuing duplicate page fetches. | Gate on `hasNextPage && !isFetchingNextPage`. |
+| **Mutating `data.pages` in place on update** | Breaks structural sharing and skips subscriber notifications. | Map immutably in `setQueryData<InfiniteData<CursorPage>>`. |
 
-## Filters and reset
+---
 
-Filters and sort belong in the **key**. A new filter set is a new infinite query, starting from the first page:
+## 5. React Internals: Beneath the Abstraction
+
+Each `useQuery` or `useInfiniteQuery` call creates a `QueryObserver` / `InfiniteQueryObserver` subscribed via React's `useSyncExternalStore`. For `useInfiniteQuery`, the observer wraps all pages in a single `Query` cache entry (`data: { pages, pageParams }`). When `fetchNextPage()` runs, the `InfiniteQueryObserver` reads `getNextPageParam(lastPage, allPages, lastPageParam)`, invokes `queryFn({ pageParam, signal })`, and appends the result immutably. On `keepPreviousData`, the observer holds a reference to the previous `QueryObserverResult` and serves its `data` with `isPlaceholderData: true` until the new `Query` settles.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Refetch Amplification**: An infinite query with 15 loaded pages issues 15 sequential requests on invalidation. Mitigate with `staleTime: 60_000`, `maxPages: 10`, and targeted `setQueryData` patches (see [05-mutations.md](./05-mutations.md) and [06-optimistic-updates.md](./06-optimistic-updates.md)).
+- **Virtualization**: Rendering >500 DOM nodes degrades layout/paint even when cached. Pair `InfiniteFeedView` with `@tanstack/react-virtual` in `ui/`.
+- **React Compiler 1.0**: Auto-memoizes `deduplicatePosts(query.data.pages)` and `onLoadMore` callbacks without manual `useMemo`/`useCallback`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Keep a "Load more" button fallback**: Keyboard-only users cannot reach a page footer if infinite scroll continuously pushes it down.
+- **Screen reader announcements**: Include `<div aria-live="polite" className="sr-only">` announcing loaded counts.
+- **URL synchronization**: Store `page`, `sort`, and `filter` in URL search params so browser Back/Forward and shared links restore exact pagination state.
+
+---
+
+## 8. Testing & Verification Patterns
 
 ```ts
-queryKey: ["posts", "feed", { tag, sort }]
+// features/feed/domain/feed.test.ts (pure TS)
+import { describe, expect, it } from 'vitest';
+import { deduplicatePosts } from './feed';
+
+describe('deduplicatePosts', () => {
+  it('removes duplicate post IDs across pages while preserving order', () => {
+    const pages = [
+      { items: [{ id: '1', title: 'A' }], nextCursor: 'c2' },
+      { items: [{ id: '1', title: 'A' }, { id: '2', title: 'B' }], nextCursor: null },
+    ];
+    expect(deduplicatePosts(pages).map((p) => p.id)).toEqual(['1', '2']);
+  });
+});
 ```
 
-Don't try to reuse pages across filters. When filters change, scroll to the top (users will otherwise stay at the old scroll offset of a new, shorter list).
+```tsx
+// features/feed/ui/InfiniteFeedView.test.tsx (props-only, zero QueryClient)
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { InfiniteFeedView } from './InfiniteFeedView';
 
-## Mutations and infinite data
+describe('InfiniteFeedView', () => {
+  it('invokes onLoadMore when button is clicked', async () => {
+    const onLoadMore = vi.fn();
+    render(
+      <InfiniteFeedView posts={[{ id: '1', title: 'First' }]} isInitialLoading={false} isError={false} hasNextPage={true} isFetchingNextPage={false} onLoadMore={onLoadMore} />,
+    );
+    await userEvent.click(screen.getByRole('button', { name: /load more/i }));
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+});
+```
 
-Because data is nested (`pages[i].items[j]`), cache updates are more verbose:
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React / Query Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + RQ v3/v4** | `keepPreviousData: true` boolean; `initialPageParam` optional. | Legacy pattern; `getNextPageParam` allowed `null` or `undefined`. |
+| **React 18 + TQ v5** | `placeholderData: keepPreviousData`; `initialPageParam` required; `maxPages` added. | Replace `keepPreviousData: true` with `placeholderData: keepPreviousData`; return `undefined` at end. |
+| **React 19 + TQ v5.108** | React Compiler auto-memoizes flattened pages; `useTransition` pairs with Suspense pagination. | Keep `useInfiniteQuery` in `model/`; prefer `infiniteQueryOptions`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Sanitize URL page/cursor params**: Validate `page` with `Math.max(1, Math.floor(Number(raw)) || 1)` and treat cursors as opaque strings.
+- **Cap `pageSize` / `limit`**: Enforce upper bounds in `domain/` or API contracts to prevent oversized payload requests.
+- **Tenant isolation in keys**: Include the workspace/tenant ID in `feedKeys` so switching accounts never leaks cached pages.
+
+---
+
+## 11. Real-World Case Study
+
+In a multi-tenant issue tracker with 50,000+ tickets, the triage table uses offset pagination (`placeholderData: keepPreviousData`) synced to URL params (`?page=2&status=open`), prefetching `page + 1` on settle and resetting to page 1 on filter change. Meanwhile, the activity stream uses `useInfiniteQuery` with cursor pagination, `maxPages: 8`, `staleTime: 60_000`, and `deduplicatePosts()` in `domain/`. Single-item edits patch `data.pages` via `setQueryData` instead of refetching all 8 pages.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why did TanStack Query v5 replace `keepPreviousData: true` with `placeholderData: keepPreviousData`?</summary>
+Consolidating `keepPreviousData` into `placeholderData` unifies the API surface: `keepPreviousData` is a built-in `(previousValue) => previousValue` function, making `isPlaceholderData` consistent across all placeholder strategies.
+</details>
+<details>
+<summary>2. What happens in `useInfiniteQuery` if `getNextPageParam` returns `null` instead of `undefined`?</summary>
+In TanStack Query v5, `undefined` is the explicit signal for "no more pages." Returning `lastPage.nextCursor ?? undefined` guarantees `hasNextPage` becomes `false`.
+</details>
+<details>
+<summary>3. Why does invalidating an infinite query with 10 loaded pages trigger 10 sequential requests?</summary>
+To keep cursor chains consistent, TanStack Query refetches page 1, feeds its new `nextCursor` into page 2, and continues sequentially through all 10 pages. Use `staleTime`, `maxPages`, or targeted `setQueryData` patches to avoid refetch storms.
+</details>
+<details>
+<summary>4. When should you choose cursor pagination over offset pagination?</summary>
+Choose cursor pagination for live feeds and infinite scroll where rows are inserted/deleted frequently, because offset pagination shifts row indices and causes duplicates or gaps. Choose offset pagination for tables requiring random page jumps.
+</details>
+<details>
+<summary>5. How do you prevent duplicate items across pages in an infinite feed?</summary>
+Combine stable server-side tiebreaker sorting (`createdAt DESC, id DESC`) with a pure `domain/` deduplication helper (`Set<string>` of seen IDs) before passing items to `ui/`.
+</details>
+<details>
+<summary>6. Why must `IntersectionObserver` sentinel triggers be gated on `hasNextPage && !isFetchingNextPage`?</summary>
+While the sentinel remains visible during an active fetch or after the last page, observer callbacks can re-fire `fetchNextPage()`, queuing redundant requests.
+</details>
+<details>
+<summary>7. How do you handle a deleted last item that leaves the current offset page empty?</summary>
+In the `model/` view-model hook, check `if (query.data && query.data.items.length === 0 && page > 1) onPageChange(page - 1)`.
+</details>
+<details>
+<summary>8. Where should `useInfiniteQuery` and `useIntersection` live in a layered React architecture?</summary>
+`useInfiniteQuery` lives in `model/` (using `infiniteQueryOptions` from `api/`). `useIntersection` is a neutral browser-API hook in `shared/dom-hooks/` that `ui/` attaches to a sentinel `<div>`.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Add `keepPreviousData` and Prefetching to a Paginated Hook</summary>
 
 ```ts
-queryClient.setQueryData<InfiniteData<Page>>(feedKey, (old) =>
-  old && {
-    ...old,
-    pages: old.pages.map((page) => ({
-      ...page,
-      items: page.items.map((p) => (p.id === updated.id ? updated : p)),
-    })),
-  }
-)
+import { useEffect } from 'react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { UsersApiClient } from '../api/usersApi';
+
+export function useUsersPageViewModel(client: UsersApiClient, page: number) {
+  const queryClient = useQueryClient();
+  const pageSize = 25;
+  const query = useQuery({ queryKey: ['users', 'list', { page }], queryFn: ({ signal }) => client.list({ page, pageSize }, signal), placeholderData: keepPreviousData });
+  useEffect(() => {
+    if (!query.isPlaceholderData && query.data && page * pageSize < query.data.total) {
+      void queryClient.prefetchQuery({ queryKey: ['users', 'list', { page: page + 1 }], queryFn: ({ signal }) => client.list({ page: page + 1, pageSize }, signal) });
+    }
+  }, [client, page, query.data, query.isPlaceholderData, queryClient]);
+  return { rows: query.data?.items ?? [], isPlaceholderData: query.isPlaceholderData };
+}
 ```
+</details>
 
-Where possible **invalidate instead** ([05](./05-mutations.md)), but note that invalidation refetches *all loaded pages*. For high-traffic feeds, patching the one item (or optimistic UI, [06](./06-optimistic-updates.md)) is often worth the extra code. Creating a new item usually belongs at the top of the first page.
-
-## Duplicates and ordering
-
-Items can appear twice across pages (offset drift, or new items inserted at the top while someone scrolls). Defend against it when rendering:
+<details>
+<summary>Exercise 2 (Easy): Offset-Based `getNextPageParam`</summary>
 
 ```ts
-const posts = useMemo(() => {
-  const seen = new Set<string>()
-  return data.pages.flatMap((p) => p.items).filter((x) => !seen.has(x.id) && seen.add(x.id))
-}, [data])
+import { infiniteQueryOptions } from '@tanstack/react-query';
+
+export const offsetFeedOptions = (fetchPage: (page: number) => Promise<{ items: unknown[]; total: number }>) =>
+  infiniteQueryOptions({
+    queryKey: ['items', 'offset-infinite'],
+    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    initialPageParam: 1,
+    getNextPageParam: (lastPage, allPages, lastPageParam) =>
+      allPages.reduce((sum, p) => sum + p.items.length, 0) < lastPage.total ? lastPageParam + 1 : undefined,
+  });
 ```
+</details>
 
-Stable sort keys on the server (for example sort by `createdAt` with an ID tiebreaker) prevent most of it.
+<details>
+<summary>Exercise 3 (Medium): Immutable Single-Item Patch in `InfiniteData`</summary>
 
-## Long lists need virtualization
+```ts
+import type { InfiniteData, QueryClient } from '@tanstack/react-query';
+import type { CursorPage, Post } from '../domain/feed';
 
-Rendering 2,000 loaded rows is slow even if each fetch is fast. When a feed grows large, [virtualize the list](../14-performance/04-virtualization.md) (render only visible rows), and trigger `fetchNextPage` from the virtualizer when the last rows come into range.
+export function patchPostInInfiniteCache(queryClient: QueryClient, queryKey: readonly unknown[], updated: Post) {
+  queryClient.setQueryData<InfiniteData<CursorPage>>(queryKey, (old) =>
+    old && {
+      ...old,
+      pages: old.pages.map((page) => ({
+        ...page,
+        items: page.items.map((item) => (item.id === updated.id ? updated : item)),
+      })),
+    },
+  );
+}
+```
+</details>
 
-## Page-based or infinite?
+<details>
+<summary>Exercise 4 (Medium): Accessible Pagination Controls in `ui/`</summary>
 
-| Need | Choose |
-|---|---|
-| Table with sorting, totals, jump to page | **Page-based** |
-| Shareable position ("page 5") | **Page-based** (URL param) |
-| Social feed, activity stream | **Infinite** (cursor) |
-| Chat history | Infinite with `fetchPreviousPage` |
-| Users must find *a specific item* by position, or reach the footer | **Page-based** or "Load more" button |
-| Mobile browsing of long content | Infinite (with a button fallback) |
+```tsx
+interface PaginationBarProps {
+  page: number;
+  pageCount: number;
+  isTransitioning: boolean;
+  onPageChange: (page: number) => void;
+}
 
-## Common mistakes
+export function PaginationBar({ page, pageCount, isTransitioning, onPageChange }: PaginationBarProps) {
+  return (
+    <nav aria-label="Pagination" className="flex items-center gap-3">
+      <button type="button" onClick={() => onPageChange(page - 1)} disabled={page <= 1 || isTransitioning}>Previous</button>
+      <span aria-live="polite">Page {page} of {pageCount}</span>
+      <button type="button" onClick={() => onPageChange(page + 1)} disabled={page >= pageCount || isTransitioning}>Next</button>
+    </nav>
+  );
+}
+```
+</details>
 
-- **Forgetting `placeholderData: keepPreviousData`** on page-based queries, causing a skeleton flash on every page change.
-- **Page missing from the query key**, so every page shares one entry.
-- **Filters missing from the key**, or not resetting to page 1 when they change.
-- **Returning `null`/the wrong value from `getNextPageParam`** and never stopping ("Load more" forever, or never loads).
-- **Missing `initialPageParam`** (required in v5).
-- **Triggering `fetchNextPage` without gating on `hasNextPage` / `isFetchingNextPage`**, causing duplicate requests.
-- **Scroll listeners** instead of `IntersectionObserver`.
-- **Infinite scroll with no keyboard/screen-reader fallback**, and no way to reach the footer.
-- **Invalidating a long infinite query repeatedly**, refetching every page each time.
-- **Offset pagination on rapidly-changing data**, leading to duplicates and gaps.
-- **Rendering thousands of rows** without virtualization.
-- **Mutating the nested `pages` structure in place.**
-- **Not handling an empty last page** after deletions.
+<details>
+<summary>Exercise 5 (Hard): Bidirectional Chat History with `maxPages`</summary>
 
-## Quick summary
+```ts
+import { infiniteQueryOptions } from '@tanstack/react-query';
 
-- Choose **offset/page** pagination for jumpable, countable tables; **cursor** for feeds and changing data.
-- Page-based: put `page` (and filters) in the key, use `placeholderData: keepPreviousData`, prefetch the next page, sync with the URL, and reset to page 1 on filter changes.
-- Infinite: `useInfiniteQuery` with `initialPageParam`, `getNextPageParam` (return `undefined` at the end), and `data.pages.flatMap`.
-- Auto-load with an `IntersectionObserver` sentinel, gated on `hasNextPage && !isFetchingNextPage`, and keep a "Load more" fallback.
-- Infinite queries refetch **all** pages; control that with `staleTime` and `maxPages`.
-- Update nested pages immutably (or invalidate), de-duplicate items, and virtualize big lists.
+interface ChatPage { messages: { id: string; text: string }[]; prevCursor: string | null; nextCursor: string | null }
 
-## Next
+export const chatHistoryOptions = (
+  roomId: string,
+  fetchMessages: (cursor: string | null, dir: 'prev' | 'next') => Promise<ChatPage>,
+) =>
+  infiniteQueryOptions({
+    queryKey: ['chat', roomId],
+    queryFn: ({ pageParam }) => fetchMessages(pageParam.cursor, pageParam.dir),
+    initialPageParam: { cursor: null as string | null, dir: 'prev' as 'prev' | 'next' },
+    getNextPageParam: (lastPage) => (lastPage.nextCursor ? { cursor: lastPage.nextCursor, dir: 'next' as const } : undefined),
+    getPreviousPageParam: (firstPage) => (firstPage.prevCursor ? { cursor: firstPage.prevCursor, dir: 'prev' as const } : undefined),
+    maxPages: 6,
+  });
+```
+</details>
 
-Continue to [13 — State management](../13-state-management/README.md).
+<details>
+<summary>Exercise 6 (Hard): Filter Reset + Scroll-to-Top Coordination</summary>
+
+```ts
+import { useState } from 'react';
+
+export function useSearchPagination(onResetScroll: () => void) {
+  const [filter, setFilter] = useState('');
+  const [page, setPage] = useState(1);
+
+  const handleFilterChange = (nextFilter: string) => {
+    setFilter(nextFilter);
+    setPage(1);
+    onResetScroll();
+  };
+
+  return { filter, page, setPage, handleFilterChange };
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Optimistic Updates](./06-optimistic-updates.md) | [Module Index](./README.md) | [Next: TanStack Query v5 Suspense →](./08-tanstack-query-v5-suspense.md)

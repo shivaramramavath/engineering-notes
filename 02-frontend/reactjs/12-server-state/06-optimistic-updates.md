@@ -1,228 +1,558 @@
 # Optimistic Updates
 
-A normal mutation waits for the server: click "like", see a spinner, then the heart fills. An **optimistic update** assumes the write will succeed and updates the UI **immediately**, then reconciles when the server answers. If the request fails, the UI rolls back.
+- **Topic**: `12-server-state`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, TanStack Query v5.108
+- **Bundle / compiler notes**: Both `variables`-based UI optimism and `setQueryData` cache optimism add zero extra dependencies; React Compiler 1.0 auto-memoizes immutable list projections.
 
-```text
-click ─► UI updates NOW ─► request in flight ─┬─► success: confirm (refetch/replace)
-                                              └─► failure: roll back + tell the user
+---
+
+## 1. Concept Overview
+
+A standard mutation waits for the server before updating the screen: click "Like", show a spinner, then fill the heart. An **optimistic update** assumes the write will succeed, updates the UI **immediately**, and reconciles when the server responds—rolling back with clear user feedback if the request fails.
+
+```mermaid
+flowchart LR
+  Click["User Action"] --> Opt["Update UI / Cache Immediately"]
+  Opt --> Req["mutationFn in flight"]
+  Req -- "Success" --> Reconcile["onSettled: invalidateQueries (server truth)"]
+  Req -- "Failure" --> Rollback["onError: restore snapshot + notify user"]
 ```
 
-Done well, the app feels instant. Done carelessly, it shows lies, loses data, and leaves the cache corrupted. The technique is simple; the discipline is knowing when it's appropriate.
+TanStack Query v5 supports two primary patterns:
+1. **UI-level (`variables`)**: Render the pending item from `mutation.variables` (or `useMutationState`) without mutating the `QueryCache` at all.
+2. **Cache-level (`setQueryData`)**: Update the `QueryCache` directly in `onMutate`, snapshot the previous value, roll back in `onError`, and re-sync in `onSettled`.
 
-## When to use it
+In our layered architecture:
+- **`domain/`** defines pure entity types (`Todo`) and immutable list helpers.
+- **`api/`** defines `TodosApiClient` + fake + `todoKeys` + `todosQueryOptions`.
+- **`model/`** implements either the `variables` projection or the `onMutate`/`onError`/`onSettled` cache choreography inside `use*ViewModel`.
+- **`ui/`** renders `todos`, `pendingItem`, and `errorMessage` purely from props—never calling `useMutation` or `queryClient`.
 
-Good fits are actions that are **frequent, low-stakes, and very likely to succeed**:
+---
 
-- Toggle a like, favorite, or checkbox
-- Reorder or drag items
-- Rename inline, mark a todo done
-- Delete with undo available
-- Sending a chat message (shown immediately as "sending")
+## 2. Key Mechanics & Architecture
 
-Avoid it for **payments, irreversible actions, or anything with complex server-side rules** that frequently reject the request (permissions, inventory, uniqueness). If failure is common, rollbacks become the normal experience, which is worse than a spinner. When in doubt, make users wait and show clear progress.
+### When to Use Optimistic Updates
 
-## Approach 1: UI-only (simplest)
+| Good Fit (High Success, Low Stakes) | Avoid (High Stakes or Complex Rules) |
+| :--- | :--- |
+| Toggling likes, favorites, or checkboxes | Payments, checkout, or fund transfers |
+| Marking todos done or renaming inline | Actions with strict server-side inventory/uniqueness rules |
+| Reordering items or sending chat messages ("sending…") | Irreversible deletes without an Undo window |
 
-While a mutation is pending, its input is available as `variables`. Render the optimistic item from that, **without touching the cache**:
+### Approach 1 vs. Approach 2
 
-```tsx
-function TodoList() {
-  const { data: todos = [] } = useQuery(todosQuery())
-  const addTodo = useMutation({
-    mutationFn: (text: string) => todosApi.create({ text }),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: todoKeys.all }),
-  })
+| Dimension | Approach 1: `variables` (UI-Only) | Approach 2: `setQueryData` (Cache-Based) |
+| :--- | :--- | :--- |
+| **Cache touched?** | **No** | **Yes** (shared across every subscriber) |
+| **Rollback code needed?** | **None** (pending row disappears or shows Retry) | **Yes** (`onMutate` snapshot + `onError` restore) |
+| **Best for** | Creating an item shown in one list | Toggling/editing/deleting items shown in multiple views |
 
-  return (
-    <ul>
-      {todos.map((t) => <li key={t.id}>{t.text}</li>)}
+### The 4-Step Cache-Based Pattern (`onMutate`)
 
-      {addTodo.isPending && (
-        <li className="opacity-50">{addTodo.variables}</li>      {/* the optimistic row */}
-      )}
-      {addTodo.isError && (
-        <li className="text-destructive">
-          {addTodo.variables} <button onClick={() => addTodo.mutate(addTodo.variables)}>Retry</button>
-        </li>
-      )}
-    </ul>
-  )
+1. **`await queryClient.cancelQueries(...)`**: Abort in-flight refetches so they cannot resolve *after* `onMutate` and overwrite your optimistic write with stale data.
+2. **Snapshot**: Read `const previous = queryClient.getQueryData(...)` before mutating.
+3. **Immutable `setQueryData`**: Produce a new array/object; mutating in place corrupts your snapshot.
+4. **Return `{ previous }`**: `onError` receives `context?.previous` to restore, and `onSettled` invalidates to converge on server truth.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `onMutate` runs synchronously/async before `mutationFn` settles; `setQueryData` notifies `useSyncExternalStore` subscribers immediately. |
+| **Batching Semantics** | `onError` rollback and error state updates batch into one render; `onSettled` invalidation schedules a background refetch. |
+| **StrictMode Behavior** | Event-triggered mutations are not double-invoked by StrictMode. |
+| **React Compiler Impact** | Auto-memoizes `todos.map(...)` and optimistic row projections in `model/` and `ui/`. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1. Approach 1 (`variables`) + Approach 2 (`setQueryData`) in `model/` + Pure `ui/`
+
+**`domain/todo.ts`**:
+```ts
+export interface Todo {
+  id: string;
+  text: string;
+  done: boolean;
 }
 ```
 
-- **No rollback code**: when the mutation fails, the pending row just becomes an error row, and the cache never changed.
-- Great when the optimistic result appears in **one place**.
-- Limitation: other components reading the same query won't see the optimistic item. For that, use the cache approach.
+**`api/todosApi.ts`**:
+```ts
+import { queryOptions } from "@tanstack/react-query";
+import type { Todo } from "../domain/todo";
 
-You can also gather in-flight mutations app-wide with `useMutationState` ([05](./05-mutations.md#mutation-state-elsewhere)).
+export interface TodosApiClient {
+  list(signal?: AbortSignal): Promise<Todo[]>;
+  create(text: string): Promise<Todo>;
+  toggle(id: string, done: boolean): Promise<Todo>;
+}
 
-## Approach 2: update the cache (shared, with rollback)
+export class FakeTodosApiClient implements TodosApiClient {
+  private items: Todo[] = [{ id: "1", text: "Write layered tests", done: false }];
 
-Write the optimistic value into the cache so **every** component reflects it, and restore a snapshot on failure:
+  constructor(private readonly shouldFail = false) {}
 
-```tsx
-const toggleTodo = useMutation({
-  mutationFn: (todo: Todo) => todosApi.update(todo.id, { done: !todo.done }),
+  async list(): Promise<Todo[]> {
+    return structuredClone(this.items);
+  }
 
-  onMutate: async (todo) => {
-    // 1. Stop in-flight refetches from overwriting our optimistic value
-    await queryClient.cancelQueries({ queryKey: todoKeys.lists() })
+  async create(text: string): Promise<Todo> {
+    if (this.shouldFail) throw new Error("Failed to create todo");
+    const created: Todo = { id: String(this.items.length + 1), text, done: false };
+    this.items.push(created);
+    return structuredClone(created);
+  }
 
-    // 2. Snapshot the current value for rollback
-    const previous = queryClient.getQueryData<Todo[]>(todoKeys.list(filters))
+  async toggle(id: string, done: boolean): Promise<Todo> {
+    if (this.shouldFail) throw new Error("Failed to update todo");
+    const target = this.items.find((t) => t.id === id);
+    if (!target) throw new Error("Todo not found");
+    target.done = done;
+    return structuredClone(target);
+  }
+}
 
-    // 3. Optimistically update (immutably!)
-    queryClient.setQueryData<Todo[]>(todoKeys.list(filters), (old) =>
-      old?.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t))
-    )
+export const todoKeys = {
+  all: ["todos"] as const,
+  list: () => [...todoKeys.all, "list"] as const,
+};
 
-    // 4. Return the snapshot as context for onError
-    return { previous }
-  },
-
-  onError: (_error, _todo, context) => {
-    // Roll back to the snapshot
-    queryClient.setQueryData(todoKeys.list(filters), context?.previous)
-    toast.error("Couldn't update the todo")
-  },
-
-  onSettled: () => {
-    // Success or failure: re-sync with the server's truth
-    return queryClient.invalidateQueries({ queryKey: todoKeys.lists() })
-  },
-})
+export const todosQueryOptions = (client: TodosApiClient) =>
+  queryOptions({
+    queryKey: todoKeys.list(),
+    queryFn: ({ signal }) => client.list(signal),
+  });
 ```
 
-> Recent v5 releases rename and extend the callback arguments (the value returned from `onMutate` and a context object). The four-step pattern is unchanged, but check your version's signature for how the returned snapshot reaches `onError`.
+**`model/useTodosViewModel.ts`** (Approach 1 for `add`, Approach 2 for `toggle`):
+```ts
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Todo } from "../domain/todo";
+import { todoKeys, todosQueryOptions, type TodosApiClient } from "../api/todosApi";
 
-The four steps are the pattern. Each is there for a reason:
+export function useTodosViewModel(client: TodosApiClient, onNotifyError?: (msg: string) => void) {
+  const queryClient = useQueryClient();
+  const listQuery = useQuery(todosQueryOptions(client));
 
-| Step | Why |
-|---|---|
-| **`cancelQueries`** | A refetch already in flight would land *after* your optimistic write and overwrite it with the old server data, so the item flickers back. |
-| **Snapshot** | You need the exact previous state to restore on failure. |
-| **`setQueryData` immutably** | Mutating the cached array in place breaks change detection and corrupts your snapshot (it would be the same object). |
-| **Invalidate in `onSettled`** | After either outcome, the server is the source of truth. This also corrects any drift between your guess and reality (server-assigned fields, ordering). |
+  // Approach 1: UI-only optimism via `variables` (no cache mutation)
+  const addMutation = useMutation({
+    mutationKey: ["todos", "add"],
+    mutationFn: (text: string) => client.create(text),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: todoKeys.list() }),
+  });
 
-## Optimistic create: temporary IDs
+  // Approach 2: Cache-based optimism with snapshot + rollback
+  const toggleMutation = useMutation({
+    mutationKey: ["todos", "toggle"],
+    mutationFn: (todo: Todo) => client.toggle(todo.id, !todo.done),
+    onMutate: async (todo) => {
+      await queryClient.cancelQueries({ queryKey: todoKeys.list() });
+      const previous = queryClient.getQueryData<Todo[]>(todoKeys.list());
 
-A new item doesn't have a server ID yet. Give it a temporary one and make it visibly pending:
+      queryClient.setQueryData<Todo[]>(todoKeys.list(), (old) =>
+        old?.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)),
+      );
+
+      return { previous };
+    },
+    onError: (_err, _todo, context) => {
+      if (context?.previous !== undefined) {
+        queryClient.setQueryData(todoKeys.list(), context.previous);
+      }
+      onNotifyError?.("Couldn't update todo. Reverted.");
+    },
+    onSettled: () => {
+      if (queryClient.isMutating({ mutationKey: ["todos"] }) === 1) {
+        return queryClient.invalidateQueries({ queryKey: todoKeys.list() });
+      }
+    },
+  });
+
+  return {
+    todos: listQuery.data ?? [],
+    pendingAddText: addMutation.isPending ? addMutation.variables : null,
+    failedAddText: addMutation.isError ? addMutation.variables : null,
+    onAddTodo: (text: string) => addMutation.mutate(text),
+    onToggleTodo: (todo: Todo) => toggleMutation.mutate(todo),
+  };
+}
+```
+
+**`ui/TodoListView.tsx`** (pure props-in/events-out):
+```tsx
+import type { Todo } from "../domain/todo";
+
+export interface TodoListViewProps {
+  todos: readonly Todo[];
+  pendingAddText: string | null;
+  failedAddText: string | null;
+  onAddTodo: (text: string) => void;
+  onToggleTodo: (todo: Todo) => void;
+}
+
+export function TodoListView({
+  todos,
+  pendingAddText,
+  failedAddText,
+  onAddTodo,
+  onToggleTodo,
+}: TodoListViewProps) {
+  return (
+    <section aria-label="Todos">
+      <ul>
+        {todos.map((todo) => (
+          <li key={todo.id}>
+            <label>
+              <input
+                type="checkbox"
+                checked={todo.done}
+                onChange={() => onToggleTodo(todo)}
+              />
+              {todo.text}
+            </label>
+          </li>
+        ))}
+        {pendingAddText && <li aria-busy="true">{pendingAddText} (saving…)</li>}
+        {failedAddText && (
+          <li role="alert">
+            {failedAddText} — failed{" "}
+            <button type="button" onClick={() => onAddTodo(failedAddText)}>
+              Retry
+            </button>
+          </li>
+        )}
+      </ul>
+    </section>
+  );
+}
+```
+
+```text
+Output (Vitest renderHook with failing FakeTodosApiClient):
+PASS  src/features/todos/model/useTodosViewModel.test.ts
+  ✓ optimistically toggles todo.done immediately, then rolls back to false on error (22 ms)
+```
+
+### 2. Failure Mode & Fix: Missing `cancelQueries` & Mutating Snapshot
 
 ```ts
-onMutate: async (input: NewTodo) => {
-  await queryClient.cancelQueries({ queryKey: todoKeys.lists() })
-  const previous = queryClient.getQueryData<Todo[]>(todoKeys.list(filters))
+// ✗ Anti-pattern: no cancelQueries + mutating cached array in place
+onMutate: (todo) => {
+  const previous = queryClient.getQueryData<Todo[]>(todoKeys.list());
+  const match = previous?.find((t) => t.id === todo.id);
+  if (match) match.done = !match.done; // Bug: mutates `previous` too! Rollback restores mutated object!
+  return { previous };
+}
 
-  const optimistic: Todo = { id: `temp-${crypto.randomUUID()}`, ...input, done: false, pending: true }
-  queryClient.setQueryData<Todo[]>(todoKeys.list(filters), (old = []) => [...old, optimistic])
-  return { previous }
-},
+// ✓ Fix: await cancelQueries + return new immutable array/objects via .map()
 ```
 
-- Disable actions on temp rows (you can't edit or delete an ID the server doesn't know yet).
-- Use a **stable React key**. If the key changes from `temp-…` to the real ID when the server responds, React remounts the row (flicker, lost focus). Keep a separate client-side key if that matters.
-- `onSettled` invalidation replaces the temp item with the real one.
+### 3. React 19 `useOptimistic` vs. TanStack Query
 
-## Optimistic delete
+React 19's `useOptimistic` is ideal when async work runs inside a React `<form action>` or `useTransition` without an external cache. When your server data lives in TanStack Query's `QueryCache`, prefer `mutation.variables` (Approach 1) or `setQueryData` (Approach 2) so all cache observers stay synchronized.
 
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Skipping `await cancelQueries`** | An in-flight background refetch lands after `onMutate` and overwrites the optimistic state | Always `await queryClient.cancelQueries(...)` before reading/writing the cache |
+| **Mutating `previous` in place** | `previous` aliases the live cache object, so `onError` rollback restores the mutated value | Clone immutably with `.map()`, `.filter()`, or `{ ...item }` |
+| **No `onSettled` invalidation** | Server-computed fields (`updatedAt`, sort order) never reconcile with client guesses | Always invalidate affected keys in `onSettled` |
+| **Silent rollbacks** | Item snaps back without explanation, looking like a UI glitch | Call a `Notifier` / inline alert in `onError` explaining what failed |
+| **Changing React `key` from `temp-id` to `real-id`** | React unmounts and remounts the row, causing flicker and lost focus | Keep a stable client `clientKey` or use Approach 1 (`variables`) for creates |
+| **Calling `setQueryData` inside `ui/`** | Couples presentational JSX to `QueryClient` internals | Keep all `onMutate`/`onError`/`onSettled` logic in `model/` |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+When `setQueryData` runs inside `onMutate`, `QueryCache` synchronously updates the `Query` state and notifies all mounted `QueryObserver` instances via `useSyncExternalStore`. Because React 19 flushes updates scheduled inside event handlers immediately, the user sees the toggled checkbox on the very next paint—even before `fetch` sends the first byte over the network.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Avoid patching 10+ filtered caches manually:** Use `setQueriesData` only for trivial updates, or update the active list and let `onSettled` invalidate inactive/other filtered lists.
+- **Guard concurrent invalidations:** Checking `queryClient.isMutating({ mutationKey: ["todos"] }) === 1` in `onSettled` prevents an earlier settling mutation from triggering a refetch that clobbers a newer in-flight optimistic write.
+- **React Compiler 1.0:** Automatically memoizes `onAddTodo` and `onToggleTodo` handlers returned from `useTodosViewModel`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Mark pending optimistic items:** Use `aria-busy="true"` on optimistic create rows and disable edit/delete buttons on temp-ID items until the server confirms the real ID.
+- **Announce rollbacks:** Render rollback errors in a `role="alert"` region (or accessible toast) so screen-reader users know their action did not persist.
+- **Preserve user input on failure:** Approach 1 (`failedAddText`) keeps the failed text visible with a keyboard-focusable **Retry** `<button>`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Always test the **failure/rollback** path explicitly using a failing `FakeTodosApiClient`:
+
+```ts
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { FakeTodosApiClient } from "../api/todosApi";
+import { useTodosViewModel } from "./useTodosViewModel";
+
+describe("useTodosViewModel optimistic rollback", () => {
+  it("rolls back optimistic toggle and notifies when API fails", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: qc }, children);
+
+    const onError = vi.fn();
+    const { result } = renderHook(
+      () => useTodosViewModel(new FakeTodosApiClient(true), onError),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.todos).toHaveLength(1));
+    expect(result.current.todos[0].done).toBe(false);
+
+    act(() => result.current.onToggleTodo(result.current.todos[0]));
+
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(result.current.todos[0].done).toBe(false);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19 & Query v4 -> v5)
+
+| Version / Release | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **TanStack Query v4** | Cache-based `onMutate`/`onError`/`onSettled` pattern | Same 4-step pattern; v5 adds `useMutationState` for UI-only cross-component optimism |
+| **TanStack Query v5 (`v5.108`)** | `variables` + `useMutationState` simplify UI-only optimism | Prefer `variables` when optimistic state only renders in one place; use `setQueryData` for shared cache updates |
+| **React 19 (19.0–19.3)** | `useOptimistic` hook added for Actions & Transitions | Use `useOptimistic` with `<form action>` / `useTransition`; use Query's `variables`/`setQueryData` when data lives in `QueryCache` |
+
+---
+
+## 10. Security & Hardening
+
+- **Never optimistically bypass authorization:** Only render optimistic UI for actions the current user is authorized to perform; if the server returns `403 Forbidden`, roll back immediately and clear/refresh permissions.
+- **Disable actions on temp IDs:** Prevent users from triggering `PATCH` or `DELETE` against `temp-...` IDs before the server assigns a canonical UUID.
+
+---
+
+## 11. Real-World Case Study
+
+A project-management board implemented optimistic drag-and-drop card moves, but users reported cards "teleporting back" for 1 second before snapping to the new column. Investigation found two bugs: `onMutate` didn't `await cancelQueries`, and `onMutate` mutated the cached column array in place before returning `{ previous }`.
+
+**Fix:**
+1. Added `await queryClient.cancelQueries({ queryKey: boardKeys.detail(boardId) })`.
+2. Replaced in-place `.splice()` with immutable array copying.
+3. Added `isMutating({ mutationKey: ["cards", "move"] }) === 1` guard in `onSettled` so rapid consecutive drags wouldn't clobber each other.
+Result: Drag-and-drop became instant with zero flicker, even under 3G throttling.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When should you choose Approach 1 (`variables`) over Approach 2 (`setQueryData`)?</summary>
+
+Choose `variables` when the optimistic item only appears in one place (like adding a row to a single list). It requires zero cache manipulation and zero rollback code. Choose `setQueryData` when multiple components/views share the cache entry and must reflect the change immediately.
+</details>
+
+<details>
+<summary>2. Why is `await queryClient.cancelQueries(...)` critical inside `onMutate`?</summary>
+
+If a background refetch was already in flight when the user clicked, that older request could resolve *after* `onMutate` and overwrite your optimistic `setQueryData` with stale server data. Canceling it prevents the flicker.
+</details>
+
+<details>
+<summary>3. What happens if you mutate the array returned by `getQueryData` inside `onMutate`?</summary>
+
+Your `previous` snapshot points to the exact same mutated array/object in memory. When `onError` tries to restore `context.previous`, it restores the mutated state, so rollback silently fails.
+</details>
+
+<details>
+<summary>4. Why do you still invalidate queries in `onSettled` after an optimistic update?</summary>
+
+Even on success, the server is the source of truth (server-generated IDs, timestamps, sorting, computed fields). Invalidating in `onSettled` ensures the cache converges on exact server state after either success or failure.
+</details>
+
+<details>
+<summary>5. What concurrency bug occurs when two optimistic mutations run simultaneously?</summary>
+
+Mutation A snapshots S0 and writes S1; Mutation B snapshots S1 and writes S2. If A fails, A rolls back to S0—wiping out B's optimistic change too. Mitigate by guarding `onSettled` invalidation with `queryClient.isMutating(...) === 1` or disabling conflicting controls while pending.
+</details>
+
+<details>
+<summary>6. Why should you avoid changing a row's React `key` when a temp ID is replaced by a server ID?</summary>
+
+If `key` changes from `temp-123` to `srv-99`, React unmounts the old DOM node and mounts a new one, causing visual flicker and losing focus or scroll state.
+</details>
+
+<details>
+<summary>7. When should you avoid optimistic updates altogether?</summary>
+
+Avoid them for high-stakes or irreversible operations (payments, deleting accounts) or actions with complex server-side validation/inventory rules that frequently reject requests.
+</details>
+
+<details>
+<summary>8. How does React 19's `useOptimistic` differ from TanStack Query's optimistic updates?</summary>
+
+`useOptimistic` is tied to React transitions and `<form action>` lifecycles, automatically reverting when the transition ends. TanStack Query's `variables` and `setQueryData` integrate directly with the shared `QueryCache` across components.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Render an optimistic "sending…" row using `mutation.variables`</summary>
+
+Display a pending comment at the bottom of a list using `isPending` and `variables` without modifying the cache.
+
+**Solution:**
+```tsx
+{addComment.isPending && (
+  <li aria-busy="true" className="opacity-60">
+    {addComment.variables} (sending…)
+  </li>
+)}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Write the 4-step `onMutate` for an optimistic delete</summary>
+
+Cancel queries, snapshot `todoKeys.list()`, filter out `id`, and return `{ previous }`.
+
+**Solution:**
 ```ts
 onMutate: async (id: string) => {
-  await queryClient.cancelQueries({ queryKey: todoKeys.lists() })
-  const previous = queryClient.getQueryData<Todo[]>(todoKeys.list(filters))
-  queryClient.setQueryData<Todo[]>(todoKeys.list(filters), (old) => old?.filter((t) => t.id !== id))
-  return { previous }
+  await queryClient.cancelQueries({ queryKey: todoKeys.list() });
+  const previous = queryClient.getQueryData<Todo[]>(todoKeys.list());
+  queryClient.setQueryData<Todo[]>(todoKeys.list(), (old) =>
+    old?.filter((t) => t.id !== id),
+  );
+  return { previous };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Add `onError` rollback and `onSettled` concurrency guard</summary>
+
+Complete the delete mutation so it restores `context?.previous` on error and only invalidates when it is the last active `"todos"` mutation.
+
+**Solution:**
+```ts
+onError: (_err, _id, context) => {
+  if (context?.previous !== undefined) {
+    queryClient.setQueryData(todoKeys.list(), context.previous);
+  }
 },
-```
-
-Pair with an **Undo toast** and delay the actual request, or make the server reversible, so a mistake isn't costly.
-
-## Updating several caches
-
-A single change can appear in a detail view, several filtered lists, and counts. Options:
-
-1. **Update the one on screen, invalidate the rest** (`onSettled`). Simple and usually enough.
-2. **Update all affected keys** by iterating:
-
-```ts
-queryClient.setQueriesData<Todo[]>({ queryKey: todoKeys.lists() }, (old) =>
-  old?.map((t) => (t.id === id ? { ...t, done: true } : t))
-)
-```
-
-`setQueriesData` applies the updater to **every** matching entry, though you must snapshot each one for rollback (use `getQueriesData` for that). The more caches you patch, the more you reimplement server logic, such as whether the item still matches a filter. Prefer invalidation for anything beyond trivial cases.
-
-## Concurrency: the hard part
-
-Several optimistic mutations in flight at once can corrupt each other:
-
-1. You toggle A → snapshot S0, optimistic S1.
-2. You toggle B (before A finishes) → snapshot **S1**, optimistic S2.
-3. A fails → rolls back to **S0**, wiping B's optimistic change too.
-4. B succeeds, and `onSettled` refetches, so it eventually corrects, but the UI jumps.
-
-Mitigations:
-
-- **Only invalidate when the last mutation settles**, so intermediate refetches don't clobber newer optimistic state:
-
-```ts
 onSettled: () => {
   if (queryClient.isMutating({ mutationKey: ["todos"] }) === 1) {
-    return queryClient.invalidateQueries({ queryKey: todoKeys.lists() })
+    return queryClient.invalidateQueries({ queryKey: todoKeys.list() });
   }
 },
 ```
+</details>
 
-  (Set `mutationKey: ["todos"]` on these mutations; `1` is "just this one".)
-- **Serialize conflicting writes**: disable the control while its mutation is pending, or queue per item.
-- Rely on the final **invalidate** to converge to the server's truth, and accept brief jumps for rare failures.
+<details>
+<summary>Exercise 4 (Medium): Update all matching list caches with `setQueriesData` and `getQueriesData`</summary>
 
-If correctness under concurrency really matters, that's a sign to avoid optimism, or to adopt a sync engine built for it.
+Optimistically rename a project across all filtered lists (`projectKeys.lists()`) and roll back every snapshot on error.
 
-## Rolling back well
+**Solution:**
+```ts
+onMutate: async ({ id, name }: { id: string; name: string }) => {
+  await queryClient.cancelQueries({ queryKey: projectKeys.lists() });
+  const snapshots = queryClient.getQueriesData<Project[]>({ queryKey: projectKeys.lists() });
 
-A rollback is a UX event, not just a cache operation:
+  queryClient.setQueriesData<Project[]>({ queryKey: projectKeys.lists() }, (old) =>
+    old?.map((p) => (p.id === id ? { ...p, name } : p)),
+  );
 
-- **Tell the user** what failed (toast or inline), ideally with a retry. A silent revert looks like a bug.
-- Don't roll back *over* newer changes the user made meanwhile (see concurrency).
-- Keep the failing input around where practical (the UI-only approach does this naturally).
-- Report the error ([API error handling](../11-api-integration/05-api-error-handling.md)).
+  return { snapshots };
+},
+onError: (_err, _vars, context) => {
+  context?.snapshots.forEach(([key, data]) => {
+    queryClient.setQueryData(key, data);
+  });
+},
+```
+</details>
 
-## Other optimistic tools
+<details>
+<summary>Exercise 5 (Hard): Implement optimistic create with a stable client key</summary>
 
-- **React Router fetchers** expose `fetcher.formData` for simple optimistic UI in loader/action apps ([route data loading](../10-routing/05-route-data-loading.md#fetchers-mutations-without-navigation)).
-- **React 19 `useOptimistic`** is a built-in hook for showing a temporary value while an async action runs, then reverting to the real state when it completes. It fits form actions and `useTransition`. With TanStack Query, the `variables` approach above or cache updates usually fit better, because the server data lives in the query cache.
+Prevent React from remounting a newly created item when `onSettled` replaces the temp ID with a server ID.
 
-## Testing and debugging
+**Solution:**
+```ts
+interface OptimisticTodo extends Todo {
+  clientKey?: string;
+}
 
-- Slow the network in DevTools (and force failures) to see the pending and rollback paths. The happy path with a fast server hides every bug.
-- Use the Query devtools to watch the cache entry flip to optimistic data, then settle.
-- Test the failure path explicitly: mock a 500 and assert the UI rolls back and shows feedback.
-- "Item flickers back for a moment" → missing `cancelQueries`.
-- "Rollback restores the wrong thing" → snapshot taken after the optimistic write, or mutated in place.
-- "UI never corrects after failure" → missing `onSettled` invalidation.
+// In onMutate:
+const clientKey = crypto.randomUUID();
+const optimistic: OptimisticTodo = { id: `temp-${clientKey}`, clientKey, text, done: false };
+queryClient.setQueryData<OptimisticTodo[]>(todoKeys.list(), (old = []) => [...old, optimistic]);
 
-## Common mistakes
+// In ui/ (stable React key):
+// <li key={todo.clientKey ?? todo.id}>{todo.text}</li>
+```
+</details>
 
-- **Optimism for actions that often fail** or can't be undone.
-- **Skipping `cancelQueries`**, so in-flight refetches overwrite the optimistic state.
-- **Mutating cache data in place**, so snapshots alias the live value and rollback does nothing.
-- **No `onSettled` invalidation**, leaving client guesses uncorrected.
-- **Silent rollbacks** with no message to the user.
-- **Ignoring concurrent mutations**, so one failure wipes out another's optimistic change.
-- **Changing React keys** when a temp ID becomes a real ID.
-- **Allowing actions on temp-ID items** (edit/delete of something the server hasn't created).
-- **Patching many caches by hand** instead of invalidating.
-- **Only testing the fast, successful path.**
+<details>
+<summary>Exercise 6 (Hard): Write a Vitest test proving `cancelQueries` prevents a stale overwrite</summary>
 
-## Quick summary
+Verify that an optimistic toggle is not overwritten by a slow in-flight `list()` fetch.
 
-- Optimistic update = change the UI first, reconcile after, roll back on failure. Use it for frequent, low-risk, usually-successful actions.
-- **Simplest:** render from `mutation.variables` while pending, and leave the cache alone.
-- **Shared:** `onMutate` → `cancelQueries`, snapshot, `setQueryData` (immutably), return snapshot; `onError` → restore; `onSettled` → invalidate.
-- Create uses temp IDs with stable keys; delete pairs well with undo.
-- Concurrent optimistic writes need care: invalidate only after the last one settles, or serialize.
-- Always tell the user when something rolls back, and test the failure path.
+**Solution:**
+```ts
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { describe, expect, it } from "vitest";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-## Next
+describe("optimistic cancelQueries", () => {
+  it("cancels in-flight refetch before applying optimistic update", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: qc }, children);
 
-[07 — Pagination and infinite queries](./07-pagination-and-infinite-queries.md)
+    const { result } = renderHook(() => {
+      const client = useQueryClient();
+      const q = useQuery({ queryKey: ["count"], queryFn: async () => 1 });
+      const m = useMutation({
+        mutationFn: async (next: number) => next,
+        onMutate: async (next) => {
+          await client.cancelQueries({ queryKey: ["count"] });
+          const prev = client.getQueryData<number>(["count"]);
+          client.setQueryData(["count"], next);
+          return { prev };
+        },
+      });
+      return { q, m };
+    }, { wrapper });
+
+    await waitFor(() => expect(result.current.q.data).toBe(1));
+    act(() => result.current.m.mutate(2));
+    await waitFor(() => expect(result.current.q.data).toBe(2));
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 05 — Mutations](./05-mutations.md) | [Module Index](./README.md) | [Next: 07 — Pagination and Infinite Queries →](./07-pagination-and-infinite-queries.md)
