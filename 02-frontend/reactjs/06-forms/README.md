@@ -31,6 +31,21 @@ This module provides a comprehensive guide to building forms in React. Covering 
 | 07 | [07-react-19-form-actions.md](./07-react-19-form-actions.md) | Native `<form action={fn}>`, button `formAction`, auto-reset, transitions | React 19 Actions |
 | 08 | [08-tanstack-form-overview.md](./08-tanstack-form-overview.md) | Granular reactivity, headless architecture, deep type safety | TanStack Form |
 | 09 | [09-zod-schemas-shared-with-forms.md](./09-zod-schemas-shared-with-forms.md) | Shared Zod schemas, type coercion, cross-field `.refine()`, error flattening | Zod Integration |
+| 10 | [10-register-in-depth.md](./10-register-in-depth.md) | `register()` options, ref callbacks, `setValueAs`, `disabled` vs `readOnly` | RHF Core |
+| 11 | [11-controller-and-usecontroller.md](./11-controller-and-usecontroller.md) | Controlled third-party & custom inputs via `useController` in `model/` | RHF Core |
+| 12 | [12-formstate-subscriptions-and-rerenders.md](./12-formstate-subscriptions-and-rerenders.md) | `formState` Proxy tracking, `useFormState`, isolating re-renders | RHF Performance |
+| 13 | [13-watch-usewatch-getvalues-compared.md](./13-watch-usewatch-getvalues-compared.md) | `watch()` vs `useWatch()` vs `getValues()` trade-offs | RHF Performance |
+| 14 | [14-field-arrays-usefieldarray.md](./14-field-arrays-usefieldarray.md) | `useFieldArray`, stable `field.id` keys, `append`/`remove`/`move` | RHF Arrays |
+| 15 | [15-async-validation-and-debouncing.md](./15-async-validation-and-debouncing.md) | Async uniqueness checks with `AbortSignal` in `api/`, debounced validation in `model/` | RHF Validation |
+| 16 | [16-default-values-reset-and-async-defaults.md](./16-default-values-reset-and-async-defaults.md) | `defaultValues` (sync/async), reactive `values` + `resetOptions`, `reset()`/`resetField()` | RHF State |
+| 17 | [17-dirty-touched-and-unsaved-changes-guard.md](./17-dirty-touched-and-unsaved-changes-guard.md) | `isDirty`, `dirtyFields`, `touchedFields`, navigation blockers | RHF State |
+| 18 | [18-form-context-vs-prop-passing-with-ui-only-fields.md](./18-form-context-vs-prop-passing-with-ui-only-fields.md) | `FormProvider`/`useFormContext` trade-offs vs explicit view-model prop passing | Architecture |
+| 19 | [19-design-system-field-components-ui-only.md](./19-design-system-field-components-ui-only.md) | Accessible UI-only `<Field>`, `<TextInput>`, `<Select>` with React 19 `ref` | Design System |
+| 20 | [20-autosave-and-drafts.md](./20-autosave-and-drafts.md) | Debounced `watch(callback)` autosave + `DraftStorage` interface persistence | Persistence |
+| 21 | [21-rhf-with-tanstack-query-mutations-in-a-view-model.md](./21-rhf-with-tanstack-query-mutations-in-a-view-model.md) | Composing `useForm` + `useMutation` inside `model/useEditProfileViewModel.ts` | Data & Forms |
+| 22 | [22-accessible-rhf-forms.md](./22-accessible-rhf-forms.md) | `aria-invalid`, `aria-describedby`, error summary focus, live regions | Accessibility |
+| 23 | [23-testing-rhf-forms.md](./23-testing-rhf-forms.md) | Testing `ui/` with props + `axe`, `model/` with `renderHook`, `domain/` Zod | Testing |
+| 24 | [24-rhf-performance-v7-gotchas-and-devtools.md](./24-rhf-performance-v7-gotchas-and-devtools.md) | RHF v7 gotchas, React Compiler `incompatible-library`, `@hookform/devtools` | Performance |
 
 ---
 

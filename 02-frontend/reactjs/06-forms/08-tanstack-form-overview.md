@@ -1,444 +1,246 @@
-# TanStack Form Overview: Granular Reactive Form State
+# TanStack Form Overview
 
 - **Topic**: `06-forms`
-- **React version**: React 19+ (TanStack Form v0.30+)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Headless, framework-agnostic form library; achieves zero unnecessary re-renders via granular field-level reactive subscriptions.
+- **React version**: React 19+
+- **Tested with**: React 19.3, `@tanstack/react-form` 1.33, Zod 4.6, Vite 8.4, Vitest 5.1
+- **Bundle / compiler notes**: ~5 kB gzipped core; headless observable `FormApi` store using `useSyncExternalStore` for granular field-level reactivity. TanStack Form v1 supports Standard Schema natively — pass Zod v4 schemas directly to `validators` without an adapter package.
 
 ---
 
 ## 1. Concept Overview
 
-For years, form management in React has been dominated by two models:
-1. **Full-Component Controlled State (`useState`)**: Typing in an input re-renders the entire form component tree, causing performance bottlenecks in large forms with 50+ fields.
-2. **Uncontrolled Refs (`react-hook-form`)**: Excellent performance via DOM refs, but dynamic deeply nested arrays, cross-field validation dependencies, and multi-framework setups can become complex.
+**TanStack Form** (`@tanstack/react-form`) is a headless, framework-agnostic, deeply type-safe form library. While React Hook Form achieves performance through uncontrolled DOM refs, TanStack Form uses a **granular observable store**: each `<form.Field>` or `useField` subscribes only to its own field slice via `useSyncExternalStore`. Typing in Field A re-renders **only Field A** — sibling fields and the parent form never re-render.
 
-**TanStack Form** (`@tanstack/react-form`) is a modern, headless, type-safe form management library created by Tanner Linsley and the TanStack team.
-
-Key Architectural Pillars:
-- **Headless & Framework-Agnostic**: Core state engine is pure TypeScript; bindings exist for React, Vue, Solid, Svelte, and Angular.
-- **Granular Reactivity**: Subscribes to state updates at the individual **Field** level (`<form.Field name="email">`). When the user types in the email field, **only** the email input re-renders; the rest of the form stays completely idle.
-- **Full TypeScript Type Safety**: Field names, values, array indexes, and validation rules are strictly typed and auto-completed directly from your form's schema or initial values.
-- **First-Class Schema Validation**: Adapters for Zod, Valibot, Yup, and ArkType.
-
-```
-Traditional React Controlled Form (Laggy):
-User types in Field A ──► Entire <FormComponent> Re-renders! (All 50 fields re-evaluate!)
-
-TanStack Form Granular Subscriptions (Optimal):
-User types in Field A ──► Store emits update to Field A subscriber only!
-                          ├──► <form.Field name="fieldA"> Re-renders (Instant)
-                          └──► All other fields (B, C, D... Z) DO NOT RE-RENDER!
+```text
+User types in Field A ──▶ FormApi observable store updates 'fieldA'
+                             ├──▶ Field A subscriber re-renders (useSyncExternalStore)
+                             └──▶ Fields B, C, ... Z skip React render completely
 ```
 
-### When to Use
-- Complex enterprise forms: dynamic nested field arrays, multi-step wizards, conditional dependencies.
-- Large forms (20+ inputs) where typing latency must remain at 0ms.
-- Applications already utilizing the TanStack ecosystem (TanStack Query, TanStack Table, TanStack Router).
-
-### When NOT to Use
-- Simple 2-field login forms (use native React 19 Form Actions or basic `useActionState`).
-- Static forms without dynamic validation where zero-dependency HTML inputs suffice.
+In our layered architecture:
+- **`domain/`**: Pure Zod v4 schemas (Standard Schema compliant).
+- **`model/`**: `useForm` (from `@tanstack/react-form`) + `useField` / `useStore` adapters returning plain `{ value, onChange, onBlur, errors }` props.
+- **`ui/`**: Pure presentational components receiving plain field props — zero `@tanstack/react-form` or `zod` imports.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Core Concepts
-1. **`useForm` Hook**: Initializes the form state controller with `defaultValues` and `onSubmit`.
-2. **`<form.Field>` Component**: A render-prop component that subscribes strictly to that specific field's state (value, errors, dirty, touched).
-3. **`form.Subscribe`**: Subscribes to form-level meta states (such as `canSubmit`, `isSubmitting`, `isDirty`) without re-rendering form inputs.
+### Core Primitives
+1. **`useForm({ defaultValues, validators, onSubmit })`**: Creates the `FormApi` store. In v1.x, Zod v4 schemas pass directly to `validators: { onChange: MySchema }` or `onBlur: MySchema` via Standard Schema.
+2. **`<form.Field name="..." />` / `useField({ form, name })`**: Subscribes to a single field's `{ value, meta: { errors, isTouched, isValidating } }` and exposes `handleChange` / `handleBlur`.
+3. **`<form.Subscribe selector={(s) => [s.canSubmit, s.isSubmitting]} />` / `useStore(form.store, selector)`**: Subscribes to form-level meta slices without re-rendering inputs.
+4. **Dynamic arrays (`mode="array"`)**: Exposes `pushValue`, `removeValue`, and strictly typed `members[${idx}].email` paths.
 
-### Comparison Table: React 19 Actions vs React Hook Form vs TanStack Form
-| Feature | React 19 Native Actions | React Hook Form | TanStack Form |
-| :--- | :---: | :---: | :---: |
-| **Dependencies** | Zero (Built-in) | External library | External library |
-| **Re-render Scope** | Transition-based | Ref-based / uncontrolled | Granular field-level subscriptions |
-| **Type Safety** | Manual / FormData | Good | Exceptional / Deeply inferred |
-| **Framework Agnostic**| React only | React only | React, Solid, Vue, Svelte |
-| **Schema Adapters** | Manual safeParse | `@hookform/resolvers` | `@tanstack/zod-form-adapter` |
-| **Best For** | Standard mutations | High performance SPAs | Complex enterprise apps |
+### Technical Characteristics Table
+
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Store mutations run synchronously in event handlers; `useSyncExternalStore` schedules targeted renders |
+| **Batching Semantics** | Store updates batch inside React 19 event handlers |
+| **StrictMode Behavior** | Observable store + `useSyncExternalStore` handle StrictMode double-mounts cleanly |
+| **React Compiler Impact** | `useField` / `useStore` + pure `ui/` views memoize cleanly |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Creating a typed form with validation and field subscriptions.
+### Example 1: Basic `useForm` with Standard Schema (Zod v4.6)
 
-```tsx
-import React from 'react';
+```ts
+// model/useTanStackLogin.ts — No @tanstack/zod-form-adapter needed in v1 + Zod v4!
 import { useForm } from '@tanstack/react-form';
-
-export function SimpleUserForm() {
-  const form = useForm({
-    defaultValues: {
-      username: '',
-      email: '',
-    },
-    onSubmit: async ({ value }) => {
-      console.log('Submitted values:', value);
-    },
-  });
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        form.handleSubmit();
-      }}
-      className="p-4 border rounded max-w-sm space-y-3"
-    >
-      <form.Field
-        name="username"
-        validators={{
-          onChange: ({ value }) =>
-            value.length < 3 ? 'Username must be at least 3 characters' : undefined,
-        }}
-      >
-        {(field) => (
-          <div>
-            <label className="text-xs font-bold block mb-1">Username</label>
-            <input
-              value={field.state.value}
-              onBlur={field.handleBlur}
-              onChange={(e) => field.handleChange(e.target.value)}
-              className="border p-2 text-sm w-full rounded"
-            />
-            {field.state.meta.errors.length > 0 && (
-              <span className="text-xs text-red-500 mt-1 block">
-                {field.state.meta.errors.join(', ')}
-              </span>
-            )}
-          </div>
-        )}
-      </form.Field>
-
-      <form.Field name="email">
-        {(field) => (
-          <div>
-            <label className="text-xs font-bold block mb-1">Email</label>
-            <input
-              type="email"
-              value={field.state.value}
-              onBlur={field.handleBlur}
-              onChange={(e) => field.handleChange(e.target.value)}
-              className="border p-2 text-sm w-full rounded"
-            />
-          </div>
-        )}
-      </form.Field>
-
-      <form.Subscribe selector={(state) => [state.canSubmit, state.isSubmitting]}>
-        {([canSubmit, isSubmitting]) => (
-          <button
-            type="submit"
-            disabled={!canSubmit || isSubmitting}
-            className="w-full bg-zinc-900 text-white py-2 rounded text-xs font-semibold disabled:opacity-50"
-          >
-            {isSubmitting ? 'Submitting...' : 'Register'}
-          </button>
-        )}
-      </form.Subscribe>
-    </form>
-  );
-}
-```
-Output:
-```
-// As user types in username: only username re-renders. Submit button enables only when valid.
-```
-
-### Example 2: Production / Real-World Integration
-Zod validation integration with `@tanstack/zod-form-adapter`.
-
-```tsx
-import React from 'react';
-import { useForm } from '@tanstack/react-form';
-import { zodValidator } from '@tanstack/zod-form-adapter';
 import { z } from 'zod';
 
-const RegistrationSchema = z.object({
-  fullName: z.string().min(2, 'Name is required'),
-  age: z.number().min(18, 'Must be at least 18 years old'),
-  newsletter: z.boolean(),
+const LoginSchema = z.object({
+  email: z.email('Enter a valid email'),
+  password: z.string().min(8, 'At least 8 characters'),
 });
 
-export function ZodValidatedForm() {
-  const form = useForm({
-    defaultValues: {
-      fullName: '',
-      age: 18,
-      newsletter: true,
-    },
-    validatorAdapter: zodValidator(),
-    validators: {
-      onChange: RegistrationSchema,
-    },
+export function useTanStackLogin(onSuccess: (v: z.infer<typeof LoginSchema>) => Promise<void>) {
+  return useForm({
+    defaultValues: { email: '', password: '' },
+    validators: { onChange: LoginSchema },
     onSubmit: async ({ value }) => {
-      await new Promise((r) => setTimeout(r, 800));
-      alert(`Registered: ${JSON.stringify(value)}`);
+      await onSuccess(value);
     },
   });
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        form.handleSubmit();
-      }}
-      className="p-6 border rounded-xl max-w-md space-y-4"
-    >
-      <h3 className="font-bold text-sm">Member Registration</h3>
-
-      <form.Field name="fullName">
-        {(field) => (
-          <div>
-            <label className="text-xs font-semibold block mb-1">Full Name</label>
-            <input
-              value={field.state.value}
-              onChange={(e) => field.handleChange(e.target.value)}
-              className="border p-2 text-sm w-full rounded"
-            />
-            {field.state.meta.errors.length > 0 && (
-              <span className="text-xs text-red-500">{field.state.meta.errors[0]?.message}</span>
-            )}
-          </div>
-        )}
-      </form.Field>
-
-      <form.Field name="age">
-        {(field) => (
-          <div>
-            <label className="text-xs font-semibold block mb-1">Age</label>
-            <input
-              type="number"
-              value={field.state.value}
-              onChange={(e) => field.handleChange(Number(e.target.value))}
-              className="border p-2 text-sm w-24 rounded"
-            />
-            {field.state.meta.errors.length > 0 && (
-              <span className="text-xs text-red-500 block">{field.state.meta.errors[0]?.message}</span>
-            )}
-          </div>
-        )}
-      </form.Field>
-
-      <form.Field name="newsletter">
-        {(field) => (
-          <label className="flex items-center gap-2 text-xs cursor-pointer">
-            <input
-              type="checkbox"
-              checked={field.state.value}
-              onChange={(e) => field.handleChange(e.target.checked)}
-            />
-            Receive weekly product updates
-          </label>
-        )}
-      </form.Field>
-
-      <form.Subscribe selector={(state) => [state.isSubmitting]}>
-        {([isSubmitting]) => (
-          <button
-            type="submit"
-            disabled={isSubmitting}
-            className="w-full bg-blue-600 text-white py-2 rounded text-xs font-bold"
-          >
-            {isSubmitting ? 'Registering...' : 'Complete Sign Up'}
-          </button>
-        )}
-      </form.Subscribe>
-    </form>
-  );
 }
 ```
 Output:
-```
-// Strict validation powered by Zod; field errors update instantaneously without lag.
+```text
+Setting invalid email marks form.state.isValid = false immediately; valid submit passes typed { email, password }.
 ```
 
-### Example 3: Edge Case / Dynamic Field Arrays (Add / Remove Items)
-Managing a dynamic list of team members with push and remove actions.
+### Example 2: Realistic Layered Separation (`domain/` + `model/` + `ui/`)
+
+```ts
+// domain/memberSchema.ts
+import { z } from 'zod';
+export const MemberSchema = z.object({
+  fullName: z.string().trim().min(2, 'Name is required'),
+  age: z.number().int().min(18, 'Must be 18 or older'),
+});
+export type MemberValues = z.infer<typeof MemberSchema>;
+```
 
 ```tsx
-import React from 'react';
-import { useForm } from '@tanstack/react-form';
+// ui/MemberFormView.tsx — Pure UI (zero @tanstack/react-form or zod imports)
+import type { FormEvent } from 'react';
 
-export function TeamInviteForm() {
-  const form = useForm({
-    defaultValues: {
-      teamName: 'Core Engineering',
-      members: [{ name: '', email: '' }],
-    },
-    onSubmit: async ({ value }) => {
-      console.log('Inviting members:', value);
-    },
-  });
+export interface MemberFormViewProps {
+  fullName: string;
+  fullNameError?: string;
+  age: number;
+  ageError?: string;
+  canSubmit: boolean;
+  isSubmitting: boolean;
+  onFullNameChange: (v: string) => void;
+  onAgeChange: (v: number) => void;
+  onBlur: () => void;
+  onSubmit: (e: FormEvent<HTMLFormElement>) => void;
+}
 
+export function MemberFormView(p: MemberFormViewProps) {
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        form.handleSubmit();
-      }}
-      className="p-6 border rounded-xl max-w-lg space-y-4"
-    >
-      <h3 className="font-bold text-base">Invite Team Members</h3>
+    <form onSubmit={p.onSubmit} noValidate>
+      <label htmlFor="full-name">Full Name</label>
+      <input
+        id="full-name"
+        value={p.fullName}
+        onBlur={p.onBlur}
+        onChange={(e) => p.onFullNameChange(e.target.value)}
+        aria-invalid={Boolean(p.fullNameError)}
+      />
+      {p.fullNameError && <p role="alert">{p.fullNameError}</p>}
 
-      <form.Field name="teamName">
-        {(field) => (
-          <div>
-            <label className="text-xs font-bold block mb-1">Team Name</label>
-            <input
-              value={field.state.value}
-              onChange={(e) => field.handleChange(e.target.value)}
-              className="border p-2 text-sm w-full rounded"
-            />
-          </div>
-        )}
-      </form.Field>
+      <label htmlFor="age">Age</label>
+      <input
+        id="age"
+        type="number"
+        value={p.age}
+        onBlur={p.onBlur}
+        onChange={(e) => p.onAgeChange(Number(e.target.value))}
+        aria-invalid={Boolean(p.ageError)}
+      />
+      {p.ageError && <p role="alert">{p.ageError}</p>}
 
-      {/* Dynamic Array Field */}
-      <form.Field name="members" mode="array">
-        {(field) => (
-          <div className="space-y-3">
-            <div className="flex justify-between items-center">
-              <label className="text-xs font-bold">Members ({field.state.value.length})</label>
-              <button
-                type="button"
-                onClick={() => field.pushValue({ name: '', email: '' })}
-                className="text-xs text-blue-600 font-semibold"
-              >
-                + Add Member
-              </button>
-            </div>
-
-            {field.state.value.map((_, idx) => (
-              <div key={idx} className="flex gap-2 items-center">
-                <form.Field name={`members[${idx}].name`}>
-                  {(subField) => (
-                    <input
-                      placeholder="Name"
-                      value={subField.state.value}
-                      onChange={(e) => subField.handleChange(e.target.value)}
-                      className="border p-1.5 text-xs rounded flex-1"
-                    />
-                  )}
-                </form.Field>
-
-                <form.Field name={`members[${idx}].email`}>
-                  {(subField) => (
-                    <input
-                      placeholder="Email"
-                      value={subField.state.value}
-                      onChange={(e) => subField.handleChange(e.target.value)}
-                      className="border p-1.5 text-xs rounded flex-1"
-                    />
-                  )}
-                </form.Field>
-
-                <button
-                  type="button"
-                  disabled={field.state.value.length <= 1}
-                  onClick={() => field.removeValue(idx)}
-                  className="text-xs text-red-500 hover:text-red-700 disabled:opacity-30"
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </form.Field>
-
-      <button type="submit" className="w-full bg-black text-white py-2 rounded text-xs font-bold">
-        Send Invites
+      <button type="submit" disabled={!p.canSubmit || p.isSubmitting}>
+        {p.isSubmitting ? 'Saving...' : 'Register'}
       </button>
     </form>
   );
 }
 ```
-Output:
+
+```ts
+// model/useMemberViewModel.ts — Bridges TanStack Form store to pure ui/ props
+import { useForm, useStore } from '@tanstack/react-form';
+import { MemberSchema, type MemberValues } from '../domain/memberSchema';
+
+export function useMemberViewModel(saveMember: (v: MemberValues) => Promise<void>) {
+  const form = useForm({
+    defaultValues: { fullName: '', age: 18 },
+    validators: { onBlur: MemberSchema },
+    onSubmit: async ({ value }) => saveMember(value),
+  });
+
+  const state = useStore(form.store, (s) => ({
+    fullName: s.values.fullName,
+    age: s.values.age,
+    canSubmit: s.canSubmit,
+    isSubmitting: s.isSubmitting,
+    fullNameError: s.fieldMeta.fullName?.errors[0]?.toString(),
+    ageError: s.fieldMeta.age?.errors[0]?.toString(),
+  }));
+
+  return {
+    ...state,
+    onFullNameChange: (v: string) => form.setFieldValue('fullName', v),
+    onAgeChange: (v: number) => form.setFieldValue('age', v),
+    onBlur: () => form.validateAllFields('blur'),
+    onSubmit: (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void form.handleSubmit();
+    },
+  };
+}
 ```
-// Adding/removing team member rows updates array state cleanly with deep type inference.
+Output:
+```text
+ui/MemberFormView stays 100% framework-free while model/useMemberViewModel owns TanStack Form state.
 ```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Forgetting `e.preventDefault()` and `e.stopPropagation()` when wiring `<form onSubmit>`.
+### Example 3: Edge Case — Cross-Field Listener (`onChangeListenTo`)
 
 ```tsx
-// ❌ WRONG: Default browser form submit causes whole page to reload!
-<form onSubmit={() => form.handleSubmit()}>
-  {/* BUG: Browser performs standard HTTP GET/POST, refreshing the page and losing state! */}
-</form>
+<form.Field
+  name="confirm"
+  validators={{
+    onChangeListenTo: ['password'],
+    onChange: ({ value, fieldApi }) =>
+      value !== fieldApi.form.getFieldValue('password') ? 'Passwords do not match' : undefined,
+  }}
+>
+  {(field) => (
+    <input
+      type="password"
+      value={field.state.value}
+      onChange={(e) => field.handleChange(e.target.value)}
+    />
+  )}
+</form.Field>
+```
+Output:
+```text
+Editing "password" automatically re-runs the "confirm" field validator via onChangeListenTo.
+```
 
-// ✅ REMEDIATION: Intercept event before invoking form.handleSubmit()!
+### Example 4: Failure Mode & Fix — Forgetting `e.preventDefault()` on `<form onSubmit>`
+
+```tsx
+// ❌ BAD: Browser performs native HTTP GET/POST reload and wipes form state
+<form onSubmit={() => form.handleSubmit()}>...</form>
+
+// ✅ FIX: Prevent default & stop propagation before calling form.handleSubmit()
 <form
   onSubmit={(e) => {
     e.preventDefault();
     e.stopPropagation();
-    form.handleSubmit();
+    void form.handleSubmit();
   }}
 >
 ```
 Output:
-```
-// Form handles submission in memory without browser page refresh.
+```text
+Form submits in memory through TanStack Form's async onSubmit handler without page reload.
 ```
 
-### Example 5: Idiomatic Modern React 19 Integration
-Bridging TanStack Form with React 19 Actions.
+### Example 5: Modern Pattern — Debounced Async Field Validation (`onChangeAsyncDebounceMs`)
 
 ```tsx
-import React, { startTransition } from 'react';
-import { useForm } from '@tanstack/react-form';
-
-async function serverSaveAction(data: { title: string }) {
-  await new Promise((r) => setTimeout(r, 600));
-  return { id: 'post_100', ...data };
-}
-
-export function ActionBridgedForm() {
-  const form = useForm({
-    defaultValues: { title: '' },
-    onSubmit: async ({ value }) => {
-      // Execute within React 19 Action Transition!
-      startTransition(async () => {
-        const res = await serverSaveAction(value);
-        console.log('Saved via Action:', res);
-      });
+<form.Field
+  name="username"
+  validators={{
+    onChangeAsyncDebounceMs: 400,
+    onChangeAsync: async ({ value, signal }) => {
+      const ok = await checkUsername(value, signal);
+      return ok ? undefined : 'Username already taken';
     },
-  });
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        form.handleSubmit();
-      }}
-      className="p-4 border rounded max-w-xs"
-    >
-      <form.Field name="title">
-        {(field) => (
-          <input
-            value={field.state.value}
-            onChange={(e) => field.handleChange(e.target.value)}
-            placeholder="Post Title..."
-            className="border p-1.5 text-xs w-full rounded mb-2"
-          />
-        )}
-      </form.Field>
-      <button type="submit" className="bg-zinc-900 text-white w-full py-1 text-xs rounded font-medium">
-        Submit via Action
-      </button>
-    </form>
-  );
-}
+  }}
+>
+  {(field) => (
+    <div>
+      <input value={field.state.value} onChange={(e) => field.handleChange(e.target.value)} />
+      {field.state.meta.isValidating && <span>Checking...</span>}
+    </div>
+  )}
+</form.Field>
 ```
 Output:
-```
-// Client-side TanStack Form coordinates cleanly with React 19 Action Transition pipeline.
+```text
+Built-in debounce + AbortSignal cancels stale async checks automatically when the user keeps typing.
 ```
 
 ---
@@ -447,70 +249,62 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Re-rendering the entire form on input change** | Subscribing at the root `<form>` level instead of inside `<form.Field>`. | Isolate field UI inside `<form.Field>` render props. |
-| **Forgetting `e.preventDefault()` in `onSubmit`** | Causes standard browser HTTP reload. | Always call `e.preventDefault()` before `form.handleSubmit()`. |
-| **Typing array field names manually with typos** | `members[0].emial` causes runtime misses. | Rely on TypeScript path autocomplete for field names. |
-| **Using controlled `useState` alongside TanStack Form** | Creates duplicate sources of truth and desynchronization. | Let TanStack Form own the field state completely. |
-| **Un-memoized schema adapters** | Recreating `zodValidator()` on every render pass. | Declare schema adapter once outside the component or with `useMemo`. |
-| **Ignoring field `onBlur` handlers** | Form cannot track whether a field was touched, causing premature error displays. | Always pass `onBlur={field.handleBlur}` to inputs. |
+| **Forgetting `e.preventDefault()` in `onSubmit`** | Triggers full browser page reload. | Always call `e.preventDefault(); e.stopPropagation(); void form.handleSubmit();`. |
+| **Subscribing to all `form.store` values at root** | Re-renders the entire form on every keystroke, losing granular reactivity. | Use `<form.Field>` or fine-grained `useStore` selectors per leaf. |
+| **Omitting `onBlur={field.handleBlur}`** | `isTouched` never flips to `true`, breaking blur-based validation. | Always wire `onBlur={field.handleBlur}` (or `onBlur` callback). |
+| **Duplicating state in `useState` alongside `useForm`** | Creates two sources of truth that drift out of sync. | Let TanStack Form's `FormApi` store own all field values. |
+| **Installing legacy `@tanstack/zod-form-adapter` for Zod v4** | Unnecessary in TanStack Form v1+ with Standard Schema support. | Pass Zod v4 schemas directly to `validators: { onChange: Schema }`. |
+| **Importing `@tanstack/react-form` inside `ui/`** | Couples presentational components to TanStack Form. | Keep `useForm`/`useStore` in `model/` and pass plain props to `ui/`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside `@tanstack/react-form`:
-1. The `useForm` hook creates an instance of `FormApi`—a framework-agnostic observable state store.
-2. The store maintains a map of individual `FieldApi` instances keyed by field paths (e.g. `'address.zip'`).
-3. When `<form.Field name="address.zip">` mounts:
-   - It registers a granular listener on that specific `FieldApi`.
-   - It uses `useSyncExternalStore` internally to subscribe to field snapshot changes.
-4. When `field.handleChange(val)` is called:
-   - The field updates its internal store and notifies only its own subscribers.
-   - Sibling fields do not receive notifications and skip React render passes entirely.
+`useForm` instantiates a framework-agnostic `FormApi` class backed by `@tanstack/store`. Each `<form.Field>` or `useField` hook binds to a specific `FieldApi` path via React's `useSyncExternalStore`. When `field.handleChange(val)` executes, `FormApi` updates only that path in the store and notifies listeners whose selected slice changed (using structural/referential comparison), leaving sibling field Fibers completely unscheduled.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Benchmark Performance**: Renders 100+ field forms at 60 FPS typing speed.
-- **Bundle Footprint**: ~5KB gzipped core.
-- **React Compiler**: The React Compiler optimizes `<form.Field>` render-prop functions automatically, caching JSX elements between keystrokes.
+- **Granular renders**: Scales to 100+ field enterprise tables at 60 FPS because only the active field re-renders.
+- **Bundle**: ~5 kB gzipped core; zero adapter package needed when using Standard Schema (Zod v4, Valibot).
+- **React Compiler 1.0**: Auto-memoizes `<form.Field>` children and pure `ui/` views.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **`aria-invalid`**: Bind directly to `aria-invalid={field.state.meta.errors.length > 0}`.
-- **`aria-describedby`**: Link error spans dynamically when `field.state.meta.errors.length > 0` to notify screen readers of validation failures.
+- Wire `aria-invalid={field.state.meta.errors.length > 0}` and `aria-describedby` to error spans with `role="alert"`.
+- Show `field.state.meta.isValidating` status politely (`aria-live="polite"`) during async checks.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing TanStack Form with Vitest and `@testing-library/react`:
-
-```tsx
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+```ts
+import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
-import React from 'react';
-import { SimpleUserForm } from './SimpleUserForm';
+import { useTanStackLogin } from './model/useTanStackLogin';
 
-describe('TanStack Form', () => {
-  it('validates username length on change', async () => {
-    const user = userEvent.setup();
-    render(<SimpleUserForm />);
+describe('useTanStackLogin', () => {
+  it('validates with Zod v4 Standard Schema and submits valid values', async () => {
+    const onSuccess = vi.fn(async () => {});
+    const { result } = renderHook(() => useTanStackLogin(onSuccess));
 
-    const input = screen.getByLabelText(/username/i);
-    await user.type(input, 'al');
+    act(() => result.current.setFieldValue('email', 'bad-email'));
+    expect(result.current.state.isValid).toBe(false);
 
-    // Validation error appears
-    expect(await screen.findByText(/username must be at least 3 characters/i)).toBeInTheDocument();
+    act(() => {
+      result.current.setFieldValue('email', 'ada@example.com');
+      result.current.setFieldValue('password', 'supersecret123');
+    });
 
-    await user.type(input, 'ex');
-    // Error disappears
-    await waitFor(() => {
-      expect(screen.queryByText(/username must be at least 3 characters/i)).not.toBeInTheDocument();
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+    expect(onSuccess).toHaveBeenCalledWith({
+      email: 'ada@example.com',
+      password: 'supersecret123',
     });
   });
 });
@@ -520,77 +314,74 @@ describe('TanStack Form', () => {
 
 ## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | Behavior / API Status | Migration Notes |
+| Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **TanStack Form v0.1 - v0.20** | Early preview versions; experimental API. | Transitioned to stable architecture. |
-| **TanStack Form v0.30+** | Full React 18 & 19 compatibility; `useSyncExternalStore` engine. | Recommended for modern enterprise forms. |
+| **TanStack Form v0.x** | Required `@tanstack/zod-form-adapter` (`zodValidator()`). | Upgrade to v1.x. |
+| **TanStack Form v1.x (React 18/19)** | Stable API, `useSyncExternalStore` engine, native Standard Schema support for Zod v4. | Remove `zodValidator()` adapter; pass Zod v4 schemas directly to `validators`. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Client-Side Schema Spoofing**: Remember that client-side Zod validation can be bypassed by manual API requests; always repeat validation on backend endpoints.
-2. **Deep Field Path Injection**: Ensure field paths passed to `name` come from trusted source code rather than unvalidated user input.
+- **Validate on the server**: Client-side `validators` only improve UX; re-run the shared `domain/` Zod schema on the backend.
+- **Trusted field paths**: Never construct `name` paths dynamically from untrusted user input.
 
 ---
 
 ## 11. Real-World Case Study
 
-### High-Density ERP Inventory Manager
-
-An enterprise warehouse inventory management screen allowed editing 200 items in a single table form. With standard React controlled state, typing in any cell triggered a 75ms frame drop. Refactoring to TanStack Form reduced frame render time to **1.8ms per keystroke** because only the active table cell re-rendered.
+An enterprise ERP inventory grid with 180 editable cells per screen suffered 75 ms typing lag under root-level `useState`. Migrating form state to TanStack Form in `model/` with per-cell subscriptions cut keystroke frame time to **< 2 ms** while keeping `ui/` table cells pure and testable with props only.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. How does TanStack Form prevent whole-form re-renders on every keystroke?</summary>
+<summary>1. How does TanStack Form achieve zero unnecessary re-renders?</summary>
 
-TanStack Form uses granular subscriptions via `useSyncExternalStore`. Instead of storing all form state in a single component-level `useState`, the core `FormApi` manages an observable store where each field has its own `FieldApi`. `<form.Field>` subscribes only to its specific field. When that field changes, only that specific `<form.Field>` component re-renders.
+It stores state in a framework-agnostic observable store (`FormApi`) and uses `useSyncExternalStore` inside `<form.Field>` / `useField` / `useStore` so each component re-renders only when its own subscribed slice changes.
 </details>
 
 <details>
-<summary>2. What is the difference between TanStack Form and React Hook Form?</summary>
+<summary>2. How does TanStack Form differ from React Hook Form?</summary>
 
-- **React Hook Form**: Built primarily around uncontrolled DOM inputs using `ref`. React-specific. Very fast.
-- **TanStack Form**: Headless and framework-agnostic. Uses an observable state store with granular field subscriptions. Provides deeper TypeScript type inference across nested paths and dynamic arrays.
+React Hook Form relies on uncontrolled DOM `ref`s and React-only hooks. TanStack Form is headless and framework-agnostic, manages controlled values through an observable store with granular subscriptions, and offers deep TypeScript path inference across nested arrays.
 </details>
 
 <details>
-<summary>3. What is the purpose of `form.Subscribe`?</summary>
+<summary>3. Do you need `@tanstack/zod-form-adapter` with TanStack Form v1 and Zod v4?</summary>
 
-`form.Subscribe` is a helper component that allows you to subscribe to specific sliced meta states (such as `isSubmitting`, `canSubmit`, `isDirty`) without re-rendering the surrounding form elements.
+No. TanStack Form v1 implements the Standard Schema specification natively, and Zod v4 schemas implement Standard Schema, so you can pass a Zod schema directly to `validators: { onChange: Schema }`.
 </details>
 
 <details>
-<summary>4. How does TanStack Form integrate with validation libraries like Zod?</summary>
+<summary>4. What is `form.Subscribe` (or `useStore`) used for?</summary>
 
-Via validator adapters (e.g. `@tanstack/zod-form-adapter`). You pass `validatorAdapter: zodValidator()` and supply your Zod schema to `validators.onChange` or `validators.onBlur`.
+It subscribes to a narrow slice of form metadata (like `[state.canSubmit, state.isSubmitting]`) so only the submit button re-renders when validity or pending state changes.
 </details>
 
 <details>
-<summary>5. How are dynamic field arrays handled in TanStack Form?</summary>
+<summary>5. How do cross-field dependencies work in TanStack Form?</summary>
 
-By passing `mode="array"` to `<form.Field name="items">`. The render prop receives array helper methods like `field.pushValue(newItem)` and `field.removeValue(index)`, and subfields can be accessed via template paths: `<form.Field name={items[${idx}].name}>`.
+Pass `onChangeListenTo: ['password']` in a field's `validators` object and read `fieldApi.form.getFieldValue('password')` inside `onChange`.
 </details>
 
 <details>
-<summary>6. Can TanStack Form be used alongside React 19 Actions?</summary>
+<summary>6. How are dynamic arrays handled?</summary>
 
-Yes. In the form's `onSubmit` callback, you can wrap your mutation in `startTransition` or dispatch to a React 19 Server Action seamlessly.
+Use `mode="array"` on `<form.Field name="members">`, which provides `field.pushValue(...)` and `field.removeValue(index)`, with type-safe nested paths like `members[${idx}].email`.
 </details>
 
 <details>
-<summary>7. What is the difference between `onChange` and `onBlur` validators?</summary>
+<summary>7. Why must `<form onSubmit>` call `e.preventDefault()` and `e.stopPropagation()`?</summary>
 
-`onChange` validates on every keystroke as the user types (good for immediate feedback like password strength). `onBlur` validates only when the user navigates away from the field (good for checking email uniqueness or preventing premature error displays).
+TanStack Form's `form.handleSubmit()` takes no DOM event; without `e.preventDefault()`, the browser executes a native HTTP form submission and reloads the page.
 </details>
 
 <details>
-<summary>8. Does TanStack Form support SSR and hydration?</summary>
+<summary>8. How does TanStack Form handle async validation race conditions?</summary>
 
-Yes. Initial form values render deterministically on the server, and `useSyncExternalStore` hydrates the observable store on the client without hydration mismatches.
+Built-in `onChangeAsyncDebounceMs` debounces keystrokes and passes an `AbortSignal` (`{ value, signal }`) to `onChangeAsync`, automatically aborting stale requests when the user types again.
 </details>
 
 ---
@@ -598,274 +389,149 @@ Yes. Initial form values render deterministically on the server, and `useSyncExt
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Basic Password Match Form</summary>
+<summary>Exercise 1 (Easy): Standard Schema Zod Login</summary>
 
-**Specification**: Build a form with password and confirm password fields, validating that they match before enabling submit.
+Create a `useForm` hook using Zod v4 directly in `validators.onChange`.
 
-```tsx
-import React from 'react';
+```ts
 import { useForm } from '@tanstack/react-form';
+import { z } from 'zod';
 
-export function PasswordMatchForm() {
-  const form = useForm({
-    defaultValues: { password: '', confirm: '' },
-    onSubmit: async ({ value }) => alert('Passwords match!'),
+const Schema = z.object({ email: z.email('Invalid email'), password: z.string().min(8) });
+
+export function useQuickLogin(onSubmit: (v: z.infer<typeof Schema>) => Promise<void>) {
+  return useForm({
+    defaultValues: { email: '', password: '' },
+    validators: { onChange: Schema },
+    onSubmit: async ({ value }) => onSubmit(value),
   });
-
-  return (
-    <form onSubmit={(e) => { e.preventDefault(); form.handleSubmit(); }} className="p-4 border rounded max-w-xs space-y-2">
-      <form.Field name="password">
-        {(field) => (
-          <input
-            type="password"
-            placeholder="Password"
-            value={field.state.value}
-            onChange={(e) => field.handleChange(e.target.value)}
-            className="border p-1.5 text-xs w-full"
-          />
-        )}
-      </form.Field>
-
-      <form.Field
-        name="confirm"
-        validators={{
-          onChangeListenTo: ['password'],
-          onChange: ({ value, fieldApi }) => {
-            if (value !== fieldApi.form.getFieldValue('password')) {
-              return 'Passwords do not match';
-            }
-          },
-        }}
-      >
-        {(field) => (
-          <div>
-            <input
-              type="password"
-              placeholder="Confirm Password"
-              value={field.state.value}
-              onChange={(e) => field.handleChange(e.target.value)}
-              className="border p-1.5 text-xs w-full"
-            />
-            {field.state.meta.errors[0] && <p className="text-red-500 text-xs mt-1">{field.state.meta.errors[0]}</p>}
-          </div>
-        )}
-      </form.Field>
-
-      <button type="submit" className="bg-black text-white px-3 py-1 text-xs rounded w-full">Set Password</button>
-    </form>
-  );
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Async Username Uniqueness Check</summary>
+<summary>Exercise 2 (Easy): `form.Subscribe` Submit Button</summary>
 
-**Specification**: Validate that a username is unique via a debounced async validator.
+Render a submit button that only re-renders when `canSubmit` or `isSubmitting` changes.
 
 ```tsx
-import React from 'react';
-import { useForm } from '@tanstack/react-form';
+<form.Subscribe selector={(s) => [s.canSubmit, s.isSubmitting] as const}>
+  {([canSubmit, isSubmitting]) => (
+    <button type="submit" disabled={!canSubmit || isSubmitting}>
+      {isSubmitting ? 'Saving...' : 'Save'}
+    </button>
+  )}
+</form.Subscribe>
+```
+</details>
 
-export function AsyncUsernameForm() {
-  const form = useForm({
-    defaultValues: { username: '' },
-    onSubmit: async () => {},
-  });
+<details>
+<summary>Exercise 3 (Medium): Cross-Field Password Confirmation</summary>
 
-  return (
-    <form.Field
-      name="username"
-      validators={{
-        onChangeAsyncDebounceMs: 500,
-        onChangeAsync: async ({ value }) => {
-          await new Promise((r) => setTimeout(r, 400));
-          if (['admin', 'root'].includes(value)) {
-            return 'Username already taken';
-          }
-        },
-      }}
-    >
-      {(field) => (
-        <div className="p-2 border rounded max-w-xs">
-          <input
-            placeholder="Choose username..."
-            value={field.state.value}
-            onChange={(e) => field.handleChange(e.target.value)}
-            className="border p-1 text-xs w-full"
-          />
-          {field.state.meta.isValidating && <span className="text-xs text-zinc-400">Checking...</span>}
-          {field.state.meta.errors[0] && <span className="text-xs text-red-500">{field.state.meta.errors[0]}</span>}
+Validate `confirmPassword` whenever `password` or `confirmPassword` changes using `onChangeListenTo`.
+
+```tsx
+<form.Field
+  name="confirmPassword"
+  validators={{
+    onChangeListenTo: ['password'],
+    onChange: ({ value, fieldApi }) =>
+      value !== fieldApi.form.getFieldValue('password') ? 'Must match password' : undefined,
+  }}
+>
+  {(field) => (
+    <input
+      type="password"
+      value={field.state.value}
+      onChange={(e) => field.handleChange(e.target.value)}
+    />
+  )}
+</form.Field>
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Dynamic Team Members Array</summary>
+
+Manage an array of `{ email: string }` rows with `pushValue` and `removeValue`.
+
+```tsx
+<form.Field name="members" mode="array">
+  {(field) => (
+    <div>
+      {field.state.value.map((_, idx) => (
+        <div key={idx}>
+          <form.Field name={`members[${idx}].email`}>
+            {(sub) => (
+              <input value={sub.state.value} onChange={(e) => sub.handleChange(e.target.value)} />
+            )}
+          </form.Field>
+          <button type="button" onClick={() => field.removeValue(idx)}>Remove</button>
         </div>
-      )}
-    </form.Field>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 3 (Medium): Tag Input with Dynamic Additions</summary>
-
-**Specification**: Create a dynamic tag array field where typing text and pressing Enter adds a new tag chip.
-
-```tsx
-import React, { useState } from 'react';
-import { useForm } from '@tanstack/react-form';
-
-export function DynamicTagField() {
-  const [inputVal, setInputVal] = useState('');
-  const form = useForm({
-    defaultValues: { tags: ['frontend', 'react'] },
-    onSubmit: async () => {},
-  });
-
-  return (
-    <form.Field name="tags" mode="array">
-      {(field) => (
-        <div className="p-3 border rounded max-w-sm">
-          <div className="flex flex-wrap gap-1 mb-2">
-            {field.state.value.map((tag, idx) => (
-              <span key={idx} className="bg-zinc-100 text-xs px-2 py-0.5 rounded flex items-center gap-1">
-                {tag}
-                <button type="button" onClick={() => field.removeValue(idx)} className="text-zinc-400 hover:text-black">×</button>
-              </span>
-            ))}
-          </div>
-          <input
-            value={inputVal}
-            placeholder="Add tag and press Enter..."
-            onChange={(e) => setInputVal(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && inputVal.trim()) {
-                e.preventDefault();
-                field.pushValue(inputVal.trim());
-                setInputVal('');
-              }
-            }}
-            className="border p-1 text-xs w-full"
-          />
-        </div>
-      )}
-    </form.Field>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 4 (Medium): Conditional Shipping Address Fields</summary>
-
-**Specification**: Form that reveals shipping address fields only when a "Ship to different address" checkbox is checked.
-
-```tsx
-import React from 'react';
-import { useForm } from '@tanstack/react-form';
-
-export function ShippingToggleForm() {
-  const form = useForm({
-    defaultValues: { billingAddress: '', shipSeparate: false, shippingAddress: '' },
-    onSubmit: async () => {},
-  });
-
-  return (
-    <div className="p-4 border rounded max-w-sm space-y-3">
-      <form.Field name="billingAddress">
-        {(field) => <input placeholder="Billing Address" value={field.state.value} onChange={(e) => field.handleChange(e.target.value)} className="border p-1 text-xs w-full" />}
-      </form.Field>
-
-      <form.Field name="shipSeparate">
-        {(field) => (
-          <label className="text-xs flex items-center gap-2">
-            <input type="checkbox" checked={field.state.value} onChange={(e) => field.handleChange(e.target.checked)} />
-            Ship to different address
-          </label>
-        )}
-      </form.Field>
-
-      <form.Subscribe selector={(s) => s.values.shipSeparate}>
-        {(shipSeparate) =>
-          shipSeparate && (
-            <form.Field name="shippingAddress">
-              {(field) => <input placeholder="Shipping Address" value={field.state.value} onChange={(e) => field.handleChange(e.target.value)} className="border p-1 text-xs w-full" />}
-            </form.Field>
-          )
-        }
-      </form.Subscribe>
-    </div>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 5 (Hard): High-Performance 100-Field Grid</summary>
-
-**Specification**: Render a 100-cell reactive numeric matrix where typing in one cell triggers re-render only in that single cell.
-
-```tsx
-import React from 'react';
-import { useForm } from '@tanstack/react-form';
-
-export function Matrix100Grid() {
-  const initialValues: Record<string, number> = {};
-  for (let i = 0; i < 100; i++) initialValues[`cell_${i}`] = 0;
-
-  const form = useForm({
-    defaultValues: initialValues,
-    onSubmit: async () => {},
-  });
-
-  return (
-    <div className="grid grid-cols-10 gap-1 p-4 border max-w-xl">
-      {Array.from({ length: 100 }).map((_, idx) => (
-        <form.Field key={idx} name={`cell_${idx}`}>
-          {(field) => (
-            <input
-              type="number"
-              value={field.state.value}
-              onChange={(e) => field.handleChange(Number(e.target.value))}
-              className="border text-center text-xs p-1 w-full"
-            />
-          )}
-        </form.Field>
       ))}
+      <button type="button" onClick={() => field.pushValue({ email: '' })}>Add</button>
     </div>
-  );
-}
+  )}
+</form.Field>
 ```
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Custom Reusable Form Input Adapter</summary>
+<summary>Exercise 5 (Hard): Debounced Async Check with `AbortSignal`</summary>
 
-**Specification**: Build a reusable `<TextInput>` component that automatically binds to a TanStack Form field using context or direct field props.
+Wire `onChangeAsyncDebounceMs: 400` and pass `signal` to `fetch`.
 
 ```tsx
-import React from 'react';
-import { type FieldApi } from '@tanstack/react-form';
-
-export function FormInput({
-  field,
-  label,
-}: {
-  field: FieldApi<any, any, any, any>;
-  label: string;
-}) {
-  return (
-    <div className="mb-2">
-      <label className="text-xs font-semibold block mb-0.5">{label}</label>
-      <input
-        value={field.state.value}
-        onBlur={field.handleBlur}
-        onChange={(e) => field.handleChange(e.target.value)}
-        className="border p-1.5 text-xs w-full rounded"
-      />
-      {field.state.meta.errors.length > 0 && (
-        <span className="text-[11px] text-red-500">{field.state.meta.errors.join(', ')}</span>
-      )}
-    </div>
-  );
-}
+<form.Field
+  name="slug"
+  validators={{
+    onChangeAsyncDebounceMs: 400,
+    onChangeAsync: async ({ value, signal }) => {
+      const res = await fetch(`/api/slug?q=${encodeURIComponent(value)}`, { signal });
+      return res.ok ? undefined : 'Slug unavailable';
+    },
+  }}
+>
+  {(field) => (
+    <input value={field.state.value} onChange={(e) => field.handleChange(e.target.value)} />
+  )}
+</form.Field>
 ```
 </details>
+
+<details>
+<summary>Exercise 6 (Hard): Unit-Testing `useTanStackLogin` with `renderHook`</summary>
+
+Test validation and submission without mounting JSX.
+
+```ts
+import { renderHook, act } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
+import { useTanStackLogin } from './model/useTanStackLogin';
+
+describe('useTanStackLogin', () => {
+  it('blocks invalid submit and calls onSuccess when valid', async () => {
+    const onSuccess = vi.fn(async () => {});
+    const { result } = renderHook(() => useTanStackLogin(onSuccess));
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+    expect(onSuccess).not.toHaveBeenCalled();
+
+    act(() => {
+      result.current.setFieldValue('email', 'ada@example.com');
+      result.current.setFieldValue('password', 'password123');
+    });
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: React 19 Form Actions](./07-react-19-form-actions.md) | [Module Index](./README.md) | [Next: Zod Schemas Shared With Forms →](./09-zod-schemas-shared-with-forms.md)

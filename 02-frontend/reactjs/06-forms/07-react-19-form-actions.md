@@ -1,385 +1,256 @@
-# React 19 Form Actions: Native Async Form Handling & Progressive Enhancement
+# React 19 Form Actions
 
 - **Topic**: `06-forms`
 - **React version**: React 19+
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Core React 19 capability; extends HTML `<form>` and `<button>` elements with native action support; zero bundle overhead.
+- **Tested with**: React 19.3, Zod 4.6, Vite 8.4, Vitest 5.1
+- **Bundle / compiler notes**: Built-in `react` / `react-dom` capability (0 B external dependency); `<form action={fn}>` runs inside an async Transition, auto-resets uncontrolled inputs on success, and pairs with `useActionState` and `useFormStatus`.
 
 ---
 
 ## 1. Concept Overview
 
-Form submission has always been a cornerstone of web applications. For years, the standard React approach to handling forms was cumbersome and imperative:
-```tsx
-// Legacy React pattern
-<form onSubmit={(e) => {
-  e.preventDefault();
-  setIsSubmitting(true);
-  try {
-    await submitApi(formData);
-  } finally {
-    setIsSubmitting(false);
-  }
-}}>
+**React 19 Form Actions** let `<form action={fn}>` and `<button formAction={fn}>` accept async JavaScript functions directly — eliminating `e.preventDefault()`, manual `isSubmitting` flags, and imperative `form.reset()` calls for standard forms.
+
+```text
+User submits <form action={formAction}>
+   │
+   ▼
+React starts async Transition
+   ├── useFormStatus() -> pending = true
+   ├── Constructs new FormData(form, submitter)
+   └── Invokes action(prevState, formData)
+          │
+          ├── Success ──▶ Auto-resets uncontrolled inputs; updates state
+          └── Error   ──▶ Preserves user input (return { errors } or Error Boundary)
 ```
 
-This pattern had severe drawbacks:
-1. **Requires JavaScript Hydration**: If the user submits before JavaScript loads, the form reloads the whole page or fails completely.
-2. **Boilerplate Explosion**: Every form needed manual `isSubmitting`, `error`, and `success` state hooks.
-3. **Manual Form Reset**: After successful submission, clearing inputs required manual state reset or imperatively calling `formRef.current.reset()`.
-4. **Multiple Submit Triggers**: Supporting different buttons (e.g. "Save Draft" vs "Publish") required manual click handlers with synthetic event manipulation.
-
-React 19 introduces **Form Actions**. HTML `<form>`, `<input type="submit">`, and `<button>` elements now natively accept **async functions** in their `action` and `formAction` attributes.
-
-React automatically wraps Form Actions in an **asynchronous Transition**:
-- Updates are scheduled in the Transition Lane, keeping other UI interactions responsive.
-- Uncontrolled form inputs are **automatically reset** upon successful action completion.
-- Form pending status is exposed to child components via `useFormStatus`.
-- Progressive Enhancement is supported via server action fallback URLs.
-
-```
-React 19 Form Action Pipeline:
-┌──────────────────────────────────────┐
-│ User clicks <button type="submit">   │
-└──────────────────┬───────────────────┘
-                   │
-                   ▼
-┌──────────────────────────────────────┐
-│ React starts Action Transition       │
-│ • useFormStatus -> pending = true    │
-│ • Captures new FormData(formElement) │
-└──────────────────┬───────────────────┘
-                   │
-                   ▼
-┌──────────────────────────────────────┐
-│ Invokes action(formData)             │
-│ • Runs async network/validation      │
-└──────────────────┬───────────────────┘
-                   │
-         ┌─────────┴─────────┐
-         ▼                   ▼
-    [ Success ]         [ Failure ]
-    • Auto-resets form  • Rejection caught by Error Boundary
-    • pending = false   • Or error state handled in useActionState
-```
-
-### When to Use
-- All standard forms: Login, Registration, Contact, Checkout, Profile settings.
-- Forms requiring multiple submit actions ("Save Draft" vs "Publish").
-- Progressive enhancement scenarios in SSR full-stack frameworks (Next.js, React Router v7).
-
-### When NOT to Use
-- Live search inputs filtering a list synchronously on every keystroke (use standard controlled inputs with `useDeferredValue`).
-- Highly dynamic forms with real-time field-level cross-validation on blur (use TanStack Form or React Hook Form).
+In our layered architecture:
+- **`domain/`**: Pure Zod schemas validating `FormData` via `z.coerce` and `z.flattenError()`.
+- **`api/`**: `ApiClient` interface (or Server Action adapter).
+- **`model/`**: `useActionState` view-model hook returning `{ formAction, isPending, fieldErrors, success }`.
+- **`ui/`**: Pure `<form action={formAction}>` and `<SubmitButton />` (using `useFormStatus` or `isPending` prop) — zero Zod/API imports.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### The Action Signature
-In React 19:
-```ts
-type FormAction = (formData: FormData) => void | Promise<void>;
-```
-When passed directly to `<form action={fn}>`, the function receives a standard browser `FormData` object containing all named form fields.
-
-### Automatic Form Reset
-In React 19, if a `<form>` uses uncontrolled inputs (`<input name="email" defaultValue="..." />`), React will **automatically reset the form inputs** when the action resolves successfully.
-If the action rejects or throws an error, React preserves the user's input so they do not lose their typed data.
-
-### Button-Level `formAction` Overrides
-A single form can contain multiple submit buttons that route to different action handlers:
-```tsx
-<form action={saveDraftAction}>
-  <input name="title" />
-  <button type="submit">Save Draft</button>
-  <button type="submit" formAction={publishAction}>Publish Now</button>
-</form>
-```
+### Core APIs
+1. **`<form action={fn}>`**: Receives `FormData` automatically. Do **not** attach `onSubmit={(e) => e.preventDefault()}` — that cancels the browser submit event and prevents React from invoking `action`.
+2. **`<button formAction={fn}>`**: Overrides the form's `action` for a specific button (e.g., `"Save Draft"` vs. `"Publish"`).
+3. **`useActionState(actionFn, initialState)`** *(replaces Canary `useFormState`)*: Returns `[state, formAction, isPending]`.
+4. **`useFormStatus()`** (from `react-dom`): Reads `{ pending, data, method, action }` from the **parent** `<form>` — must be called in a **child** component rendered *inside* `<form>`, never in the component that renders `<form>`.
 
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Characteristic | Behavior / Specification |
 | :--- | :--- |
 | **Execution Phase** | Async Transition Lane (non-blocking) |
-| **Input Reset** | Automatic on action success (for uncontrolled fields) |
-| **Payload Extraction** | Evaluated via standard `new FormData(form)` |
-| **Context Integration** | Automatically populates `useFormStatus` context |
-| **State Integration** | Pairs with `useActionState` and `useOptimistic` |
-| **Progressive Enhancement**| Falls back to standard HTTP POST before JS hydration |
+| **Batching Semantics** | State updates inside `useActionState` commit atomically when the action resolves |
+| **StrictMode Behavior** | Transitions are interruptible; keep action functions idempotent |
+| **React Compiler Impact** | `useActionState` and `useFormStatus` are fully Compiler-compatible |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Simple contact form with native async action and automatic reset.
+### Example 1: Basic `<form action>` with Automatic Reset
 
 ```tsx
-import React from 'react';
-
-async function sendContactMessage(formData: FormData) {
-  const name = formData.get('name') as string;
-  const message = formData.get('message') as string;
-
-  // Simulate network API call
-  await new Promise((r) => setTimeout(r, 800));
-
-  console.log(`Message from ${name}: "${message}"`);
-}
-
-export function ContactUs() {
-  return (
-    <form action={sendContactMessage} className="p-4 border rounded max-w-sm space-y-3">
-      <h3 className="font-bold text-sm">Contact Support</h3>
-      <input
-        name="name"
-        placeholder="Your Name"
-        required
-        className="w-full border p-2 text-sm rounded"
-      />
-      <textarea
-        name="message"
-        placeholder="How can we help?"
-        required
-        className="w-full border p-2 text-sm rounded"
-      />
-      <button
-        type="submit"
-        className="w-full bg-zinc-900 text-white py-2 rounded text-xs font-semibold"
-      >
-        Submit Message
-      </button>
-    </form>
-  );
-}
-```
-Output:
-```
-// Clicking Submit: form triggers sendContactMessage; on resolution, inputs clear automatically!
-```
-
-### Example 2: Production / Real-World Integration
-Post authoring screen with multiple submit buttons (`formAction` overrides) and pending indicators.
-
-```tsx
-import React, { useState } from 'react';
-import { useFormStatus } from 'react-dom';
-
-function SubmitButtons() {
-  const { pending } = useFormStatus();
-
-  return (
-    <div className="flex justify-end gap-2 pt-2">
-      <button
-        type="submit"
-        disabled={pending}
-        className="px-3 py-1.5 border rounded text-xs font-medium disabled:opacity-50"
-      >
-        {pending ? 'Saving...' : 'Save Draft'}
-      </button>
-      <button
-        type="submit"
-        formAction={publishPostAction}
-        disabled={pending}
-        className="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs font-medium disabled:opacity-50"
-      >
-        {pending ? 'Publishing...' : 'Publish Immediately'}
-      </button>
-    </div>
-  );
-}
-
-async function saveDraftAction(formData: FormData) {
-  await new Promise((r) => setTimeout(r, 600));
-  console.log('Saved draft:', formData.get('title'));
-}
-
-async function publishPostAction(formData: FormData) {
-  await new Promise((r) => setTimeout(r, 900));
-  console.log('Published post:', formData.get('title'));
-}
-
-export function PostEditor() {
-  return (
-    <form action={saveDraftAction} className="p-6 border rounded-xl max-w-md space-y-3">
-      <h2 className="font-bold text-base">New Article</h2>
-      <input
-        name="title"
-        placeholder="Article Title"
-        required
-        className="w-full border p-2 text-sm rounded"
-      />
-      <textarea
-        name="body"
-        placeholder="Article content..."
-        rows={4}
-        required
-        className="w-full border p-2 text-sm rounded"
-      />
-      <SubmitButtons />
-    </form>
-  );
-}
-```
-Output:
-```
-// Clicking "Save Draft" routes to saveDraftAction.
-// Clicking "Publish Immediately" routes to publishPostAction. Both update useFormStatus pending.
-```
-
-### Example 3: Edge Case / Passing Hidden Identity Fields
-Submitting complex or relational entity IDs alongside user input via hidden inputs.
-
-```tsx
-import React from 'react';
-
-export function CommentReplyBox({
-  postId,
-  parentId,
-}: {
-  postId: string;
-  parentId?: string;
-}) {
-  async function submitReply(formData: FormData) {
-    const post = formData.get('postId');
-    const parent = formData.get('parentId');
-    const text = formData.get('text');
-
-    console.log('Submitting reply:', { post, parent, text });
+export function QuickFeedbackForm({ onSend }: { onSend: (msg: string) => Promise<void> }) {
+  async function sendAction(formData: FormData) {
+    const msg = formData.get('message');
+    if (typeof msg === 'string' && msg.trim()) {
+      await onSend(msg.trim());
+    }
   }
 
   return (
-    <form action={submitReply} className="p-3 border rounded">
-      {/* Hidden relational identifiers */}
-      <input type="hidden" name="postId" value={postId} />
-      {parentId && <input type="hidden" name="parentId" value={parentId} />}
-
-      <input
-        name="text"
-        placeholder="Reply to this thread..."
-        required
-        className="w-full border p-1.5 text-xs rounded mb-2"
-      />
-      <button type="submit" className="px-3 py-1 bg-blue-600 text-white rounded text-xs">
-        Reply
-      </button>
+    <form action={sendAction}>
+      <input name="message" defaultValue="" placeholder="Your feedback..." required />
+      <button type="submit">Send</button>
     </form>
   );
 }
 ```
 Output:
-```
-// Form accurately bundles hidden metadata into FormData payload without React state.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Adding `onSubmit={(e) => e.preventDefault()}` on a React 19 form with `action`.
-
-```tsx
-// ❌ WRONG: Calling e.preventDefault() breaks React 19 action dispatching!
-export function BrokenForm() {
-  async function myAction(formData: FormData) {
-    console.log('Will never be called!');
-  }
-
-  return (
-    <form
-      action={myAction}
-      onSubmit={(e) => {
-        // ⚠️ BUG: preventDefault() cancels the browser submit event,
-        // which prevents React from invoking the action transition!
-        e.preventDefault();
-      }}
-    >
-      <input name="email" />
-      <button type="submit">Submit</button>
-    </form>
-  );
-}
-
-// ✅ REMEDIATION: Remove onSubmit and e.preventDefault() completely!
-export function WorkingForm() {
-  async function myAction(formData: FormData) {
-    console.log('Successfully dispatched:', formData.get('email'));
-  }
-
-  return (
-    <form action={myAction}>
-      <input name="email" />
-      <button type="submit">Submit</button>
-    </form>
-  );
-}
-```
-Output:
-```
-// WorkingForm cleanly dispatches action without synthetic event boilerplate.
+```text
+When sendAction resolves, React 19 automatically resets the uncontrolled "message" input to "".
 ```
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Complete form with Zod schema parsing, field-level error feedback, and optimistic clearing.
+### Example 2: Realistic Layered Form (`domain/` + `api/` + `model/` + `ui/`)
 
-```tsx
-import React, { useActionState } from 'react';
+```ts
+// domain/reviewSchema.ts
 import { z } from 'zod';
 
-const FeedbackSchema = z.object({
-  rating: z.coerce.number().min(1, 'Rating is required').max(5),
-  comments: z.string().min(5, 'Comments must be at least 5 characters'),
+export const ReviewSchema = z.object({
+  rating: z.coerce.number().int().min(1, 'Min 1').max(5, 'Max 5'),
+  comment: z.string().trim().min(5, 'At least 5 characters'),
 });
+export type ReviewPayload = z.output<typeof ReviewSchema>;
+```
 
-type FormErrors = z.inferFlattenedErrors<typeof FeedbackSchema>['fieldErrors'];
+```ts
+// model/useReviewActionViewModel.ts
+import { useActionState } from 'react';
+import { z } from 'zod';
+import { ReviewSchema, type ReviewPayload } from '../domain/reviewSchema';
 
-interface FormState {
-  errors?: FormErrors;
+export interface ReviewActionState {
+  fieldErrors?: Record<string, string[] | undefined>;
+  values?: { rating: string; comment: string };
   success?: boolean;
 }
 
-async function submitReviewAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const result = FeedbackSchema.safeParse({
-    rating: formData.get('rating'),
-    comments: formData.get('comments'),
-  });
+export function useReviewActionViewModel(submitReview: (p: ReviewPayload) => Promise<void>) {
+  const [state, formAction, isPending] = useActionState(
+    async (_prev: ReviewActionState, formData: FormData): Promise<ReviewActionState> => {
+      const raw = {
+        rating: String(formData.get('rating') ?? '5'),
+        comment: String(formData.get('comment') ?? ''),
+      };
+      const parsed = ReviewSchema.safeParse(raw);
+      if (!parsed.success) {
+        return { fieldErrors: z.flattenError(parsed.error).fieldErrors, values: raw };
+      }
+      await submitReview(parsed.data);
+      return { success: true };
+    },
+    {}
+  );
 
-  if (!result.success) {
-    return { errors: result.error.flatten().fieldErrors };
-  }
+  return { state, formAction, isPending };
+}
+```
 
-  await new Promise((r) => setTimeout(r, 700));
-  return { success: true };
+```tsx
+// ui/ReviewFormView.tsx — Pure UI (zero Zod/API imports)
+import { useFormStatus } from 'react-dom';
+
+function SubmitBtn() {
+  const { pending } = useFormStatus();
+  return (
+    <button type="submit" disabled={pending} aria-busy={pending}>
+      {pending ? 'Submitting...' : 'Post Review'}
+    </button>
+  );
 }
 
-export function ProductReviewForm() {
-  const [state, formAction, isPending] = useActionState(submitReviewAction, {});
+export interface ReviewFormViewProps {
+  formAction: (payload: FormData) => void;
+  ratingError?: string;
+  commentError?: string;
+  defaultRating?: string;
+  defaultComment?: string;
+  success?: boolean;
+}
 
-  if (state.success) {
-    return <div className="p-4 bg-emerald-50 text-emerald-800 rounded font-bold">Review submitted! Thank you.</div>;
-  }
+export function ReviewFormView(p: ReviewFormViewProps) {
+  if (p.success) return <p role="status">Review submitted!</p>;
 
   return (
-    <form action={formAction} className="p-4 border rounded max-w-sm space-y-3">
-      <div>
-        <label className="text-xs font-semibold block mb-1">Rating (1-5)</label>
-        <input name="rating" type="number" min="1" max="5" defaultValue="5" className="border p-1 text-sm w-20" />
-        {state.errors?.rating && <span className="text-xs text-red-500 block">{state.errors.rating[0]}</span>}
-      </div>
+    <form action={p.formAction} noValidate>
+      <label htmlFor="rating">Rating</label>
+      <input id="rating" name="rating" type="number" defaultValue={p.defaultRating ?? '5'} />
+      {p.ratingError && <p role="alert">{p.ratingError}</p>}
 
-      <div>
-        <label className="text-xs font-semibold block mb-1">Your Review</label>
-        <textarea name="comments" placeholder="Write feedback..." className="border p-2 text-sm w-full rounded" />
-        {state.errors?.comments && <span className="text-xs text-red-500 block">{state.errors.comments[0]}</span>}
-      </div>
+      <label htmlFor="comment">Comment</label>
+      <textarea id="comment" name="comment" defaultValue={p.defaultComment ?? ''} />
+      {p.commentError && <p role="alert">{p.commentError}</p>}
 
-      <button type="submit" disabled={isPending} className="bg-zinc-900 text-white w-full py-2 rounded text-xs font-semibold disabled:opacity-50">
-        {isPending ? 'Submitting...' : 'Post Review'}
-      </button>
+      <SubmitBtn />
     </form>
   );
 }
 ```
 Output:
+```text
+Invalid submission returns fieldErrors and echoes raw values in defaultValue so typed text isn't lost on reset.
 ```
-// Client validates via Zod schema, displaying field errors or success confirmation.
+
+### Example 3: Edge Case — Multi-Button `formAction` Overrides
+
+```tsx
+export function PostEditorView({
+  saveDraftAction,
+  publishAction,
+}: {
+  saveDraftAction: (fd: FormData) => Promise<void>;
+  publishAction: (fd: FormData) => Promise<void>;
+}) {
+  return (
+    <form action={saveDraftAction}>
+      <input name="title" required />
+      <button type="submit">Save Draft</button>
+      <button type="submit" formAction={publishAction}>Publish</button>
+    </form>
+  );
+}
+```
+Output:
+```text
+Clicking "Publish" invokes publishAction while still serializing all fields inside the parent <form>.
+```
+
+### Example 4: Failure Mode & Fix — Calling `e.preventDefault()` or `useFormStatus()` in Same Component
+
+```tsx
+// ❌ BAD: 1) e.preventDefault() blocks action; 2) useFormStatus() here is always pending: false
+function BrokenForm({ action }: { action: (fd: FormData) => Promise<void> }) {
+  const { pending } = useFormStatus(); // ❌ Not inside a child of <form>!
+  return (
+    <form action={action} onSubmit={(e) => e.preventDefault()}>
+      <button disabled={pending}>Go</button>
+    </form>
+  );
+}
+
+// ✅ FIX: Remove onSubmit/preventDefault and call useFormStatus() inside a child component
+function ChildSubmit() {
+  const { pending } = useFormStatus();
+  return <button type="submit" disabled={pending}>Go</button>;
+}
+```
+Output:
+```text
+ChildSubmit accurately reads pending=true from the parent <form> context during the transition.
+```
+
+### Example 5: Modern React 19 — Optimistic List Add with `useOptimistic`
+
+```tsx
+import { useOptimistic } from 'react';
+
+export function CommentThread({
+  comments,
+  addComment,
+}: {
+  comments: string[];
+  addComment: (text: string) => Promise<void>;
+}) {
+  const [optimistic, pushOptimistic] = useOptimistic(comments, (prev, next: string) => [...prev, next]);
+
+  async function action(fd: FormData) {
+    const text = String(fd.get('text') ?? '').trim();
+    if (!text) return;
+    pushOptimistic(text);
+    await addComment(text);
+  }
+
+  return (
+    <div>
+      <ul>{optimistic.map((c, i) => <li key={i}>{c}</li>)}</ul>
+      <form action={action}>
+        <input name="text" required />
+        <button type="submit">Reply</button>
+      </form>
+    </div>
+  );
+}
+```
+Output:
+```text
+New comment renders instantaneously while addComment resolves in the transition, then settles with server state.
 ```
 
 ---
@@ -388,70 +259,57 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Using `onSubmit={e => e.preventDefault()}` with Form Actions** | Prevents React from intercepting the submit event and executing the action. | Use `<form action={fn}>` directly without manual `e.preventDefault()`. |
-| **Accessing `formData.get()` with missing input `name` attribute** | Inputs without a `name` attribute are ignored by standard `FormData`. | Always ensure every input has a unique `name` attribute. |
-| **Using controlled inputs (`value` + `onChange`) without purpose** | Bypasses React 19's automatic form reset on action completion. | Prefer uncontrolled inputs with `defaultValue` for action forms. |
-| **Putting submit button outside `<form>` without `form` attribute** | Button clicks will not trigger the form action. | Put button inside `<form>` or link via `form="form-id"`. |
-| **Parsing numbers with `formData.get()` directly** | `formData.get()` returns a `FormDataEntryValue` (`string | File`); numbers are strings. | Convert explicitly using `Number()` or Zod `z.coerce.number()`. |
-| **Forgetting to disable submit buttons while action is pending** | Allows users to submit duplicate entries during network latency. | Bind button `disabled={isPending}` using `useActionState` or `useFormStatus`. |
+| **Adding `onSubmit={e => e.preventDefault()}` with `action`** | Cancels the submit event before React dispatches the action. | Remove `onSubmit` and let `<form action={fn}>` handle it. |
+| **Calling `useFormStatus()` in the same component as `<form>`** | `useFormStatus` reads Context from an ancestor `<form>`, not the current component's JSX. | Extract `<SubmitButton />` as a child component inside `<form>`. |
+| **Using controlled `value` inputs with `<form action>`** | Bypasses automatic form reset and forces per-keystroke renders. | Use uncontrolled inputs (`defaultValue`, `name`). |
+| **Forgetting `name` attributes** | `FormData` ignores unnamed inputs. | Always set unique `name` attributes on every field. |
+| **Expecting `formData.get()` to return numbers/booleans** | `FormData` yields `string \| File \| null`. | Coerce in `domain/` with `z.coerce.number()` or `z.preprocess`. |
+| **Throwing validation errors instead of returning state** | Unhandled rejections trigger Error Boundaries and lose form context. | Use `safeParse()` and return `{ fieldErrors }` from `useActionState`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside `react-dom` in React 19:
-1. React registers a native DOM listener for the `'submit'` event on document roots.
-2. When a form submits:
-   - React detects whether `form.action` or the active submitter (`e.submitter.formAction`) is a JavaScript function.
-   - If it is a function, React cancels the native browser page reload (`e.preventDefault()` inside React's internal handler).
-   - React constructs a native `new FormData(form, submitter)`.
-   - React schedules an asynchronous transition and invokes the action function.
-3. If the action succeeds and inputs were uncontrolled, React executes `form.reset()`.
+`react-dom` attaches a delegated `submit` listener at the React root. When a `<form>` submits and either `form.action` or `event.submitter.formAction` is a JS function, React calls `event.preventDefault()`, constructs `new FormData(form, event.submitter)`, marks the `FormStatus` context `pending = true`, and executes the function inside an async Transition (`startTransition`). When the Transition settles without throwing, React calls `form.reset()` on uncontrolled elements.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero JavaScript Overhead**: Relies entirely on built-in DOM `FormData` and React transitions; requires no external form libraries.
-- **Concurrent Smoothness**: Because Form Actions execute within transitions, slow network responses never block animations or user typing.
-- **React Compiler**: The React Compiler memoizes JSX form wrappers efficiently, avoiding re-renders of static inputs while action transitions are in flight.
+- **0 B form library**: Relies on native DOM `FormData` + React 19 Transitions.
+- **Non-blocking UI**: Async actions run in the Transition Lane, keeping animations and typing responsive.
+- **React Compiler**: Memoizes static form fields cleanly; `useActionState` state values are standard React state.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Standard HTML Semantics**: Forms with actions preserve native keyboard submission (pressing `Enter` inside any input submits the form automatically).
-- **Accessible Error Linking**: When server validation errors return from an action, associate them with inputs using `aria-describedby` and set `aria-invalid="true"`.
+- Preserves native `<form>` Enter-key submission and HTML semantics.
+- Wire returned `fieldErrors` to `aria-invalid` and `aria-describedby` + `role="alert"`.
+- Bind `disabled={pending}` and `aria-busy={pending}` on submit buttons to prevent double submits.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing React 19 form actions with Vitest:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi } from 'vitest';
-import React from 'react';
-import { ContactUs } from './ContactUs';
+import { QuickFeedbackForm } from './QuickFeedbackForm';
 
-describe('React 19 Form Actions', () => {
-  it('captures form values and submits cleanly', async () => {
+describe('QuickFeedbackForm (React 19 action)', () => {
+  it('submits FormData and auto-resets uncontrolled input', async () => {
     const user = userEvent.setup();
-    render(<ContactUs />);
+    const onSend = vi.fn(async () => {});
+    render(<QuickFeedbackForm onSend={onSend} />);
 
-    const nameInput = screen.getByPlaceholderText(/your name/i);
-    const msgInput = screen.getByPlaceholderText(/how can we help/i);
-    const submitBtn = screen.getByRole('button', { name: /submit message/i });
+    const input = screen.getByPlaceholderText('Your feedback...');
+    await user.type(input, 'Great UX!');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
 
-    await user.type(nameInput, 'Bruce Wayne');
-    await user.type(msgInput, 'Bat-signal is flickering.');
-    await user.click(submitBtn);
-
-    // Form inputs should automatically reset after action finishes
-    expect(nameInput).toHaveValue('');
-    expect(msgInput).toHaveValue('');
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Great UX!'));
+    expect(input).toHaveValue('');
   });
 });
 ```
@@ -462,79 +320,73 @@ describe('React 19 Form Actions', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | `<form action>` only accepted URL strings for standard browser HTTP POSTs. | Required manual `onSubmit`, `e.preventDefault()`, and state hooks. |
-| **React Canary** | Introduced Actions and `useFormState` in experimental builds. | Refactored to `useActionState` in core. |
-| **React 19** | Standardized async functions for `action` and `formAction`. | Replace `onSubmit` with `<form action={fn}>`. |
+| **React 17 / 18** | `<form action>` accepted URL strings only. | Required `onSubmit` + `e.preventDefault()` + manual `isSubmitting`. |
+| **React Canary** | Introduced `useFormState` in `react-dom`. | Renamed to `useActionState` in `react` for React 19. |
+| **React 19** | Stable `<form action={fn}>`, `formAction`, `useActionState`, `useFormStatus`, `useOptimistic`. | Replace `useFormState` with `useActionState` from `'react'`. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Server-Side Validation**: Never rely solely on client-side action validation; always re-validate `FormData` on the server.
-2. **File Upload Size Limits**: When receiving files via `formData.get('file')`, enforce strict file size and MIME-type checks before reading the binary stream.
+- **Progressive enhancement**: In SSR frameworks (Next.js, React Router v8 Framework Mode), Server Actions fall back to native HTTP POST before JS hydrates.
+- **Always re-validate on the server**: Client-side `useActionState` validation is UX only; the server must run the shared `domain/` Zod schema too.
 
 ---
 
 ## 11. Real-World Case Study
 
-### SaaS Subscription Management Portal
-
-A high-volume subscription dashboard replaced 18 legacy Formik forms with React 19 native Form Actions.
-- **Bundle Reduction**: Dropped 48KB of external form libraries.
-- **Code Cleanliness**: Deleted 800+ lines of `handleChange`, `handleBlur`, and `isSubmitting` tracking.
-- **Reliability**: Eliminated edge-case race conditions where users submitted forms while previous updates were resolving.
+A content platform replaced 14 simple contact, comment, and feedback forms (previously built with manual `useState` + `fetch` + `e.preventDefault()`) with React 19 `useActionState` + `useFormStatus` and shared `domain/` Zod schemas. They removed 600+ lines of boilerplate state management and eliminated duplicate-submit race conditions on slow 3G connections.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. How do React 19 Form Actions differ from legacy `onSubmit` handlers?</summary>
+<summary>1. How do React 19 Form Actions differ from `onSubmit` handlers?</summary>
 
-In legacy React, `onSubmit` requires calling `e.preventDefault()` and manually managing loading states, error states, and input resets.
-In React 19, passing an async function to `<form action={fn}>` automatically wraps the operation in a Transition, provides `FormData` directly, exposes pending status via `useFormStatus`, and automatically resets uncontrolled inputs upon successful completion.
+`<form action={fn}>` automatically prevents full-page reload, builds `FormData`, runs `fn` inside an async Transition, exposes pending state via `useFormStatus` / `useActionState`, and auto-resets uncontrolled inputs upon success.
 </details>
 
 <details>
-<summary>2. Why does React 19 automatically reset uncontrolled inputs after an action succeeds?</summary>
+<summary>2. Why must `useFormStatus()` be called inside a child component of `<form>`?</summary>
 
-Uncontrolled inputs store their value in the DOM rather than in React state. After an action successfully saves data to the server, standard user expectation is that the form clears for the next entry (e.g. adding a comment, sending a message). React handles this automatically via `form.reset()`.
+`useFormStatus()` reads React's internal Form Context from the nearest **ancestor** `<form>`. Calling it in the same component that renders `<form>` looks above that `<form>` and always returns `pending: false`.
 </details>
 
 <details>
-<summary>3. What is the purpose of `formAction` on buttons?</summary>
+<summary>3. What is the difference between `useFormState` and `useActionState`?</summary>
 
-The `formAction` attribute on `<button type="submit">` allows different buttons within the same `<form>` to dispatch to completely different action functions (e.g., "Save Draft" vs "Publish").
+`useFormState` was the experimental React Canary hook in `react-dom`. In React 19 GA, it was finalized as `useActionState` imported from `'react'` and also returns `isPending` as its third tuple element.
 </details>
 
 <details>
-<summary>4. What happens if a Form Action throws an unhandled error?</summary>
+<summary>4. What happens if you put `onSubmit={(e) => e.preventDefault()}` on a `<form action={fn}>`?</summary>
 
-React catches the error and preserves the user's input values in the form (skipping the auto-reset) so they can fix their mistake. The unhandled error then bubbles up to the nearest React Error Boundary.
+Calling `e.preventDefault()` cancels the submit event before React's action dispatcher runs, so `fn` is never invoked.
 </details>
 
 <details>
-<summary>5. Can Form Actions be used without JavaScript enabled (Progressive Enhancement)?</summary>
+<summary>5. How do you preserve user-typed values if `useActionState` returns validation errors?</summary>
 
-Yes. In full-stack frameworks (like Next.js or React Router v7 framework mode), passing a Server Action or URL string to `action` allows the form to fall back to a standard HTTP POST request before client JavaScript has hydrated.
+Because React may reset uncontrolled inputs on action completion, return the raw submitted values alongside `fieldErrors` from `useActionState` and pass them as `defaultValue={state.values?.comment}` (or pair with `key` only when resetting).
 </details>
 
 <details>
-<summary>6. How do you extract multi-select checkboxes or multiple files from `FormData`?</summary>
+<summary>6. When should you use React 19 Form Actions vs. React Hook Form?</summary>
 
-Use `formData.getAll('fieldName')`. `formData.get()` only returns the first value, while `getAll()` returns an array of all values associated with that field name.
+Use React 19 Form Actions for standard, server-centric forms and progressive enhancement. Use React Hook Form (or TanStack Form) for complex client-heavy forms with `useFieldArray`, `mode: "onTouched"` blur validation, or multi-step client wizards.
 </details>
 
 <details>
-<summary>7. How do you combine Form Actions with optimistic UI updates?</summary>
+<summary>7. How do you extract multi-select checkboxes or multiple files from `FormData`?</summary>
 
-Use `useOptimistic`. Inside the action function (or right before calling the action), call `setOptimistic(value)` to update the UI immediately, and let the action resolve the true state in the background.
+Use `formData.getAll('fieldName')`, which returns `FormDataEntryValue[]` instead of just the first entry returned by `formData.get()`.
 </details>
 
 <details>
-<summary>8. Does `action={fn}` work on elements other than `<form>` in React 19?</summary>
+<summary>8. How does `<button formAction={fn}>` work?</summary>
 
-Yes. React 19 also supports Actions in `startTransition`, `useActionState`, and `<button formAction={fn}>`.
+It overrides the parent `<form action>` for that specific submit button, letting one form support distinct actions like "Save Draft" and "Publish" while serializing the same inputs.
 </details>
 
 ---
@@ -542,28 +394,24 @@ Yes. React 19 also supports Actions in `startTransition`, `useActionState`, and 
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Bug Report Action Form</summary>
+<summary>Exercise 1 (Easy): Native Action Bug Report Form</summary>
 
-**Specification**: Build a bug report form with `title` and `severity` inputs using native React 19 action.
+Create an uncontrolled bug report `<form action={fn}>` with `title` and `severity`.
 
 ```tsx
-import React from 'react';
+export function BugReportForm({ onReport }: { onReport: (title: string, sev: string) => Promise<void> }) {
+  async function action(fd: FormData) {
+    await onReport(String(fd.get('title') ?? ''), String(fd.get('severity') ?? 'low'));
+  }
 
-async function submitBug(formData: FormData) {
-  const title = formData.get('title');
-  const severity = formData.get('severity');
-  console.log('Bug logged:', { title, severity });
-}
-
-export function BugReport() {
   return (
-    <form action={submitBug} className="p-3 border rounded max-w-xs space-y-2">
-      <input name="title" placeholder="Bug title" required className="border p-1 text-xs w-full" />
-      <select name="severity" className="border p-1 text-xs w-full bg-white">
-        <option value="LOW">Low</option>
-        <option value="HIGH">High</option>
+    <form action={action}>
+      <input name="title" required placeholder="Bug title" />
+      <select name="severity" defaultValue="low">
+        <option value="low">Low</option>
+        <option value="high">High</option>
       </select>
-      <button type="submit" className="bg-red-600 text-white px-3 py-1 text-xs rounded">Log Bug</button>
+      <button type="submit">Submit Bug</button>
     </form>
   );
 }
@@ -571,21 +419,44 @@ export function BugReport() {
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Multi-Button Post Publisher</summary>
+<summary>Exercise 2 (Easy): Child `SubmitButton` with `useFormStatus`</summary>
 
-**Specification**: Implement a form with two buttons: "Save Draft" using `action`, and "Publish" using `formAction`.
+Build a reusable `ui/ActionSubmitButton.tsx` that disables itself while its parent `<form>` is pending.
 
 ```tsx
-import React from 'react';
+import { useFormStatus } from 'react-dom';
 
-export function Publisher() {
+export function ActionSubmitButton({ idleLabel, pendingLabel }: { idleLabel: string; pendingLabel: string }) {
+  const { pending } = useFormStatus();
   return (
-    <form action={async (d) => console.log('Draft:', d.get('text'))} className="p-4 border rounded max-w-sm">
-      <input name="text" placeholder="Content..." required className="border p-2 w-full text-sm mb-2" />
-      <div className="flex gap-2">
-        <button type="submit" className="border px-3 py-1 text-xs">Save Draft</button>
-        <button type="submit" formAction={async (d) => console.log('Live:', d.get('text'))} className="bg-black text-white px-3 py-1 text-xs">Publish</button>
-      </div>
+    <button type="submit" disabled={pending} aria-busy={pending}>
+      {pending ? pendingLabel : idleLabel}
+    </button>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Dual `formAction` Draft/Publish Form</summary>
+
+Wire two submit buttons on one form using `action` and `formAction`.
+
+```tsx
+export function ArticleForm({
+  onDraft,
+  onPublish,
+}: {
+  onDraft: (title: string) => Promise<void>;
+  onPublish: (title: string) => Promise<void>;
+}) {
+  return (
+    <form action={async (fd) => onDraft(String(fd.get('title') ?? ''))}>
+      <input name="title" required />
+      <button type="submit">Save Draft</button>
+      <button type="submit" formAction={async (fd) => onPublish(String(fd.get('title') ?? ''))}>
+        Publish
+      </button>
     </form>
   );
 }
@@ -593,25 +464,49 @@ export function Publisher() {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Multi-Checkbox Group Aggregator</summary>
+<summary>Exercise 4 (Medium): `useActionState` with `domain/` Zod Validation</summary>
 
-**Specification**: Form action that extracts an array of selected permission checkboxes using `formData.getAll()`.
+Validate `email` with Zod `safeParse` and return `z.flattenError(err).fieldErrors`.
+
+```ts
+import { useActionState } from 'react';
+import { z } from 'zod';
+
+const SubscribeSchema = z.object({ email: z.email('Invalid email') });
+
+export function useSubscribeAction(subscribe: (email: string) => Promise<void>) {
+  return useActionState(
+    async (_prev: { error?: string; ok?: boolean }, fd: FormData) => {
+      const parsed = SubscribeSchema.safeParse({ email: fd.get('email') });
+      if (!parsed.success) {
+        return { error: z.flattenError(parsed.error).fieldErrors.email?.[0] };
+      }
+      await subscribe(parsed.data.email);
+      return { ok: true };
+    },
+    {}
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Extracting Multi-Checkbox Permissions with `getAll`</summary>
+
+Handle multiple checkboxes sharing `name="perms"` inside a Form Action.
 
 ```tsx
-import React from 'react';
-
-export function PermissionPicker() {
-  async function savePermissions(formData: FormData) {
-    const selected = formData.getAll('perms');
-    console.log('Selected permissions:', selected);
+export function PermissionsForm({ onSave }: { onSave: (perms: string[]) => Promise<void> }) {
+  async function action(fd: FormData) {
+    const perms = fd.getAll('perms').filter((v): v is string => typeof v === 'string');
+    await onSave(perms);
   }
 
   return (
-    <form action={savePermissions} className="p-4 border rounded max-w-xs space-y-2">
-      <label className="block text-xs"><input type="checkbox" name="perms" value="READ" /> Read Access</label>
-      <label className="block text-xs"><input type="checkbox" name="perms" value="WRITE" /> Write Access</label>
-      <label className="block text-xs"><input type="checkbox" name="perms" value="ADMIN" /> Admin Access</label>
-      <button type="submit" className="mt-2 bg-indigo-600 text-white px-3 py-1 text-xs rounded">Update Perms</button>
+    <form action={action}>
+      <label><input type="checkbox" name="perms" value="READ" /> Read</label>
+      <label><input type="checkbox" name="perms" value="WRITE" /> Write</label>
+      <button type="submit">Save</button>
     </form>
   );
 }
@@ -619,126 +514,42 @@ export function PermissionPicker() {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Action with Programmatic Form Reset Prevention</summary>
+<summary>Exercise 6 (Hard): Optimistic Todo Add with `useOptimistic`</summary>
 
-**Specification**: Form action where, if a validation condition fails on client, the user's input is kept intact without page reload.
+Combine `<form action>` with `useOptimistic` so new items appear instantly.
 
 ```tsx
-import React, { useActionState } from 'react';
+import { useOptimistic } from 'react';
 
-async function validateEmailAction(_prev: any, formData: FormData) {
-  const email = formData.get('email') as string;
-  if (!email.endsWith('@company.com')) {
-    return { error: 'Only @company.com emails permitted.', email };
-  }
-  return { success: true };
-}
-
-export function CompanyAuth() {
-  const [state, action] = useActionState(validateEmailAction, {});
+export function OptimisticTodos({
+  todos,
+  createTodo,
+}: {
+  todos: string[];
+  createTodo: (text: string) => Promise<void>;
+}) {
+  const [list, addOptimistic] = useOptimistic(todos, (state, item: string) => [...state, item]);
 
   return (
-    <form action={action} className="p-4 border rounded max-w-xs">
-      <input name="email" defaultValue={state.email || ''} placeholder="user@company.com" className="border p-1.5 text-xs w-full" />
-      {state.error && <p className="text-red-500 text-xs mt-1">{state.error}</p>}
-      <button type="submit" className="mt-2 bg-black text-white px-3 py-1 text-xs rounded">Continue</button>
-    </form>
+    <>
+      <ul>{list.map((t, i) => <li key={i}>{t}</li>)}</ul>
+      <form
+        action={async (fd) => {
+          const text = String(fd.get('todo') ?? '').trim();
+          if (!text) return;
+          addOptimistic(text);
+          await createTodo(text);
+        }}
+      >
+        <input name="todo" required />
+        <button type="submit">Add</button>
+      </form>
+    </>
   );
 }
 ```
 </details>
 
-<details>
-<summary>Exercise 5 (Hard): Multi-File Upload with Progress and Action</summary>
+---
 
-**Specification**: Implement an action that receives multiple files, checks sizes, and logs upload metadata.
-
-```tsx
-import React, { useState } from 'react';
-
-export function FileActionUploader() {
-  const [log, setLog] = useState<string[]>([]);
-
-  async function uploadFiles(formData: FormData) {
-    const files = formData.getAll('attachments') as File[];
-    const summaries = files.map((f) => `${f.name} (${(f.size / 1024).toFixed(1)} KB)`);
-    setLog(summaries);
-  }
-
-  return (
-    <form action={uploadFiles} className="p-4 border rounded max-w-sm space-y-2">
-      <input name="attachments" type="file" multiple required className="text-xs" />
-      <button type="submit" className="bg-zinc-800 text-white px-3 py-1 text-xs rounded block">Upload Files</button>
-      {log.length > 0 && (
-        <ul className="text-xs text-zinc-600 list-disc pl-4 mt-2">
-          {log.map((l, i) => <li key={i}>{l}</li>)}
-        </ul>
-      )}
-    </form>
-  );
-}
-```
-</details>
-
-<details>
-<summary>Exercise 6 (Hard): Cascading Multi-Step Action Wizard</summary>
-
-**Specification**: 3-step form using hidden inputs and React 19 actions to cascade state between steps without external libraries.
-
-```tsx
-import React, { useActionState } from 'react';
-
-interface WizardPayload {
-  step: number;
-  name?: string;
-  plan?: string;
-}
-
-async function wizardAction(prev: WizardPayload, formData: FormData): Promise<WizardPayload> {
-  const currentStep = Number(formData.get('step'));
-  if (currentStep === 1) {
-    return { step: 2, name: formData.get('name') as string };
-  }
-  if (currentStep === 2) {
-    return { step: 3, name: prev.name, plan: formData.get('plan') as string };
-  }
-  return { step: 1 };
-}
-
-export function ActionWizard() {
-  const [data, action] = useActionState(wizardAction, { step: 1 });
-
-  return (
-    <form action={action} className="p-4 border rounded max-w-xs space-y-3">
-      <input type="hidden" name="step" value={data.step} />
-
-      {data.step === 1 && (
-        <div>
-          <label className="text-xs font-bold block mb-1">Step 1: Your Name</label>
-          <input name="name" defaultValue={data.name || ''} required className="border p-1 text-xs w-full" />
-          <button type="submit" className="mt-2 bg-blue-600 text-white px-3 py-1 text-xs rounded">Next</button>
-        </div>
-      )}
-
-      {data.step === 2 && (
-        <div>
-          <label className="text-xs font-bold block mb-1">Step 2: Choose Plan for {data.name}</label>
-          <select name="plan" className="border p-1 text-xs w-full bg-white">
-            <option value="PRO">Pro Plan ($19/mo)</option>
-            <option value="ENTERPRISE">Enterprise Plan ($99/mo)</option>
-          </select>
-          <button type="submit" className="mt-2 bg-blue-600 text-white px-3 py-1 text-xs rounded">Finish</button>
-        </div>
-      )}
-
-      {data.step === 3 && (
-        <div>
-          <p className="text-xs text-green-700 font-bold">Registration complete for {data.name} on {data.plan} plan!</p>
-          <button type="submit" className="mt-2 border px-3 py-1 text-xs rounded">Start Over</button>
-        </div>
-      )}
-    </form>
-  );
-}
-```
-</details>
+**Navigation:** [← Previous: File Upload and Custom Inputs](./06-file-upload.md) | [Module Index](./README.md) | [Next: TanStack Form Overview →](./08-tanstack-form-overview.md)

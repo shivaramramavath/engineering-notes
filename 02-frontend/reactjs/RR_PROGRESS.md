@@ -1,17 +1,17 @@
 # React Track Rewrite Progress (`RR_PROGRESS.md`)
 
-**Last Updated:** 2026-12-08  
-**Current Phase:** Phase 2 -> Phase 3 Transition (Scratch Workspace & Batch 1)
+**Last Updated:** 2026-12-09  
+**Current Phase:** Phase 3 — Batch 4 (`12-server-state/`)
 
 ## Checklist
 
 - [x] **Phase 0:** Ecosystem & version verification (`RR_FACTS.md`)
 - [x] **Phase 1:** Backup (`E:\Learning\reactjs-backup-2026-12-08`), `RR_TEMPLATE_CHECKLIST.md`, `RR_ARCHITECTURE_RULES.md`, `_templates/library-template.md`, `RR_AUDIT.md`, `RR_SCORES.md`
-- [ ] **Phase 2:** Scratch workspace verification (`E:\Learning\rr-scratch-workspace`) + negative boundary-lint test
-- [ ] **Batch 1:** `00-setup/`, `01-fundamentals/`
-- [ ] **Batch 2:** `02-state-and-rendering/`, `03-hooks/`, `04-typescript-with-react/`, `05-component-design/`
-- [ ] **Batch 3:** `06-forms/` (22+ RHF/Zod/TanStack Form notes)
-- [ ] **Batch 4:** `12-server-state/` (26+ TanStack Query v5 notes)
+- [x] **Phase 2:** Scratch workspace verification (`E:\Learning\rr-scratch-workspace`) + negative boundary-lint test
+- [x] **Batch 1:** `00-setup/` (12 notes), `01-fundamentals/` (10 notes)
+- [x] **Batch 2:** `02-state-and-rendering/` (10 notes), `03-hooks/` (20 notes), `04-typescript-with-react/` (8 notes), `05-component-design/` (14 notes)
+- [x] **Batch 3:** `06-forms/` (25 notes: RHF v7.93 + Zod v4.6 + TanStack Form v1 + React 19 Actions)
+- [ ] **Batch 4:** `12-server-state/` (27+ TanStack Query v5 notes)
 - [ ] **Batch 5:** `13-state-management/` (17+ Zustand v5 + Jotai/RTK/XState notes)
 - [ ] **Batch 6:** `20-frontend-architecture/`, `08-accessibility/`, `14-performance/`, `15-concurrent-and-modern-react/`
 - [ ] **Batch 7:** `25-browser-apis-in-react/` (NEW), `21-specializations/animation/` (Motion v15)

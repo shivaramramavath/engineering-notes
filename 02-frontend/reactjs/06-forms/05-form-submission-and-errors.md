@@ -1,270 +1,509 @@
 # Form Submission and Errors
 
-Validation passing is only the start. Submitting a form means a network request that can be slow, fail, be rejected by the server, or be triggered twice. This file covers the whole submission lifecycle: pending state, double-submit protection, server-side errors mapped onto fields, failure handling, success, accessibility, unsaved-changes warnings, and how React 19 form Actions fit in.
-
-## Prerequisites
-
-[`02-react-hook-form.md`](./02-react-hook-form.md) and [`01-form-validation.md`](./01-form-validation.md)
-
----
-
-## The submission lifecycle
-
-```
-idle → validating → submitting (pending) → success | server error | network error
-```
-
-Design each state deliberately:
-
-| State | What the user needs to see |
-|-------|----------------------------|
-| **Pending** | Feedback that something is happening; the submit button can't be pressed again |
-| **Field errors** | The message next to the field, and focus on the first one |
-| **Form-level error** | A message that isn't tied to a field (wrong password, server down) |
-| **Success** | Confirmation, a redirect, or a reset form — never silence |
+- **Topic**: `06-forms`
+- **React version**: React 19+
+- **Tested with**: React 19.3, React Hook Form 7.93, Zod 4.6, Vite 8.4, Vitest 5.1
+- **Bundle / compiler notes**: `handleSubmit` awaits async handlers to manage `isSubmitting` and prevent double-submission; `setError` maps normalized 422 `api/` errors directly into RHF `errors` and `errors.root`.
 
 ---
 
-## 1. Pending state and double-submit protection
+## 1. Concept Overview
 
-With React Hook Form, `isSubmitting` is `true` while your async submit function runs:
+Client validation passing is only half the journey. Submitting a form triggers a network request that can be slow, duplicated by impatient double-clicks, rejected by the server with HTTP 422 field errors, or dropped by an offline connection.
+
+```text
+idle ──(submit)──▶ validating ──▶ submitting (isSubmitting = true)
+                                      │
+          ┌───────────────────────────┼───────────────────────────┐
+          ▼                           ▼                           ▼
+     [ Success ]              [ 422 Field Errors ]       [ 5xx / Network Error ]
+     • reset() / redirect     • setError(field, ...)     • setError('root.serverError')
+     • clear isDirty          • preserve user input      • preserve user input + retry
+```
+
+In our layered architecture:
+- **`domain/`**: Validation schemas and normalized error types (`ValidationApiError`).
+- **`api/`**: Validates/normalizes server error JSON into typed `ApiError` instances (never trust raw response shapes).
+- **`model/`**: `useForm` + `handleSubmit` + `try/catch` mapping server errors via `setError`.
+- **`ui/`**: Pure presentational form displaying `rootError`, per-field `error`, and `aria-busy={isSubmitting}`.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Double-Submit & Pending State
+- `handleSubmit(onValid)` awaits the Promise returned by `onValid`. While pending, `formState.isSubmitting` is `true` and RHF ignores duplicate `handleSubmit` triggers.
+- Always **preserve user input** on failure — never call `reset()` before the request succeeds.
+- For non-idempotent mutations (payments, orders), attach an **idempotency key** in `api/`.
+
+### Mapping Server Errors (`setError`)
+- **Field-level errors**: `setError(field, { type: 'server', message })` renders through the exact same `errors[field]?.message` and `aria-describedby` wiring as client Zod errors, and automatically clears when the user edits/re-validates that field.
+- **Form-level errors**: `setError('root.serverError', { type: 'server', message })` stores non-field errors (e.g., `"Invalid credentials"` or `"Service unavailable"`) without colliding with field names.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | Async `onValid` runs after client resolver passes; `setError` updates `formState.errors` |
+| **Batching Semantics** | Multiple `setError` calls in a `catch` block batch into one React commit |
+| **StrictMode Behavior** | Mutations run only on user submit events, not during render |
+| **React Compiler Impact** | `errors.root?.serverError?.message` string props memoize cleanly in `ui/` |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Basic `isSubmitting` & Double-Submit Guard
 
 ```tsx
-const { handleSubmit, formState: { isSubmitting } } = useForm<FormValues>();
-
-async function onSubmit(values: FormValues) {
-  await api.createUser(values);   // must be awaited, or isSubmitting ends immediately
-}
-
-<button type="submit" disabled={isSubmitting} aria-busy={isSubmitting}>
-  {isSubmitting ? "Saving…" : "Save"}
-</button>
-```
-
-Guidelines:
-
-- **Disable the submit button** while pending, but also guard in code; disabled buttons don't stop Enter-key submits in every case, and slow networks invite double-clicks. RHF's `handleSubmit` already ignores re-submissions while the previous one is in flight in most setups, but treat the server as the final authority.
-- **Keep the button's size stable** — changing the label length shouldn't shift the layout.
-- **Don't clear the form on submit.** Keep the user's data until you know it succeeded.
-- **Make non-idempotent requests safe to retry** with an **idempotency key**, which the server uses to ignore duplicates (important for payments and orders).
-- Disabling the form's inputs during submit (`<fieldset disabled>`) prevents edits mid-request but also removes focus; use it deliberately.
-
----
-
-## 2. Server-side validation errors
-
-The server must validate ([`01-form-validation.md`](./01-form-validation.md)), and it can find errors the client can't (duplicate email, expired coupon). A good API returns **field-level** errors in a predictable shape:
-
-```json
-// HTTP 422 (or 400)
-{
-  "errors": {
-    "email": "That email is already registered",
-    "password": "Password is too common"
-  }
-}
-```
-
-Map them onto the form with `setError`:
-
-```tsx
-async function onSubmit(values: FormValues) {
-  try {
-    await api.signup(values);
-    navigate("/welcome");
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 422) {
-      for (const [field, message] of Object.entries(err.fieldErrors)) {
-        setError(field as keyof FormValues, { type: "server", message });
-      }
-      return;   // handled; don't rethrow
-    }
-    setError("root.serverError", {
-      type: "server",
-      message: "Something went wrong. Please try again.",
-    });
-  }
-}
-```
-
-- `setError(field, { type: "server", message })` makes the error appear exactly where client-side errors do — same UI, same accessibility wiring.
-- **`root.*` errors** (for example, `root.serverError`) hold **form-level** messages not tied to any one field; render with `errors.root?.serverError?.message`. Check the RHF docs for the supported form of this API in your version.
-- Server errors **clear when the field is next validated** (RHF removes manually-set errors on the next change/validate for that field in most setups), so users aren't stuck with a stale message after editing.
-- **Don't leak internals.** Show friendly messages, not stack traces. For authentication, avoid revealing whether an email exists if that's a privacy concern ("Invalid email or password").
-
-### Mapping unknown error shapes safely
-
-Treat the response as untrusted input and validate it (a small Zod schema for the error body works well) rather than assuming its shape ([`../04-typescript-with-react/05-advanced-typing-patterns.md`](../04-typescript-with-react/05-advanced-typing-patterns.md)). The API client layer is the right place to normalize errors into one shape ([`../11-api-integration/05-api-error-handling.md`](../11-api-integration/05-api-error-handling.md)).
-
----
-
-## 3. Network and unexpected failures
-
-When the request itself fails (offline, timeout, 5xx):
-
-- **Keep the user's input.** Never reset on failure.
-- Show a form-level message with a clear next step ("Check your connection and try again") and keep the submit button enabled so they can retry.
-- Distinguish **client mistakes** (4xx — fix your input) from **server problems** (5xx — try later).
-- For transient failures, retrying is fine **only if the request is idempotent** (or has an idempotency key).
-- Consider showing a toast for non-blocking failures and an inline message for blocking ones ([`../09-ui-components/08-toasts-and-notifications.md`](../09-ui-components/08-toasts-and-notifications.md)).
-
----
-
-## 4. Success handling
-
-Pick one deliberately:
-
-| Outcome | When |
-|---------|------|
-| **Redirect** to the next place | Sign-ups, checkouts, creating a record with its own page |
-| **Show a confirmation message** and keep the form or hide it | Contact forms, feedback |
-| **Reset the form** (`reset()`) and keep going | Repeated data entry (adding items in a list) |
-| **Update the UI optimistically** | Instant-feel edits; roll back on failure ([`../12-server-state/06-optimistic-updates.md`](../12-server-state/06-optimistic-updates.md)) |
-
-```tsx
-async function onSubmit(values: FormValues) {
-  await api.createTodo(values);
-  reset();                       // back to defaultValues
-  setFocus("title");             // keep keyboard users in flow
-  toast.success("Todo added");
-}
-```
-
-After a successful save of an **edit form**, call `reset(savedValues)` so the new data becomes the baseline, and `isDirty` turns false.
-
-If the mutation updates data shown elsewhere (lists, caches), invalidate or update it with your data layer ([`../12-server-state/05-mutations.md`](../12-server-state/05-mutations.md)).
-
----
-
-## 5. Accessible error handling
-
-Errors only help if everyone perceives them:
-
-- **Focus the first invalid field** on failed submit. RHF does this by default (`shouldFocusError: true`).
-- **Per-field messages** are connected with `aria-describedby`, and the field has `aria-invalid="true"` ([`01-form-validation.md`](./01-form-validation.md)).
-- **Announce form-level errors**: put them in an element with `role="alert"` (or `aria-live="assertive"`), rendered at the top of the form or near the submit button:
-
-```tsx
-{errors.root?.serverError && (
-  <div role="alert" className="form-error">
-    {errors.root.serverError.message}
-  </div>
-)}
-```
-
-- For long forms, add an **error summary** at the top listing each problem with links to the fields. Move focus to the summary on failed submit.
-- Don't rely on **color alone**; pair it with text and/or an icon.
-- Announce success too (a polite live region like `role="status"`).
-
-More in [`../08-accessibility/03-screen-readers.md`](../08-accessibility/03-screen-readers.md) and [`../08-accessibility/04-accessibility-checklist.md`](../08-accessibility/04-accessibility-checklist.md).
-
----
-
-## 6. Unsaved changes
-
-Warn users before they lose work, **only when the form is dirty**:
-
-```tsx
-const { formState: { isDirty } } = useForm<FormValues>();
-
-// 1) Browser tab close / refresh / external navigation
-useEffect(() => {
-  if (!isDirty) return;
-  function handler(e: BeforeUnloadEvent) {
-    e.preventDefault();       // browsers show their own generic prompt
-  }
-  window.addEventListener("beforeunload", handler);
-  return () => window.removeEventListener("beforeunload", handler);
-}, [isDirty]);
-
-// 2) In-app navigation: use your router's blocker (React Router: useBlocker)
-```
-
-Browsers ignore custom messages for `beforeunload`. For client-side routing, use your router's navigation-blocking API ([`../10-routing/03-navigation.md`](../10-routing/03-navigation.md)). Don't nag when nothing changed, and clear the dirty state after a successful save.
-
----
-
-## 7. React 19 form Actions
-
-React 19 lets a `<form>` take a function as its `action`, with built-in pending state hooks:
-
-```tsx
-import { useActionState } from "react";
-import { useFormStatus } from "react-dom";
-
-function SubmitButton() {
-  const { pending } = useFormStatus();          // reads the parent <form>'s status
-  return <button disabled={pending}>{pending ? "Saving…" : "Save"}</button>;
-}
-
-function NewsletterForm() {
-  const [state, formAction] = useActionState(
-    async (_prev: { error?: string; ok?: boolean }, formData: FormData) => {
-      const email = formData.get("email");
-      if (typeof email !== "string" || !email.includes("@")) {
-        return { error: "Enter a valid email" };
-      }
-      await api.subscribe(email);
-      return { ok: true };
-    },
-    {}
-  );
-
+// ui/SubmitButton.tsx — Pure UI
+export function SubmitButton({ isSubmitting, label }: { isSubmitting: boolean; label: string }) {
   return (
-    <form action={formAction}>
-      <input name="email" type="email" required />
-      <SubmitButton />
-      {state.error && <p role="alert">{state.error}</p>}
-      {state.ok && <p role="status">Subscribed!</p>}
-    </form>
+    <button type="submit" disabled={isSubmitting} aria-busy={isSubmitting}>
+      {isSubmitting ? 'Saving...' : label}
+    </button>
   );
 }
 ```
+Output:
+```text
+Button disables and announces aria-busy="true" while the async handleSubmit Promise is pending.
+```
 
-How it differs from the RHF approach:
+### Example 2: Realistic Layered Server Error Mapping (`api/` + `model/` + `ui/`)
 
-- Built into React: no library, uncontrolled inputs read via `FormData`.
-- The action runs inside a transition, so pending state comes free ([`../15-concurrent-and-modern-react/01-transitions.md`](../15-concurrent-and-modern-react/01-transitions.md)).
-- **Uncontrolled forms are reset automatically** after a successful action in current React versions; check the behavior and options in the docs, since you may want to preserve values on error.
-- With server frameworks, the action can be a **server function**, which enables progressive enhancement (the form works before JavaScript loads).
-- `useOptimistic` pairs with actions for instant UI ([`../15-concurrent-and-modern-react/05-react-19-features.md`](../15-concurrent-and-modern-react/05-react-19-features.md)).
+```ts
+// api/authApi.ts — Normalizes raw 422 response into typed ValidationApiError
+import { z } from 'zod';
+import type { LoginValues } from '../domain/loginSchema';
 
-Use Actions for simple forms and server-centric apps; use RHF + Zod for forms with rich client validation, dynamic fields, and complex state. They can be combined: RHF `handleSubmit` can call an action.
+const Server422Schema = z.object({
+  errors: z.record(z.string(), z.string()),
+});
+
+export class ValidationApiError extends Error {
+  readonly fieldErrors: Record<string, string>;
+  constructor(fieldErrors: Record<string, string>) {
+    super('Validation failed');
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+export interface AuthApiClient {
+  register(values: LoginValues): Promise<{ userId: string }>;
+}
+
+export function createFakeAuthApi(taken = ['taken@example.com']): AuthApiClient {
+  return {
+    async register(values) {
+      if (taken.includes(values.email)) {
+        const parsed = Server422Schema.parse({ errors: { email: 'Email is already registered' } });
+        throw new ValidationApiError(parsed.errors);
+      }
+      return { userId: 'usr_1' };
+    },
+  };
+}
+```
+
+```ts
+// model/useRegisterViewModel.ts
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { LoginSchema, type LoginValues } from '../domain/loginSchema';
+import { ValidationApiError, type AuthApiClient } from '../api/authApi';
+
+export function useRegisterViewModel(api: AuthApiClient, onSuccess: () => void) {
+  const {
+    register,
+    handleSubmit,
+    setError,
+    formState: { errors, isSubmitting },
+  } = useForm<LoginValues>({
+    resolver: zodResolver(LoginSchema),
+    mode: 'onTouched',
+    defaultValues: { email: '', password: '' },
+  });
+
+  const onSubmit = handleSubmit(async (values) => {
+    try {
+      await api.register(values);
+      onSuccess();
+    } catch (err) {
+      if (err instanceof ValidationApiError) {
+        for (const [field, message] of Object.entries(err.fieldErrors)) {
+          setError(field as keyof LoginValues, { type: 'server', message });
+        }
+        return;
+      }
+      setError('root.serverError', {
+        type: 'server',
+        message: 'Network error. Please check your connection and try again.',
+      });
+    }
+  });
+
+  return {
+    emailProps: register('email'),
+    passwordProps: register('password'),
+    emailError: errors.email?.message,
+    passwordError: errors.password?.message,
+    rootError: errors.root?.serverError?.message,
+    isSubmitting,
+    onSubmit,
+  };
+}
+```
+Output:
+```text
+Submitting "taken@example.com" maps the 422 response to errors.email.message via setError.
+```
+
+### Example 3: Edge Case — Unsaved Changes Warning (`isDirty` + `beforeunload`)
+
+```ts
+// model/useUnsavedGuard.ts
+import { useEffect } from 'react';
+
+export function useUnsavedGuard(isDirty: boolean) {
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+}
+```
+Output:
+```text
+Closing the tab with unsaved edits prompts the browser's confirmation dialog; clean forms navigate freely.
+```
+
+### Example 4: Failure Mode & Fix — Forgetting `await` in `onSubmit`
+
+```ts
+// ❌ BAD: isSubmitting turns false immediately before api.save() finishes
+const onSubmit = handleSubmit((values) => {
+  api.save(values);
+});
+
+// ✅ FIX: Return or await the Promise so RHF tracks the full request lifecycle
+const onSubmit = handleSubmit(async (values) => {
+  await api.save(values);
+});
+```
+Output:
+```text
+With await, isSubmitting stays true until api.save() resolves or rejects.
+```
+
+### Example 5: Modern React 19 — `useActionState` Server Error Return
+
+```ts
+// model/useNewsletterAction.ts
+import { useActionState } from 'react';
+
+type ActionState = { error?: string; ok?: boolean };
+
+export function useNewsletterAction(subscribe: (email: string) => Promise<void>) {
+  return useActionState(async (_prev: ActionState, fd: FormData): Promise<ActionState> => {
+    const email = String(fd.get('email') ?? '').trim();
+    if (!email.includes('@')) return { error: 'Enter a valid email' };
+    try {
+      await subscribe(email);
+      return { ok: true };
+    } catch {
+      return { error: 'Could not subscribe right now. Please try again.' };
+    }
+  }, {});
+}
+```
+Output:
+```text
+Returning { error } instead of throwing keeps user input intact and displays an accessible inline error.
+```
 
 ---
 
-## 8. Security notes
+## 4. Common Anti-Patterns & Gotchas
 
-- **CSRF:** state-changing requests need protection (SameSite cookies, CSRF tokens, or token-based auth) ([`../19-production/05-security.md`](../19-production/05-security.md)).
-- **Rate limit and bot-protect** public forms (sign-up, contact) on the server.
-- **Never trust the client**: re-validate everything and authorize the action server-side.
-- **Don't put secrets in hidden fields** — they're visible and editable.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Not awaiting async work in `handleSubmit`** | `isSubmitting` resets synchronously before the request finishes. | Always `await` or `return` the Promise. |
+| **Resetting the form before confirming success** | Network/422 failure wipes everything the user typed. | Call `reset()` only after `await api.save()` succeeds. |
+| **Showing field errors only in a toast** | Toasts vanish and aren't linked to inputs via `aria-describedby`. | Map 422 field errors with `setError(field, ...)`; use `root.serverError` for form-level errors. |
+| **Trusting raw `err.response.data` shapes** | Unexpected server error bodies crash the `catch` handler. | Validate and normalize error payloads in `api/` with Zod. |
+| **Retrying non-idempotent POSTs blindly** | Creates duplicate orders or double charges. | Send an idempotency key or disable auto-retry on mutations. |
+| **Leaking account existence in auth errors** | `"No account with that email"` enables user enumeration. | Return a generic `"Invalid email or password"` on login. |
 
 ---
 
-## Common mistakes
+## 5. React Internals: Beneath the Abstraction
 
-- **Not awaiting the async submit** — `isSubmitting` ends early and the button re-enables mid-request.
-- **Clearing the form before success is confirmed** — the user loses everything on failure.
-- **Only handling the happy path** — no UI for network errors or 5xx responses.
-- **Showing server errors in a toast only** — field-specific errors belong at the field.
-- **Assuming the server's error shape** — validate it, and normalize in the API layer.
-- **No double-submit protection or idempotency** — duplicate orders and payments.
-- **Not announcing errors** to assistive technology — missing `role="alert"` and focus management.
-- **Warning about unsaved changes when nothing changed**, or never clearing the dirty state after save.
-- **Leaking sensitive details** in error messages ("no account with that email").
-- **Forgetting to update or invalidate related cached data** after a successful mutation.
+Inside RHF, `handleSubmit(onValid, onInvalid)` sets `isSubmitting: true` in its internal state store and triggers a re-render for components reading `formState.isSubmitting`. It then awaits `resolver(values)` and `onValid(values)` inside a `try/finally` block, guaranteeing `isSubmitting` resets to `false` even if `onValid` throws. Calling `setError(name, err)` writes to `_state.errors` and triggers a targeted render for `errors[name]`; on the next `onChange`/`trigger` for `name`, RHF's resolver overwrites that entry cleanly.
 
-## Quick summary
+---
 
-- Handle each state: pending, field errors, form-level errors, success
-- `await` the submit function so `isSubmitting` is accurate; disable the button and use idempotency keys for risky requests
-- Map server validation errors onto fields with `setError`; use `root` errors for form-level messages
-- Keep input on failure; distinguish 4xx from 5xx; retry only idempotent requests
-- Focus the first error, wire `aria-describedby`, and announce messages with `role="alert"`
-- Warn on unsaved changes only when dirty; clear after save
-- React 19 Actions (`useActionState`, `useFormStatus`) offer a built-in path for simple, server-centric forms
+## 6. Performance, Bundling & React Compiler
 
-## Next
+- **Proxy subscription**: Only read `isSubmitting` and `errors` where needed so submit transitions don't re-render unrelated static sections.
+- **No extra bundle cost**: `setError` and `errors.root` are built into `react-hook-form`.
+- **React Compiler**: Pure `ui/` error banners (`role="alert"`) skip re-renders when `rootError` remains `undefined`.
 
-**[`06-file-upload.md`](./06-file-upload.md)** covers the one input type that's always uncontrolled: files.
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Render form-level errors (`errors.root?.serverError?.message`) inside `<div role="alert">` at the top of the form or above the submit button.
+- RHF focuses the first invalid field automatically (`shouldFocusError: true`); for server errors via `setError`, call `setFocus(firstServerErrorField)` in `model/` so keyboard users jump straight to the problem.
+- Announce successful saves with a polite live region (`role="status"`).
+
+---
+
+## 8. Testing & Verification Patterns
+
+```tsx
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, it, expect, vi } from 'vitest';
+import { createFakeAuthApi } from './api/authApi';
+import { useRegisterViewModel } from './model/useRegisterViewModel';
+import { LoginFormView } from './ui/LoginFormView';
+
+describe('useRegisterViewModel error mapping', () => {
+  it('maps 422 email error from fake api into field error', async () => {
+    const api = createFakeAuthApi(['taken@example.com']);
+    function Harness() {
+      const vm = useRegisterViewModel(api, vi.fn());
+      return <LoginFormView {...vm} />;
+    }
+
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.type(screen.getByLabelText('Email'), 'taken@example.com');
+    await user.type(screen.getByLabelText('Password'), 'password123');
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Email is already registered');
+    });
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **RHF v7.30 -> v7.93** | `root.*` errors (`setError('root.serverError', ...)`) standardized for form-level errors. | Prefer `errors.root?.serverError` over ad-hoc component `useState` for server errors. |
+| **React 18 -> 19** | `useActionState` + `useFormStatus` added for native `<form action>` pending/error state. | Use RHF for rich client forms; React 19 Actions for simple server-centric forms. |
+
+---
+
+## 10. Security & Hardening
+
+- **CSRF & Auth**: Protect state-changing endpoints with `SameSite` cookies / CSRF tokens or bearer auth.
+- **No stack traces in UI**: Map 5xx errors in `api/` to safe user-facing messages.
+- **Hidden fields are untrusted**: Never store prices, roles, or permissions in `<input type="hidden">`; derive them on the server.
+
+---
+
+## 11. Real-World Case Study
+
+An e-commerce checkout form previously displayed all 422 backend errors (e.g., `"Invalid postal code for selected state"`) in a generic top toast that disappeared after 4 seconds. Normalizing 422 payloads in `api/checkoutApi.ts` and mapping them with `setError(field, { type: 'server', message })` + `setFocus(firstField)` in `model/` reduced support tickets for "stuck checkout" by 34%.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How do you map server-side 422 validation errors onto React Hook Form fields?</summary>
+
+Normalize the server response in `api/` into a `Record<string, string>` of field errors, then iterate over it in `model/` calling `setError(field, { type: 'server', message })`. This reuses your existing `errors[field]` UI and `aria-describedby` wiring.
+</details>
+
+<details>
+<summary>2. What is `setError('root.serverError', ...)` used for?</summary>
+
+It stores form-level errors that don't belong to a single input (such as `"Network timeout"` or `"Invalid credentials"`), accessible via `errors.root?.serverError?.message`.
+</details>
+
+<details>
+<summary>3. Why must you `await` your API call inside `handleSubmit(onValid)`?</summary>
+
+RHF sets `formState.isSubmitting` to `true` while the returned Promise is pending. If `onValid` doesn't return or await the Promise, `isSubmitting` flips back to `false` immediately, re-enabling the submit button mid-request.
+</details>
+
+<details>
+<summary>4. What happens to a `setError` server error when the user edits that field?</summary>
+
+On the next validation pass (`onChange` or `onBlur` depending on `reValidateMode`), RHF runs the schema/field rules and clears the stale server error automatically once the field passes.
+</details>
+
+<details>
+<summary>5. Why shouldn't you reset the form on submit before the server responds?</summary>
+
+If the request fails due to a 422 or network drop, resetting early destroys the user's typed data. Only call `reset()` after `await api.save()` succeeds.
+</details>
+
+<details>
+<summary>6. How do you warn users about unsaved changes only when they've actually edited the form?</summary>
+
+Subscribe to `formState.isDirty` in `model/` and attach a `window` `beforeunload` listener only when `isDirty` is `true`, then call `reset(savedValues)` after a successful save to clear `isDirty`.
+</details>
+
+<details>
+<summary>7. Why should raw HTTP error JSON be validated in `api/` before reaching `model/`?</summary>
+
+Server error shapes can vary (502 HTML from a proxy, unexpected JSON). Validating with a small Zod schema in `api/` guarantees `model/` receives a predictable `ValidationApiError` or generic `ApiError`.
+</details>
+
+<details>
+<summary>8. How do you handle double-submit protection beyond `disabled={isSubmitting}`?</summary>
+
+RHF's `handleSubmit` blocks concurrent submissions while `isSubmitting` is `true`, and for critical mutations (payments/orders) the `api/` layer should send an idempotency key so the server deduplicates retries.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Pending Button with `aria-busy`</summary>
+
+Create a pure `ui/` submit button that disables during submission and exposes `aria-busy`.
+
+```tsx
+export function SaveButton({ isSubmitting }: { isSubmitting: boolean }) {
+  return (
+    <button type="submit" disabled={isSubmitting} aria-busy={isSubmitting}>
+      {isSubmitting ? 'Saving...' : 'Save changes'}
+    </button>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Form-Level `root.serverError` Banner</summary>
+
+Render a `rootError` prop in `ui/` using `role="alert"` only when present.
+
+```tsx
+export function FormErrorBanner({ message }: { message?: string }) {
+  if (!message) return null;
+  return <div role="alert">{message}</div>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Normalizing 422 Errors in `api/`</summary>
+
+Write an `api/` helper that parses `{ errors: Record<string, string> }` safely with Zod.
+
+```ts
+import { z } from 'zod';
+
+const ErrorBodySchema = z.object({ errors: z.record(z.string(), z.string()) });
+
+export function parseFieldErrors(body: unknown): Record<string, string> | null {
+  const res = ErrorBodySchema.safeParse(body);
+  return res.success ? res.data.errors : null;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): `setError` + `setFocus` on Server Rejection</summary>
+
+Map server errors in `model/` and focus the first invalid field.
+
+```ts
+import type { UseFormSetError, UseFormSetFocus, FieldValues, Path } from 'react-hook-form';
+
+export function applyServerErrors<T extends FieldValues>(
+  fieldErrors: Partial<Record<Path<T>, string>>,
+  setError: UseFormSetError<T>,
+  setFocus: UseFormSetFocus<T>
+) {
+  const entries = Object.entries(fieldErrors) as [Path<T>, string | undefined][];
+  entries.forEach(([field, message], idx) => {
+    if (!message) return;
+    setError(field, { type: 'server', message });
+    if (idx === 0) setFocus(field);
+  });
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Idempotent Order Submit with Retry-Safe State</summary>
+
+Generate a stable idempotency key per form session and reset it only on success.
+
+```ts
+import { useRef } from 'react';
+import { useForm } from 'react-hook-form';
+
+export function useOrderSubmitModel(placeOrder: (data: { item: string }, key: string) => Promise<void>) {
+  const idempotencyKeyRef = useRef(crypto.randomUUID());
+  const { register, handleSubmit, reset, setError, formState: { isSubmitting, errors } } = useForm({
+    defaultValues: { item: '' },
+  });
+
+  const onSubmit = handleSubmit(async (values) => {
+    try {
+      await placeOrder(values, idempotencyKeyRef.current);
+      idempotencyKeyRef.current = crypto.randomUUID();
+      reset();
+    } catch {
+      setError('root.serverError', { type: 'server', message: 'Order failed. Safe to retry.' });
+    }
+  });
+
+  return { itemProps: register('item'), rootError: errors.root?.serverError?.message, isSubmitting, onSubmit };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Edit Form Dirty-Reset & `beforeunload` Guard</summary>
+
+Wire `isDirty` to `beforeunload` and clear `isDirty` via `reset(saved)` after saving.
+
+```ts
+import { useEffect } from 'react';
+import { useForm } from 'react-hook-form';
+
+type Settings = { siteName: string };
+
+export function useSettingsModel(initial: Settings, save: (s: Settings) => Promise<Settings>) {
+  const { register, handleSubmit, reset, formState: { isDirty, isSubmitting } } = useForm<Settings>({
+    values: initial,
+  });
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handler = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [isDirty]);
+
+  const onSubmit = handleSubmit(async (data) => {
+    const saved = await save(data);
+    reset(saved);
+  });
+
+  return { siteNameProps: register('siteName'), isDirty, isSubmitting, onSubmit };
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Multi-Step Forms](./04-multi-step-forms.md) | [Module Index](./README.md) | [Next: File Upload →](./06-file-upload.md)

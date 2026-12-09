@@ -1,97 +1,435 @@
-# File Upload
+# File Upload and Custom Inputs
 
-File inputs behave differently from every other form control: they're always uncontrolled, they give you `File` objects instead of strings, and uploading them means `multipart/form-data`, progress reporting, and a stricter security model. This file covers selecting files, validating them, previewing, uploading with progress, drag-and-drop, and the server-side responsibilities you can't skip.
-
-## Prerequisites
-
-[`00-controlled-and-uncontrolled-inputs.md`](./00-controlled-and-uncontrolled-inputs.md), [`../03-hooks/04-useRef.md`](../03-hooks/04-useRef.md), and [`../03-hooks/02-useEffect.md`](../03-hooks/02-useEffect.md) (cleanup)
+- **Topic**: `06-forms`
+- **React version**: React 19+
+- **Tested with**: React 19.3, React Hook Form 7.93, Zod 4.6, Vite 8.4, Vitest 5.1
+- **Bundle / compiler notes**: `<input type="file">` is always uncontrolled; use `URL.createObjectURL` with `useEffect` cleanup for previews, `FormData` (without manual `Content-Type`) for uploads, and `Controller` in `model/` for custom dropzone widgets.
 
 ---
 
-## 1. The file input
+## 1. Concept Overview
+
+File inputs and custom upload widgets break the standard string-input mold:
+1. **Always uncontrolled**: Browsers forbid setting `<input type="file" value={...} />` for security. You read `e.target.files` (`FileList`) or `FormData`.
+2. **Binary payloads**: Uploads stream `File` objects via `multipart/form-data` (`FormData`) or direct-to-storage presigned URLs (`PUT`).
+3. **Custom widgets**: Drag-and-drop zones (`react-dropzone`) and custom multi-file pickers bridge into RHF via `useController` in `model/`, while `ui/` remains purely presentational.
+
+```text
+ui/DropzoneView (drag/drop + Browse button, props in / onFilesSelect out)
+   │
+   ▼
+model/useAvatarUploadViewModel (useController / register + URL.createObjectURL + upload state machine)
+   │
+   ▼
+api/UploadApiClient (FormData POST or presigned PUT + AbortSignal)
+```
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### File Input Mechanics
+- `e.target.files` is a `FileList | null`. Convert to `File[]` via `Array.from(e.target.files ?? [])`.
+- **`accept` is a hint, not security**: Users can pick "All Files" in the OS dialog. Validate size/MIME in `domain/` for UX, and inspect magic bytes on the server.
+- **Clearing the input**: Setting `inputRef.current.value = ""` (or changing `key`) is required so re-selecting the same file fires `onChange`.
+- **Never set `Content-Type: multipart/form-data` manually** when sending `FormData` with `fetch` — the browser must generate the `boundary=...` parameter.
+
+### Upload State Machine & Progress
+`fetch` does not expose **upload** progress events. When you need a `<progress value={pct} max={100}>` bar, use `XMLHttpRequest` (or Axios) inside `api/` with `xhr.upload.onprogress` and `AbortController`/`xhr.abort()` cancellation.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior / Specification |
+| :--- | :--- |
+| **Execution Phase** | `URL.createObjectURL` is synchronous; `URL.revokeObjectURL` runs in `useEffect` cleanup |
+| **Batching Semantics** | Upload progress events (`onprogress`) update progress state per chunk |
+| **StrictMode Behavior** | StrictMode double-mounts preview `useEffect`: create + revoke + recreate works cleanly |
+| **React Compiler Impact** | `useObjectUrl` hook and pure `ui/DropzoneView` memoize cleanly |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Basic `domain/` File Validation Helper
+
+```ts
+// domain/fileRules.ts — Pure TS (avoids browser-only `instanceof File` pitfalls in SSR)
+export const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+export const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
+
+export interface FileLike {
+  name: string;
+  size: number;
+  type: string;
+}
+
+export function validateAvatarFile(file: FileLike): string | null {
+  if (!ALLOWED_IMAGE_TYPES.includes(file.type as (typeof ALLOWED_IMAGE_TYPES)[number])) {
+    return 'Use a PNG, JPEG, or WebP image';
+  }
+  if (file.size > MAX_AVATAR_BYTES) {
+    return 'Image must be 5 MB or smaller';
+  }
+  return null;
+}
+```
+Output:
+```text
+validateAvatarFile({ name: 'a.svg', size: 100, type: 'image/svg+xml' }) -> "Use a PNG, JPEG, or WebP image"
+```
+
+### Example 2: Realistic Layered Custom Dropzone + RHF `useController` (`model/` + `ui/`)
 
 ```tsx
-function AvatarPicker() {
-  const [file, setFile] = useState<File | null>(null);
+// ui/DropzoneView.tsx — Pure UI (accessible Browse button + drag-and-drop)
+import { useRef, useState } from 'react';
 
-  function handleChange(e: ChangeEvent<HTMLInputElement>) {
-    setFile(e.target.files?.[0] ?? null);
-  }
+export interface DropzoneViewProps {
+  previewUrl: string | null;
+  fileName?: string;
+  error?: string;
+  progress: number | null;
+  onSelectFile: (file: File | null) => void;
+}
+
+export function DropzoneView({
+  previewUrl,
+  fileName,
+  error,
+  progress,
+  onSelectFile,
+}: DropzoneViewProps) {
+  const [dragging, setDragging] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   return (
-    <label>
-      Avatar
-      <input type="file" accept="image/png, image/jpeg" onChange={handleChange} />
-      {file && <p>{file.name} ({Math.round(file.size / 1024)} KB)</p>}
-    </label>
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        onSelectFile(e.dataTransfer.files[0] ?? null);
+      }}
+      style={{ border: dragging ? '2px solid blue' : '2px dashed gray', padding: 16 }}
+    >
+      <p>PNG, JPEG, or WebP up to 5 MB</p>
+      <button type="button" onClick={() => inputRef.current?.click()}>
+        Choose image
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        hidden
+        onChange={(e) => {
+          onSelectFile(e.target.files?.[0] ?? null);
+          e.target.value = '';
+        }}
+      />
+      {previewUrl && <img src={previewUrl} alt="Selected avatar preview" width={80} height={80} />}
+      {fileName && <p>{fileName}</p>}
+      {progress !== null && <progress value={progress} max={100} aria-label="Upload progress" />}
+      {error && <p role="alert">{error}</p>}
+    </div>
   );
 }
 ```
 
-Facts to know:
+```ts
+// model/useAvatarUploadModel.ts — Bridges RHF useController + object URL cleanup
+import { useEffect, useState } from 'react';
+import { useController, useForm } from 'react-hook-form';
+import { validateAvatarFile } from '../domain/fileRules';
 
-- **Always uncontrolled.** There's no `value` prop for file inputs — browsers don't allow scripts to set the selected file (security). Store the `File` yourself in state if you need it.
-- `e.target.files` is a `FileList` (array-like, possibly `null`). Take `files?.[0]` for one file; use `Array.from(e.target.files ?? [])` for several.
-- A `File` has `name`, `size` (bytes), `type` (MIME type, as reported by the browser), and `lastModified`.
-- Add `multiple` to allow several files.
-- **`accept`** (`image/*`, `.pdf`, `image/png`) filters the file picker, but it's a **hint**, not validation — users can pick other types or bypass it.
-- `capture="environment"` hints mobile browsers to open the camera.
+export function useAvatarUploadModel(upload: (file: File, onPct: (n: number) => void) => Promise<void>) {
+  const { control, handleSubmit, setError, clearErrors, formState: { errors } } = useForm<{
+    avatar: File | null;
+  }>({
+    defaultValues: { avatar: null },
+  });
 
-### Resetting the input
+  const { field } = useController({ control, name: 'avatar' });
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
 
-You can't set its value, but you can clear it:
+  useEffect(() => {
+    if (!field.value) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(field.value);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [field.value]);
 
-```tsx
-const inputRef = useRef<HTMLInputElement>(null);
-function clear() {
-  setFile(null);
-  if (inputRef.current) inputRef.current.value = "";   // setting to "" is allowed
+  function onSelectFile(file: File | null) {
+    if (!file) return;
+    const msg = validateAvatarFile(file);
+    if (msg) {
+      setError('avatar', { type: 'manual', message: msg });
+      return;
+    }
+    clearErrors('avatar');
+    field.onChange(file);
+  }
+
+  const onSubmit = handleSubmit(async ({ avatar }) => {
+    if (!avatar) {
+      setError('avatar', { type: 'manual', message: 'Choose a file' });
+      return;
+    }
+    setProgress(0);
+    await upload(avatar, setProgress);
+  });
+
+  return {
+    previewUrl,
+    fileName: field.value?.name,
+    error: errors.avatar?.message,
+    progress,
+    onSelectFile,
+    onSubmit,
+  };
 }
 ```
+Output:
+```text
+Selecting a valid PNG creates an object URL preview, revokes it on replace/unmount, and streams progress via XHR.
+```
 
-Or remount the input with a `key` ([`../02-state-and-rendering/05-state-preservation-and-reset.md`](../02-state-and-rendering/05-state-preservation-and-reset.md)). Without clearing, selecting the **same file again** after removing it doesn't fire `onChange`.
+### Example 3: Edge Case — `api/` XHR Upload with Progress & `AbortSignal`
+
+```ts
+// api/uploadApi.ts
+export function uploadWithProgress(
+  file: File,
+  onProgress: (pct: number) => void,
+  signal?: AbortSignal
+): Promise<{ url: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/avatar');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(JSON.parse(xhr.responseText));
+      else reject(new Error(`Upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('Network error'));
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+
+    const body = new FormData();
+    body.append('avatar', file);
+    xhr.send(body);
+  });
+}
+```
+Output:
+```text
+Reports 0..100% upload progress and aborts cleanly when AbortController.abort() is called.
+```
+
+### Example 4: Failure Mode & Fix — Setting `Content-Type` Manually with `FormData`
+
+```ts
+// ❌ BAD: Manual Content-Type omits the multipart boundary, breaking server parsing
+await fetch('/api/avatar', {
+  method: 'POST',
+  headers: { 'Content-Type': 'multipart/form-data' },
+  body: formData,
+});
+
+// ✅ FIX: Omit Content-Type so the browser sets multipart/form-data; boundary=----...
+await fetch('/api/avatar', {
+  method: 'POST',
+  body: formData,
+});
+```
+Output:
+```text
+Browser generates Content-Type: multipart/form-data; boundary=----WebKitFormBoundary... automatically.
+```
+
+### Example 5: Modern Pattern — Presigned Direct-to-Storage Upload
+
+```ts
+// api/directUpload.ts — Avoids routing large files through your Node/API server
+export async function uploadDirectToStorage(
+  file: File,
+  requestSlot: (meta: { name: string; type: string; size: number }) => Promise<{ putUrl: string; fileId: string }>,
+  confirmSlot: (fileId: string) => Promise<void>
+) {
+  const { putUrl, fileId } = await requestSlot({ name: file.name, type: file.type, size: file.size });
+  // Here Content-Type IS required because the body is the raw file bytes, not FormData
+  const res = await fetch(putUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': file.type },
+    body: file,
+  });
+  if (!res.ok) throw new Error(`Storage upload failed (${res.status})`);
+  await confirmSlot(fileId);
+}
+```
+Output:
+```text
+Large video/image binaries upload straight from browser to S3/R2 without consuming API server RAM.
+```
 
 ---
 
-## 2. Client-side validation
+## 4. Common Anti-Patterns & Gotchas
 
-Check files before uploading to give immediate feedback. Treat this as UX only; the server must repeat every check ([`01-form-validation.md`](./01-form-validation.md)).
-
-```tsx
-const MAX_SIZE = 5 * 1024 * 1024;                       // 5 MB
-const ALLOWED = ["image/png", "image/jpeg", "image/webp"];
-
-function validateFile(file: File): string | null {
-  if (!ALLOWED.includes(file.type)) return "Use a PNG, JPEG, or WebP image";
-  if (file.size > MAX_SIZE) return "The image must be under 5 MB";
-  return null;
-}
-```
-
-With Zod ([`../04-typescript-with-react/05-advanced-typing-patterns.md`](../04-typescript-with-react/05-advanced-typing-patterns.md)):
-
-```tsx
-const avatarSchema = z
-  .instanceof(File, { message: "Choose a file" })
-  .refine((f) => f.size <= MAX_SIZE, "The image must be under 5 MB")
-  .refine((f) => ALLOWED.includes(f.type), "Use a PNG, JPEG, or WebP image");
-```
-
-Caveats:
-
-- **`file.type` comes from the filename extension**, so it can be wrong or spoofed. Real type checking happens on the server by inspecting the file's actual bytes ("magic numbers").
-- Validate **count** for multiple uploads and **total size**.
-- For images you may also check dimensions (load into an `Image` and read `naturalWidth`/`naturalHeight`).
-- With React Hook Form, register the input and read `FileList`, or use `Controller`; `z.instanceof(File)` fails on the server and in some SSR environments, since `File` may not exist there — use a different check for shared schemas ([`02-react-hook-form.md`](./02-react-hook-form.md)).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Trying to pass `value={file}` to `<input type="file">`** | Browsers throw `InvalidStateError` for security. | Keep file input uncontrolled; store `File` in `model/` via `useController` or `register`. |
+| **Not resetting `e.target.value = ""` after selection** | Re-selecting the same file after removing it won't fire `onChange`. | Clear `input.value = ""` after reading `files`. |
+| **Setting `Content-Type: multipart/form-data` on `FormData`** | Strips the required `boundary=` parameter. | Let `fetch` / `XHR` set `Content-Type` automatically. |
+| **Forgetting `URL.revokeObjectURL(url)`** | Leaks memory for every previewed image. | Revoke inside `useEffect` cleanup. |
+| **Trusting `accept` or `file.type` on the server** | Both are trivial to spoof via DevTools or `curl`. | Inspect file magic bytes, enforce size limits, and sanitize filenames server-side. |
+| **Drag-and-drop without a keyboard button** | Keyboard and screen-reader users cannot drag files. | Always include a focusable `<button type="button">` ("Choose file") or visible `<input type="file">`. |
 
 ---
 
-## 3. Previews
+## 5. React Internals: Beneath the Abstraction
 
-Show the image before uploading using an **object URL**, and **revoke it** to avoid leaking memory:
+React treats `<input type="file">` specially in `react-dom`: it never writes `node.value` from props (except ignoring non-empty values in dev warnings). When `URL.createObjectURL(file)` runs, the browser maps a temporary `blob:` URL to the in-memory/disk `File` handle without copying bytes. Revoking it in `useEffect`'s cleanup function releases that internal reference immediately when the preview unmounts or the user picks a new file.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **`URL.createObjectURL` vs. `FileReader.readAsDataURL`**: `createObjectURL` is synchronous and O(1) memory; `readAsDataURL` base64-encodes the entire file into a giant JS string (+33% memory).
+- **Concurrency**: When uploading multiple files, queue them with a concurrency cap (2–4 at a time) rather than firing 50 parallel XHRs.
+- **React Compiler**: Memoizes `DropzoneView` automatically when `onSelectFile` and `previewUrl` are passed from `model/`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Communicate file constraints in visible text (`"PNG, JPEG, or WebP up to 5 MB"`), not only via `accept`.
+- Use `<progress value={progress} max={100}>` (natively accessible) and announce errors/completion with `role="alert"` / `role="status"`.
+- Ensure drag-and-drop zones always have a keyboard-focusable trigger button (`Choose image`).
+
+---
+
+## 8. Testing & Verification Patterns
 
 ```tsx
-function useObjectUrl(file: File | null) {
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, it, expect, vi } from 'vitest';
+import { DropzoneView } from './ui/DropzoneView';
+
+describe('DropzoneView', () => {
+  it('forwards selected File to onSelectFile', async () => {
+    const user = userEvent.setup();
+    const onSelectFile = vi.fn();
+    const { container } = render(
+      <DropzoneView previewUrl={null} progress={null} onSelectFile={onSelectFile} />
+    );
+
+    const file = new File(['hello'], 'avatar.png', { type: 'image/png' });
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(input, file);
+
+    expect(onSelectFile).toHaveBeenCalledWith(file);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 / 18** | File inputs uncontrolled; `FormData` read via `onSubmit` or RHF `register`. | Standard `useEffect` cleanup for `URL.revokeObjectURL`. |
+| **React 19** | `<form action={fn}>` receives `File` objects directly in `formData.get('avatar')`. | Check `entry instanceof File && entry.size > 0` (empty file inputs yield a 0-byte `File`). |
+
+---
+
+## 10. Security & Hardening
+
+- **Never trust `file.name`**: Generate UUID filenames server-side to prevent path traversal (`../../etc/passwd`).
+- **Magic-byte inspection & re-encoding**: Verify actual binary headers on the server and re-encode user images (stripping EXIF GPS metadata).
+- **SVG uploads**: Treat SVGs as executable code (they can embed `<script>` XSS); disallow or sanitize strictly.
+
+---
+
+## 11. Real-World Case Study
+
+A document-management portal routed 100 MB PDF uploads through its Node.js API server, causing out-of-memory crashes under concurrent traffic. Switching `api/uploadApi.ts` to request presigned S3 `PUT` URLs with XHR progress reporting and `AbortController` cancellation eliminated API server memory spikes while keeping `ui/DropzoneView` completely unchanged.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why can't `<input type="file">` be a controlled component with a `value` prop?</summary>
+
+For security, browsers forbid JavaScript from setting a file input's value to an arbitrary local path. Only clearing it via `input.value = ""` is permitted.
+</details>
+
+<details>
+<summary>2. Why should you never set `Content-Type: multipart/form-data` manually when sending `FormData`?</summary>
+
+Multipart requests require a unique `boundary=...` token in the `Content-Type` header so the server can split fields. Setting `Content-Type` manually omits the boundary and corrupts the request; leaving it unset lets the browser generate it.
+</details>
+
+<details>
+<summary>3. Why do we prefer `URL.createObjectURL(file)` over `FileReader.readAsDataURL(file)` for previews?</summary>
+
+`URL.createObjectURL` is synchronous and references the file without copying or base64-encoding it. Just remember to call `URL.revokeObjectURL(url)` in `useEffect` cleanup to avoid memory leaks.
+</details>
+
+<details>
+<summary>4. How do you report upload progress in the browser?</summary>
+
+`fetch()` does not expose upload progress events. Use `XMLHttpRequest` (`xhr.upload.onprogress`) or Axios inside `api/`, and render a semantic `<progress value={pct} max={100}>` element.
+</details>
+
+<details>
+<summary>5. Why does clearing `e.target.value = ""` matter after handling a file selection?</summary>
+
+If a user selects `photo.png`, removes it from your preview list, and then picks `photo.png` again, the browser won't fire `onChange` unless `input.value` was cleared.
+</details>
+
+<details>
+<summary>6. How do you integrate a custom drag-and-drop widget with React Hook Form cleanly?</summary>
+
+Call `useController({ control, name })` in your `model/` hook to store the `File` (or `File[]`), and pass `{ previewUrl, error, onSelectFile }` as plain props to a pure `ui/DropzoneView`.
+</details>
+
+<details>
+<summary>7. What is a presigned direct-to-storage upload, and why use it?</summary>
+
+Your API validates metadata and returns a short-lived signed `PUT` URL for object storage (S3/R2/GCS). The browser uploads the binary directly to storage, keeping heavy bandwidth and memory off your API servers.
+</details>
+
+<details>
+<summary>8. Why is client-side `accept="image/png"` insufficient for security?</summary>
+
+`accept` only filters the OS file picker UI and can be bypassed. The server must inspect the file's binary magic bytes, enforce byte limits, generate safe filenames, and re-encode images.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): `useObjectUrl` Preview Hook with Cleanup</summary>
+
+Write a `shared/dom-hooks/useObjectUrl.ts` hook that creates and revokes an object URL safely.
+
+```ts
+import { useEffect, useState } from 'react';
+
+export function useObjectUrl(file: File | null): string | null {
   const [url, setUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -99,224 +437,137 @@ function useObjectUrl(file: File | null) {
       setUrl(null);
       return;
     }
-    const objectUrl = URL.createObjectURL(file);
-    setUrl(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);   // cleanup
+    const nextUrl = URL.createObjectURL(file);
+    setUrl(nextUrl);
+    return () => URL.revokeObjectURL(nextUrl);
   }, [file]);
 
   return url;
 }
-
-function Preview({ file }: { file: File | null }) {
-  const url = useObjectUrl(file);
-  return url ? <img src={url} alt="Selected avatar preview" width={96} height={96} /> : null;
-}
 ```
+</details>
 
-- `URL.createObjectURL` is synchronous and cheap (it references the file, it doesn't copy it). `FileReader.readAsDataURL` works too but loads the whole file into a string.
-- Revoking in the effect cleanup handles both file changes and unmounting ([`../03-hooks/02-useEffect.md`](../03-hooks/02-useEffect.md)).
-- Give previews meaningful `alt` text, and for non-images show an icon with the filename.
+<details>
+<summary>Exercise 2 (Easy): Multi-File Summary List</summary>
 
----
-
-## 4. Uploading
-
-### With `FormData` and `fetch`
+Render selected files' names and KB sizes from a `File[]` prop in `ui/`.
 
 ```tsx
-async function upload(file: File) {
-  const body = new FormData();
-  body.append("avatar", file);
-  body.append("userId", "123");
-
-  const res = await fetch("/api/avatar", { method: "POST", body });
-  if (!res.ok) throw new Error(`Upload failed (${res.status})`);
-  return res.json();
-}
-```
-
-**Do not set the `Content-Type` header yourself.** The browser must generate it, including the multipart boundary (`multipart/form-data; boundary=…`). Setting it manually breaks the request.
-
-### With a progress bar
-
-`fetch` does not report **upload** progress. Use `XMLHttpRequest`, or a client built on it such as Axios ([`../11-api-integration/01-axios.md`](../11-api-integration/01-axios.md)):
-
-```tsx
-// Axios
-await axios.post("/api/avatar", body, {
-  onUploadProgress: (e) => {
-    if (e.total) setProgress(Math.round((e.loaded / e.total) * 100));
-  },
-  signal: controller.signal,           // for cancellation
-});
-
-// Plain XHR
-function uploadWithProgress(file: File, onProgress: (pct: number) => void) {
-  return new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/avatar");
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
-    };
-    xhr.onload = () => (xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`)));
-    xhr.onerror = () => reject(new Error("Network error"));
-    const body = new FormData();
-    body.append("avatar", file);
-    xhr.send(body);
-  });
-}
-```
-
-Progress UI: use `<progress value={progress} max={100}>` (accessible by default), not a styled `<div>`, or add `role="progressbar"` with `aria-valuenow`. Announce completion and failure.
-
-### Cancel, retry, and states
-
-Model each file's upload as a small state machine:
-
-```tsx
-type UploadState =
-  | { status: "queued" }
-  | { status: "uploading"; progress: number }
-  | { status: "done"; url: string }
-  | { status: "error"; message: string };
-```
-
-Support **cancel** (`AbortController`, `xhr.abort()`), **retry** on failure, and a **remove** action. For multiple files, upload with limited concurrency (2–4 at a time) instead of all at once.
-
----
-
-## 5. Direct-to-storage uploads (presigned URLs)
-
-Routing large files through your API server wastes bandwidth and memory. A common production pattern:
-
-1. The client asks **your API** for permission: "I want to upload `avatar.png` (image/png, 200 KB)".
-2. The server validates, then returns a **presigned URL** for object storage (S3, GCS, R2…) plus any required fields.
-3. The client **uploads the file directly** to storage with `PUT`/`POST`.
-4. The client tells your API the upload finished (or storage notifies the server), and the server records the file.
-
-```tsx
-async function uploadDirect(file: File) {
-  const { uploadUrl, fileId } = await api.createUpload({ name: file.name, type: file.type, size: file.size });
-  await fetch(uploadUrl, { method: "PUT", body: file, headers: { "Content-Type": file.type } });
-  await api.completeUpload(fileId);
-}
-```
-
-Benefits: scalability and resumable uploads for big files. Cost: more moving parts — the server must still limit size, types, and who may upload, and verify the result. (Here you **do** set `Content-Type` because the body is the raw file, and the presigned URL usually requires it to match.)
-
-For very large files, look at **chunked/resumable uploads** (tus, multipart upload APIs).
-
----
-
-## 6. Drag and drop
-
-Use a library (`react-dropzone`) for production: it handles browser quirks, accessibility, and validation. To understand what it does:
-
-```tsx
-function DropZone({ onFiles }: { onFiles: (files: File[]) => void }) {
-  const [dragging, setDragging] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-
+export function FileListPreview({ files, onRemove }: { files: File[]; onRemove: (i: number) => void }) {
   return (
-    <div
-      onDragOver={(e) => { e.preventDefault(); setDragging(true); }}   // preventDefault is required to allow dropping
-      onDragLeave={() => setDragging(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        onFiles(Array.from(e.dataTransfer.files));
-      }}
-      style={{ border: dragging ? "2px solid blue" : "2px dashed gray", padding: 24 }}
-    >
-      <p>Drag files here, or</p>
-      <button type="button" onClick={() => inputRef.current?.click()}>Browse…</button>
-      <input
-        ref={inputRef}
-        type="file"
-        multiple
-        hidden
-        onChange={(e) => onFiles(Array.from(e.target.files ?? []))}
-      />
-    </div>
+    <ul>
+      {files.map((f, i) => (
+        <li key={`${f.name}-${f.lastModified}`}>
+          {f.name} ({Math.ceil(f.size / 1024)} KB)
+          <button type="button" aria-label={`Remove ${f.name}`} onClick={() => onRemove(i)}>
+            Remove
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 ```
+</details>
 
-Accessibility: **drag-and-drop must have a keyboard-accessible alternative** — the "Browse" button (or a visible, labeled file input) is mandatory, not optional ([`../08-accessibility/02-keyboard-and-focus-management.md`](../08-accessibility/02-keyboard-and-focus-management.md)). Don't hide the only way to pick files behind a mouse-only gesture. Also handle pasted images and drags of non-file content defensively.
+<details>
+<summary>Exercise 3 (Medium): `domain/` Multi-File Validator</summary>
 
----
+Validate max count (3 files), max size (2 MB each), and PDF-only MIME type.
 
-## 7. Server-side responsibilities (non-negotiable)
-
-Everything above runs in the user's browser and can be bypassed. The server must:
-
-- **Enforce size limits** (and set request body limits at the proxy/framework).
-- **Check the real file type** by content, not the extension or client-reported MIME type.
-- **Generate its own file names**; never trust `file.name` (path traversal like `../../etc/passwd`, collisions, unsafe characters).
-- **Store uploads outside the web root** or in object storage with non-executable settings, and serve them with correct `Content-Type` and `Content-Disposition`.
-- **Scan for malware** where the risk warrants.
-- **Re-encode images** (strip metadata such as EXIF GPS data, defuse malformed files) when displaying user uploads.
-- **Authorize**: only the right users can upload, replace, or read files.
-- **Rate-limit** and quota uploads.
-- Treat SVG uploads as potentially executable (they can contain scripts); sanitize or disallow.
-
-See [`../19-production/05-security.md`](../19-production/05-security.md).
-
----
-
-## 8. With React Hook Form
-
-Register the input (it's uncontrolled, which suits RHF):
-
-```tsx
-const { register, handleSubmit } = useForm<{ avatar: FileList }>();
-
-<input type="file" accept="image/*" {...register("avatar")} />;
-
-async function onSubmit({ avatar }: { avatar: FileList }) {
-  const file = avatar[0];
-  if (file) await upload(file);
+```ts
+export function validateAttachments(files: { name: string; size: number; type: string }[]): string | null {
+  if (files.length === 0) return 'Select at least one PDF';
+  if (files.length > 3) return 'Maximum 3 files allowed';
+  for (const f of files) {
+    if (f.type !== 'application/pdf') return `${f.name} must be a PDF`;
+    if (f.size > 2 * 1024 * 1024) return `${f.name} exceeds 2 MB`;
+  }
+  return null;
 }
 ```
+</details>
 
-For previews, `watch("avatar")` (or `useWatch` in a child) gives you the `FileList`. For richer widgets (dropzone components), wrap them with `Controller` and store `File[]` as the field value ([`02-react-hook-form.md`](./02-react-hook-form.md)).
+<details>
+<summary>Exercise 4 (Medium): React 19 `FormData` Empty-File Guard</summary>
+
+Handle optional `<input type="file" name="resume">` in a React 19 action where an unselected input yields a 0-byte `File`.
+
+```ts
+export function extractOptionalFile(formData: FormData, key: string): File | null {
+  const entry = formData.get(key);
+  if (entry instanceof File && entry.size > 0) return entry;
+  return null;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Cancellable Upload State Machine in `model/`</summary>
+
+Model `idle | uploading | done | error` with an `AbortController` cancel button.
+
+```ts
+import { useRef, useState } from 'react';
+import { uploadWithProgress } from './api/uploadApi';
+
+export type UploadStatus =
+  | { kind: 'idle' }
+  | { kind: 'uploading'; progress: number }
+  | { kind: 'done'; url: string }
+  | { kind: 'error'; message: string };
+
+export function useCancellableUpload() {
+  const [status, setStatus] = useState<UploadStatus>({ kind: 'idle' });
+  const acRef = useRef<AbortController | null>(null);
+
+  async function start(file: File) {
+    acRef.current?.abort();
+    const ac = new AbortController();
+    acRef.current = ac;
+    setStatus({ kind: 'uploading', progress: 0 });
+    try {
+      const { url } = await uploadWithProgress(file, (p) => setStatus({ kind: 'uploading', progress: p }), ac.signal);
+      setStatus({ kind: 'done', url });
+    } catch (e) {
+      setStatus({ kind: 'error', message: (e as Error).message });
+    }
+  }
+
+  function cancel() {
+    acRef.current?.abort();
+    setStatus({ kind: 'idle' });
+  }
+
+  return { status, start, cancel };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): RHF `register` File Input with Image Dimension Check</summary>
+
+Validate an image's `naturalWidth >= 256` asynchronously before accepting it.
+
+```ts
+export function checkMinWidth(file: File, minWidth = 256): Promise<boolean> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img.naturalWidth >= minWidth);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(false);
+    };
+    img.src = url;
+  });
+}
+```
+</details>
 
 ---
 
-## 9. Accessibility checklist
-
-- A **visible label** for the input; a styled custom button must still be associated with the real input (`label htmlFor` or `ref.click()` with an accessible name).
-- **Announce** selection, validation errors, progress, success, and failure (`role="status"` / `role="alert"`).
-- **Keyboard access** for choosing, removing, and retrying files.
-- Don't use `display: none` on the input if you rely on it for focus; use a visually-hidden technique, or call `click()` from a real button.
-- Communicate constraints in text (**"PNG or JPEG, up to 5 MB"**), not just via `accept`.
-
----
-
-## Common mistakes
-
-- **Trying to control a file input** with `value` — not possible; store the `File` in state.
-- **Not clearing the input**, so re-selecting the same file doesn't fire `onChange`.
-- **Trusting `accept` or `file.type`** — they're hints; validate on the server.
-- **Setting `Content-Type: multipart/form-data` manually** when using `FormData` — breaks the boundary.
-- **Expecting `fetch` upload progress** — use XHR or Axios.
-- **Forgetting `URL.revokeObjectURL`** — memory leaks with many previews.
-- **Uploading everything at once** — limit concurrency; support cancel and retry.
-- **Using the client's file name on the server** — security risk.
-- **Drag-and-drop without a keyboard alternative** — inaccessible.
-- **Routing very large files through your API server** — use presigned direct uploads.
-- **Ignoring client-side limits and server limits together** — enforce both.
-
-## Quick summary
-
-- File inputs are always uncontrolled; keep the `File` in state and clear with `ref.value = ""` or a `key`
-- `accept` and `file.type` are hints; validate size and type client-side for UX, and re-validate on the server by content
-- Preview with `URL.createObjectURL` and revoke on cleanup
-- Upload with `FormData` (never set `Content-Type` yourself); use XHR/Axios for progress; model upload states; support cancel and retry
-- For large files, use presigned direct-to-storage uploads or chunked uploads
-- Drag-and-drop needs a keyboard-accessible alternative; consider `react-dropzone`
-- The server enforces limits, type checks, safe naming, storage, and authorization
-
-## Next
-
-You've finished the forms chapter. Continue to **[`../07-styling/README.md`](../07-styling/README.md)** to style your components. For what to do with the data once it's submitted, see [`../12-server-state/05-mutations.md`](../12-server-state/05-mutations.md), and for pre-built form controls, [`../09-ui-components/06-form-controls.md`](../09-ui-components/06-form-controls.md).
+**Navigation:** [← Previous: Form Submission and Errors](./05-form-submission-and-errors.md) | [Module Index](./README.md) | [Next: React 19 Form Actions →](./07-react-19-form-actions.md)
