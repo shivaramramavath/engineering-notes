@@ -1,48 +1,52 @@
-# Contributing to the ReactJS Curriculum (CONTRIBUTING.md)
+# Contributing to the ReactJS Curriculum (`CONTRIBUTING.md`)
 
-> Engineering guidelines, verification requirements, and formatting rules for all authors and technical reviewers.
+> Engineering guidelines, layered architecture enforcement, verification requirements, and formatting rules for all authors and technical reviewers.
 
 ---
 
 ## 1. Core Principles
 
-1. **Markdown-Only Policy**:
-   - The repository contains **ONLY `.md` files** (and `tree.txt`).
+1. **Markdown-Only Repository Policy**:
+   - `02-frontend/reactjs/` contains **ONLY `.md` files** (plus `tree.txt`).
    - Never commit `.tsx`, `.ts`, `.js`, `.json`, `.css`, or `node_modules` into `02-frontend/reactjs/`.
-   - All source code, configs, and tests must reside inside fenced code blocks within markdown documents.
-2. **Real Verification Requirement**:
-   - Never invent or fabricate console outputs, render counts, bundle sizes, or benchmark figures.
-   - All code snippets must be compiled and tested in the scratch workspace (`scratch/react_verify/`) before pasting exact outputs into notes.
-3. **Canonical 13-Section Concept Template**:
-   - Every concept note must follow `_templates/concept.md` with all 13 numbered sections.
-   - Must contain 5 complete examples (Basic $\to$ Production $\to$ Edge Case $\to$ Failure Mode $\to$ Modern React 19).
-   - Must include an ASCII/flowchart diagram, 6+ mistake rows, 8 interview Q&As in `<details>`, and 6 exercises with verified solutions in `<details>`.
-4. **Target Line Length**:
-   - Concept notes must target **400 to 700 lines**.
-   - Expand any note below 150 lines without padding; split any note exceeding 900 lines.
+   - All source code, configs, and tests must reside inside language-tagged fenced code blocks (`tsx`, `ts`, `bash`, `text`, `mermaid`, `css`, `json`) within markdown documents.
+2. **Strict Layered Architecture (`RR_ARCHITECTURE_RULES.md`)**:
+   - Every UI example and project MUST follow the 6-layer structure defined in **[RR_ARCHITECTURE_RULES.md](./RR_ARCHITECTURE_RULES.md)**: `domain/`, `api/`, `state/`, `model/`, `ui/`, and `shared/`.
+   - **`ui/` $\to$ `shared/` only**: Presentational components in `ui/` receive props and emit events. They MUST NEVER import `api/`, `state/`, `model/`, `domain/` business rules, TanStack Query, Zustand, React Hook Form, or router hooks.
+   - Where teaching fat-component refactoring, show **Before** (fat component) and **After** (layered).
+3. **Real Verification in the Scratch Workspace**:
+   - Never invent or fabricate console outputs, render counts, type errors, or test results.
+   - Test non-trivial code snippets, boundary lints, and Vitest/Playwright suites in the external scratch workspace (`E:\Learning\rr-scratch-workspace\`) and paste **real observed output** into `Output:` blocks.
+4. **Canonical Templates (`RR_TEMPLATE_CHECKLIST.md`)**:
+   - Every concept note, project note, and library card MUST match **[RR_TEMPLATE_CHECKLIST.md](./RR_TEMPLATE_CHECKLIST.md)** (derived from `_templates/concept.md`, `_templates/project-template.md`, and `_templates/library-template.md`).
+   - Concept notes must include exact metadata (`Topic`, `React version`, `Tested with`, `Bundle / compiler notes`), all 13 numbered sections, 8 Interview Q&As in `<details>`, 6 Exercises (2 Easy, 2 Medium, 2 Hard) in `<details>`, and a `**Navigation:**` footer.
+5. **Length & Link Hygiene**:
+   - Concept notes must be **120–900 lines** (target **400–700 lines**).
+   - Zero `TODO` / `TBD` placeholders.
+   - Zero broken relative links—verify every relative link resolves on disk.
 
 ---
 
-## 2. Technical Standards & Version Baselines
+## 2. Technical Standards & Version Baselines (`RR_FACTS.md`)
 
-- **Baseline Runtime**: React 19.0.0+, TypeScript 5.7+ (strict mode), Vite 6.0+, Vitest 3.0+.
+- **Baseline Runtime**: React **19.3+**, React Compiler **1.0**, TypeScript **7.0+** (strict mode), Vite **8.4+**, Vitest **5.1+**, ESLint **10+** (flat config). See **[RR_FACTS.md](./RR_FACTS.md)** for all verified library versions.
 - **No Legacy Deprecations**:
   - Do NOT teach Create React App (CRA) as current practice.
-  - Do NOT use `forwardRef()` for React 19 notes (pass `ref` as a prop).
-  - Do NOT recommend manual `useMemo`/`useCallback` without explaining the React Compiler.
-  - Do NOT use `{ suspense: true }` in TanStack Query (use `useSuspenseQuery`).
+  - Do NOT use `forwardRef()` for React 19 notes (pass `ref` as a regular prop).
+  - Do NOT use `useFormState` (use `useActionState`), `cacheTime` (use `gcTime`), or `{ suspense: true }` in TanStack Query (use `useSuspenseQuery`).
+  - Do NOT import from `"framer-motion"` in new Motion v15 notes (use `import { motion, AnimatePresence } from "motion/react"`).
+  - Do NOT recommend manual `useMemo`/`useCallback` without explaining React Compiler 1.0.
 - **Accessibility by Default**:
-  - Always provide accessible HTML (proper button elements, semantic headings, `aria-expanded`, `aria-label`).
-  - Never teach non-interactive element buttons (e.g. `<div onClick={...}>`).
+  - Always provide semantic HTML, keyboard navigation, and proper ARIA attributes (`aria-expanded`, `aria-label`, `role`).
+  - Never teach clickable non-interactive elements (e.g., `<div onClick={...}>`).
 
 ---
 
 ## 3. Resumable Workflow & Git Commits
 
-- Update `REACT_PROGRESS.md` after completing each module batch.
-- Append all structural corrections, migrations, and bug fixes to `REACT_CHANGELOG.md`.
-- Group changes into **one commit per completed module**:
+- Log completed module rewrites and verification summaries in `RR_CHANGELOG.md` and `RR_SCORES.md`.
+- Group changes into **one commit per completed module or batch**:
   ```bash
   git add 02-frontend/reactjs/<module-dir>/
-  git commit -m "feat(react): complete Module XX - [Topic Name] (N notes + README)"
+  git commit -m "feat(react): update Module XX - [Topic Name]"
   ```

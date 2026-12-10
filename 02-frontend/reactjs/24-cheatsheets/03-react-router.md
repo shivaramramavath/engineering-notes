@@ -1,19 +1,21 @@
-# React Router v7 Cheatsheet
+# React Router v8 & URL State Cheatsheet
 
-> Quick-reference guide for React Router v7 configuration, loaders, actions, navigation hooks, and route parameters.
+> **Version baseline:** `react-router` v8.5.3 (unified package) | `@tanstack/react-router` v1.171.x | `nuqs` v2.10.3 | **Layer:** `app/` & `model/` (NEVER `ui/`)
 
 ---
 
-## 1. Route Configuration (Data API)
+## 1. Unified `react-router` v8 Route Configuration
+
+React Router v7/v8 consolidates `react-router-dom` into the single `react-router` package (supporting both Library Mode and Framework Mode).
 
 ```tsx
-import { createBrowserRouter, RouterProvider, Outlet, Link } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider } from 'react-router';
 
 const router = createBrowserRouter([
   {
     path: '/',
     element: <RootLayout />,
-    errorElement: <ErrorPage />,
+    errorElement: <RouteErrorPage />,
     children: [
       { index: true, element: <HomePage /> },
       {
@@ -25,45 +27,94 @@ const router = createBrowserRouter([
         },
         action: async ({ request, params }) => {
           const formData = await request.formData();
-          return updateProject(params.projectId, formData);
+          return { ok: true, id: params.projectId, name: formData.get('name') };
         },
-        element: <ProjectDetails />,
+        element: <ProjectContainer />,
       },
     ],
   },
 ]);
 
-export function App() {
+export function AppRouter() {
   return <RouterProvider router={router} />;
 }
 ```
 
 ---
 
-## 2. Essential Navigation Hooks
+## 2. Navigation & Data Hooks
 
 | Hook | Usage | Purpose |
 | :--- | :--- | :--- |
-| `useNavigate()` | `const navigate = useNavigate(); navigate('/dashboard');` | Imperative client-side redirection |
-| `useParams()` | `const { projectId } = useParams();` | Extract URL path parameters |
-| `useSearchParams()` | `const [params, setParams] = useSearchParams();` | Read/write query string (`?filter=active`) |
-| `useLoaderData()` | `const data = useLoaderData<ProjectData>();` | Access data returned by route loader |
-| `useActionData()` | `const errors = useActionData();` | Access validation data returned by route action |
-| `useNavigation()` | `const { state } = useNavigation(); // 'idle' \| 'loading' \| 'submitting'` | Global pending/loading indicator |
+| `useNavigate()` | `const navigate = useNavigate(); navigate('/dashboard');` | Programmatic navigation (keep in `model/`) |
+| `useParams()` | `const { projectId } = useParams<'projectId'>();` | Read dynamic route segments |
+| `useSearchParams()` | `const [params, setParams] = useSearchParams();` | Read/write query strings (`?status=open`) |
+| `useLoaderData()` | `const data = useLoaderData<Project>();` | Access loader return value |
+| `useActionData()` | `const result = useActionData<ActionResult>();` | Access action return value / errors |
+| `useNavigation()` | `const { state } = useNavigation();` | Global `'idle' \| 'loading' \| 'submitting'` state |
 
 ---
 
 ## 3. Declarative Links & Active Styling
 
 ```tsx
-import { NavLink } from 'react-router-dom';
+import { NavLink } from 'react-router';
 
-<NavLink
-  to="/dashboard"
-  className={({ isActive, isPending }) =>
-    isActive ? 'font-bold text-blue-600' : 'text-slate-600'
-  }
->
-  Dashboard
-</NavLink>
+export function SidebarLink({ to, label }: { to: string; label: string }) {
+  return (
+    <NavLink
+      to={to}
+      className={({ isActive, isPending }) =>
+        isActive ? 'font-semibold text-sky-600' : isPending ? 'opacity-60' : 'text-slate-600'
+      }
+    >
+      {label}
+    </NavLink>
+  );
+}
 ```
+
+---
+
+## 4. Type-Safe URL Search Params with `nuqs` v2.10
+
+```tsx
+// state/useProjectFilters.ts
+import { parseAsInteger, parseAsString, useQueryStates } from 'nuqs';
+
+export function useProjectFilters() {
+  return useQueryStates({
+    q: parseAsString.withDefault(''),
+    page: parseAsInteger.withDefault(1),
+  });
+}
+```
+
+---
+
+## 5. TanStack Router v1.171 Quick Compare
+
+```tsx
+// File-based route with Zod search validation + TanStack Query prefetch
+import { createFileRoute } from '@tanstack/react-router';
+import { z } from 'zod';
+
+const searchSchema = z.object({ page: z.number().int().min(1).catch(1) });
+
+export const Route = createFileRoute('/projects/')({
+  validateSearch: searchSchema,
+  loader: ({ context: { queryClient }, deps }) =>
+    queryClient.ensureQueryData(projectQueries.list(deps)),
+});
+```
+
+---
+
+## 6. Layer Rule: Keep Router Hooks Out of `ui/`
+
+- **Forbidden in `ui/`:** `useNavigate`, `useParams`, `useSearchParams`, `useLoaderData`.
+- **Clean pattern:** `model/ProjectContainer.tsx` reads `useParams()` / `useNavigate()`, passes `projectId` to `useProjectViewModel(projectId)`, and renders `<ProjectView project={vm.project} onBack={vm.goBack} />`.
+
+---
+
+**Navigation:** [← Previous: TypeScript with React](./02-typescript-react.md) | [Module Index](./README.md) | [Next: TanStack Query v5 →](./04-tanstack-query.md)

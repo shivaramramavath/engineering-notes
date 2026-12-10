@@ -1,12 +1,12 @@
 # Tailwind CSS v4 Cheatsheet
 
-> Quick-reference guide for Tailwind CSS v4 CSS-first configuration, theme directives, flexbox, grid, and container queries.
+> **Version baseline:** `tailwindcss` v4.x + `@tailwindcss/vite` (Rust/Lightning CSS) | **Layer:** `ui/` & `shared/ui/`
 
 ---
 
 ## 1. CSS-First Setup (`src/index.css`)
 
-In Tailwind v4, `tailwind.config.js` is replaced with CSS-native `@theme` and `@import` directives:
+Tailwind v4 replaces `tailwind.config.js` with CSS-native `@import`, `@theme`, `@utility`, and automatic content detection.
 
 ```css
 @import "tailwindcss";
@@ -14,28 +14,38 @@ In Tailwind v4, `tailwind.config.js` is replaced with CSS-native `@theme` and `@
 @theme {
   --color-brand-primary: #0284c7;
   --color-brand-accent: #f59e0b;
-  --font-display: "Inter", sans-serif;
-  --breakpoint-3xl: 1920px;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f8fafc;
+  --font-display: "Inter", system-ui, sans-serif;
+  --breakpoint-3xl: 120rem;
+}
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@utility card-surface {
+  @apply rounded-xl border border-slate-200 bg-surface p-4 shadow-xs;
 }
 ```
 
 ---
 
-## 2. Essential Layout Utility Classes
+## 2. Layout, Grid & Container Query Utilities
 
-| Category | Classes | Result |
+| Category | Utility Classes | Behavior |
 | :--- | :--- | :--- |
-| **Flexbox** | `flex items-center justify-between gap-4` | Aligned row with even spread |
-| **Grid** | `grid grid-cols-1 md:grid-cols-3 gap-6` | Responsive 1 to 3 column grid |
-| **Centering** | `grid place-items-center` or `flex items-center justify-center` | Perfect center in viewport/parent |
-| **Absolute Center** | `absolute inset-0 m-auto` | CSS-grid / margin auto center |
-| **Aspect Ratio** | `aspect-video` (16:9), `aspect-square` (1:1) | Fixed responsive ratio |
+| **Flexbox Row** | `flex items-center justify-between gap-4` | Horizontally spaced row, vertically centered |
+| **Responsive Grid** | `grid grid-cols-1 md:grid-cols-3 gap-6` | 1-col mobile, 3-col desktop |
+| **Container Query** | `class="@container"` + `@md:grid-cols-2` | Responds to parent container width, not viewport |
+| **Centering** | `grid place-items-center` | Dead-center child horizontally and vertically |
+| **Equal Size** | `size-10` | Sets `width: 2.5rem; height: 2.5rem` |
+| **Aspect Ratio** | `aspect-video` (16:9), `aspect-square` (1:1) | Fixed responsive aspect ratio |
 
 ---
 
-## 3. Dynamic Merging with `clsx` & `tailwind-merge`
+## 3. Dynamic Class Merging (`cn()`)
 
 ```ts
+// shared/utils/cn.ts
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
@@ -43,6 +53,23 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-// Prevents collision: `p-4` properly overrides `p-2`!
-cn('p-2 bg-white', isLarge && 'p-4'); // => "bg-white p-4"
+// `p-4` cleanly overrides `p-2` without CSS specificity bugs:
+cn('p-2 bg-white text-slate-900', isCompact ? 'p-1' : 'p-4');
 ```
+
+---
+
+## 4. Tailwind v3 -> v4 Migration Quick-Table
+
+| Tailwind v3 | Tailwind v4 |
+| :--- | :--- |
+| `tailwind.config.js` (`theme.extend`) | `@theme { --color-*: ...; }` in CSS |
+| `@tailwind base; @tailwind components; @tailwind utilities;` | `@import "tailwindcss";` |
+| `bg-black bg-opacity-50` | `bg-black/50` |
+| `shadow-sm` / `rounded-sm` / `blur-sm` | `shadow-xs` / `rounded-xs` / `blur-xs` |
+| `ring` (3px default) | `ring` is 1px (`ring-3` for 3px) |
+| `w-8 h-8` | `size-8` |
+
+---
+
+**Navigation:** [← Previous: Zustand v5](./06-zustand.md) | [Module Index](./README.md) | [Next: shadcn/ui & Radix UI →](./08-shadcn-ui.md)

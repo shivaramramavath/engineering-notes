@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Baseline Report (React 19.0):** For the latest December 2026 ecosystem rewrite, layered architecture enforcement, and expanded modules (`25-browser-apis-in-react/`, Motion v15, RHF/TanStack Query v5/Zustand v5 deep dives), see **[RR_FINAL_REPORT.md](./RR_FINAL_REPORT.md)**.
+
 # React Track Complete Audit & Delivery Report
 
 > **Curriculum Delivery**: Complete overhaul, completion, modernization, and extension of `02-frontend/reactjs`.  

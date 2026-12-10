@@ -1,13 +1,15 @@
-# React Cheatsheet
+# React 19.3 Cheatsheet
 
-> Quick-reference guide for modern React 19 fundamentals, JSX patterns, component structures, ref props, and common syntax.
+> **Version baseline:** React 19.3 | React Compiler 1.0 | TypeScript 7.0 | **Layer:** `ui/` (presentational) & `app/` (shell)
 
 ---
 
-## 1. Component Structure & Typing (React 19)
+## 1. Component Structure & `ref` as a Regular Prop
+
+In React 19+, `forwardRef` is no longer needed—accept `ref` directly in props. Function components also support Fragment Refs in React 19.3.
 
 ```tsx
-import React, { type ComponentProps } from 'react';
+import { type ComponentProps } from 'react';
 
 interface CardProps extends ComponentProps<'article'> {
   title: string;
@@ -15,8 +17,15 @@ interface CardProps extends ComponentProps<'article'> {
   variant?: 'default' | 'highlight';
 }
 
-// React 19: `ref` is a regular prop (no forwardRef required!)
-export function Card({ title, badge, variant = 'default', ref, children, ...props }: CardProps) {
+// React 19: `ref` is a standard prop (no forwardRef wrapper)
+export function Card({
+  title,
+  badge,
+  variant = 'default',
+  ref,
+  children,
+  ...props
+}: CardProps) {
   return (
     <article ref={ref} className={`card ${variant}`} {...props}>
       <header>
@@ -31,26 +40,76 @@ export function Card({ title, badge, variant = 'default', ref, children, ...prop
 
 ---
 
-## 2. Common JSX Patterns
+## 2. `<Context value={...}>` & Native Document Metadata
 
-### Conditional Rendering
+React 19 lets you render `<ThemeContext value={...}>` directly (replacing `<ThemeContext.Provider>`) and hoist `<title>`, `<meta>`, and `<link precedence="default">` into `<head>` from any component.
+
 ```tsx
-// Ternary
-{isLoggedIn ? <UserAvatar /> : <LoginButton />}
+import { createContext, use } from 'react';
 
-// Logical AND (Warning: check length > 0, never {items.length && ...} which renders '0')
-{items.length > 0 && <ItemList items={items} />}
+type Theme = 'light' | 'dark';
+const ThemeContext = createContext<Theme>('light');
 
-// Early Return
-if (isLoading) return <Spinner />;
-if (error) return <ErrorMessage message={error.message} />;
+export function AppShell({ children }: { children: React.ReactNode }) {
+  return (
+    <ThemeContext value="dark">
+      <title>Dashboard — Acme App</title>
+      <meta name="description" content="Workspace overview" />
+      {children}
+    </ThemeContext>
+  );
+}
+
+export function ThemeBadge() {
+  const theme = use(ThemeContext);
+  return <span>Theme: {theme}</span>;
+}
 ```
 
-### List Rendering
+---
+
+## 3. `<Activity>` (19.2+) & `<ViewTransition>` (19.3)
+
+| Primitive | Purpose | Key Behavior |
+| :--- | :--- | :--- |
+| `<Activity mode="visible" \| "hidden">` | Pre-render or hide subtrees without losing state | Preserves DOM/component state when `"hidden"`, cleans up effects, deprioritizes updates |
+| `<ViewTransition>` | Declarative View Transitions API wrapper | Coordinates animated layout/route transitions inside `startTransition` |
+
 ```tsx
+import { Activity, ViewTransition } from 'react';
+
+export function TabPanel({ activeTab }: { activeTab: 'overview' | 'logs' }) {
+  return (
+    <ViewTransition>
+      <Activity mode={activeTab === 'overview' ? 'visible' : 'hidden'}>
+        <OverviewPanel />
+      </Activity>
+      <Activity mode={activeTab === 'logs' ? 'visible' : 'hidden'}>
+        <LogsPanel />
+      </Activity>
+    </ViewTransition>
+  );
+}
+```
+
+---
+
+## 4. Common JSX, Conditional & List Patterns
+
+```tsx
+// 1. Ternary for A/B branches
+{isLoggedIn ? <UserAvatar name={user.name} /> : <LoginButton onClick={onLogin} />}
+
+// 2. Boolean guard — NEVER `{items.length && <List />}` (renders `0`!)
+{items.length > 0 && <ItemList items={items} />}
+
+// 3. Early returns for loading / error states in ui/
+if (isLoading) return <Spinner label="Loading items" />;
+if (errorMessage) return <ErrorBanner message={errorMessage} onRetry={onRetry} />;
+
+// 4. Stable unique keys — NEVER array index when list can reorder/filter
 <ul>
   {users.map((user) => (
-    // Always use unique stable keys, never array index!
     <li key={user.id}>{user.name}</li>
   ))}
 </ul>
@@ -58,41 +117,50 @@ if (error) return <ErrorMessage message={error.message} />;
 
 ---
 
-## 3. Portals & Error Boundaries
+## 5. Portals, Error Boundaries & Resource Preloading
 
-### `createPortal`
 ```tsx
-import { createPortal } from 'react-dom';
+import { createPortal, preload, preinit } from 'react-dom';
+import { ErrorBoundary } from 'react-error-boundary';
+
+// Preload critical assets ahead of render
+preload('/fonts/inter.woff2', { as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' });
+preinit('/styles/critical.css', { as: 'style', precedence: 'high' });
 
 export function ModalPortal({ children }: { children: React.ReactNode }) {
-  const mount = document.getElementById('modal-root') || document.body;
+  const mount = document.getElementById('modal-root') ?? document.body;
   return createPortal(children, mount);
 }
-```
 
-### Error Boundary (React Component Pattern)
-```tsx
-import { Component, type ReactNode } from 'react';
-
-interface Props { children: ReactNode; fallback?: ReactNode }
-interface State { hasError: boolean }
-
-export class ErrorBoundary extends Component<Props, State> {
-  state: State = { hasError: false };
-
-  static getDerivedStateFromError() {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error) {
-    console.error('Captured error:', error);
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return this.props.fallback || <h2>Something went wrong.</h2>;
-    }
-    return this.props.children;
-  }
+export function SafePanel({ children }: { children: React.ReactNode }) {
+  return (
+    <ErrorBoundary fallback={<p role="alert">Something went wrong.</p>}>
+      {children}
+    </ErrorBoundary>
+  );
 }
 ```
+
+---
+
+## 6. React Compiler 1.0 & `ui/` Layer Rules
+
+- **React Compiler 1.0:** Automatically memoizes JSX, derived values, and callbacks at build time. Do not clutter components with manual `useMemo`/`useCallback` unless profiling proves a specific escape hatch is needed.
+- **`ui/` Layer Rule (`RR_ARCHITECTURE_RULES.md`):** Presentational components receive **props in, events out**. They NEVER import `api/`, `state/`, `model/`, `domain/` business logic, `useQuery`, Zustand stores, `useForm`, or router hooks.
+
+---
+
+## 7. React 17/18 -> 19.3 Deprecations Quick-Table
+
+| Legacy Pattern | React 19.3 Replacement |
+| :--- | :--- |
+| `forwardRef((props, ref) => ...)` | Accept `ref` as a regular prop |
+| `<MyContext.Provider value={v}>` | `<MyContext value={v}>` |
+| `Component.defaultProps = { ... }` | ES6 parameter defaults (`size = 'md'`) |
+| `Component.propTypes = { ... }` | TypeScript interfaces |
+| `useFormState` (`react-dom`) | `useActionState` (`react`) |
+| `ReactDOM.render` / `hydrate` | `createRoot` / `hydrateRoot` |
+
+---
+
+**Navigation:** [Module Index](./README.md) | [Next: React Hooks →](./01-hooks.md)

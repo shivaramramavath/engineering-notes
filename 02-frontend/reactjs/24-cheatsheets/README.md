@@ -1,20 +1,22 @@
 # Module 24: Engineering Cheatsheets (`24-cheatsheets`)
 
-> Ultra-dense, battle-tested quick reference cards covering React 19 fundamentals, hooks, TypeScript patterns, routing, query management, forms, styling, accessibility, and testing.
+> Ultra-dense, battle-tested quick reference cards aligned with **React 19.3**, **React Compiler 1.0**, **TypeScript 7.0**, **Vitest 5.1**, and the 6-layer architecture (`ui / model / state / api / domain / shared`).
 
 ---
 
 ## Cheatsheet Catalog
 
-| Cheatsheet | Description |
+| Cheatsheet | Focus & Late-2026 Highlights |
 | :--- | :--- |
-| **[00-react.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/00-react.md)** | Core React 19 syntax, ref props, conditional patterns, list keys, portals, error boundaries |
-| **[01-hooks.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/01-hooks.md)** | Complete hooks guide: `useState`, `useReducer`, `useEffect`, `use`, `useActionState`, `useOptimistic` |
-| **[02-typescript-react.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/02-typescript-react.md)** | TypeScript 5.7+ React typing recipes: props, events, `ComponentProps`, hooks, polymorphic slots |
-| **[03-react-router.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/03-react-router.md)** | React Router v7 data APIs: loaders, actions, navigation hooks, search params, nested layouts |
-| **[04-tanstack-query.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/04-tanstack-query.md)** | TanStack Query v5 queries, mutations, query key factories, optimistic cache updates, suspense |
-| **[05-forms-rhf-zod.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/05-forms-rhf-zod.md)** | React Hook Form v7 + Zod schema validation, error display, form submission, controlled inputs |
-| **[06-zustand.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/06-zustand.md)** | Zustand v5 stores, slice selectors, `useShallow`, persistence middleware, external actions |
-| **[07-tailwind.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/07-tailwind.md)** | Tailwind CSS v4 CSS-first `@theme`, core layout classes, `clsx` + `tailwind-merge` (`cn`) |
-| **[08-shadcn-ui.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/08-shadcn-ui.md)** | Radix UI primitives, `asChild` composition, Class Variance Authority (CVA) variant systems |
-| **[09-testing.md](file:///E:/Learning/engineering-notes/02-frontend/reactjs/24-cheatsheets/09-testing.md)** | Vitest & React Testing Library: query priority, user interactions, async waiters, MSW handlers |
+| **[00-react.md](./00-react.md)** | React 19.3 `ref` prop, `<Context value={...}>`, `<Activity>`, `<ViewTransition>`, portals, error boundaries, `ui/` rules |
+| **[01-hooks.md](./01-hooks.md)** | Core hooks, `useEffectEvent`, `use()`, `useActionState`, `useOptimistic`, `useSyncExternalStore`, React Compiler 1.0 |
+| **[02-typescript-react.md](./02-typescript-react.md)** | TypeScript 7.0 React typing: props, events, `ComponentProps`, discriminated unions, generics, VM contracts |
+| **[03-react-router.md](./03-react-router.md)** | Unified `react-router` v8 loaders/actions, navigation hooks, `nuqs` v2.10 URL state, TanStack Router v1 compare |
+| **[04-tanstack-query.md](./04-tanstack-query.md)** | TanStack Query v5.108 `queryOptions()`, key factories, `useSuspenseQuery`, `gcTime`, optimistic mutations |
+| **[05-forms-rhf-zod.md](./05-forms-rhf-zod.md)** | React Hook Form v7.93 (`model/`) + Zod v4.6 (`domain/`) + pure `ui/` inputs, `useController`, `useActionState` |
+| **[06-zustand.md](./06-zustand.md)** | Zustand v5.1 stores (`state/`), `useShallow` requirement, `persist`/`devtools`, client-vs-server state boundary |
+| **[07-tailwind.md](./07-tailwind.md)** | Tailwind CSS v4 CSS-first `@theme`, `@utility`, container queries, `cn()` (`clsx` + `tailwind-merge`), v3->v4 table |
+| **[08-shadcn-ui.md](./08-shadcn-ui.md)** | Radix UI primitives, `asChild` `Slot`, CVA variants, React Aria, Sonner v2, pure `ui/` dialog pattern |
+| **[09-testing.md](./09-testing.md)** | Per-layer test matrix, Vitest 5.1, RTL v16 query priority, props-only `ui/` tests, `renderHook` `model/` tests, MSW v2 |
+| **[10-layered-architecture-and-viewmodels.md](./10-layered-architecture-and-viewmodels.md)** | 6-layer directory rules, forbidden imports, `ApiClient`/`Storage` interfaces, ESLint 10 + `dependency-cruiser` |
+| **[11-browser-apis-and-motion.md](./11-browser-apis-and-motion.md)** | `useSyncExternalStore`, `IntersectionObserver`, `ResizeObserver`, `BroadcastChannel`, `motion/react` v15 & reduced motion |
