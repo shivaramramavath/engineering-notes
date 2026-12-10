@@ -1,118 +1,151 @@
-# React Testing Library & user-event — Basic to Advanced
+# React Testing Library (`@testing-library/react`, `@testing-library/user-event`)
 
-A comprehensive reference card for `@testing-library/react` and `@testing-library/user-event` in React 19.
-
-> **Target Version:** React Testing Library v16+, `@testing-library/user-event` v14+  
-> **Philosophy:** Test components the way users use them (Semantic accessibility roles, zero implementation details)  
-> **Guiding Motto:** "The more your tests resemble the way your software is used, the more confidence they can give you."  
-
----
-
-## Level 0 — Concepts
-
-- **Query Priority**: Query elements using accessibility roles that real users perceive:
-  1. `getByRole` (Buttons, Headings, Textboxes, Dialogs) — **Always preferred**
-  2. `getByLabelText` (Form inputs paired with `<label>`)
-  3. `getByText` (Non-interactive text paragraphs)
-  4. `getByTestId` — **Last resort only**
-- **Query Variants**:
-  - `getBy*`: Returns element or throws synchronously.
-  - `queryBy*`: Returns element or `null` (used to assert non-existence).
-  - `findBy*`: Returns a Promise that polls until element appears (used for async UI).
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `render()` | Function | Mounts a component tree into simulated DOM |
-| `screen` | Object | Global query surface with pre-bound query methods |
-| `userEvent.setup()` | Function | Initializes user interaction simulator with realistic browser events |
-| `waitFor()` | Function | Retries an assertion until a timeout is reached |
-| `act()` | Function | Wraps asynchronous mutations to flush React 19 Fiber tasks |
+- **Category**: Testing
+- **Package**: `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`
+- **Version tested**: `@testing-library/react@16.3.x`, `@testing-library/user-event@14.6+` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `ui/` tests (props-only, zero providers) + `model/` (`renderHook`) + container integration tests
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+`@testing-library/react` v16.3 tests React 19 components through user-observable DOM and ARIA semantics (`getByRole`, `getByLabelText`, `findByRole`) rather than internal component state or class names. v16.3 includes full async `act()` support for React 19 Transitions, Actions (`useActionState`), and `use()`.
+
+**Use `@testing-library/react` when:**
+- Testing `ui/` components in isolation with **plain props and zero providers** (`QueryClient`, Router, or Zustand are never needed for `ui/` tests).
+- Testing `model/` hooks via `renderHook` with injected fake `ApiClient` / `Storage` dependencies.
+- Writing one container integration test per feature wiring MSW + providers.
+
+**Do NOT use `@testing-library/react` when:**
+- Testing pure `domain/` business rules, Zod schemas, or mappers — plain Vitest unit tests run faster with zero DOM (`jsdom`/`happy-dom`).
+- Testing real browser layout, CSS, ResizeObserver, or multi-page E2E flows — use **Playwright** or Vitest Browser Mode.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install -D @testing-library/react @testing-library/user-event @testing-library/jest-dom
 ```
 
-### 1.2 Interactive Component Test
+Import `@testing-library/jest-dom/vitest` once in `src/test/setupTests.ts` so matchers like `toBeInTheDocument()` and `toHaveAccessibleName()` are globally typed.
+
+---
+
+## 3. Minimal Layered Example
+
+### A. Props-Only `ui/` Component Test (Zero Providers)
+
 ```tsx
-import { test, expect } from 'vitest';
+// features/users/ui/UsersListView.test.tsx
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import React, { useState } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { UsersListView } from './UsersListView';
 
-function Counter() {
-  const [count, setCount] = useState(0);
-  return (
-    <div>
-      <p>Current Count: {count}</p>
-      <button onClick={() => setCount((c) => c + 1)}>Increment</button>
-    </div>
-  );
-}
+describe('UsersListView', () => {
+  it('renders users and emits onCreateUser when clicked', async () => {
+    const user = userEvent.setup();
+    const onCreateUser = vi.fn();
 
-test('increments counter on button click', async () => {
-  const user = userEvent.setup();
-  render(<Counter />);
+    render(
+      <UsersListView
+        users={[{ id: '1', name: 'Alice' }]}
+        isLoading={false}
+        errorMessage={null}
+        isCreating={false}
+        onCreateUser={onCreateUser}
+      />,
+    );
 
-  // 1. Verify initial render
-  expect(screen.getByText(/Current Count: 0/i)).toBeInTheDocument();
+    expect(screen.getByText('Alice')).toBeInTheDocument();
 
-  // 2. Click button using real user event simulation
-  const button = screen.getByRole('button', { name: /increment/i });
-  await user.click(button);
-
-  // 3. Assert updated state
-  expect(screen.getByText(/Current Count: 1/i)).toBeInTheDocument();
-});
-```
-
----
-
-## Level 2 — Intermediate: Testing Asynchronous UI with `findByRole`
-
-```tsx
-test('displays asynchronous user profile once loaded', async () => {
-  render(<UserProfile userId="101" />);
-
-  // findByRole polls automatically until element appears or 1000ms times out
-  const heading = await screen.findByRole('heading', { name: /Alice Smith/i });
-  expect(heading).toBeInTheDocument();
-});
-```
-
----
-
-## Level 3 — Advanced: Custom Wrapper Provider for Testing
-
-Components requiring Context, Router, or QueryClient must be rendered with wrappers:
-```tsx
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-
-export function renderWithProviders(ui: React.ReactElement) {
-  const testQueryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    await user.click(screen.getByRole('button', { name: /add member/i }));
+    expect(onCreateUser).toHaveBeenCalledWith('New Member');
   });
 
-  return render(
-    <QueryClientProvider client={testQueryClient}>
-      {ui}
-    </QueryClientProvider>
+  it('renders loading status without throwing', () => {
+    render(
+      <UsersListView
+        users={[]}
+        isLoading={true}
+        errorMessage={null}
+        isCreating={false}
+        onCreateUser={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent(/loading users/i);
+  });
+});
+```
+
+### B. `model/` Hook Test with In-Memory Fake `ApiClient`
+
+```tsx
+// features/users/model/useUsersViewModel.test.tsx
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { renderHook, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { describe, expect, it } from 'vitest';
+import type { UserApiClient } from '../api/userQueries';
+import { useUsersViewModel } from './useUsersViewModel';
+
+function createWrapper() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
 }
+
+describe('useUsersViewModel', () => {
+  it('loads users from injected ApiClient', async () => {
+    const fakeApi: UserApiClient = {
+      listUsers: async () => [{ id: '1', name: 'Alice' }],
+      createUser: async ({ name }) => ({ id: '2', name }),
+    };
+
+    const { result } = renderHook(() => useUsersViewModel(fakeApi), {
+      wrapper: createWrapper(),
+    });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.users).toEqual([{ id: '1', name: 'Alice' }]);
+  });
+});
 ```
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 4. Key API Reference
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Using `fireEvent.click()` Instead of `userEvent`**| `fireEvent` dispatches raw synthetic DOM events; skips focus, hover, and real keyboard event sequences. | Always use `const user = userEvent.setup(); await user.click()`. |
-| **Asserting on Component State or Instance Variables**| Makes tests fragile: refactoring internal state breaks tests even if user UI remains identical. | Assert on user-observable text, ARIA roles, and DOM outputs. |
-| **Using `waitFor()` around `findBy*` queries** | Redundant; `findBy*` already includes built-in `waitFor()` polling. | Call `await screen.findByRole(...)` directly. |
-| **Overusing `data-testid` Everywhere** | Hides real accessibility flaws where buttons lack accessible names or inputs lack labels. | Use `getByRole('button', { name: '...' })`. |
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `render(ui, options?)` | Mounts React tree into test DOM | `ui/` + integration tests | `ui/` tests pass props directly with no `wrapper` |
+| `renderHook(fn, { wrapper })` | Tests custom hooks in isolation | `model/` tests | Inject fake `ApiClient` / `Storage` dependencies |
+| `screen.getByRole(role, opts)` | Queries by ARIA role & accessible name | All DOM tests | Highest-priority query; catches missing labels/roles |
+| `screen.findBy*(...)` | Async polling query (returns Promise) | Async tests | Prefer over wrapping `getBy*` in `waitFor` |
+| `screen.queryBy*(...)` | Returns `null` when absent | All DOM tests | Use only for asserting non-existence (`not.toBeInTheDocument()`) |
+| `userEvent.setup()` | Realistic pointer/keyboard simulator | All DOM tests | Always `await user.click()` / `await user.type()` |
+
+---
+
+## 5. Gotchas & Common Mistakes
+
+- **Using `fireEvent` instead of `userEvent.setup()`:** `fireEvent.click()` skips focus, hover, and keyboard sequences, missing real accessibility bugs.
+- **Wrapping `findBy*` inside `waitFor()`:** `findBy*` already polls with `waitFor()` internally; nesting them hides errors and slows tests.
+- **Overusing `data-testid`:** Masks missing `<label>` associations and inaccessible `<div onClick>` elements. Always reach for `getByRole` / `getByLabelText` first.
+- **Requiring `QueryClientProvider` + `MemoryRouter` in `ui/` tests:** Indicates a fat component; split logic into `model/` so `ui/` tests stay pure and fast.
+
+---
+
+## 6. Layer Fit & Replaceability
+
+Testing Library enforces our 6-layer architecture: **`ui/`** tests run with plain props and zero providers; **`model/`** tests use `renderHook` with fake interfaces; **`domain/`** uses plain Vitest without RTL at all; and **MSW** handles `api/` contract tests + one container integration test per feature.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (testing-library.com)](https://testing-library.com/docs/react-testing-library/intro/)
+- Deep dive in this track: [Testing & Debugging](../18-testing-and-debugging/README.md) & [Accessibility](../08-accessibility/README.md)

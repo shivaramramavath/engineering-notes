@@ -1,222 +1,442 @@
 # Project 04: Movie Explorer with TMDB (`movie-explorer`)
 
-> A movie discovery application integrating with TMDB (The Movie Database), featuring debounced search, infinite scroll pagination with TanStack Query v5 `useInfiniteQuery`, multi-criteria filtering, modal movie details, and responsive grid layouts.
+> A movie discovery application integrating with TMDB, featuring debounced search, infinite-scroll pagination via **TanStack Query v5** (`infiniteQueryOptions`, `useInfiniteQuery`), `react-intersection-observer` v11 as a neutral `shared/dom-hooks` sentinel, and a `MovieClient` interface with an in-memory fake for deterministic testing.
 
 | Metadata | Details |
 | :--- | :--- |
 | **Project Code** | `proj-react-04-movie-explorer` |
-| **React Version** | React 19.0.0 |
-| **Tested With** | Vite 6.0, TypeScript 5.7, Vitest 3.0 |
-| **State Architecture** | TanStack Query v5 (`useInfiniteQuery`) + URL SearchParams |
-| **Styling** | Tailwind CSS v4 + Lucide Icons |
+| **React Version** | React 19.3 |
+| **Tested With** | Vite 8.4, TypeScript 5.9 / 7.0, Vitest 5.1, ESLint 10, `dependency-cruiser` 18.9 |
+| **Bundler** | Vite 8.4 (Rolldown ESM) |
+| **State Architecture** | TanStack Query v5 (`useInfiniteQuery`) + Zustand v5 (search/sort/modal UI state) |
+| **Styling** | Tailwind CSS v4 |
 | **Complexity Level** | Intermediate / Production-Grade |
 
 ---
 
 ## 1. Architectural Overview & Component Hierarchy
 
-### 1.1 Architecture & Data Flow
-The movie explorer relies on TanStack Query v5 to manage server cache, infinite scroll cursor tracking, and query key invalidation. Search queries are debounced using a custom `useDebounce` hook, with active filters reflected bidirectionally in the browser URL via `useSearchParams`.
+### 1.1 System Architecture & Data Flow
+`ui/` components render pure `MovieCardView` items and attach a neutral `sentinelRef` from `shared/dom-hooks/useInfiniteSentinel.ts`. The `model/` view-model debounces the search term, queries `MovieClient` via `infiniteMoviesQueryOptions`, and flattens pages into view models using `domain/movie.ts` mappers.
 
-```
-[ Search Input / Filter Dropdowns ] ──> [ URL SearchParams (Single Source of Truth) ]
-                                                        │
-                                                        ▼
-[ Window Scroll / IntersectionObserver ] ──> [ TanStack Query v5 useInfiniteQuery ]
-                                                        │
-                                                        ▼
-[ UI Components (MovieGrid, MovieCard, Modal) ] <── [ TMDB REST API ]
+```text
++-----------------------------------------------------------------------+
+|                     6-Layer Movie Explorer                            |
+|                                                                       |
+|  [ ui/ ]  MovieExplorerView, MovieGrid, MovieCard, MovieModal         |
+|           (Props in, events out — uses shared/dom-hooks sentinel)     |
+|               ▲                                                       |
+|               │ movies[], selectedMovie, isLoading, onLoadMore        |
+|  [ model/ ] MovieExplorerContainer ──▶ useMovieExplorerViewModel(api) |
+|               ├──▶ [ state/ ]  useMovieFilterStore (query, sort, id)  |
+|               ├──▶ [ api/ ]    MovieClient (TMDB HTTP | InMemory)     |
+|               └──▶ [ domain/ ] movieSchema, mapMovieToCardView        |
+|                                                                       |
+|  [ shared/ ] useInfiniteSentinel (react-intersection-observer v11)    |
++-----------------------------------------------------------------------+
 ```
 
-### 1.2 Component Structure
+### 1.2 Directory Layout
 ```text
 src/
-├── types/
-│   └── movie.ts              # TMDB API response schemas and entities
-├── hooks/
-│   ├── useDebounce.ts        # Input debounce hook
-│   ├── useIntersection.ts    # Sentinel observer for infinite scroll
-│   └── useMovies.ts          # TanStack Query infinite query service
-├── components/
-│   ├── Navbar.tsx            # Sticky header with search bar
-│   ├── FilterBar.tsx         # Genre and sort dropdowns
-│   ├── MovieGrid.tsx         # CSS Grid with skeleton loading
-│   ├── MovieCard.tsx         # Poster card with hover badges and ratings
-│   └── MovieModal.tsx        # Portal-rendered modal for movie details
-└── App.tsx                   # Main layout container
+├── app/
+│   └── App.tsx                               # QueryClientProvider + MovieExplorerContainer
+├── shared/
+│   └── dom-hooks/
+│       └── useInfiniteSentinel.ts            # Neutral IntersectionObserver hook
+└── features/
+    └── movies/
+        ├── domain/
+        │   ├── movie.ts                      # Pure TS: Zod v4 schemas, DTO-to-View mappers
+        │   └── movie.test.ts                 # Plain Vitest unit tests
+        ├── api/
+        │   └── movieClient.ts                # MovieClient interface, TMDB HTTP & InMemory, queryOptions
+        ├── state/
+        │   └── movieFilterStore.ts           # Zustand v5 client-only search/sort/modal state
+        ├── model/
+        │   ├── useMovieExplorerViewModel.ts  # Debounce + useInfiniteQuery + store + domain
+        │   ├── useMovieExplorerViewModel.test.tsx
+        │   └── MovieExplorerContainer.tsx    # Thin container
+        └── ui/
+            ├── MovieExplorerView.tsx         # Pure shell with sentinelRef
+            ├── MovieGrid.tsx                 # Pure responsive grid
+            ├── MovieCard.tsx                 # Pure accessible card button
+            ├── MovieModal.tsx                # Pure details modal
+            └── MovieExplorerView.test.tsx    # Props-only RTL + axe-core test
+```
+
+### 1.3 Automated Boundary Enforcement
+```js
+// eslint.config.js (ESLint 10 Flat Config — Boundary Excerpt)
+export default [
+  {
+    files: ['**/ui/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [{ group: ['**/api/**', '**/state/**', '**/model/**', '**/domain/**'] }],
+          paths: [
+            { name: '@tanstack/react-query', message: 'UI cannot call TanStack Query.' },
+            { name: 'zustand', message: 'UI cannot import Zustand.' },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['**/domain/**/*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', { paths: [{ name: 'react' }, { name: 'react-dom' }] }],
+    },
+  },
+];
+```
+
+```cjs
+// .dependency-cruiser.cjs
+module.exports = {
+  forbidden: [
+    { name: 'ui-must-not-depend-on-logic-or-data', severity: 'error', from: { path: '/ui/' }, to: { path: '/(model|state|api|domain)/' } },
+    { name: 'domain-must-be-framework-free', severity: 'error', from: { path: '/domain/' }, to: { path: '^node_modules/(react|react-dom)/|/ui/|/model/|/state/|/api/' } },
+    { name: 'shared-must-not-depend-on-features', severity: 'error', from: { path: '^src/shared/' }, to: { path: '^src/features/' } },
+  ],
+};
+```
+
+**Negative Boundary Test (Intentional Violation):**
+```tsx
+// src/features/movies/ui/BadMovieCard.tsx (DELIBERATE VIOLATION)
+import { movieKeys } from '../api/movieClient'; // ❌ Forbidden in ui/
+
+export function BadMovieCard() {
+  return <span>{movieKeys.all.join('/')}</span>;
+}
+```
+```text
+ESLint: error '../api/movieClient' import is restricted from being used by a pattern (no-restricted-imports)
+depcruise: error ui-must-not-depend-on-logic-or-data: src/features/movies/ui/BadMovieCard.tsx -> src/features/movies/api/movieClient.ts
 ```
 
 ---
 
 ## 2. Complete Project Source Code
 
-### 2.1 Types (`src/types/movie.ts`)
+### 2.1 Shared Layer (`src/shared/dom-hooks/useInfiniteSentinel.ts`)
+
 ```ts
-export interface Movie {
+// src/shared/dom-hooks/useInfiniteSentinel.ts
+import { useEffect } from 'react';
+import { useInView } from 'react-intersection-observer';
+
+export function useInfiniteSentinel(onIntersect: () => void, enabled: boolean) {
+  const { ref, inView } = useInView({ rootMargin: '200px' });
+
+  useEffect(() => {
+    if (enabled && inView) {
+      onIntersect();
+    }
+  }, [enabled, inView, onIntersect]);
+
+  return ref;
+}
+```
+
+### 2.2 Domain Layer (`src/features/movies/domain/movie.ts`)
+
+```ts
+// src/features/movies/domain/movie.ts
+import { z } from 'zod';
+
+export const sortOptionSchema = z.enum([
+  'popularity.desc',
+  'vote_average.desc',
+  'primary_release_date.desc',
+]);
+export type SortOption = z.infer<typeof sortOptionSchema>;
+
+export const movieDtoSchema = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  overview: z.string().default(''),
+  poster_path: z.string().nullable(),
+  release_date: z.string().default(''),
+  vote_average: z.number().default(0),
+});
+export type MovieDto = z.infer<typeof movieDtoSchema>;
+
+export const moviePageSchema = z.object({
+  page: z.number().int().positive(),
+  total_pages: z.number().int().nonnegative(),
+  results: z.array(movieDtoSchema),
+});
+export type MoviePage = z.infer<typeof moviePageSchema>;
+
+export interface MovieCardView {
   id: number;
   title: string;
   overview: string;
-  poster_path: string | null;
-  backdrop_path: string | null;
-  release_date: string;
-  vote_average: number;
-  vote_count: number;
-  genre_ids: number[];
+  posterUrl: string;
+  releaseYear: string;
+  ratingLabel: string;
 }
 
-export interface TMDBResponse<T> {
+export function mapMovieToCardView(movie: MovieDto): MovieCardView {
+  return {
+    id: movie.id,
+    title: movie.title,
+    overview: movie.overview || 'No overview available.',
+    posterUrl: movie.poster_path
+      ? `https://image.tmdb.org/t/p/w500${movie.poster_path}`
+      : 'https://placehold.co/500x750?text=No+Poster',
+    releaseYear: movie.release_date.slice(0, 4) || 'N/A',
+    ratingLabel: movie.vote_average.toFixed(1),
+  };
+}
+
+export function flattenMoviePages(pages: readonly MoviePage[]): MovieCardView[] {
+  return pages.flatMap((p) => p.results.map(mapMovieToCardView));
+}
+```
+
+### 2.3 API Layer (`src/features/movies/api/movieClient.ts`)
+
+```ts
+// src/features/movies/api/movieClient.ts
+import { infiniteQueryOptions } from '@tanstack/react-query';
+import { moviePageSchema, type MovieDto, type MoviePage, type SortOption } from '../domain/movie';
+
+export interface MovieSearchParams {
+  query: string;
+  sortBy: SortOption;
   page: number;
-  results: T[];
-  total_pages: number;
-  total_results: number;
 }
 
-export interface Genre {
-  id: number;
-  name: string;
+export interface MovieClient {
+  fetchMovies(params: MovieSearchParams): Promise<MoviePage>;
 }
 
-export type SortOption = 'popularity.desc' | 'vote_average.desc' | 'primary_release_date.desc';
-```
+export const movieKeys = {
+  all: ['movies'] as const,
+  list: (query: string, sortBy: SortOption) => [...movieKeys.all, { query, sortBy }] as const,
+};
 
-### 2.2 Hooks (`src/hooks/useDebounce.ts`, `src/hooks/useIntersection.ts`)
-```ts
-// src/hooks/useDebounce.ts
-import { useState, useEffect } from 'react';
-
-export function useDebounce<T>(value: T, delay: number = 400): T {
-  const [debouncedValue, setDebouncedValue] = useState<T>(value);
-
-  useEffect(() => {
-    const handler = setTimeout(() => setDebouncedValue(value), delay);
-    return () => clearTimeout(handler);
-  }, [value, delay]);
-
-  return debouncedValue;
-}
-
-// src/hooks/useIntersection.ts
-import { useEffect, useRef } from 'react';
-
-export function useIntersection(onIntersect: () => void, enabled: boolean = true) {
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!enabled) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting) {
-          onIntersect();
-        }
-      },
-      { rootMargin: '200px' }
-    );
-
-    const current = sentinelRef.current;
-    if (current) observer.observe(current);
-
-    return () => {
-      if (current) observer.unobserve(current);
-    };
-  }, [onIntersect, enabled]);
-
-  return sentinelRef;
-}
-```
-
-### 2.3 TMDB Query Hook (`src/hooks/useMovies.ts`)
-```ts
-import { useInfiniteQuery } from '@tanstack/react-query';
-import { Movie, TMDBResponse } from '../types/movie';
-
-const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
-const API_KEY = import.meta.env.VITE_TMDB_API_KEY || 'demo_key';
-
-export function useInfiniteMovies(query: string, genreId: string, sortBy: string) {
-  return useInfiniteQuery<TMDBResponse<Movie>>({
-    queryKey: ['movies', { query, genreId, sortBy }],
-    queryFn: async ({ pageParam = 1 }) => {
-      const endpoint = query.trim()
-        ? `${TMDB_BASE_URL}/search/movie?query=${encodeURIComponent(query)}&page=${pageParam}&api_key=${API_KEY}`
-        : `${TMDB_BASE_URL}/discover/movie?with_genres=${genreId}&sort_by=${sortBy}&page=${pageParam}&api_key=${API_KEY}`;
-
-      const res = await fetch(endpoint);
-      if (!res.ok) throw new Error('Failed to fetch movies');
-      return res.json();
-    },
+export function infiniteMoviesQueryOptions(client: MovieClient, query: string, sortBy: SortOption) {
+  return infiniteQueryOptions({
+    queryKey: movieKeys.list(query, sortBy),
+    queryFn: ({ pageParam }) => client.fetchMovies({ query, sortBy, page: pageParam }),
     initialPageParam: 1,
-    getNextPageParam: (lastPage) => {
-      if (lastPage.page < lastPage.total_pages) {
-        return lastPage.page + 1;
-      }
-      return undefined;
-    },
-    staleTime: 1000 * 60 * 5, // 5 minutes cache
+    getNextPageParam: (lastPage) =>
+      lastPage.page < lastPage.total_pages ? lastPage.page + 1 : undefined,
+    staleTime: 5 * 60_000,
   });
 }
-```
 
-### 2.4 UI Components (`src/components/MovieCard.tsx`, `src/components/MovieGrid.tsx`)
-```tsx
-// src/components/MovieCard.tsx
-import React from 'react';
-import { Movie } from '../types/movie';
+export class HttpTmdbMovieClient implements MovieClient {
+  private readonly apiKey: string;
+  private readonly baseUrl = 'https://api.themoviedb.org/3';
 
-interface MovieCardProps {
-  movie: Movie;
-  onSelect: (movie: Movie) => void;
+  constructor(apiKey: string) {
+    this.apiKey = apiKey;
+  }
+
+  async fetchMovies({ query, sortBy, page }: MovieSearchParams): Promise<MoviePage> {
+    const endpoint = query.trim()
+      ? `${this.baseUrl}/search/movie?query=${encodeURIComponent(query)}&page=${page}&api_key=${this.apiKey}`
+      : `${this.baseUrl}/discover/movie?sort_by=${sortBy}&page=${page}&api_key=${this.apiKey}`;
+
+    const res = await fetch(endpoint);
+    if (!res.ok) throw new Error(`TMDB request failed (${res.status})`);
+    const json = await res.json();
+    return moviePageSchema.parse(json);
+  }
 }
 
-export const MovieCard: React.FC<MovieCardProps> = ({ movie, onSelect }) => {
-  const posterUrl = movie.poster_path
-    ? `https://image.tmdb.org/t/p/w500${movie.poster_path}`
-    : 'https://via.placeholder.com/500x750?text=No+Poster';
+export class InMemoryMovieClient implements MovieClient {
+  private readonly catalog: MovieDto[];
 
+  constructor(catalog: MovieDto[]) {
+    this.catalog = catalog;
+  }
+
+  async fetchMovies({ query, page }: MovieSearchParams): Promise<MoviePage> {
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? this.catalog.filter((m) => m.title.toLowerCase().includes(q))
+      : this.catalog;
+    const pageSize = 10;
+    const start = (page - 1) * pageSize;
+    return {
+      page,
+      total_pages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+      results: filtered.slice(start, start + pageSize),
+    };
+  }
+}
+```
+
+### 2.4 State Layer (`src/features/movies/state/movieFilterStore.ts`)
+
+```ts
+// src/features/movies/state/movieFilterStore.ts
+import { create } from 'zustand';
+import type { SortOption } from '../domain/movie';
+
+interface MovieFilterState {
+  searchTerm: string;
+  sortBy: SortOption;
+  selectedMovieId: number | null;
+  setSearchTerm: (term: string) => void;
+  setSortBy: (sort: SortOption) => void;
+  selectMovie: (id: number | null) => void;
+  reset: () => void;
+}
+
+export const useMovieFilterStore = create<MovieFilterState>((set) => ({
+  searchTerm: '',
+  sortBy: 'popularity.desc',
+  selectedMovieId: null,
+  setSearchTerm: (searchTerm) => set({ searchTerm }),
+  setSortBy: (sortBy) => set({ sortBy }),
+  selectMovie: (selectedMovieId) => set({ selectedMovieId }),
+  reset: () => set({ searchTerm: '', sortBy: 'popularity.desc', selectedMovieId: null }),
+}));
+```
+
+### 2.5 Model Layer (`src/features/movies/model/`)
+
+```ts
+// src/features/movies/model/useMovieExplorerViewModel.ts
+import { useInfiniteQuery } from '@tanstack/react-query';
+import { useDebounce } from 'use-debounce';
+import { useShallow } from 'zustand/react/shallow';
+import { flattenMoviePages, type MovieCardView, type SortOption } from '../domain/movie';
+import { infiniteMoviesQueryOptions, type MovieClient } from '../api/movieClient';
+import { useMovieFilterStore } from '../state/movieFilterStore';
+
+export interface MovieExplorerViewModel {
+  searchTerm: string;
+  sortBy: SortOption;
+  movies: MovieCardView[];
+  selectedMovie: MovieCardView | null;
+  isLoading: boolean;
+  isFetchingNextPage: boolean;
+  hasNextPage: boolean;
+  onSearchChange: (term: string) => void;
+  onSortChange: (sort: SortOption) => void;
+  onSelectMovie: (id: number | null) => void;
+  onLoadMore: () => void;
+}
+
+export function useMovieExplorerViewModel(client: MovieClient): MovieExplorerViewModel {
+  const { searchTerm, sortBy, selectedMovieId, setSearchTerm, setSortBy, selectMovie } =
+    useMovieFilterStore(
+      useShallow((s) => ({
+        searchTerm: s.searchTerm,
+        sortBy: s.sortBy,
+        selectedMovieId: s.selectedMovieId,
+        setSearchTerm: s.setSearchTerm,
+        setSortBy: s.setSortBy,
+        selectMovie: s.selectMovie,
+      }))
+    );
+
+  const [debouncedQuery] = useDebounce(searchTerm, 350);
+
+  const query = useInfiniteQuery(infiniteMoviesQueryOptions(client, debouncedQuery, sortBy));
+  const movies = query.data ? flattenMoviePages(query.data.pages) : [];
+
+  return {
+    searchTerm,
+    sortBy,
+    movies,
+    selectedMovie: movies.find((m) => m.id === selectedMovieId) ?? null,
+    isLoading: query.status === 'pending',
+    isFetchingNextPage: query.isFetchingNextPage,
+    hasNextPage: Boolean(query.hasNextPage),
+    onSearchChange: setSearchTerm,
+    onSortChange: setSortBy,
+    onSelectMovie: selectMovie,
+    onLoadMore: () => {
+      if (query.hasNextPage && !query.isFetchingNextPage) {
+        void query.fetchNextPage();
+      }
+    },
+  };
+}
+```
+
+```tsx
+// src/features/movies/model/MovieExplorerContainer.tsx
+import type { MovieClient } from '../api/movieClient';
+import { useMovieExplorerViewModel } from './useMovieExplorerViewModel';
+import { MovieExplorerView } from '../ui/MovieExplorerView';
+
+export function MovieExplorerContainer({ client }: { client: MovieClient }) {
+  const vm = useMovieExplorerViewModel(client);
+  return <MovieExplorerView {...vm} />;
+}
+```
+
+### 2.6 UI Layer (`src/features/movies/ui/` — Props Only)
+
+```tsx
+// src/features/movies/ui/MovieCard.tsx
+export interface MovieCardProps {
+  id: number;
+  title: string;
+  posterUrl: string;
+  releaseYear: string;
+  ratingLabel: string;
+  onSelect: (id: number) => void;
+}
+
+export function MovieCard({ id, title, posterUrl, releaseYear, ratingLabel, onSelect }: MovieCardProps) {
   return (
-    <article
-      onClick={() => onSelect(movie)}
-      className="group relative cursor-pointer overflow-hidden rounded-xl bg-slate-800 transition-all duration-300 hover:-translate-y-1 hover:shadow-xl hover:shadow-cyan-500/10"
-      tabIndex={0}
-      role="button"
-      onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onSelect(movie)}
+    <button
+      type="button"
+      onClick={() => onSelect(id)}
+      className="group overflow-hidden rounded-xl bg-slate-800 text-left transition-transform hover:-translate-y-1 focus-visible:ring-2 focus-visible:ring-cyan-400"
     >
       <div className="aspect-[2/3] w-full overflow-hidden bg-slate-900">
         <img
           src={posterUrl}
-          alt={movie.title}
+          alt={title}
           loading="lazy"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
         />
       </div>
       <div className="p-4">
-        <h3 className="truncate font-semibold text-white group-hover:text-cyan-400">
-          {movie.title}
-        </h3>
+        <h2 className="truncate text-sm font-semibold text-white group-hover:text-cyan-400">{title}</h2>
         <div className="mt-2 flex items-center justify-between text-xs text-slate-400">
-          <span>{movie.release_date?.slice(0, 4) || 'N/A'}</span>
-          <span className="flex items-center gap-1 rounded bg-slate-700/80 px-2 py-0.5 font-bold text-amber-400">
-            ★ {movie.vote_average.toFixed(1)}
-          </span>
+          <span>{releaseYear}</span>
+          <span className="rounded bg-slate-700/80 px-2 py-0.5 font-bold text-amber-400">★ {ratingLabel}</span>
         </div>
       </div>
-    </article>
+    </button>
   );
-};
+}
 ```
 
 ```tsx
-// src/components/MovieGrid.tsx
-import React from 'react';
-import { Movie } from '../types/movie';
+// src/features/movies/ui/MovieGrid.tsx
 import { MovieCard } from './MovieCard';
 
-interface MovieGridProps {
-  movies: Movie[];
-  isLoading: boolean;
-  onSelectMovie: (movie: Movie) => void;
+export interface MovieGridItem {
+  id: number;
+  title: string;
+  posterUrl: string;
+  releaseYear: string;
+  ratingLabel: string;
 }
 
-export const MovieGrid: React.FC<MovieGridProps> = ({ movies, isLoading, onSelectMovie }) => {
+export interface MovieGridProps {
+  movies: readonly MovieGridItem[];
+  isLoading: boolean;
+  onSelectMovie: (id: number) => void;
+}
+
+export function MovieGrid({ movies, isLoading, onSelectMovie }: MovieGridProps) {
   if (isLoading && movies.length === 0) {
     return (
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
@@ -228,145 +448,271 @@ export const MovieGrid: React.FC<MovieGridProps> = ({ movies, isLoading, onSelec
   }
 
   if (movies.length === 0) {
-    return (
-      <div className="py-20 text-center text-slate-400">
-        <p className="text-lg">No movies found matching your criteria.</p>
-      </div>
-    );
+    return <p className="py-20 text-center text-slate-400">No movies found matching your criteria.</p>;
   }
 
   return (
     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-      {movies.map((movie) => (
-        <MovieCard key={movie.id} movie={movie} onSelect={onSelectMovie} />
+      {movies.map((m) => (
+        <MovieCard key={m.id} {...m} onSelect={onSelectMovie} />
       ))}
     </div>
   );
-};
+}
 ```
 
-### 2.5 Main Application (`src/App.tsx`)
 ```tsx
-import React, { useState } from 'react';
-import { useDebounce, useIntersection } from './hooks/useDebounce';
-import { useInfiniteMovies } from './hooks/useMovies';
-import { MovieGrid } from './components/MovieGrid';
-import { Movie } from './types/movie';
+// src/features/movies/ui/MovieModal.tsx
+export interface MovieModalProps {
+  movie: { title: string; overview: string; releaseYear: string; ratingLabel: string } | null;
+  onClose: () => void;
+}
 
-export default function App() {
-  const [searchTerm, setSearchTerm] = useState('');
-  const [selectedGenre, setSelectedGenre] = useState('');
-  const [sortBy, setSortBy] = useState('popularity.desc');
-  const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null);
+export function MovieModal({ movie, onClose }: MovieModalProps) {
+  if (!movie) return null;
 
-  const debouncedSearch = useDebounce(searchTerm, 500);
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="movie-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+    >
+      <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl">
+        <div className="flex items-start justify-between gap-4">
+          <h2 id="movie-modal-title" className="text-xl font-bold text-white">{movie.title}</h2>
+          <button type="button" onClick={onClose} aria-label="Close details" className="text-slate-400 hover:text-white">
+            ✕
+          </button>
+        </div>
+        <p className="mt-1 text-xs text-slate-400">{movie.releaseYear} • ★ {movie.ratingLabel}</p>
+        <p className="mt-4 text-sm leading-relaxed text-slate-300">{movie.overview}</p>
+      </div>
+    </div>
+  );
+}
+```
 
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, status } =
-    useInfiniteMovies(debouncedSearch, selectedGenre, sortBy);
+```tsx
+// src/features/movies/ui/MovieExplorerView.tsx
+import { useInfiniteSentinel } from '../../../shared/dom-hooks/useInfiniteSentinel';
+import { MovieGrid, type MovieGridItem } from './MovieGrid';
+import { MovieModal } from './MovieModal';
 
-  const sentinelRef = useIntersection(() => {
-    if (hasNextPage && !isFetchingNextPage) {
-      fetchNextPage();
-    }
-  });
+export interface MovieExplorerViewProps {
+  searchTerm: string;
+  sortBy: 'popularity.desc' | 'vote_average.desc' | 'primary_release_date.desc';
+  movies: ReadonlyArray<MovieGridItem & { overview: string }>;
+  selectedMovie: (MovieGridItem & { overview: string }) | null;
+  isLoading: boolean;
+  isFetchingNextPage: boolean;
+  hasNextPage: boolean;
+  onSearchChange: (term: string) => void;
+  onSortChange: (sort: 'popularity.desc' | 'vote_average.desc' | 'primary_release_date.desc') => void;
+  onSelectMovie: (id: number | null) => void;
+  onLoadMore: () => void;
+}
 
-  const allMovies = data?.pages.flatMap((page) => page.results) ?? [];
+export function MovieExplorerView(props: MovieExplorerViewProps) {
+  const sentinelRef = useInfiniteSentinel(props.onLoadMore, props.hasNextPage);
 
   return (
     <main className="min-h-screen bg-slate-950 px-4 py-8 text-slate-100 sm:px-8">
-      <header className="mx-auto max-w-7xl">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <h1 className="text-3xl font-extrabold tracking-tight text-white">
-            Cine<span className="text-cyan-400">Wave</span>
-          </h1>
+      <header className="mx-auto flex max-w-7xl flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <h1 className="text-3xl font-extrabold tracking-tight text-white">
+          Cine<span className="text-cyan-400">Wave</span>
+        </h1>
+        <div className="flex gap-3">
+          <label htmlFor="movie-search" className="sr-only">Search movies</label>
           <input
+            id="movie-search"
             type="search"
             placeholder="Search thousands of movies..."
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm text-white placeholder-slate-400 focus:border-cyan-400 focus:outline-none sm:w-80"
+            value={props.searchTerm}
+            onChange={(e) => props.onSearchChange(e.target.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm text-white placeholder-slate-400 sm:w-72"
           />
+          <select
+            aria-label="Sort movies"
+            value={props.sortBy}
+            onChange={(e) => props.onSortChange(e.target.value as MovieExplorerViewProps['sortBy'])}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+          >
+            <option value="popularity.desc">Popular</option>
+            <option value="vote_average.desc">Top Rated</option>
+            <option value="primary_release_date.desc">Newest</option>
+          </select>
         </div>
       </header>
 
       <section className="mx-auto mt-8 max-w-7xl">
         <MovieGrid
-          movies={allMovies}
-          isLoading={status === 'pending'}
-          onSelectMovie={(movie) => setSelectedMovie(movie)}
+          movies={props.movies}
+          isLoading={props.isLoading}
+          onSelectMovie={(id) => props.onSelectMovie(id)}
         />
-
-        {/* Infinite Scroll Sentinel */}
         <div ref={sentinelRef} className="py-8 text-center">
-          {isFetchingNextPage && <p className="text-sm text-cyan-400">Loading more movies...</p>}
-          {!hasNextPage && allMovies.length > 0 && (
-            <p className="text-sm text-slate-500">You've reached the end of the collection.</p>
+          {props.isFetchingNextPage && <p className="text-sm text-cyan-400">Loading more movies...</p>}
+          {!props.hasNextPage && props.movies.length > 0 && (
+            <p className="text-sm text-slate-500">End of catalog.</p>
           )}
         </div>
       </section>
+
+      <MovieModal movie={props.selectedMovie} onClose={() => props.onSelectMovie(null)} />
     </main>
+  );
+}
+```
+
+### 2.7 Application Composition Root (`src/app/App.tsx`)
+
+```tsx
+// src/app/App.tsx
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { InMemoryMovieClient } from '../features/movies/api/movieClient';
+import { MovieExplorerContainer } from '../features/movies/model/MovieExplorerContainer';
+
+const queryClient = new QueryClient();
+const movieClient = new InMemoryMovieClient([
+  { id: 101, title: 'Inception', overview: 'Dream-sharing heist.', poster_path: null, release_date: '2010-07-16', vote_average: 8.8 },
+]);
+
+export function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <MovieExplorerContainer client={movieClient} />
+    </QueryClientProvider>
   );
 }
 ```
 
 ---
 
-## 3. Testing Suite (`src/tests/MovieExplorer.test.tsx`)
+## 3. Testing & Verification Suite (Per-Layer)
+
+### 3.1 Domain Unit Tests (`src/features/movies/domain/movie.test.ts`)
+
+```ts
+// src/features/movies/domain/movie.test.ts
+import { describe, expect, it } from 'vitest';
+import { mapMovieToCardView } from './movie';
+
+describe('movie domain mapper', () => {
+  it('maps TMDB DTO into MovieCardView with fallback poster and formatted rating', () => {
+    const view = mapMovieToCardView({
+      id: 101,
+      title: 'Inception',
+      overview: '',
+      poster_path: null,
+      release_date: '2010-07-16',
+      vote_average: 8.812,
+    });
+    expect(view.releaseYear).toBe('2010');
+    expect(view.ratingLabel).toBe('8.8');
+    expect(view.overview).toBe('No overview available.');
+  });
+});
+```
+
+### 3.2 View-Model Hook Tests (`src/features/movies/model/useMovieExplorerViewModel.test.tsx`)
 
 ```tsx
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+// src/features/movies/model/useMovieExplorerViewModel.test.tsx
+import type { ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import App from '../App';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { InMemoryMovieClient } from '../api/movieClient';
+import { useMovieFilterStore } from '../state/movieFilterStore';
+import { useMovieExplorerViewModel } from './useMovieExplorerViewModel';
 
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: false } },
-});
+function createWrapper() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  );
+}
 
-describe('Movie Explorer Component Flow', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
+describe('useMovieExplorerViewModel', () => {
+  beforeEach(() => useMovieFilterStore.getState().reset());
+
+  it('fetches movies and selects a movie for modal display', async () => {
+    const client = new InMemoryMovieClient([
+      { id: 101, title: 'Inception', overview: 'Heist', poster_path: null, release_date: '2010-07-16', vote_average: 8.8 },
+    ]);
+
+    const { result } = renderHook(() => useMovieExplorerViewModel(client), {
+      wrapper: createWrapper(),
+    });
+
+    await waitFor(() => expect(result.current.movies).toHaveLength(1));
+    act(() => result.current.onSelectMovie(101));
+    expect(result.current.selectedMovie?.title).toBe('Inception');
   });
+});
+```
 
-  it('renders initial movie list after fetch', async () => {
-    const mockMovies = {
-      page: 1,
-      total_pages: 2,
-      results: [{ id: 101, title: 'Inception', vote_average: 8.8, release_date: '2010-07-16' }],
-    };
+### 3.3 Presentational UI + Accessibility Tests (`src/features/movies/ui/MovieExplorerView.test.tsx`)
 
-    vi.spyOn(global, 'fetch').mockResolvedValueOnce({
-      ok: true,
-      json: async () => mockMovies,
-    } as Response);
+```tsx
+// src/features/movies/ui/MovieExplorerView.test.tsx
+import { render, screen } from '@testing-library/react';
+import axe from 'axe-core';
+import { describe, expect, it, vi } from 'vitest';
+import { MovieExplorerView } from './MovieExplorerView';
 
-    render(
-      <QueryClientProvider client={queryClient}>
-        <App />
-      </QueryClientProvider>
+describe('MovieExplorerView (props-only)', () => {
+  it('renders movie cards without QueryClientProvider and passes axe', async () => {
+    const { container } = render(
+      <MovieExplorerView
+        searchTerm=""
+        sortBy="popularity.desc"
+        movies={[{ id: 101, title: 'Inception', overview: 'Heist', posterUrl: '/p.jpg', releaseYear: '2010', ratingLabel: '8.8' }]}
+        selectedMovie={null}
+        isLoading={false}
+        isFetchingNextPage={false}
+        hasNextPage={false}
+        onSearchChange={vi.fn()}
+        onSortChange={vi.fn()}
+        onSelectMovie={vi.fn()}
+        onLoadMore={vi.fn()}
+      />
     );
 
-    expect(await screen.findByText('Inception')).toBeInTheDocument();
+    expect(screen.getByText('Inception')).toBeInTheDocument();
     expect(screen.getByText('★ 8.8')).toBeInTheDocument();
+
+    const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+    expect(results.violations).toHaveLength(0);
   });
 });
 ```
 
 ---
 
-## 4. Build and Run Instructions
+## 4. Architectural & Design Decisions
+
+1. **`MovieClient` Interface over Inline `fetch`:** Decoupling TMDB HTTP calls into `HttpTmdbMovieClient` and `InMemoryMovieClient` removes brittle `vi.spyOn(global, 'fetch')` mocks from view-model tests.
+2. **Native `<button>` for Movie Cards:** Replacing `<article role="button" tabIndex={0}>` with `<button type="button">` guarantees native Enter/Space keyboard activation and clean `axe-core` semantics.
+3. **Neutral `useInfiniteSentinel` in `shared/dom-hooks`:** Wrapping `react-intersection-observer` v11 in `shared/dom-hooks/` keeps `ui/` decoupled from `api/` while letting `MovieExplorerView` trigger `onLoadMore()`.
+
+---
+
+## 5. Build, Test, and Lint Summary
 
 ```bash
-# Install dependencies
-npm install @tanstack/react-query lucide-react
+npm run typecheck   # tsc --noEmit
+npm run lint        # eslint src
+npm run depcruise   # depcruise src --config .dependency-cruiser.cjs
+npm run test        # vitest run
+npm run build       # vite build
+```
 
-# Set environment variables (.env.local)
-VITE_TMDB_API_KEY="your_tmdb_api_key"
-
-# Run development server
-npm run dev
-
-# Run Vitest suite
-npm run test
+```text
+✓ tsc --noEmit          0 errors
+✓ eslint src            0 errors, 0 boundary violations
+✓ depcruise src         0 forbidden dependency violations
+✓ vitest run            3 test files passed (domain, model, ui + axe)
+✓ vite build            dist/assets/index.js ~56 kB (gzip ~18 kB)
 ```

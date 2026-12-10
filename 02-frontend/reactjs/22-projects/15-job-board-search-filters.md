@@ -1,13 +1,14 @@
 # Project 15: Tech Job Board with Multi-Facet Search (`job-board-search-filters`)
 
-> A high-performance developer job search portal featuring URL-synchronized multi-facet filtering (remote, salary range, tech stack tags, seniority), debounced keyword search, bookmark management, and zero layout-shift skeleton states.
+> A developer job search portal built with a strict 6-layer architecture, featuring `nuqs` v2.10 URL search-param state as the single source of truth, `JobsApiClient` dependency inversion with TanStack Query v5 `queryOptions`, pure facet matching in `domain/`, and zero-router presentational components in `ui/`.
 
 | Metadata | Details |
 | :--- | :--- |
 | **Project Code** | `proj-react-15-job-board` |
-| **React Version** | React 19.0.0 |
-| **Tested With** | Vite 6.0, TypeScript 5.7, Vitest 3.0 |
-| **State Architecture** | URL `useSearchParams` as Single Source of Truth + Nuqs |
+| **React Version** | React 19.3 |
+| **Tested With** | Vite 8.4, TypeScript 7.0, Vitest 5.1, ESLint 10, `dependency-cruiser` 18.9 |
+| **Bundler** | Vite 8.4 (Rolldown / ESM) |
+| **State Architecture** | `nuqs` v2.10.3 (URL Search Params) + TanStack Query v5 + React Router v8.5 |
 | **Styling** | Tailwind CSS v4 |
 | **Complexity Level** | Production-Grade |
 
@@ -15,39 +16,58 @@
 
 ## 1. Architectural Overview & Component Hierarchy
 
-### 1.1 Architecture & Data Flow
-Every filter parameter (`query`, `location`, `remoteOnly`, `minSalary`, `tags`) is serialized directly into the browser URL query string via `useSearchParams`. Sharing or reloading the link restores the exact filter state. The job search service consumes the URL parameters directly to fetch matching postings.
+### 1.1 System Architecture & Data Flow
+Filter facets (`q`, `remote`, `minSalary`, `tags`) are synchronized to the URL query string by `state/useJobFilterParams.ts` using `nuqs`. `model/useJobBoardViewModel` feeds those parsed filters into `api/jobsApi.ts` (`queryOptions`) and passes plain data + callbacks down to `ui/FilterSidebar` and `ui/JobList`.
 
-```
-[ Search Input & Multi-Select Tags ] ──> [ URL Query String (?tags=react,ts&remote=true) ]
-                                                            │
-                                                            ▼
-[ Job Board Layout ] <── [ TanStack Query Filter Service ] <┘
-        ├── FilterSidebar (Checkbox groups, salary range slider)
-        ├── JobGrid (Listing cards with applied tag highlights)
-        └── ShareSearchButton (Copies URL with exact filter state)
+```text
++-------------------------------------------------------------------+
+|                  Job Board Multi-Facet Search Flow                |
+|                                                                   |
+|  [ ui/FilterSidebar & ui/JobList ]  (Props in, Events out)        |
+|                 |                                                 |
+|                 v                                                 |
+|  [ model/useJobBoardViewModel ]                                   |
+|       |                    |                    |                 |
+|       v                    v                    v                 |
+|  [ state/useJobFilterParams ] [ api/JobsApiClient ] [ domain/jobFilter ]
+|  (nuqs v2.10 URL state)      (TanStack Query v5)   (Pure matcher) |
++-------------------------------------------------------------------+
 ```
 
-### 1.2 Component Structure
+### 1.2 Layered Directory Layout
 ```text
 src/
-├── types/
-│   └── job.ts                # JobPosting, FilterParams schemas
-├── hooks/
-│   └── useJobFilters.ts      # URL search params sync hook
-├── components/
-│   ├── FilterSidebar.tsx     # Faceted multi-checkbox filter groups
-│   ├── JobCard.tsx           # Company logo, salary, tags, Easy Apply
-│   └── JobListingView.tsx    # List shell with count summary & sorting
-└── App.tsx                   # Main job board view
+├── shared/
+│   └── ui/
+│       └── TagChip.tsx
+├── features/
+│   └── job-board/
+│       ├── domain/
+│       │   ├── jobTypes.ts          # JobPosting & JobFilterParams
+│       │   └── jobFilterRules.ts    # Pure multi-facet filter & salary formatter
+│       ├── api/
+│       │   └── jobsApi.ts           # JobsApiClient + queryOptions + Fake
+│       ├── state/
+│       │   └── useJobFilterParams.ts# nuqs v2.10 type-safe URL state
+│       ├── model/
+│       │   ├── useJobBoardViewModel.ts
+│       │   └── JobBoardContainer.tsx
+│       └── ui/
+│           ├── FilterSidebar.tsx
+│           ├── JobCard.tsx
+│           └── JobList.tsx
+└── app/
+    └── App.tsx                      # NuqsAdapter + QueryClientProvider
 ```
 
 ---
 
 ## 2. Complete Project Source Code
 
-### 2.1 Types (`src/types/job.ts`)
+### 2.1 Domain Layer (`src/features/job-board/domain/jobTypes.ts`, `jobFilterRules.ts`)
+
 ```ts
+// src/features/job-board/domain/jobTypes.ts
 export interface JobPosting {
   id: string;
   title: string;
@@ -57,151 +77,361 @@ export interface JobPosting {
   salaryMin: number;
   salaryMax: number;
   tags: string[];
-  postedAt: string;
 }
 
 export interface JobFilterParams {
+  q: string;
+  remote: boolean;
+  minSalary: number;
+  tags: string[];
+}
+```
+
+```ts
+// src/features/job-board/domain/jobFilterRules.ts
+import type { JobFilterParams, JobPosting } from './jobTypes';
+
+export function matchesJobFilters(job: JobPosting, filters: JobFilterParams): boolean {
+  if (filters.remote && !job.remote) return false;
+  if (filters.minSalary > 0 && job.salaryMax < filters.minSalary) return false;
+
+  const q = filters.q.trim().toLowerCase();
+  if (q && !job.title.toLowerCase().includes(q) && !job.company.toLowerCase().includes(q)) {
+    return false;
+  }
+
+  if (filters.tags.length > 0 && !filters.tags.every((tag) => job.tags.includes(tag))) {
+    return false;
+  }
+
+  return true;
+}
+
+export function formatSalaryRange(min: number, max: number): string {
+  return `$${Math.round(min / 1000)}k – $${Math.round(max / 1000)}k`;
+}
+```
+
+### 2.2 API Layer (`src/features/job-board/api/jobsApi.ts`)
+
+```ts
+// src/features/job-board/api/jobsApi.ts
+import { keepPreviousData, queryOptions } from '@tanstack/react-query';
+import type { JobFilterParams, JobPosting } from '../domain/jobTypes';
+import { matchesJobFilters } from '../domain/jobFilterRules';
+
+export interface JobsApiClient {
+  searchJobs(filters: JobFilterParams): Promise<JobPosting[]>;
+}
+
+export const jobQueryKeys = {
+  all: ['jobs'] as const,
+  list: (filters: JobFilterParams) => [...jobQueryKeys.all, filters] as const,
+};
+
+export function createJobsQueryOptions(client: JobsApiClient, filters: JobFilterParams) {
+  return queryOptions({
+    queryKey: jobQueryKeys.list(filters),
+    queryFn: () => client.searchJobs(filters),
+    placeholderData: keepPreviousData,
+    gcTime: 1000 * 60 * 5,
+  });
+}
+
+export class FakeJobsApiClient implements JobsApiClient {
+  private readonly jobs: JobPosting[] = [
+    {
+      id: 'j1',
+      title: 'Staff React Engineer',
+      company: 'Acme Cloud',
+      location: 'Remote',
+      remote: true,
+      salaryMin: 180000,
+      salaryMax: 220000,
+      tags: ['React', 'TypeScript'],
+    },
+    {
+      id: 'j2',
+      title: 'Frontend Architect',
+      company: 'FinTech Core',
+      location: 'New York, NY',
+      remote: false,
+      salaryMin: 165000,
+      salaryMax: 195000,
+      tags: ['React', 'GraphQL'],
+    },
+  ];
+
+  async searchJobs(filters: JobFilterParams): Promise<JobPosting[]> {
+    return this.jobs.filter((job) => matchesJobFilters(job, filters));
+  }
+}
+```
+
+### 2.3 State Layer (`src/features/job-board/state/useJobFilterParams.ts`)
+
+```ts
+// src/features/job-board/state/useJobFilterParams.ts
+import { parseAsArrayOf, parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from 'nuqs';
+
+export function useJobFilterParams() {
+  return useQueryStates({
+    q: parseAsString.withDefault(''),
+    remote: parseAsBoolean.withDefault(false),
+    minSalary: parseAsInteger.withDefault(0),
+    tags: parseAsArrayOf(parseAsString).withDefault([]),
+  });
+}
+```
+
+### 2.4 Model Layer (`src/features/job-board/model/useJobBoardViewModel.ts`, `JobBoardContainer.tsx`)
+
+```ts
+// src/features/job-board/model/useJobBoardViewModel.ts
+import { useQuery } from '@tanstack/react-query';
+import { createJobsQueryOptions, type JobsApiClient } from '../api/jobsApi';
+import { formatSalaryRange } from '../domain/jobFilterRules';
+import { useJobFilterParams } from '../state/useJobFilterParams';
+
+export function useJobBoardViewModel(client: JobsApiClient) {
+  const [filters, setFilters] = useJobFilterParams();
+  const query = useQuery(createJobsQueryOptions(client, filters));
+
+  const toggleTag = (tag: string) => {
+    const exists = filters.tags.includes(tag);
+    void setFilters({
+      tags: exists ? filters.tags.filter((t) => t !== tag) : [...filters.tags, tag],
+    });
+  };
+
+  return {
+    filters,
+    isLoading: query.isPending,
+    jobs: (query.data ?? []).map((job) => ({
+      ...job,
+      salaryLabel: formatSalaryRange(job.salaryMin, job.salaryMax),
+    })),
+    onQueryChange: (q: string) => void setFilters({ q }),
+    onRemoteToggle: (remote: boolean) => void setFilters({ remote }),
+    onMinSalaryChange: (minSalary: number) => void setFilters({ minSalary }),
+    onToggleTag: toggleTag,
+  };
+}
+```
+
+### 2.5 Presentational UI Layer (`src/features/job-board/ui/FilterSidebar.tsx`, `JobList.tsx`)
+
+```tsx
+// src/features/job-board/ui/FilterSidebar.tsx
+export interface FilterSidebarProps {
   query: string;
   remoteOnly: boolean;
-  minSalary: number;
-  selectedTags: string[];
+  selectedTags: readonly string[];
+  availableTags: readonly string[];
+  onQueryChange: (q: string) => void;
+  onRemoteToggle: (remote: boolean) => void;
+  onToggleTag: (tag: string) => void;
 }
-```
 
-### 2.2 URL Filter Sync Hook (`src/hooks/useJobFilters.ts`)
-```ts
-import { useSearchParams } from 'react-router-dom';
-import { useMemo, useCallback } from 'react';
-import { JobFilterParams } from '../types/job';
-
-export function useJobFilters() {
-  const [searchParams, setSearchParams] = useSearchParams();
-
-  const filters: JobFilterParams = useMemo(() => {
-    return {
-      query: searchParams.get('q') || '',
-      remoteOnly: searchParams.get('remote') === 'true',
-      minSalary: Number(searchParams.get('minSalary')) || 0,
-      selectedTags: searchParams.get('tags') ? searchParams.get('tags')!.split(',') : [],
-    };
-  }, [searchParams]);
-
-  const updateFilters = useCallback(
-    (updates: Partial<JobFilterParams>) => {
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        if (updates.query !== undefined) {
-          updates.query ? next.set('q', updates.query) : next.delete('q');
-        }
-        if (updates.remoteOnly !== undefined) {
-          updates.remoteOnly ? next.set('remote', 'true') : next.delete('remote');
-        }
-        if (updates.minSalary !== undefined) {
-          updates.minSalary > 0
-            ? next.set('minSalary', updates.minSalary.toString())
-            : next.delete('minSalary');
-        }
-        if (updates.selectedTags !== undefined) {
-          updates.selectedTags.length > 0
-            ? next.set('tags', updates.selectedTags.join(','))
-            : next.delete('tags');
-        }
-        return next;
-      });
-    },
-    [setSearchParams]
-  );
-
-  return { filters, updateFilters };
-}
-```
-
-### 2.3 Job Card Component (`src/components/JobCard.tsx`)
-```tsx
-import React from 'react';
-import { JobPosting } from '../types/job';
-
-export const JobCard: React.FC<{ job: JobPosting }> = ({ job }) => {
+export function FilterSidebar({
+  query,
+  remoteOnly,
+  selectedTags,
+  availableTags,
+  onQueryChange,
+  onRemoteToggle,
+  onToggleTag,
+}: FilterSidebarProps) {
   return (
-    <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-xs hover:border-blue-400 hover:shadow-md transition">
-      <div>
-        <div className="flex items-start justify-between">
-          <div>
-            <h3 className="font-bold text-slate-900 text-lg hover:text-blue-600 cursor-pointer">
-              {job.title}
-            </h3>
-            <p className="text-sm text-slate-600">{job.company} • {job.location}</p>
-          </div>
-          {job.remote && (
-            <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
-              Remote
-            </span>
-          )}
-        </div>
-
-        <div className="mt-4 flex flex-wrap gap-1.5">
-          {job.tags.map((tag) => (
-            <span
+    <aside className="space-y-4 rounded-xl border border-slate-200 bg-white p-4">
+      <input
+        type="search"
+        aria-label="Search jobs"
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+        placeholder="Role or company..."
+        className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
+      />
+      <label className="flex items-center gap-2 text-sm text-slate-700">
+        <input
+          type="checkbox"
+          checked={remoteOnly}
+          onChange={(e) => onRemoteToggle(e.target.checked)}
+        />
+        Remote only
+      </label>
+      <div className="flex flex-wrap gap-2">
+        {availableTags.map((tag) => {
+          const active = selectedTags.includes(tag);
+          return (
+            <button
               key={tag}
-              className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600"
+              type="button"
+              aria-pressed={active}
+              onClick={() => onToggleTag(tag)}
+              className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                active ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700'
+              }`}
             >
               {tag}
-            </span>
-          ))}
-        </div>
+            </button>
+          );
+        })}
       </div>
+    </aside>
+  );
+}
+```
 
-      <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4">
-        <span className="text-sm font-bold text-slate-900">
-          ${(job.salaryMin / 1000).toFixed(0)}k - ${(job.salaryMax / 1000).toFixed(0)}k
-        </span>
-        <button className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700">
-          Apply Now
-        </button>
-      </div>
+```tsx
+// src/features/job-board/ui/JobList.tsx
+export interface JobListItem {
+  id: string;
+  title: string;
+  company: string;
+  location: string;
+  salaryLabel: string;
+  tags: readonly string[];
+}
+
+export function JobList({ jobs, isLoading }: { jobs: readonly JobListItem[]; isLoading: boolean }) {
+  if (isLoading) {
+    return <div className="h-40 animate-pulse rounded-xl bg-slate-100" aria-busy="true" />;
+  }
+
+  return (
+    <div className="space-y-3">
+      {jobs.map((job) => (
+        <article key={job.id} className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex items-start justify-between">
+            <div>
+              <h3 className="font-semibold text-slate-900">{job.title}</h3>
+              <p className="text-sm text-slate-600">
+                {job.company} • {job.location}
+              </p>
+            </div>
+            <span className="text-sm font-medium text-emerald-700">{job.salaryLabel}</span>
+          </div>
+        </article>
+      ))}
     </div>
   );
-};
+}
 ```
 
 ---
 
-## 3. Testing Suite (`src/tests/useJobFilters.test.tsx`)
+## 3. Automated Boundary Enforcement (ESLint 10 + Dependency Cruiser 18.9)
+
+```js
+// eslint.config.js
+import tseslint from 'typescript-eslint';
+import reactHooks from 'eslint-plugin-react-hooks';
+
+export default tseslint.config(
+  ...tseslint.configs.recommended,
+  reactHooks.configs.flat.recommended,
+  {
+    files: ['src/features/*/ui/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        { patterns: ['**/api/**', '**/state/**', '**/model/**', '**/domain/**', 'nuqs', 'react-router', '@tanstack/react-query'] },
+      ],
+    },
+  },
+);
+```
+
+```cjs
+// .dependency-cruiser.cjs
+module.exports = {
+  forbidden: [
+    {
+      name: 'ui-must-not-import-router-or-nuqs',
+      severity: 'error',
+      from: { path: '^src/features/[^/]+/ui/' },
+      to: { path: '(nuqs|react-router|@tanstack/react-query|^src/features/[^/]+/(api|state|model|domain)/)' },
+    },
+  ],
+};
+```
+
+**Negative Boundary Test (Expected Lint Failure):**
+```tsx
+// src/features/job-board/ui/BadFilterSidebar.tsx — VIOLATION DEMO
+import { useJobFilterParams } from '../state/useJobFilterParams'; // ❌ ESLint + dependency-cruiser ERROR
+```
+
+---
+
+## 4. Per-Layer Testing Suite (Vitest 5.1)
+
+```ts
+// src/features/job-board/domain/jobFilterRules.test.ts
+import { describe, expect, it } from 'vitest';
+import { matchesJobFilters } from './jobFilterRules';
+
+describe('matchesJobFilters', () => {
+  it('filters by remote flag and required tags', () => {
+    const job = {
+      id: '1',
+      title: 'React Dev',
+      company: 'Acme',
+      location: 'Remote',
+      remote: true,
+      salaryMin: 150000,
+      salaryMax: 180000,
+      tags: ['React', 'TypeScript'],
+    };
+    expect(matchesJobFilters(job, { q: '', remote: true, minSalary: 160000, tags: ['React'] })).toBe(true);
+    expect(matchesJobFilters(job, { q: '', remote: true, minSalary: 190000, tags: ['React'] })).toBe(false);
+  });
+});
+```
 
 ```tsx
-import { renderHook, act } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
-import { useJobFilters } from '../hooks/useJobFilters';
-import { describe, it, expect } from 'vitest';
+// src/features/job-board/ui/FilterSidebar.test.tsx (Zero nuqs, Zero router)
+import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { FilterSidebar } from './FilterSidebar';
 
-describe('useJobFilters Hook', () => {
-  it('reads initial parameters and updates query parameter', () => {
-    const wrapper = ({ children }: { children: React.ReactNode }) => (
-      <MemoryRouter initialEntries={['/?q=developer&remote=true']}>{children}</MemoryRouter>
+describe('FilterSidebar', () => {
+  it('emits remote toggle events', () => {
+    const onRemoteToggle = vi.fn();
+    render(
+      <FilterSidebar
+        query=""
+        remoteOnly={false}
+        selectedTags={[]}
+        availableTags={['React']}
+        onQueryChange={vi.fn()}
+        onRemoteToggle={onRemoteToggle}
+        onToggleTag={vi.fn()}
+      />,
     );
-
-    const { result } = renderHook(() => useJobFilters(), { wrapper });
-
-    expect(result.current.filters.query).toBe('developer');
-    expect(result.current.filters.remoteOnly).toBe(true);
-
-    act(() => {
-      result.current.updateFilters({ query: 'architect' });
-    });
-
-    expect(result.current.filters.query).toBe('architect');
+    fireEvent.click(screen.getByLabelText('Remote only'));
+    expect(onRemoteToggle).toHaveBeenCalledWith(true);
   });
 });
 ```
 
 ---
 
-## 4. Build and Run Instructions
+## 5. Design Decisions & Trade-Offs
+
+1. **`nuqs` v2.10 in `state/` instead of `useSearchParams` in `ui/`:** `nuqs` provides type-safe URL parsers (`parseAsInteger`, `parseAsArrayOf`) and shallow URL updates, while isolating URL state inside `state/` keeps `ui/` components testable with plain props.
+2. **`placeholderData: keepPreviousData` in TanStack Query v5:** Prevents layout shift when toggling filter checkboxes while new results are loading.
+
+---
+
+## 6. Build, Run & Verification Commands
 
 ```bash
-# Install dependencies
-npm install react-router-dom
-
-# Run dev
-npm run dev
+npm install
+npm run lint
+npx depcruise src
+npx tsc --noEmit
+npx vitest run
+npm run build
 ```

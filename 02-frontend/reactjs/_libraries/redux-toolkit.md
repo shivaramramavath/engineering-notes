@@ -1,43 +1,47 @@
-# Redux Toolkit (RTK) 2 — Basic to Advanced
+# Redux Toolkit (`@reduxjs/toolkit`, `react-redux`)
 
-A comprehensive reference card for `@reduxjs/toolkit` v2 and `react-redux` v9 in React 19.
-
-> **Target Version:** Redux Toolkit v2.5+ / React-Redux v9.2+  
-> **Philosophy:** Opinionated, batteries-included standard for Redux  
-> **Key Innovations:** Built-in Immer, `createSlice`, `createEntityAdapter`, listener middleware  
-
----
-
-## Level 0 — Concepts
-
-- **Predictable Unidirectional Data Flow**: State is read-only. The only way to mutate state is by dispatching an `action` object to a pure `reducer` function.
-- **Built-in Immer**: Redux Toolkit wraps reducers in Immer's `produce()`, allowing you to write intuitive "mutating" syntax (`state.todos.push(item)`) that compiles safely to immutable updates.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `configureStore()` | Function | Creates Redux store with default thunk and devtools middleware |
-| `createSlice()` | Function | Generates action creators and reducer in a unified declaration |
-| `createEntityAdapter()`| Function | Manages normalized collections (`ids` array and `entities` dictionary) |
-| `useAppDispatch()` | Hook | Strongly typed `useDispatch` hook |
-| `useAppSelector()` | Hook | Strongly typed `useSelector` hook |
-| `createListenerMiddleware()`| Function | Lightweight side-effect listener responding to actions |
+- **Category**: State Management
+- **Package**: `@reduxjs/toolkit`, `react-redux`
+- **Version tested**: `@reduxjs/toolkit@2.5+`, `react-redux@9.2+` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `state/` + `model/` (never imported in `ui/` or `domain/`)
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+Redux Toolkit (RTK) v2 is the official, batteries-included Redux standard. It provides `configureStore`, `createSlice` (with built-in Immer for safe "mutating" syntax), `createEntityAdapter` for normalized collections, and `createListenerMiddleware` for reactive side effects.
+
+**Use `@reduxjs/toolkit` when:**
+- Your team already standardizes on Redux or needs strict Redux DevTools time-travel debugging, event-sourcing-style action logs, and `createListenerMiddleware` workflows across complex client state.
+- You manage large normalized client entity graphs (`createEntityAdapter`).
+
+**Do NOT use `@reduxjs/toolkit` when:**
+- You primarily need server-state caching (fetching, retries, background refetching) — use **TanStack Query** instead of copying server data into Redux.
+- Lightweight client UI/session state is all you need — **Zustand** (`zustand`) or **nuqs** (URL state) has far less boilerplate.
+- You are tempted to call `useAppSelector` or `useAppDispatch` inside a `ui/` component — keep Redux hooks in `model/` and pass plain props to `ui/`.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install @reduxjs/toolkit react-redux
 ```
 
-### 1.2 Defining a Slice and Configuring Store
+Create typed hooks once in `src/app/storeHooks.ts` (`useDispatch.withTypes<AppDispatch>()`, `useSelector.withTypes<RootState>()` — introduced in `react-redux` v9.1+).
+
+---
+
+## 3. Minimal Layered Example
+
+Keep slices and store configuration in `state/`, hook subscriptions in `model/`, and `ui/` 100% Redux-free:
+
 ```ts
-// src/store/counterSlice.ts
+// features/counter/state/counterSlice.ts
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
-interface CounterState {
+export interface CounterState {
   value: number;
 }
 
@@ -47,98 +51,111 @@ export const counterSlice = createSlice({
   name: 'counter',
   initialState,
   reducers: {
-    increment: (state) => {
-      state.value += 1; // Immer allows "mutating" logic!
+    incremented: (state) => {
+      state.value += 1;
     },
-    incrementByAmount: (state, action: PayloadAction<number>) => {
+    addedBy: (state, action: PayloadAction<number>) => {
       state.value += action.payload;
     },
+    reset: () => initialState,
   },
 });
 
-export const { increment, incrementByAmount } = counterSlice.actions;
+export const { incremented, addedBy, reset } = counterSlice.actions;
+export const counterReducer = counterSlice.reducer;
 ```
 
 ```ts
-// src/store/store.ts
+// app/store.ts
 import { configureStore } from '@reduxjs/toolkit';
-import { counterSlice } from './counterSlice';
+import { useDispatch, useSelector } from 'react-redux';
+import { counterReducer } from '../features/counter/state/counterSlice';
 
 export const store = configureStore({
   reducer: {
-    counter: counterSlice.reducer,
+    counter: counterReducer,
   },
 });
 
 export type RootState = ReturnType<typeof store.getState>;
 export type AppDispatch = typeof store.dispatch;
+
+export const useAppDispatch = useDispatch.withTypes<AppDispatch>();
+export const useAppSelector = useSelector.withTypes<RootState>();
 ```
 
-### 1.3 Typed Hooks
 ```ts
-// src/store/hooks.ts
-import { useDispatch, useSelector, type TypedUseSelectorHook } from 'react-redux';
-import type { RootState, AppDispatch } from './store';
+// features/counter/model/useCounterViewModel.ts
+import { useAppDispatch, useAppSelector } from '../../../app/store';
+import { incremented, reset } from '../state/counterSlice';
 
-export const useAppDispatch: () => AppDispatch = useDispatch;
-export const useAppSelector: TypedUseSelectorHook<RootState> = useSelector;
+export function useCounterViewModel() {
+  const count = useAppSelector((s) => s.counter.value);
+  const dispatch = useAppDispatch();
+
+  return {
+    count,
+    onIncrement: () => dispatch(incremented()),
+    onReset: () => dispatch(reset()),
+  };
+}
 ```
 
----
-
-## Level 2 — Intermediate: Normalized Collections with `createEntityAdapter`
-
-```ts
-import { createEntityAdapter, createSlice } from '@reduxjs/toolkit';
-
-interface Book {
-  id: string;
-  title: string;
+```tsx
+// features/counter/ui/CounterView.tsx
+// Presentational UI ONLY — zero Redux imports
+export interface CounterViewProps {
+  count: number;
+  onIncrement: () => void;
+  onReset: () => void;
 }
 
-const booksAdapter = createEntityAdapter<Book>();
-
-export const booksSlice = createSlice({
-  name: 'books',
-  initialState: booksAdapter.getInitialState(),
-  reducers: {
-    bookAdded: booksAdapter.addOne,
-    booksReceived: booksAdapter.setAll,
-    bookRemoved: booksAdapter.removeOne,
-  },
-});
-
-// Generates memoized selectors automatically!
-export const { selectAll: selectAllBooks, selectById: selectBookById } =
-  booksAdapter.getSelectors((state: { books: any }) => state.books);
+export function CounterView({ count, onIncrement, onReset }: CounterViewProps) {
+  return (
+    <div className="flex items-center gap-3 rounded-lg border p-4">
+      <span className="font-mono text-lg">{count}</span>
+      <button type="button" onClick={onIncrement} className="rounded bg-blue-600 px-3 py-1 text-white">
+        +1
+      </button>
+      <button type="button" onClick={onReset} className="rounded border px-3 py-1">
+        Reset
+      </button>
+    </div>
+  );
+}
 ```
 
 ---
 
-## Level 3 — Advanced: Listener Middleware
+## 4. Key API Reference
 
-```ts
-import { createListenerMiddleware } from '@reduxjs/toolkit';
-import { counterSlice } from './counterSlice';
-
-export const listenerMiddleware = createListenerMiddleware();
-
-listenerMiddleware.startListening({
-  actionCreator: counterSlice.actions.increment,
-  effect: async (action, listenerApi) => {
-    console.log('Counter incremented! Action:', action);
-    // Fetch background analytics or dispatch secondary actions
-  },
-});
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `configureStore()` | Creates store with Immer + thunk + DevTools | `app/` / `state/` | Add `listenerMiddleware.middleware` via `getDefaultMiddleware().prepend(...)` |
+| `createSlice()` | Declares reducer + typed action creators | `state/` | Immer lets you write mutating syntax safely inside reducers |
+| `createEntityAdapter<T>()` | Normalized `{ ids, entities }` CRUD + selectors | `state/` | Avoids `O(n)` array scans for large collections |
+| `createSelector()` | Memoized derived selector (Reselect) | `state/` | Prevents new object/array references from triggering re-renders |
+| `createListenerMiddleware()` | Reactive side-effect middleware | `state/` | Typed replacement for Redux-Saga for most workflows |
+| `useDispatch.withTypes()` / `useSelector.withTypes()` | Pre-typed React-Redux v9.1+ hooks | `app/` / `model/` | Eliminates manual `TypedUseSelectorHook` boilerplate |
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 5. Gotchas & Common Mistakes
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Storing Non-Serializable Values in Redux** | Storing Promises, Class Instances, or DOM nodes breaks DevTools time-travel and serialization. | Store strictly plain JSON objects, arrays, and primitives. |
-| **Using Untyped `useSelector` and `useDispatch`** | Loses autocompletion and type-safety across actions and state trees. | Always use pre-typed `useAppSelector` and `useAppDispatch`. |
-| **Mutating State Outside `createSlice` Reducers** | Bypasses Immer, silently corrupting state history. | Only use "mutating" syntax directly inside RTK slice reducers. |
-| **Deeply Nested State Objects** | Complicates update logic and causes unnecessary component re-renders. | Normalize state into flat dictionaries using `createEntityAdapter`. |
+- **Storing non-serializable values (`Date`, `Map`, `Promise`, class instances) in Redux:** Breaks Redux DevTools time-travel and triggers serializability warnings. Store plain JSON-serializable primitives/objects (e.g. ISO strings).
+- **Returning new object/array literals from `useAppSelector` without `createSelector`:** Triggers a re-render on every store dispatch. Memoize derived selectors with `createSelector`.
+- **Importing `useAppSelector` / `useAppDispatch` in `ui/`:** Couples presentational components to `<Provider store={store}>` and blocks props-only testing.
+- **Duplicating server cache in Redux slices:** Use TanStack Query for server state and keep RTK strictly for client state.
+
+---
+
+## 6. Layer Fit & Replaceability
+
+Redux Toolkit slices live in **`state/`**, store wiring lives in **`app/`**, and selector/dispatch hooks live in **`model/`**. `ui/` components only receive primitive values and event callbacks. Because `ui/` and `domain/` never import `@reduxjs/toolkit` or `react-redux`, you can replace Redux with Zustand at the `state/` + `model/` boundary without touching `ui/` or `domain/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (redux-toolkit.js.org)](https://redux-toolkit.js.org/)
+- Deep dive in this track: [State Management](../13-state-management/README.md) & [Zustand (`zustand`)](./zustand.md)

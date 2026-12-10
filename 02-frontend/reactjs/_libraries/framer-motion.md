@@ -1,137 +1,137 @@
-# Motion (formerly Framer Motion) — Basic to Advanced
+# Framer Motion -> Motion (`framer-motion` / `motion`)
 
-A comprehensive reference card for `motion` (formerly Framer Motion v11+) in React 19.
-
-> **Target Version:** `motion` v11.15+ (imported from `motion/react`)  
-> **Philosophy:** Declarative physics-based animations, spring models, shared layout morphs  
-> **Package Transition:** Note that `@framer-motion` transitioned to `motion` (`import { motion } from 'motion/react'`)  
-
----
-
-## Level 0 — Concepts
-
-- **Declarative Motion Components**: Replace standard HTML tags with `motion.<tag>` (e.g. `<motion.div>`, `<motion.button>`).
-- **Spring Physics**: Instead of rigid duration curves, Motion uses real-world physical simulations (`stiffness`, `damping`, `mass`) that can be interrupted naturally by user gestures.
-- **FLIP Layout Morphs (`layoutId`)**: Automatically calculates bounding box transformations between unmounting and mounting elements, morphing them smoothly across disparate component trees.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `<motion.div>` | Component | Base animated element supporting `animate`, `initial`, `exit` |
-| `<AnimatePresence>` | Component | Enables components to animate their unmounting exit phase |
-| `layout` / `layoutId` | Prop | Enables auto-layout reflow animation and shared element morphs |
-| `useScroll()` | Hook | Reads scroll progress coordinates (`scrollYProgress`) |
-| `useMotionValue()` | Hook | High-performance mutable value driving GPU updates without re-renders |
-| `useTransform()` | Hook | Maps one motion value to another range (e.g. scroll -> opacity) |
+- **Category**: Animation
+- **Package**: `motion` (canonical; `framer-motion` is a legacy alias)
+- **Version tested**: `15.0.x` (verified late 2026)
+- **Maintenance status**: **Transitioned -> Use `motion` (`motion/react`)**
+- **Architecture layer**: `ui/`
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+`framer-motion` was rebranded to **`motion`** (`motion/react` v15 is the canonical package). It provides declarative, interruptible spring-physics animations, exit transitions (`<AnimatePresence>`), gesture handlers (`whileHover`, `whileTap`), and shared-element FLIP layout morphs (`layoutId`) for React 19.
+
+> **Migration Note:** New projects should install `motion` and import from `"motion/react"`. See the canonical [Motion (`motion/react`)](./motion.md) card for full v15 details.
+
+**Use `motion/react` when:**
+- You need interruptible spring physics, mount/unmount exit animations (`AnimatePresence`), or shared-element `layoutId` transitions.
+- You need scroll-linked motion values (`useScroll`, `useTransform`) that bypass React re-renders.
+
+**Do NOT use `motion/react` when:**
+- Simple CSS transitions, `@starting-style`, or React 19.3's native `<ViewTransition>` already handle the effect with zero extra JS bundle.
+- You are tempted to put business logic or data fetching inside animation callbacks — keep `motion` strictly in `ui/`.
+
+---
+
+## 2. Installation & Setup
+
+Prefer `motion` over `framer-motion`:
+
 ```bash
 npm install motion
 ```
 
-### 1.2 Basic Animation & Gestures
-```tsx
-import React from 'react';
-import { motion } from 'motion/react';
-
-export function AnimatedCard() {
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.4, ease: 'easeOut' }}
-      whileHover={{ scale: 1.05 }}
-      whileTap={{ scale: 0.95 }}
-      className="p-6 bg-white border rounded-xl shadow-md max-w-sm cursor-pointer"
-    >
-      <h3 className="font-bold text-lg">Interactive Motion Card</h3>
-      <p className="text-gray-600 text-sm mt-1">Hover and tap to see spring physics.</p>
-    </motion.div>
-  );
-}
-```
-
----
-
-## Level 2 — Intermediate: Exit Animations with `<AnimatePresence>`
+If migrating an existing codebase from `framer-motion`, replace imports:
 
 ```tsx
-import React, { useState } from 'react';
+// Before (legacy)
+// import { motion, AnimatePresence } from 'framer-motion';
+
+// After (canonical v15)
 import { motion, AnimatePresence } from 'motion/react';
-
-export function DismissibleAlert() {
-  const [visible, setVisible] = useState(true);
-
-  return (
-    <div>
-      <button onClick={() => setVisible(!visible)}>Toggle Alert</button>
-      <AnimatePresence>
-        {visible && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.3 }}
-            className="p-4 bg-green-100 text-green-800 rounded border border-green-300 overflow-hidden my-2"
-          >
-            Operation completed successfully!
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
 ```
+
+Wrap your app root (or feature shell) in `<MotionConfig reducedMotion="user">` so OS-level `prefers-reduced-motion` is respected automatically.
 
 ---
 
-## Level 3 — Advanced: Shared Layout Morphing with `layoutId`
+## 3. Minimal Layered Example
+
+Keep state/visibility logic in `model/` and `motion/react` animation props strictly inside `ui/`:
+
+```ts
+// features/alerts/model/useAlertBannerViewModel.ts
+import { useState } from 'react';
+
+export function useAlertBannerViewModel(initialVisible = true) {
+  const [isVisible, setIsVisible] = useState(initialVisible);
+
+  return {
+    isVisible,
+    onDismiss: () => setIsVisible(false),
+    onShow: () => setIsVisible(true),
+  };
+}
+```
 
 ```tsx
-import React, { useState } from 'react';
-import { motion } from 'motion/react';
+// features/alerts/ui/AnimatedAlertBanner.tsx
+// Presentational UI ONLY — receives plain props, renders motion/react primitives
+import { AnimatePresence, motion } from 'motion/react';
 
-const TABS = ['Home', 'Analytics', 'Settings'];
+export interface AnimatedAlertBannerProps {
+  isVisible: boolean;
+  message: string;
+  onDismiss: () => void;
+}
 
-export function AnimatedTabs() {
-  const [activeTab, setActiveTab] = useState('Home');
-
+export function AnimatedAlertBanner({ isVisible, message, onDismiss }: AnimatedAlertBannerProps) {
   return (
-    <div className="flex gap-2 p-1 bg-gray-100 rounded-lg">
-      {TABS.map((tab) => (
-        <button
-          key={tab}
-          onClick={() => setActiveTab(tab)}
-          className={`relative px-4 py-2 text-sm font-semibold rounded-md transition-colors ${
-            activeTab === tab ? 'text-blue-600' : 'text-gray-600'
-          }`}
+    <AnimatePresence>
+      {isVisible && (
+        <motion.div
+          key="alert-banner"
+          role="status"
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -8 }}
+          transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+          className="flex items-center justify-between rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-emerald-900"
         >
-          {activeTab === tab && (
-            <motion.div
-              layoutId="active-tab-pill" // Shared layout morph!
-              className="absolute inset-0 bg-white rounded-md shadow-sm"
-              transition={{ type: 'spring', stiffness: 350, damping: 30 }}
-            />
-          )}
-          <span className="relative z-10">{tab}</span>
-        </button>
-      ))}
-    </div>
+          <span>{message}</span>
+          <button type="button" onClick={onDismiss} className="text-sm font-medium underline">
+            Dismiss
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 ```
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 4. Key API Reference
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Animating `top`, `left`, `width`, or `height`** | Forces browser layout reflows and drops frame rates on mobile devices. | Always animate hardware-accelerated transforms: `x`, `y`, `scale`. |
-| **Using `AnimatePresence` without Direct Keys** | Children inside `AnimatePresence` fail to trigger exit transitions without stable keys. | Always supply a unique `key` prop to elements inside `AnimatePresence`. |
-| **Ignoring `prefers-reduced-motion`** | Violates accessibility standards; causes dizziness for users with vestibular disorders. | Use `useReducedMotion()` to disable or reduce motion. |
-| **Overusing `layout` on Thousands of Table Rows**| Measures bounding boxes for every row via `getBoundingClientRect()`, causing layout thrashing. | Use `layout` sparingly on primary navigation and modal transitions. |
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `motion.<tag>` | Animated DOM/SVG element | `ui/` | Supports `initial`, `animate`, `exit`, `whileHover`, `whileTap` |
+| `<AnimatePresence>` | Enables exit animations on unmount | `ui/` | Direct children must have stable `key` props |
+| `layout` / `layoutId` | Automatic FLIP layout morphing | `ui/` | Avoid `layout` on huge virtualized tables |
+| `<MotionConfig reducedMotion="user">` | Global accessibility motion policy | `ui/` / `app/` | Respects OS `prefers-reduced-motion` |
+| `useReducedMotion()` | Reads user's reduced-motion preference | `ui/` | Use to swap transform animations for subtle opacity fades |
+| `useScroll()` / `useTransform()` | Scroll-linked `MotionValue` pipeline | `ui/` | Updates GPU styles directly without React re-renders |
+
+---
+
+## 5. Gotchas & Common Mistakes
+
+- **Importing from `framer-motion` in new code:** `motion/react` (v15) is the canonical package; `framer-motion` is only kept for backwards compatibility.
+- **Animating layout properties (`width`, `height`, `top`, `left`):** Triggers browser layout reflows and jank. Animate GPU-composited properties (`x`, `y`, `scale`, `opacity`).
+- **Missing `key` inside `<AnimatePresence>`:** Exit animations silently fail if conditional children lack unique, stable `key`s.
+- **Forgetting `prefers-reduced-motion`:** Vestibular motion triggers discomfort; wrap with `<MotionConfig reducedMotion="user">` or check `useReducedMotion()`.
+
+---
+
+## 6. Layer Fit & Replaceability
+
+`motion/react` belongs exclusively in **`ui/`** (and `shared/ui/`). Presentational components accept plain state/event props (`isVisible`, `onDismiss`) and encapsulate all animation details internally. Because `model/`, `state/`, `api/`, and `domain/` never import `motion/react`, you can swap it for CSS animations, `@starting-style`, or React 19.3 `<ViewTransition>` without touching any business logic.
+
+---
+
+## 7. Official Links & Further Reading
+
+- Canonical card in this track: [Motion (`motion/react`)](./motion.md)
+- [Official Docs (motion.dev)](https://motion.dev/docs/react-quick-start)
+- Deep dive in this track: [Styling](../07-styling/README.md) & [UI Components](../09-ui-components/README.md)

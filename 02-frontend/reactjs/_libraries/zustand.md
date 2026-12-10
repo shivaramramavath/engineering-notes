@@ -1,123 +1,148 @@
-# Zustand v5 — Basic to Advanced
+# Zustand (`zustand`)
 
-A comprehensive reference card for `zustand` v5 in React 19.
-
-> **Target Version:** Zustand v5.0+  
-> **Philosophy:** Minimal, unopinionated, hooks-based global store without providers  
-> **Reactivity:** Uses `useSyncExternalStore` for 100% Concurrent React safety  
-
----
-
-## Level 0 — Concepts
-
-- **Provider-less Architecture**: A Zustand store is created via `create()`. It can be consumed directly anywhere in the component tree without wrapping the app in context providers.
-- **Selector-Based Subscriptions**: Components subscribe to specific slices of state (`useStore(state => state.count)`). The component re-renders **only** when the selected slice changes by reference.
-- **Out-of-React Access**: Zustand stores can be read and mutated outside React (e.g. in network fetch interceptors, utility files, or WebSocket callbacks) via `store.getState()` and `store.setState()`.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `create()` | Function | Factory creating a reactive hook bound to an internal store |
-| `set()` | Function | Merges updates into store state |
-| `get()` | Function | Reads current state synchronously inside actions |
-| `useStore(selector)` | Hook | Subscribes a React component to a slice of state |
-| `store.getState()` | Method | Reads store state imperatively outside React |
-| `store.subscribe()` | Method | Listens for store changes outside React |
+- **Category**: State Management
+- **Package**: `zustand`
+- **Version tested**: `5.1.x` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `state/` (store definition) + `model/` (selectors/actions in `use*ViewModel`) — NEVER in `ui/`
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+Zustand v5 is a minimal, provider-less client state library built natively on React's `useSyncExternalStore` for Concurrent React 19 safety. Components subscribe to granular state slices via selectors and re-render only when the selected value changes. Stores can also be read/updated outside React via `store.getState()` / `store.setState()`.
+
+**Use `zustand` when:**
+- Managing **client-only** global or cross-feature UI/session state (sidebar collapse, active workspace ID, multi-step wizard drafts, audio player state, toast queue).
+- You want minimal boilerplate, easy unit testing via `getState()` / `setState()`, and optional `devtools` / `persist` / `immer` middleware.
+
+**Do NOT use `zustand` when:**
+- Caching remote API responses — use **TanStack Query** (`@tanstack/react-query`) instead of copying server data into Zustand.
+- Storing shareable filter/tab/pagination state that belongs in the URL — use **`nuqs`** or router search params.
+- You are tempted to call `useSomeStore(...)` directly inside a `ui/` component — keep store subscriptions in `model/` and pass plain props to `ui/`.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install zustand
 ```
 
-### 1.2 Creating and Consuming a Store
-```tsx
-import { create } from 'zustand';
+Zustand v5 dropped React `<18` support and uses `useSyncExternalStore` natively. When selecting an object or array slice (`(s) => ({ a: s.a, b: s.b })`), wrap the selector with `useShallow` from `zustand/react/shallow` to prevent infinite re-render loops.
 
-interface CounterState {
-  count: number;
-  increment: () => void;
+---
+
+## 3. Minimal Layered Example
+
+Keep the store in `state/`, selector + `useShallow` wiring in `model/`, and `ui/` 100% Zustand-free:
+
+```ts
+// features/workspace/state/workspaceStore.ts
+import { create } from 'zustand';
+import { devtools, persist } from 'zustand/middleware';
+
+export interface WorkspaceState {
+  sidebarOpen: boolean;
+  activeProjectId: string | null;
+  toggleSidebar: () => void;
+  setActiveProjectId: (id: string | null) => void;
   reset: () => void;
 }
 
-export const useCounterStore = create<CounterState>((set) => ({
-  count: 0,
-  increment: () => set((state) => ({ count: state.count + 1 })),
-  reset: () => set({ count: 0 }),
-}));
+const initialState = {
+  sidebarOpen: true,
+  activeProjectId: null as string | null,
+};
 
-export function CounterView() {
-  // Select only the count value!
-  const count = useCounterStore((state) => state.count);
-  const increment = useCounterStore((state) => state.increment);
+export const useWorkspaceStore = create<WorkspaceState>()(
+  devtools(
+    persist(
+      (set) => ({
+        ...initialState,
+        toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen }), false, 'workspace/toggleSidebar'),
+        setActiveProjectId: (id) => set({ activeProjectId: id }, false, 'workspace/setActiveProjectId'),
+        reset: () => set(initialState, false, 'workspace/reset'),
+      }),
+      { name: 'workspace-ui-storage' },
+    ),
+  ),
+);
+```
 
+```ts
+// features/workspace/model/useWorkspaceHeaderViewModel.ts
+import { useShallow } from 'zustand/react/shallow';
+import { useWorkspaceStore } from '../state/workspaceStore';
+
+export function useWorkspaceHeaderViewModel() {
+  return useWorkspaceStore(
+    useShallow((s) => ({
+      sidebarOpen: s.sidebarOpen,
+      activeProjectId: s.activeProjectId,
+      onToggleSidebar: s.toggleSidebar,
+    })),
+  );
+}
+```
+
+```tsx
+// features/workspace/ui/WorkspaceHeader.tsx
+// Presentational UI ONLY — zero zustand imports
+export interface WorkspaceHeaderProps {
+  sidebarOpen: boolean;
+  activeProjectId: string | null;
+  onToggleSidebar: () => void;
+}
+
+export function WorkspaceHeader({
+  sidebarOpen,
+  activeProjectId,
+  onToggleSidebar,
+}: WorkspaceHeaderProps) {
   return (
-    <div className="p-4 border rounded">
-      <p>Count: {count}</p>
-      <button onClick={increment} className="bg-blue-600 text-white px-3 py-1 rounded">
-        +1
+    <header className="flex items-center justify-between border-b px-4 py-3">
+      <button type="button" onClick={onToggleSidebar} className="rounded border px-3 py-1 text-sm">
+        {sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}
       </button>
-    </div>
+      <span className="text-sm text-slate-600">
+        Project: {activeProjectId ?? 'None selected'}
+      </span>
+    </header>
   );
 }
 ```
 
 ---
 
-## Level 2 — Intermediate: Middleware (DevTools & Persist)
+## 4. Key API Reference
 
-```ts
-import { create } from 'zustand';
-import { devtools, persist } from 'zustand/middleware';
-
-interface AuthState {
-  token: string | null;
-  setToken: (token: string | null) => void;
-}
-
-export const useAuthStore = create<AuthState>()(
-  devtools(
-    persist(
-      (set) => ({
-        token: null,
-        setToken: (token) => set({ token }),
-      }),
-      { name: 'auth-storage' } // Persists automatically to localStorage!
-    )
-  )
-);
-```
+| Export / Hook / Utility | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `create<T>()(...)` | Creates React hook + vanilla store API | `state/` | Use double parentheses `create<T>()(...)` when using TypeScript middleware |
+| `useShallow(selector)` | Shallow-compares returned object/array | `model/` | Import from `zustand/react/shallow`; prevents v5 infinite-loop errors |
+| `devtools` / `persist` | Redux DevTools & `localStorage` middleware | `state/` | Import from `zustand/middleware` |
+| `store.getState()` / `store.setState()` | Imperative read/write outside React | `state/` / tests | Ideal for Vitest `beforeEach(() => useStore.getState().reset())` |
+| `createStore` (`zustand/vanilla`) | Framework-free store for DI/Context | `state/` | Wrap in React Context when store must be scoped per-instance or SSR request |
 
 ---
 
-## Level 3 — Advanced: Out-of-React Axios Interceptor Access
+## 5. Gotchas & Common Mistakes
 
-```ts
-import axios from 'axios';
-import { useAuthStore } from './authStore';
-
-export const apiClient = axios.create();
-
-apiClient.interceptors.request.use((config) => {
-  // Read token imperatively from Zustand store without React hooks!
-  const token = useAuthStore.getState().token;
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
-});
-```
+- **Returning a new object/array from a selector without `useShallow` in v5:** Because `useSyncExternalStore` checks `Object.is`, `(s) => ({ a: s.a, b: s.b })` creates a new reference every render and triggers an infinite loop (`Maximum update depth exceeded`). Always wrap object/array selectors in `useShallow(...)`.
+- **Subscribing to the entire store (`const state = useWorkspaceStore()`):** Re-renders the component on every unrelated store update. Always pass a granular selector.
+- **Storing TanStack Query server data in Zustand:** Duplicates cache state, breaks background refetching, and creates stale UI bugs.
+- **Calling `useWorkspaceStore` directly in `ui/`:** Couples presentational components to global singleton state; keep store hooks in `model/`.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Omitting Selectors (`const state = useStore()`)**| Subscribes to the entire store; component re-renders on ANY state change anywhere in the store. | Always use granular selectors: `useStore((s) => s.specificSlice)`. |
-| **Mutating State In-Place (`state.items.push()`)** | Violates immutability; Zustand relies on shallow reference equality, skipping updates. | Use `immer` middleware or return new copies: `{ items: [...state.items, x] }`. |
-| **Using Zustand for Server-Side Data Fetching** | Lacks built-in background refetching, request deduplication, and retry logic. | Use TanStack Query for server state; use Zustand strictly for client UI state. |
-| **Destructuring Action Functions from Whole Store** | Triggers unnecessary re-renders. | Select individual actions or define them outside the reactive slice. |
+Zustand stores live in **`state/`**, and selector hooks (`useShallow`) live in **`model/`**. `ui/` components only receive primitive values and event callbacks as props. Because `ui/` and `domain/` never import `zustand`, you can test `state/` with plain Vitest (`useWorkspaceStore.getState()`), test `ui/` with plain props, and swap Zustand for Redux Toolkit or React Context at the `state/` + `model/` boundary without touching `ui/` or `domain/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (zustand.docs.pmnd.rs)](https://zustand.docs.pmnd.rs/)
+- Deep dive in this track: [State Management](../13-state-management/README.md) & [Frontend Architecture](../20-frontend-architecture/README.md)

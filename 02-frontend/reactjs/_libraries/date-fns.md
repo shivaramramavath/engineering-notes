@@ -1,98 +1,153 @@
-# date-fns v4 — Basic to Advanced
+# date-fns (`date-fns`)
 
-A comprehensive reference card for `date-fns` v4 in React 19.
-
-> **Target Version:** date-fns v4.1+  
-> **Philosophy:** Modular, immutable, lightweight date utilities for JavaScript and TypeScript  
-> **Advantage:** 100% tree-shakable (import only what you use, unlike Moment.js)  
-
----
-
-## Level 0 — Concepts
-
-- **Immutable & Pure Functions**: All `date-fns` functions are pure: they never mutate the original JavaScript `Date` object; they always return a new `Date` instance or formatted primitive string.
-- **Tree-Shaking Native**: Every function is an independent module. Importing `format` only bundles the `format` code (~3KB), rather than a massive 200KB monolithic bundle.
-- **Core Primitives Table**:
-
-| Function | Purpose |
-| :--- | :--- |
-| `format(date, 'yyyy-MM-dd')` | Formats a Date into a customized string format |
-| `formatDistanceToNow(date)` | Returns relative time strings (e.g. "5 minutes ago") |
-| `parseISO(isoString)` | Safely parses ISO 8601 strings into native Date objects |
-| `isBefore()`, `isAfter()` | Precise date comparison utilities |
-| `addDays()`, `subMonths()` | Pure date arithmetic |
-| `differenceInDays()` | Calculates distance between two dates in specific units |
+- **Category**: Utilities (Date & Time)
+- **Package**: `date-fns`
+- **Version tested**: `4.1.0` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `domain/` | `shared/utils/`
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+`date-fns` provides modular, immutable, pure-function date utilities for TypeScript and JavaScript. Every function accepts a `Date` (or timestamp) and returns a new `Date` or primitive string without mutating inputs, making it 100% tree-shakable (~3 KB for `format` vs ~300 KB for legacy Moment.js).
+
+**Use `date-fns` when:**
+- You need deterministic date arithmetic (`addDays`, `subMonths`, `differenceInCalendarDays`, `isWithinInterval`) in pure `domain/` rules.
+- You need custom format tokens (`format(date, 'yyyy-MM-dd')`) or localized relative timestamps (`formatDistanceToNow`).
+- You need timezone-aware formatting via the official `@date-fns/tz` companion package.
+
+**Do NOT use `date-fns` when:**
+- Simple `Intl.DateTimeFormat` or `Intl.RelativeTimeFormat` (built into all modern browsers with zero bundle cost) already satisfies your formatting needs.
+- You are tempted to import it inside a `ui/` component to compute business deadlines or billing intervals — keep date math in `domain/` and pass formatted strings or `Date` values to `ui/`.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install date-fns
 ```
 
-### 1.2 Formatting Dates in React Components
+Optional timezone support (`TZDate`):
+
+```bash
+npm install @date-fns/tz
+```
+
+No special Vite or TypeScript configuration is required. `date-fns` v4 ships first-class TypeScript types and full ESM tree-shaking.
+
+---
+
+## 3. Minimal Layered Example
+
+Keep ISO parsing, deadline calculations, and formatting in `domain/` or `shared/utils/`, and pass plain display props into `ui/`:
+
+```ts
+// features/tasks/domain/taskDates.ts
+// Pure TypeScript — ZERO React or DOM imports
+import { addDays, endOfDay, format, formatDistanceToNow, isWithinInterval, parseISO, startOfDay } from 'date-fns';
+
+export interface TaskScheduleView {
+  formattedDueDate: string;
+  relativeDue: string;
+  isDueThisWeek: boolean;
+  isoDateTime: string;
+}
+
+export function buildTaskScheduleView(dueAtIso: string, now: Date = new Date()): TaskScheduleView {
+  const dueDate = parseISO(dueAtIso);
+  const weekEnd = endOfDay(addDays(now, 7));
+
+  return {
+    formattedDueDate: format(dueDate, 'MMM d, yyyy'),
+    relativeDue: formatDistanceToNow(dueDate, { addSuffix: true }),
+    isDueThisWeek: isWithinInterval(dueDate, {
+      start: startOfDay(now),
+      end: weekEnd,
+    }),
+    isoDateTime: dueAtIso,
+  };
+}
+```
+
+```ts
+// features/tasks/model/useTaskCardViewModel.ts
+import { buildTaskScheduleView, type TaskScheduleView } from '../domain/taskDates';
+
+export function useTaskCardViewModel(title: string, dueAtIso: string): {
+  title: string;
+  schedule: TaskScheduleView;
+} {
+  return {
+    title,
+    schedule: buildTaskScheduleView(dueAtIso),
+  };
+}
+```
+
 ```tsx
-import React from 'react';
-import { format, formatDistanceToNow, parseISO } from 'date-fns';
+// features/tasks/ui/TaskDueBadge.tsx
+// Presentational UI ONLY — zero date-fns or domain imports
+export interface TaskDueBadgeProps {
+  title: string;
+  formattedDueDate: string;
+  relativeDue: string;
+  isDueThisWeek: boolean;
+  isoDateTime: string;
+}
 
-export function CommentTimestamp({ createdAtIso }: { createdAtIso: string }) {
-  const date = parseISO(createdAtIso);
-
+export function TaskDueBadge({
+  title,
+  formattedDueDate,
+  relativeDue,
+  isDueThisWeek,
+  isoDateTime,
+}: TaskDueBadgeProps) {
   return (
-    <div className="text-xs text-gray-500">
-      {/* Relative time: "3 hours ago" */}
-      <span className="font-medium">{formatDistanceToNow(date, { addSuffix: true })}</span>
-      {' · '}
-      {/* Absolute date: "Jan 15, 2025" */}
-      <time dateTime={createdAtIso}>{format(date, 'MMM d, yyyy')}</time>
-    </div>
+    <article className="rounded-lg border p-3">
+      <h3 className="font-medium">{title}</h3>
+      <p className={isDueThisWeek ? 'text-amber-600 text-sm' : 'text-slate-600 text-sm'}>
+        <time dateTime={isoDateTime}>{formattedDueDate}</time> ({relativeDue})
+      </p>
+    </article>
   );
 }
 ```
 
 ---
 
-## Level 2 — Intermediate: Date Arithmetic & Ranges
+## 4. Key API Reference
 
-```ts
-import { addDays, isWithinInterval, startOfDay, endOfDay } from 'date-fns';
-
-export function isTaskDueThisWeek(dueDate: Date): boolean {
-  const today = new Date();
-  const nextWeek = addDays(today, 7);
-
-  return isWithinInterval(dueDate, {
-    start: startOfDay(today),
-    end: endOfDay(nextWeek),
-  });
-}
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `parseISO(isoString)` | Parses ISO 8601 string to `Date` | `domain/` | Avoids browser-inconsistent `new Date('YYYY-MM-DD')` UTC bugs |
+| `format(date, pattern)` | Formats `Date` using Unicode tokens | `domain/` / `shared/utils/` | Uses `yyyy` (year) and `dd` (day-of-month), not `YYYY`/`DD` |
+| `formatDistanceToNow(date, opts)` | Relative time string (`"3 hours ago"`) | `shared/utils/` | Pass `{ addSuffix: true }` and optional `{ locale }` |
+| `addDays()`, `subMonths()` | Pure, immutable date arithmetic | `domain/` | Never mutates the input `Date` |
+| `isWithinInterval(date, interval)` | Checks inclusive range `{ start, end }` | `domain/` | Pair with `startOfDay` / `endOfDay` for day-level checks |
+| `differenceInCalendarDays(a, b)` | Calendar-day delta ignoring time-of-day | `domain/` | Safer than `differenceInDays` for billing/due-date rules |
 
 ---
 
-## Level 3 — Advanced: Internationalization & Locales
+## 5. Gotchas & Common Mistakes
 
-Load localized relative time strings (e.g. Spanish, Japanese, German):
-
-```tsx
-import { formatDistanceToNow } from 'date-fns';
-import { es } from 'date-fns/locale';
-
-export function SpanishTimestamp({ date }: { date: Date }) {
-  // Renders: "hace 5 minutos"
-  return <span>{formatDistanceToNow(date, { addSuffix: true, locale: es })}</span>;
-}
-```
+- **Using `new Date('2026-05-12')` instead of `parseISO()`:** Date-only strings in `new Date()` are parsed as UTC midnight, which shifts backward by one day in negative UTC offsets. Always use `parseISO()`.
+- **SSR Hydration Mismatch on `formatDistanceToNow`:** Server-rendered `"just now"` vs client-hydrated `"2 seconds ago"` triggers React hydration warnings. Render relative times after mount or pass an explicit `now` timestamp from a `Clock` interface.
+- **Format Token Confusion (`YYYY` vs `yyyy`):** `date-fns` follows Unicode LDML tokens (`yyyy` = calendar year, `dd` = day of month). Using `YYYY` or `DD` throws a `RangeError` in v4.
+- **Hardcoding `new Date()` in `domain/` Rules:** Inject `now: Date` (or a `Clock` port) as a parameter so domain unit tests are deterministic without fake timers.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Using `new Date('2025-05-12')` Directly** | Browsers parse date strings inconsistently (UTC vs local midnight offsets), causing 1-day off bugs. | Use `parseISO()` to guarantee consistent parsing across all browsers. |
-| **Importing Entire Library Monolith** | Bypasses tree-shaking; increases bundle size. | Use named modular imports: `import { format } from 'date-fns'`. |
-| **Using Moment.js in Modern React** | Moment.js is deprecated, mutable, and cannot be tree-shaken (~300KB bundle penalty). | Standardize on `date-fns` for modern lightweight applications. |
-| **Hydration Mismatch on Relative Time Strings**| Server renders "just now" at build time; client hydration renders "5 seconds ago", causing hydration warnings. | Render relative times inside `useEffect` or use absolute timestamps for SSR. |
+`date-fns` belongs in **`domain/`** (for business date math like due-date windows, billing cycles, and age checks) and **`shared/utils/`** (for pure display formatters). `ui/` components should receive already-formatted strings or primitives as props.
+
+Because all functions are wrapped inside domain helpers (such as `buildTaskScheduleView`) or `shared/utils/formatDate.ts`, swapping `date-fns` for native `Temporal` (once universally available) or `Intl.DateTimeFormat` requires changing only those pure helper modules without touching `ui/` or `model/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (date-fns.org)](https://date-fns.org/)
+- Deep dive in this track: [TypeScript with React](../04-typescript-with-react/README.md) & [Frontend Architecture](../20-frontend-architecture/README.md)

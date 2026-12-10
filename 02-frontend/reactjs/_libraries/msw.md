@@ -1,69 +1,45 @@
-# Mock Service Worker (MSW) v2 — Basic to Advanced
+# Mock Service Worker / MSW (`msw`)
 
-A comprehensive reference card for `msw` v2 in React 19 testing and development.
-
-> **Target Version:** MSW v2.6+  
-> **Philosophy:** Network-level mocking via Service Workers (browser) and class interceptors (Node.js)  
-> **Advantage:** Mocks at the transport layer; zero monkey-patching of `fetch` or Axios  
-
----
-
-## Level 0 — Concepts
-
-- **Transport-Level Interception**: Unlike traditional mock tools (like `jest.mock('axios')`), MSW intercepts HTTP requests at the network layer. In the browser, it uses a real Service Worker (`mockServiceWorker.js`); in Node.js/Vitest, it intercepts low-level socket connections.
-- **Identical Handlers**: The exact same mock handler definitions are shared across unit tests (Vitest), local development, and Storybook stories.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `http.get()`, `http.post()` | Function | Declarative request matcher functions |
-| `HttpResponse.json()` | Function | Constructs standardized mocked JSON responses |
-| `setupServer()` | Function | Configures Node.js / Vitest test interceptor |
-| `setupWorker()` | Function | Configures browser Service Worker for local development |
-| `server.use()` | Method | Overrides request handlers for a specific isolated test |
+- **Category**: Testing & API Mocking
+- **Package**: `msw`
+- **Version tested**: `2.6+` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `api/` (test & dev transport-layer mocks)
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+MSW v2 intercepts HTTP (and GraphQL/WebSocket) requests at the network transport layer — via a Service Worker in browsers and Node.js request interceptors in Vitest — without monkey-patching `fetch` or Axios. The exact same handler definitions work across Vitest integration tests, local development, and Playwright/Storybook.
+
+**Use MSW when:**
+- Testing `api/` HTTP clients (`HttpApiClient`) and container integration flows (`<FeatureContainer />`) against realistic HTTP status codes, headers, and error payloads.
+- Developing frontend features locally before the backend endpoint is deployed.
+
+**Do NOT use MSW when:**
+- Unit-testing pure `domain/` functions or `ui/` presentational components — `domain/` has no network calls, and `ui/` receives props with zero providers.
+- Unit-testing `model/` view-model hooks where an in-memory fake `ApiClient` interface implementation is faster and simpler than HTTP serialization.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install -D msw
 ```
 
-### 1.2 Defining Request Handlers
-```ts
-// src/mocks/handlers.ts
-import { http, HttpResponse } from 'msw';
+For browser dev mode, generate the Service Worker once:
 
-export const handlers = [
-  http.get('/api/users', () => {
-    return HttpResponse.json([
-      { id: '1', name: 'Alice' },
-      { id: '2', name: 'Bob' },
-    ]);
-  }),
-
-  http.post('/api/users', async ({ request }) => {
-    const newUser = (await request.json()) as { name: string };
-    return HttpResponse.json({ id: '3', name: newUser.name }, { status: 201 });
-  }),
-];
+```bash
+npx msw init public/ --save
 ```
 
-### 1.3 Vitest Test Server Setup
-```ts
-// src/mocks/server.ts
-import { setupServer } from 'msw/node';
-import { handlers } from './handlers';
-
-export const server = setupServer(...handlers);
-```
+Configure the Node/Vitest server in `src/test/mswServer.ts` and `src/test/setupTests.ts`:
 
 ```ts
-// src/setupTests.ts
-import { server } from './mocks/server';
-import { beforeAll, afterEach, afterAll } from 'vitest';
+// src/test/setupTests.ts
+import { afterAll, afterEach, beforeAll } from 'vitest';
+import { server } from './mswServer';
 
 beforeAll(() => server.listen({ onUnhandledRequest: 'error' }));
 afterEach(() => server.resetHandlers());
@@ -72,51 +48,115 @@ afterAll(() => server.close());
 
 ---
 
-## Level 2 — Intermediate: Simulating Errors in Individual Tests
+## 3. Minimal Layered Example
 
-```tsx
-import { test, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import { http, HttpResponse } from 'msw';
-import { server } from '../mocks/server';
-import { UserProfile } from './UserProfile';
+MSW tests your real `api/` HTTP adapter (`HttpUserApiClient`) without touching `ui/` or monkey-patching `fetch`:
 
-test('renders error alert when API returns 500 server error', async () => {
-  // Override handler specifically for this test
-  server.use(
-    http.get('/api/users', () => {
-      return new HttpResponse(null, { status: 500 });
-    })
-  );
+```ts
+// features/users/api/userApiClient.ts
+export interface UserDto {
+  id: string;
+  name: string;
+}
 
-  render(<UserProfile />);
-  expect(await screen.findByText(/Failed to load user/i)).toBeInTheDocument();
+export interface UserApiClient {
+  listUsers(signal?: AbortSignal): Promise<UserDto[]>;
+  createUser(input: { name: string }): Promise<UserDto>;
+}
+
+export class HttpUserApiClient implements UserApiClient {
+  async listUsers(signal?: AbortSignal): Promise<UserDto[]> {
+    const res = await fetch('/api/users', { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json() as Promise<UserDto[]>;
+  }
+
+  async createUser(input: { name: string }): Promise<UserDto> {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json() as Promise<UserDto>;
+  }
+}
+```
+
+```ts
+// features/users/api/userHandlers.ts
+import { HttpResponse, http } from 'msw';
+
+export const userHandlers = [
+  http.get('/api/users', () =>
+    HttpResponse.json([
+      { id: '1', name: 'Alice' },
+      { id: '2', name: 'Bob' },
+    ]),
+  ),
+  http.post('/api/users', async ({ request }) => {
+    const body = (await request.json()) as { name: string };
+    return HttpResponse.json({ id: '3', name: body.name }, { status: 201 });
+  }),
+];
+```
+
+```ts
+// features/users/api/userApiClient.test.ts
+import { HttpResponse, http } from 'msw';
+import { describe, expect, it } from 'vitest';
+import { server } from '../../../test/mswServer';
+import { HttpUserApiClient } from './userApiClient';
+
+describe('HttpUserApiClient', () => {
+  it('fetches users from /api/users', async () => {
+    const client = new HttpUserApiClient();
+    const users = await client.listUsers();
+    expect(users).toHaveLength(2);
+    expect(users[0].name).toBe('Alice');
+  });
+
+  it('throws on 500 error', async () => {
+    server.use(
+      http.get('/api/users', () => new HttpResponse(null, { status: 500 })),
+    );
+    const client = new HttpUserApiClient();
+    await expect(client.listUsers()).rejects.toThrow('HTTP 500');
+  });
 });
 ```
 
 ---
 
-## Level 3 — Advanced: Simulating Slow Networks and Delays
+## 4. Key API Reference
 
-```ts
-import { http, HttpResponse, delay } from 'msw';
-
-export const handlers = [
-  http.get('/api/analytics', async () => {
-    // Simulates a realistic 1.5 second network latency
-    await delay(1500);
-    return HttpResponse.json({ metrics: [10, 20, 30] });
-  }),
-];
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `http.get()`, `http.post()` | Request matcher & handler | `api/` (mocks) | Replaces legacy MSW v1 `rest.get()` |
+| `HttpResponse.json(body, init)` | Constructs JSON response | `api/` (mocks) | Replaces v1 `res(ctx.json(...))` |
+| `delay(ms)` | Simulates network latency | `api/` (mocks) | Useful for testing loading skeletons and abort signals |
+| `setupServer(...handlers)` | Node.js / Vitest interceptor | `test/` | Import from `msw/node` |
+| `setupWorker(...handlers)` | Browser Service Worker | `mocks/` | Import from `msw/browser` |
+| `server.use(...overrides)` | Per-test handler override | `*.test.ts` | Always pair with `server.resetHandlers()` in `afterEach` |
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 5. Gotchas & Common Mistakes
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Forgetting `server.resetHandlers()` in `afterEach`**| Mock overrides leak into subsequent tests, causing random intermittent test failures. | Always reset handlers in test lifecycle `afterEach()`. |
-| **Using `onUnhandledRequest: 'bypass'` in CI** | Silent network calls escape to the real internet, causing brittle, flaky CI runs. | Set `server.listen({ onUnhandledRequest: 'error' })`. |
-| **Mocking `fetch` Globally with `vi.fn()`** | Masks real HTTP status codes, header bugs, and JSON serialization flaws. | Use MSW at the transport layer for realistic integration testing. |
-| **Using MSW v1 Syntax (`rest.get()`, `res()`, `ctx()`)**| Deprecated in MSW v2; causes migration build errors. | Use modern MSW v2 syntax (`http.get()`, `HttpResponse.json()`). |
+- **Forgetting `server.resetHandlers()` in `afterEach`:** Per-test `server.use(...)` overrides leak into later tests, causing flaky failures.
+- **Setting `onUnhandledRequest: 'bypass'` in CI:** Unmocked requests silently hit real URLs or fail unpredictably. Use `onUnhandledRequest: 'error'` in tests.
+- **Using MSW v1 syntax (`rest.get`, `res`, `ctx`):** Removed in MSW v2; always use `http.get` and `HttpResponse.json`.
+- **Mocking `fetch` with `vi.fn()` alongside MSW:** Masks header serialization, `AbortSignal` handling, and real status parsing. Let `HttpApiClient` run real `fetch` and let MSW intercept at the transport layer.
+
+---
+
+## 6. Layer Fit & Replaceability
+
+MSW lives at the **outer edge of `api/`** (contract tests for `Http*ApiClient` and container integration tests). Because `model/` depends on an `ApiClient` interface rather than `fetch` directly, unit tests for `model/` can use a fast in-memory `FakeApiClient`, while `api/` contract tests use MSW to verify real HTTP serialization. Swapping MSW for another mock server or real staging API requires zero changes to `domain/`, `model/`, `state/`, or `ui/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (mswjs.io)](https://mswjs.io/docs/)
+- Deep dive in this track: [Testing & Debugging](../18-testing-and-debugging/README.md) & [API Integration](../11-api-integration/README.md)

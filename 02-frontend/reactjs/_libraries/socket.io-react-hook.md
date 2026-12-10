@@ -1,473 +1,204 @@
-# socket.io-react-hook — Basic to Advanced
+# socket.io-react-hook (`socket.io-react-hook`) — Stale / Caution
 
-A learning guide for `socket.io-react-hook`, a React hooks library for Socket.IO 4.x. Intended for the React mastery notes (React frontend + NestJS backend).
-
-> **Maintenance caution:** the latest listed version is 2.4.5, published about two years ago, and maintenance is reported as inactive. Evaluate it carefully before using it in production. Always cross-check option names against the package README on npm.
-
----
-
-## Level 0 — Concepts
-
-- **Socket.IO** is a real-time, bidirectional, event-based protocol (client and server emit and listen for named events).
-- **socket.io-react-hook** wraps `socket.io-client` in hooks so React components can share a connection and subscribe to events.
-- It gives you one provider (`IoProvider`) and two hooks (`useSocket`, `useSocketEvent`).
-- Connections are **shared by namespace** between components. This is the single most important behavior to understand.
-
-| API | Type | Purpose |
-| --- | --- | --- |
-| `IoProvider` | Component | Context provider that holds shared connections |
-| `useSocket()` | Hook | Manage a connection: returns `socket`, `connected`, `error` |
-| `useSocketEvent()` | Hook | Listen to an event and send messages: returns `lastMessage`, `sendMessage`, `socket` |
+- **Category**: Real-Time / WebSockets
+- **Package**: `socket.io-react-hook` (Legacy/Stale) -> Prefer `socket.io-client` behind a `RealtimeClient` interface
+- **Version tested**: `socket.io-react-hook@2.4.5` (stale) / `socket.io-client@4.8.x` (active, verified late 2026)
+- **Maintenance status**: **Stale / Caution** (last release 2.4.5 is unmaintained) -> **Use `socket.io-client` + `RealtimeClient` interface + `useSyncExternalStore`**
+- **Architecture layer**: `api/` (socket adapter) + `model/` (`useSyncExternalStore` / view-model hook)
 
 ---
 
-## Level 1 — Basic
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Install
+`socket.io-react-hook` (`IoProvider`, `useSocket`, `useSocketEvent`) was a small wrapper around `socket.io-client` 4.x. **Because `socket.io-react-hook` is stale and unmaintained**, new React 19 applications should **not** depend on it directly. Instead, wrap the actively maintained `socket.io-client` behind a typed `RealtimeClient` interface in `api/` and subscribe in `model/` with React's built-in `useSyncExternalStore` (or `useEffect` for event streams).
+
+**Use `socket.io-client` behind `RealtimeClient` when:**
+- You need bidirectional, low-latency real-time events (chat, live notifications, presence) against a Socket.IO backend (e.g. NestJS `@WebSocketGateway`).
+- You want strict lifecycle control, auth-token rotation on reconnect, and zero risk from an unmaintained React wrapper.
+
+**Do NOT use `socket.io-react-hook` (or Socket.IO) when:**
+- You are starting a new greenfield feature — prefer `socket.io-client` directly behind `RealtimeClient`.
+- You only need one-way server-to-client push — Server-Sent Events (`EventSource`) are simpler and HTTP-native.
+- You are tempted to call `useSocket` or `io()` inside a `ui/` component — keep socket connections in `api/` + `model/` and pass plain props to `ui/`.
+
+---
+
+## 2. Installation & Setup
+
+Install the official, actively maintained client (avoid `socket.io-react-hook` in new projects):
+
+```bash
+npm install socket.io-client
+```
+
+If maintaining a legacy codebase that still uses `socket.io-react-hook`:
 
 ```bash
 npm install socket.io-react-hook socket.io-client
 ```
 
-### 1.2 Wrap the app with IoProvider
-
-```tsx
-import { IoProvider } from 'socket.io-react-hook';
-
-export function AppProviders({ children }: { children: React.ReactNode }) {
-  return <IoProvider>{children}</IoProvider>;
-}
-```
-
-Place `AppProviders` around the whole app (usually in `main.tsx`) so any component can share connections.
-
-### 1.3 Connect and listen
-
-```tsx
-import { useSocket, useSocketEvent } from 'socket.io-react-hook';
-
-export function Notifications() {
-  const { socket, connected, error } = useSocket('http://localhost:3000');
-
-  const { lastMessage } = useSocketEvent<{ message: string }>(
-    socket,
-    'notification',
-  );
-
-  if (error) return <p>Socket connection error</p>;
-
-  return (
-    <div>
-      <p>Status: {connected ? 'Connected' : 'Disconnected'}</p>
-      <p>{lastMessage?.message ?? 'No notifications yet'}</p>
-    </div>
-  );
-}
-```
-
-The server must emit a matching `notification` event, otherwise nothing arrives.
-
-### 1.4 Emit an event
-
-```ts
-socket.emit('notification:read', { notificationId: '123' });
-```
-
-Your NestJS gateway must listen for `notification:read`.
-
-### 1.5 Matching NestJS gateway (for testing)
-
-```ts
-import {
-  WebSocketGateway,
-  WebSocketServer,
-  SubscribeMessage,
-  MessageBody,
-} from '@nestjs/websockets';
-import { Server } from 'socket.io';
-
-@WebSocketGateway({ cors: { origin: 'http://localhost:5173' } })
-export class NotificationsGateway {
-  @WebSocketServer() server: Server;
-
-  @SubscribeMessage('notification:read')
-  handleRead(@MessageBody() data: { notificationId: string }) {
-    // mark as read, then push an update
-    this.server.emit('notification', { message: 'Read: ' + data.notificationId });
-  }
-}
-```
-
-**Checkpoint:** you can render connection status and show the last received `notification`.
-
 ---
 
-## Level 2 — Intermediate
+## 3. Minimal Layered Example
 
-### 2.1 What useSocket returns
+Define a `RealtimeClient` port in `api/`, implement it with `socket.io-client` (plus an in-memory fake for tests), subscribe via `useSyncExternalStore` in `model/`, and keep `ui/` 100% props-only:
 
-```tsx
-const { socket, connected, error } = useSocket('http://localhost:3000', {
-  enabled: true,
-  reconnection: true,
-  reconnectionAttempts: 5,
-});
-```
-
-- `socket`: the Socket.IO client instance.
-- `connected`: boolean, whether the socket is currently connected.
-- `error`: connection error information.
-- `enabled`: whether this hook should initiate its connection.
-- `reconnection`, `reconnectionAttempts`: passed through to the Socket.IO client.
-
-### 2.2 What useSocketEvent returns
-
-```tsx
-interface Notification {
+```ts
+// features/notifications/api/realtimeClient.ts
+export interface NotificationPayload {
   id: string;
   message: string;
 }
 
-const { lastMessage, sendMessage } = useSocketEvent<Notification>(
-  socket,
-  'notification',
-);
-```
+export interface RealtimeSnapshot {
+  connected: boolean;
+  items: NotificationPayload[];
+}
 
-- `lastMessage`: the latest received payload.
-- `sendMessage`: emits the event and can optionally await a server acknowledgement.
-- `socket`: the underlying socket.
-
-Useful options:
-
-| Option | Meaning |
-| --- | --- |
-| `onMessage` | Callback invoked every time the event arrives |
-| `keepPrevious` | Keep the previous event value when a subscriber remounts |
-
-```tsx
-useSocketEvent<Notification>(socket, 'notification', {
-  onMessage: (n) => {
-    console.log(n.message);
-  },
-});
-```
-
-### 2.3 lastMessage vs onMessage
-
-- Use `lastMessage` when the UI only needs the **latest** value (status, a counter, a single toast).
-- Use `onMessage` when you must handle **every** event (append to a list, play a sound, update a cache). `lastMessage` can skip values if events arrive faster than React renders.
-
-```tsx
-function useLiveFeed() {
-  const { socket } = useSocket('http://localhost:3000');
-  const [items, setItems] = useState<Notification[]>([]);
-
-  useSocketEvent<Notification>(socket, 'notification', {
-    onMessage: (n) => setItems((prev) => [n, ...prev].slice(0, 50)),
-  });
-
-  return items;
+export interface RealtimeClient {
+  connect(token: string): void;
+  disconnect(): void;
+  markRead(notificationId: string): void;
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): RealtimeSnapshot;
 }
 ```
-
-### 2.4 Conditional connection with enabled
-
-```tsx
-const isLoggedIn = Boolean(user);
-const { socket } = useSocket('http://localhost:3000', {
-  enabled: isLoggedIn,
-});
-```
-
-Only connect after login, and avoid connecting on public pages.
-
-**Checkpoint:** you can build a live feed that keeps all events and connects only for logged-in users.
-
----
-
-## Level 3 — Connection lifecycle (important)
-
-### 3.1 Mount = connect, unmount = disconnect?
-
-```tsx
-const { socket, connected, error } = useSocket('http://localhost:3000', {
-  enabled: true,
-});
-```
-
-`enabled: true` keeps the connection enabled while the hook is mounted. It does **not**, by itself, guarantee the underlying socket disconnects when this component unmounts, because the library **shares connections between components**. Unmounting one component must not be assumed to disconnect a socket still used by others.
-
-### 3.2 Strict per-component lifecycle with socket.io-client
-
-When a component must own its socket and disconnect on unmount, use `socket.io-client` directly:
-
-```tsx
-import { useEffect, useState } from 'react';
-import { io, type Socket } from 'socket.io-client';
-
-export function LiveDashboard() {
-  const [connected, setConnected] = useState(false);
-
-  useEffect(() => {
-    const socket: Socket = io('http://localhost:3000', { autoConnect: false });
-
-    const onConnect = () => setConnected(true);
-    const onDisconnect = () => setConnected(false);
-
-    socket.on('connect', onConnect);
-    socket.on('disconnect', onDisconnect);
-    socket.connect();
-
-    return () => {
-      socket.off('connect', onConnect);
-      socket.off('disconnect', onDisconnect);
-      socket.disconnect();
-    };
-  }, []);
-
-  return <p>{connected ? 'Connected' : 'Disconnected'}</p>;
-}
-```
-
-The cleanup function guarantees this component's own socket instance disconnects.
-
-### 3.3 React Strict Mode
-
-In development, Strict Mode intentionally runs setup, cleanup, then setup again. With the direct approach you may see connect, disconnect, connect in the network tab. This is normal and does not happen in production builds. Your cleanup must therefore be correct and idempotent.
-
-### 3.4 Decision rule
-
-| Situation | Use |
-| --- | --- |
-| Shared, app-wide connection (notifications, presence) | `socket.io-react-hook` |
-| Each component must own and close its own socket | `socket.io-client` + `useEffect` cleanup |
-
-**Do not mix both approaches for the same connection.**
-
----
-
-## Level 4 — Authentication (React + NestJS)
-
-### 4.1 Send a token in the handshake
-
-Socket.IO supports an `auth` option in the client handshake. Pass it through the hook options (verify the exact option pass-through in the README for your installed version):
-
-```tsx
-const { socket } = useSocket('http://localhost:3000', {
-  enabled: Boolean(accessToken),
-  auth: { token: accessToken },
-});
-```
-
-### 4.2 Validate in NestJS
 
 ```ts
-@WebSocketGateway()
-export class AppGateway implements OnGatewayConnection {
-  handleConnection(client: Socket) {
-    const token = client.handshake.auth?.token;
-    if (!token || !this.authService.verify(token)) {
-      client.disconnect(true);
-    }
+// features/notifications/api/socketIoRealtimeClient.ts
+import { io, type Socket } from 'socket.io-client';
+import type { NotificationPayload, RealtimeClient, RealtimeSnapshot } from './realtimeClient';
+
+export class SocketIoRealtimeClient implements RealtimeClient {
+  private socket: Socket | null = null;
+  private snapshot: RealtimeSnapshot = { connected: false, items: [] };
+  private listeners = new Set<() => void>();
+
+  constructor(private readonly url: string) {}
+
+  connect(token: string): void {
+    this.disconnect();
+    this.socket = io(this.url, { auth: { token }, autoConnect: false });
+
+    this.socket.on('connect', () => this.update({ ...this.snapshot, connected: true }));
+    this.socket.on('disconnect', () => this.update({ ...this.snapshot, connected: false }));
+    this.socket.on('notification', (payload: NotificationPayload) => {
+      this.update({
+        ...this.snapshot,
+        items: [payload, ...this.snapshot.items].slice(0, 50),
+      });
+    });
+
+    this.socket.connect();
+  }
+
+  disconnect(): void {
+    this.socket?.removeAllListeners();
+    this.socket?.disconnect();
+    this.socket = null;
+    this.update({ ...this.snapshot, connected: false });
+  }
+
+  markRead(notificationId: string): void {
+    this.socket?.emit('notification:read', { notificationId });
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getSnapshot = (): RealtimeSnapshot => this.snapshot;
+
+  private update(next: RealtimeSnapshot): void {
+    this.snapshot = next;
+    this.listeners.forEach((l) => l());
   }
 }
 ```
 
-### 4.3 Token refresh warning
-
-If access tokens live in memory, **do not assume the package handles token refresh or re-authentication**. The handshake token is sent when the connection is established. When the token expires or changes you must:
-
-1. Refresh the token through your normal auth flow.
-2. Disconnect and reconnect so a new handshake carries the new token (for example, toggle `enabled`, or recreate the connection).
-3. Handle the server rejecting an expired token (listen to the connection `error`).
-
----
-
-## Level 5 — Advanced patterns
-
-### 5.1 Organize into reusable hooks
-
-```text
-src/
-├── providers/
-│   └── SocketProvider.tsx
-├── hooks/
-│   ├── useAppSocket.ts
-│   └── useSocketEvent.ts
-└── features/
-    ├── notifications/
-    │   └── useNotifications.ts
-    └── chat/
-        └── useChat.ts
-```
-
-Centralize the URL and options in one hook so features never hardcode them:
-
 ```ts
-// hooks/useAppSocket.ts
-import { useSocket } from 'socket.io-react-hook';
-import { useAuth } from '../features/auth/useAuth';
+// features/notifications/model/useNotificationsViewModel.ts
+import { useEffect, useSyncExternalStore } from 'react';
+import type { RealtimeClient } from '../api/realtimeClient';
 
-export function useAppSocket() {
-  const { accessToken } = useAuth();
-  return useSocket(import.meta.env.VITE_SOCKET_URL, {
-    enabled: Boolean(accessToken),
-    auth: { token: accessToken },
-  });
+export function useNotificationsViewModel(client: RealtimeClient, token: string | null) {
+  const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot, client.getSnapshot);
+
+  useEffect(() => {
+    if (!token) return;
+    client.connect(token);
+    return () => client.disconnect();
+  }, [client, token]);
+
+  return {
+    connected: snapshot.connected,
+    items: snapshot.items,
+    onMarkRead: (id: string) => client.markRead(id),
+  };
 }
 ```
-
-```ts
-// features/notifications/useNotifications.ts
-import { useState } from 'react';
-import { useSocketEvent } from 'socket.io-react-hook';
-import { useAppSocket } from '../../hooks/useAppSocket';
-
-export function useNotifications() {
-  const { socket, connected, error } = useAppSocket();
-  const [items, setItems] = useState<Notification[]>([]);
-
-  const { sendMessage } = useSocketEvent<Notification>(socket, 'notification', {
-    onMessage: (n) => setItems((prev) => [n, ...prev]),
-  });
-
-  const markRead = (id: string) =>
-    socket.emit('notification:read', { notificationId: id });
-
-  return { items, connected, error, markRead, sendMessage };
-}
-```
-
-### 5.2 Shared connections and namespaces
-
-- Components that call `useSocket` with the same URL and namespace share **one** connection.
-- Different namespaces (for example `/chat`, `/notifications`) get separate connections.
-- Benefit: fewer connections, consistent state. Risk: unmount does not mean disconnect.
-
-### 5.3 Typed events
-
-Define one type per event and reuse it on both sides (a shared package or a copied types file):
-
-```ts
-export interface ServerToClientEvents {
-  notification: (payload: { id: string; message: string }) => void;
-}
-export interface ClientToServerEvents {
-  'notification:read': (payload: { notificationId: string }) => void;
-}
-```
-
-Use the generic on `useSocketEvent<T>` for the payload type of each event.
-
-### 5.4 Acknowledgements (request and response)
-
-`sendMessage` can optionally await a server acknowledgement. On the gateway, return a value from the handler:
-
-```ts
-@SubscribeMessage('chat:send')
-handleSend(@MessageBody() body: { text: string }) {
-  return { ok: true, receivedAt: Date.now() }; // sent back as the ack
-}
-```
-
-Use acks for operations where the UI needs confirmation (message sent, item saved) instead of waiting for a separate event.
-
-### 5.5 Reconnection and offline UX
-
-- Tune `reconnection`, `reconnectionAttempts` and related client options.
-- Show a banner when `connected` is false.
-- After reconnect, **resync state** (refetch data over REST) because events emitted while offline are lost unless the server replays them.
-
-### 5.6 Combining with data fetching
-
-For server state, a common pattern is to fetch initial data over REST and apply live updates from socket events (merge into your cache or state). Treat the socket as the delta stream, not the source of truth.
-
-### 5.7 Performance
-
-- Subscribe only in components that need the event.
-- Use `onMessage` plus functional state updates for high-frequency events; cap list sizes.
-- Avoid creating new option objects every render if the library depends on them (memoize if you see reconnect loops).
-
----
-
-## Level 6 — Pitfalls and debugging
-
-| Symptom | Likely cause |
-| --- | --- |
-| Nothing is received | Server event name differs from the client name |
-| CORS error | Gateway `cors.origin` does not include the frontend origin |
-| Connects twice in dev | React Strict Mode setup and cleanup (normal) |
-| Socket stays connected after unmount | Connection is shared; another component still uses it |
-| Auth works once, then fails | Token expired; no automatic re-authentication |
-| `lastMessage` skips events | Fast events batched by React; use `onMessage` |
-| Connect then immediate disconnect | Server rejected the handshake (auth guard) |
-
-Debug tip: enable Socket.IO client logs in the browser console with `localStorage.debug = 'socket.io-client:*'`, and check the Network tab (WS) for frames.
-
----
-
-## Level 7 — Alternatives and when to leave the library
-
-Because the package is reported as inactive, consider:
-
-- Using `socket.io-client` directly inside your own `SocketProvider` and custom hooks (full control, no dependency risk).
-- Keeping your hook API (`useAppSocket`, `useNotifications`) stable so you can swap the implementation later without touching features.
-
-A good practice: wrap the library in your own hooks from day one.
-
----
-
-## Cheat sheet
 
 ```tsx
-// 1. Provider (once)
-<IoProvider><App /></IoProvider>
+// features/notifications/ui/NotificationsPanel.tsx
+// Presentational UI ONLY — zero socket.io imports
+export interface NotificationsPanelProps {
+  connected: boolean;
+  items: ReadonlyArray<{ id: string; message: string }>;
+  onMarkRead: (id: string) => void;
+}
 
-// 2. Connect
-const { socket, connected, error } = useSocket(URL, { enabled: true });
-
-// 3. Listen
-const { lastMessage, sendMessage } = useSocketEvent<T>(socket, 'event', {
-  onMessage: (data) => {},
-  keepPrevious: true,
-});
-
-// 4. Emit
-socket.emit('event', payload);
+export function NotificationsPanel({ connected, items, onMarkRead }: NotificationsPanelProps) {
+  return (
+    <section className="rounded-xl border p-4">
+      <p className="text-xs font-medium text-slate-600">
+        Status: {connected ? 'Connected' : 'Disconnected'}
+      </p>
+      <ul className="mt-3 space-y-2">
+        {items.map((item) => (
+          <li key={item.id} className="flex items-center justify-between rounded border p-2 text-sm">
+            <span>{item.message}</span>
+            <button type="button" onClick={() => onMarkRead(item.id)} className="text-xs underline">
+              Mark read
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 ```
-
-Rules to remember:
-
-1. One `IoProvider` at the root.
-2. Event names must match on client and server.
-3. Connections are shared per namespace; unmount is not disconnect.
-4. Need strict lifecycle? Use `socket.io-client` + `useEffect` cleanup.
-5. No automatic token refresh; reconnect with the new token.
-6. Resync state after reconnect.
 
 ---
 
-## Practice exercises
+## 4. Key API Reference
 
-1. **Basic:** show connection status and the last notification.
-2. **Intermediate:** build a live feed (max 50 items) with `onMessage`.
-3. **Lifecycle:** build the same dashboard with `useEffect` and confirm disconnect on unmount in the Network tab.
-4. **Auth:** add token handshake validation in NestJS and reject a bad token.
-5. **Advanced:** make a chat feature with acknowledgements, reconnect banner and REST resync.
-6. **Architecture:** wrap everything behind `useAppSocket` so the library can be replaced.
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `io(url, { auth, autoConnect: false })` | Creates `socket.io-client` instance | `api/` | Prefer explicit `connect()` / `disconnect()` lifecycle |
+| `useSyncExternalStore(sub, get)` | Concurrent-safe React subscription | `model/` | `getSnapshot()` must return a cached/immutable reference |
+| `socket.on(event, fn)` / `socket.off()` | Event subscription & cleanup | `api/` | Always clean up in `disconnect()` for Strict Mode idempotency |
+| `IoProvider`, `useSocket` *(Legacy)* | Unmaintained `socket.io-react-hook` API | Legacy only | Shares connections by namespace; avoid in new code |
 
-## Interview questions
+---
 
-- What does `IoProvider` do and why is it needed?
-- Why might a socket stay connected after a component unmounts?
-- `lastMessage` vs `onMessage`: when do you use each?
-- How do you handle expired access tokens with a long-lived socket?
-- Why does a socket connect twice in development?
-- How would you design a reusable real-time layer so you can swap libraries?
+## 5. Gotchas & Common Mistakes
 
-## References
+- **Relying on `socket.io-react-hook` in new production apps:** The package is stale (`2.4.5`) and risks React 19 peer-dependency or maintenance dead-ends.
+- **Returning a fresh object literal from `getSnapshot()`:** Causes an infinite render loop in `useSyncExternalStore`. Only replace `this.snapshot` when an event actually mutates state.
+- **Ignoring expired handshake tokens:** Socket.IO sends `auth: { token }` only during the initial handshake. Re-connect with the refreshed token when auth changes.
+- **Not resyncing REST state on reconnect:** Events emitted while offline are missed; trigger TanStack Query invalidation on reconnect.
 
-- socket.io-react-hook on npm (latest listed 2.4.5)
-- Socket.IO client documentation
-- NestJS WebSockets (gateways) documentation
+---
+
+## 6. Layer Fit & Replaceability
+
+`socket.io-client` belongs strictly inside **`api/`** behind a `RealtimeClient` interface, and `useSyncExternalStore` lives in **`model/`**. `ui/` components only receive `{ connected, items, onMarkRead }`. Because of this boundary, migrating off `socket.io-react-hook` (or swapping Socket.IO for native `WebSocket` / SSE / Ably) requires updating only the `api/` adapter without touching `model/`, `domain/`, or `ui/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Socket.IO Client Docs (socket.io)](https://socket.io/docs/v4/client-api/)
+- [React `useSyncExternalStore` Docs (react.dev)](https://react.dev/reference/react/useSyncExternalStore)
+- Deep dive in this track: [Browser APIs in React](../25-browser-apis-in-react/README.md) & [API Integration](../11-api-integration/README.md)

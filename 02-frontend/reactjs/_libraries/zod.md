@@ -1,103 +1,136 @@
-# Zod — Basic to Advanced
+# Zod (`zod`)
 
-A comprehensive reference card for `zod` schema validation in React 19.
-
-> **Target Version:** Zod v3.24+ / v4 preview  
-> **Philosophy:** TypeScript-first schema declaration with static type inference  
-> **Ecosystem:** Validating forms (React Hook Form), APIs, and route parameters  
-
----
-
-## Level 0 — Concepts
-
-- **Single Source of Truth**: You write a runtime schema once; TypeScript infers the exact type using `z.infer<typeof schema>`. Eliminates duplicate interface definitions that drift out of sync.
-- **Parsing vs Validation**: Zod does not just check types; it transforms and parses data (`safeParse()`). Input strings can be coerced into numbers or trimmed before validation.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `z.object({})` | Function | Defines an object schema with typed properties |
-| `z.string()`, `z.number()` | Function | Basic primitive schemas with chained rules (`min`, `email`) |
-| `schema.parse()` | Method | Parses data synchronously; throws `ZodError` on failure |
-| `schema.safeParse()` | Method | Returns `{ success: true, data }` or `{ success: false, error }` |
-| `z.infer<typeof s>` | Type | Extracts the static TypeScript type representation |
-| `z.coerce.*` | Function | Coerces types (e.g. `z.coerce.date()` converts strings to Dates) |
+- **Category**: Schema Validation & Parsing
+- **Package**: `zod` (and `zod/mini` for bundle-sensitive trees)
+- **Version tested**: `4.6.7` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `domain/` (and `api/` boundary DTO parsing) — NEVER in `ui/`
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+Zod v4 is a TypeScript-first schema validation and parsing library. It acts as a **single source of truth**: define a runtime schema once in `domain/` and infer static TypeScript types via `z.infer<typeof schema>`. Zod v4 introduces `z.compile()` for JIT-compiled fast parsing, ~14x faster string validation, a unified `{ error: '...' }` option, and `zod/mini` for ultra-small client bundles.
+
+**Use `zod` when:**
+- Validating untrusted external boundaries: HTTP API responses in `api/`, URL search params, `localStorage` payloads, and form inputs (`@hookform/resolvers/zod` in `model/`).
+- Enforcing `domain/` invariants and deriving TypeScript types without drift.
+
+**Do NOT use `zod` when:**
+- Validating internal TypeScript-to-TypeScript function calls inside already-trusted `domain/` code — TypeScript's static type checker handles that at zero runtime cost.
+- Calling `schema.parse()` inside a React render body — use `safeParse()` in `domain/`/`api/` or form resolvers in `model/`.
+- Importing Zod schemas inside `ui/` components — `ui/` should receive already-validated data and plain error strings as props.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install zod
 ```
 
-### 1.2 Defining a Schema and Inferring Types
+For bundle-constrained micro-apps, `zod/mini` provides functional, tree-shakable constructors (`import * as z from 'zod/mini'`).
+
+---
+
+## 3. Minimal Layered Example
+
+Keep schemas and `safeParse` mappers in `domain/`, validate network DTOs in `api/`, and pass plain typed entities + error strings to `ui/`:
+
 ```ts
+// features/profile/domain/profileSchema.ts
+// Pure TypeScript — ZERO React or DOM imports
 import { z } from 'zod';
 
-// 1. Define schema
 export const userProfileSchema = z.object({
-  id: z.string().uuid(),
-  username: z.string().min(3).max(20),
-  email: z.string().email(),
-  age: z.number().int().positive().optional(),
+  id: z.uuid(),
+  username: z.string().min(3, { error: 'Username must be at least 3 characters' }).max(20),
+  email: z.email({ error: 'Invalid email address' }),
   role: z.enum(['admin', 'member', 'guest']).default('member'),
 });
 
-// 2. Extract static TypeScript type
 export type UserProfile = z.infer<typeof userProfileSchema>;
+
+// Optional in hot loops: pre-compile validator in Zod v4
+export const parseUserProfileDto = (raw: unknown): { ok: true; data: UserProfile } | { ok: false; error: string } => {
+  const result = userProfileSchema.safeParse(raw);
+  if (!result.success) {
+    return { ok: false, error: result.error.issues[0]?.message ?? 'Invalid profile payload' };
+  }
+  return { ok: true, data: result.data };
+};
 ```
 
-### 1.3 Safe Parsing API Payloads
 ```ts
-export function parseIncomingUser(json: unknown): UserProfile | null {
-  const result = userProfileSchema.safeParse(json);
-  if (!result.success) {
-    console.error('Validation errors:', result.error.format());
-    return null;
+// features/profile/api/profileApiClient.ts
+import { parseUserProfileDto, type UserProfile } from '../domain/profileSchema';
+
+export interface ProfileApiClient {
+  fetchProfile(userId: string, signal?: AbortSignal): Promise<UserProfile>;
+}
+
+export class HttpProfileApiClient implements ProfileApiClient {
+  async fetchProfile(userId: string, signal?: AbortSignal): Promise<UserProfile> {
+    const res = await fetch(`/api/profiles/${userId}`, { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parsed = parseUserProfileDto(await res.json());
+    if (!parsed.ok) throw new Error(`Malformed API response: ${parsed.error}`);
+    return parsed.data;
   }
-  return result.data; // 100% typed and validated!
+}
+```
+
+```tsx
+// features/profile/ui/ProfileCard.tsx
+// Presentational UI ONLY — zero Zod imports
+export interface ProfileCardProps {
+  username: string;
+  email: string;
+  role: string;
+}
+
+export function ProfileCard({ username, email, role }: ProfileCardProps) {
+  return (
+    <article className="rounded-lg border p-4">
+      <h3 className="font-semibold text-slate-900">{username}</h3>
+      <p className="text-sm text-slate-600">{email}</p>
+      <span className="mt-2 inline-block rounded bg-slate-100 px-2 py-0.5 text-xs">{role}</span>
+    </article>
+  );
 }
 ```
 
 ---
 
-## Level 2 — Intermediate: Refinements & Custom Rules
+## 4. Key API Reference
 
-```ts
-// Password Confirmation Match Validation
-export const registrationSchema = z
-  .object({
-    password: z.string().min(8, 'Password must be at least 8 characters'),
-    confirmPassword: z.string(),
-  })
-  .refine((data) => data.password === data.confirmPassword, {
-    message: 'Passwords must match',
-    path: ['confirmPassword'], // Highlights error on confirmPassword field
-  });
-```
+| Export / Method / Type | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `z.object({ ... })` | Defines typed object schema | `domain/` | Use `z.email()`, `z.uuid()` top-level formats in v4 |
+| `z.infer<typeof schema>` | Extracts static TypeScript type | `domain/` | Eliminates duplicate interface definitions |
+| `schema.safeParse(input)` | Non-throwing validation result | `domain/` / `api/` | Returns `{ success: true, data }` or `{ success: false, error }` |
+| `z.compile(schema)` | Pre-compiles fast validator (v4) | `domain/` | Speeds up high-throughput parsing |
+| `z.coerce.number()` / `z.coerce.date()` | Coerces string inputs (URL/form) | `domain/` | Ideal for query params and `<input>` strings |
+| `{ error: '...' }` | Unified v4 error customization | `domain/` | Replaces mixed `message` / `invalid_type_error` in v3 |
 
 ---
 
-## Level 3 — Advanced: Coercion & Transformations
+## 5. Gotchas & Common Mistakes
 
-```ts
-// Search params coercion from URL strings
-export const searchParamsSchema = z.object({
-  page: z.coerce.number().int().default(1),
-  limit: z.coerce.number().int().default(20),
-  query: z.string().trim().toLowerCase(),
-});
-```
+- **Calling `schema.parse()` inside React render:** Throws an uncaught `ZodError` on malformed input, crashing to the nearest Error Boundary. Always use `safeParse()` or form resolvers.
+- **Duplicating TypeScript interfaces alongside Zod schemas:** Leads to type/runtime drift. Derive types with `z.infer<typeof schema>`.
+- **Omitting `path` in `.refine()`:** Cross-field errors (like password mismatch) attach to the form root instead of the target input field unless `path: ['confirmPassword']` is set.
+- **Validating in `ui/` components:** Keep schemas in `domain/`, resolver wiring in `model/`, and DTO checks in `api/`.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Using `schema.parse()` in React Render** | Throws an unhandled exception, triggering an Error Boundary crash on bad inputs. | Use `schema.safeParse()` or use form resolvers. |
-| **Maintaining Duplicate TypeScript Interfaces** | Type definitions fall out of sync with validation rules. | Always derive types using `z.infer<typeof schema>`. |
-| **Omitting Custom Error Messages** | Users see raw technical messages like `String must contain at least 5 character(s)`. | Provide user-friendly messages: `z.string().min(5, 'Minimum 5 characters')`. |
-| **Deeply Nested Refinements Without `path`** | Validation error attaches to root object rather than the specific violating input field. | Explicitly specify `path: ['fieldName']` in `.refine()`. |
+Zod belongs strictly in **`domain/`** (schemas, `z.infer` types, pure `safeParse` helpers) and is consumed at boundaries by **`api/`** (DTO validation) and **`model/`** (`zodResolver`). `ui/` components never import `zod`. Because `domain/` exposes plain TypeScript types and `{ ok, data } | { ok, error }` results, you can swap Zod for Valibot or ArkType inside `domain/` without touching `ui/` or `state/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (zod.dev)](https://zod.dev/)
+- Deep dive in this track: [Forms in React](../06-forms/README.md) & [TypeScript with React](../04-typescript-with-react/README.md)

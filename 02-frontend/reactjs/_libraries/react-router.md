@@ -1,52 +1,117 @@
-# React Router v7 — Basic to Advanced
+# React Router (`react-router`)
 
-A comprehensive reference card for `react-router` and `react-router-dom` v7 in React 19.
-
-> **Target Version:** React Router v7.1+  
-> **Evolution:** Unification of React Router v6 and Remix  
-> **Modes:** Library Mode (SPA) vs Framework Mode (Fullstack SSR/SSG)  
-
----
-
-## Level 0 — Concepts
-
-- **Declarative Route Tree**: Maps URLs to nested component hierarchies.
-- **Nested Outlets**: `<Outlet />` renders child route components while keeping parent layouts mounted.
-- **Data Routers**: Route `loader` and `action` functions eliminate waterfall requests by fetching data in parallel with route chunk downloads.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `createBrowserRouter()` | Function | Configures standard data router instance |
-| `RouterProvider` | Component | Mounts router instance into React tree |
-| `<Outlet />` | Component | Viewport placeholder rendering matched child route |
-| `<Link>` / `<NavLink>` | Component | Declarative client-side navigation links |
-| `useNavigate()` | Hook | Programmatic navigation handler |
-| `useParams()` | Hook | Extracts dynamic URL path parameters |
-| `useSearchParams()` | Hook | Reads and updates URL query string parameters |
-| `useLoaderData()` | Hook | Accesses data resolved by the route's `loader` function |
+- **Category**: Routing
+- **Package**: `react-router` (unified package in v7/v8 — replaces `react-router-dom`)
+- **Version tested**: `8.5.3` (v7/v8 unified architecture; verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `model/` | `app/` (never in `ui/` except `Link` or injected nav callbacks)
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+React Router v7/v8 unifies `react-router` and Remix into a single `react-router` package supporting two modes: **Library Mode** (client-side SPA with `createBrowserRouter` + `RouterProvider` or `<BrowserRouter>`) and **Framework Mode** (Vite-powered SSR/SSG/RSC with typed route modules, `loader`s, and `action`s). React Router v8 requires **React 19.2.7+** and **Node 22.22+**.
+
+**Use `react-router` when:**
+- You need nested layouts (`<Outlet />`), route-level data loaders/actions, or fullstack SSR/streaming in Framework Mode.
+- You are upgrading an existing React Router v6/v7 SPA to v8.
+
+**Do NOT use `react-router` when:**
+- You want compile-time, end-to-end type-safe search params and path params across every `<Link>` — consider `@tanstack/react-router`.
+- You are tempted to call `useNavigate()`, `useParams()`, or `useLoaderData()` inside a `ui/` component — keep router hooks in `model/` or route containers and pass plain strings/callbacks into `ui/`.
+
+---
+
+## 2. Installation & Setup
+
+In v7 and v8, install `react-router` directly (do **not** install `react-router-dom` for new projects):
+
 ```bash
-npm install react-router-dom
+npm install react-router
 ```
 
-### 1.2 Router Configuration with Nested Layout
+Requirements for React Router v8.5+:
+- `react` and `react-dom` `>= 19.2.7`
+- `node` `>= 22.22`
+
+---
+
+## 3. Minimal Layered Example
+
+Keep route definitions, loaders, and router hooks (`useLoaderData`, `useNavigate`, `useParams`) in `app/` or `model/`, while `ui/` stays pure and testable with plain props:
+
+```ts
+// features/users/api/userRoutesApi.ts
+export interface UserProfile {
+  id: string;
+  name: string;
+  role: string;
+}
+
+export interface UserApiClient {
+  getById(userId: string, signal?: AbortSignal): Promise<UserProfile>;
+}
+```
+
 ```tsx
-// src/router.tsx
-import { createBrowserRouter, RouterProvider, Outlet, Link } from 'react-router-dom';
-import React from 'react';
+// features/users/ui/UserProfileView.tsx
+// Presentational UI ONLY — zero react-router imports
+export interface UserProfileViewProps {
+  userId: string;
+  name: string;
+  role: string;
+  onBackToList: () => void;
+}
+
+export function UserProfileView({ userId, name, role, onBackToList }: UserProfileViewProps) {
+  return (
+    <section className="rounded-xl border p-6">
+      <h2 className="text-xl font-bold">{name}</h2>
+      <p className="text-sm text-slate-600">
+        ID: {userId} · Role: {role}
+      </p>
+      <button type="button" onClick={onBackToList} className="mt-4 rounded border px-3 py-1.5 text-sm">
+        Back to Users
+      </button>
+    </section>
+  );
+}
+```
+
+```tsx
+// features/users/model/UserProfileRoute.tsx
+// Thin route container in model/ — bridges react-router hooks to pure ui/
+import { useLoaderData, useNavigate, useParams } from 'react-router';
+import type { UserProfile } from '../api/userRoutesApi';
+import { UserProfileView } from '../ui/UserProfileView';
+
+export function UserProfileRoute() {
+  const user = useLoaderData() as UserProfile;
+  const { userId = user.id } = useParams();
+  const navigate = useNavigate();
+
+  return (
+    <UserProfileView
+      userId={userId}
+      name={user.name}
+      role={user.role}
+      onBackToList={() => navigate('/users')}
+    />
+  );
+}
+```
+
+```tsx
+// app/router.tsx
+import { createBrowserRouter, Link, Outlet } from 'react-router';
+import { UserProfileRoute } from '../features/users/model/UserProfileRoute';
 
 function RootLayout() {
   return (
     <div>
-      <nav className="p-4 border-b flex gap-4">
-        <Link to="/" className="text-blue-600 font-bold">Home</Link>
-        <Link to="/dashboard" className="text-blue-600">Dashboard</Link>
+      <nav className="flex gap-4 border-b p-4">
+        <Link to="/" className="font-semibold text-blue-600">Home</Link>
+        <Link to="/users/1" className="text-blue-600">User 1</Link>
       </nav>
       <main className="p-4">
         <Outlet />
@@ -60,71 +125,54 @@ export const router = createBrowserRouter([
     path: '/',
     element: <RootLayout />,
     children: [
-      { index: true, element: <h2>Home Page</h2> },
-      { path: 'dashboard', element: <h2>Dashboard Overview</h2> },
+      { index: true, element: <h1>Home</h1> },
+      {
+        path: 'users/:userId',
+        loader: async ({ params, request }) => {
+          const res = await fetch(`/api/users/${params.userId}`, { signal: request.signal });
+          if (!res.ok) throw new Response('Not Found', { status: 404 });
+          return res.json();
+        },
+        element: <UserProfileRoute />,
+      },
+      { path: '*', element: <p>Page not found</p> },
     ],
   },
 ]);
-
-export function App() {
-  return <RouterProvider router={router} />;
-}
 ```
 
 ---
 
-## Level 2 — Intermediate: Dynamic Routes & Loaders
+## 4. Key API Reference
 
-```tsx
-import { useLoaderData, useParams, type LoaderFunctionArgs } from 'react-router-dom';
-
-export async function userLoader({ params }: LoaderFunctionArgs) {
-  const res = await fetch(`/api/users/${params.userId}`);
-  if (!res.ok) throw new Response('User Not Found', { status: 404 });
-  return res.json();
-}
-
-export function UserProfileView() {
-  const user = useLoaderData() as { id: string; name: string };
-  const { userId } = useParams();
-
-  return (
-    <div>
-      <h3>User #{userId}</h3>
-      <p>Name: {user.name}</p>
-    </div>
-  );
-}
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `createBrowserRouter(routes)` | Creates Data Router instance | `app/` | Enables `loader`, `action`, and `errorElement` |
+| `<RouterProvider router={router} />` | Mounts router in `App` | `app/` | Replaces `<BrowserRouter>` for data-router features |
+| `<Outlet />` | Renders matched child route | `app/` / `ui/` | Keeps parent layout mounted across child transitions |
+| `<Link>` / `<NavLink>` | Client-side navigation | `app/` / `shared/ui/` | Supports `viewTransition` prop for native View Transitions |
+| `useNavigate()` | Imperative navigation | `model/` | Never call inside `ui/` |
+| `useParams()` / `useSearchParams()` | Reads path & query params | `model/` | Consider `nuqs` for typed search params |
+| `useLoaderData()` | Reads route `loader` result | `model/` | Pair with `ensureQueryData` when using TanStack Query |
 
 ---
 
-## Level 3 — Advanced: View Transitions & Route Protection
+## 5. Gotchas & Common Mistakes
 
-```tsx
-import { NavLink, Navigate, Outlet } from 'react-router-dom';
-
-// 1. Native View Transitions support
-export function Nav() {
-  return <NavLink to="/profile" viewTransition>Profile</NavLink>;
-}
-
-// 2. Auth Guard
-export function ProtectedRoute({ isAuthenticated }: { isAuthenticated: boolean }) {
-  if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
-  }
-  return <Outlet />;
-}
-```
+- **Installing `react-router-dom` in v7/v8:** `react-router-dom` is legacy; v7 and v8 consolidate everything into `react-router`.
+- **Using `window.location.href` for internal links:** Triggers a full browser reload and wipes client memory state. Use `<Link>` or `useNavigate()`.
+- **Fetching route data in `useEffect` instead of `loader` + `ensureQueryData`:** Creates request waterfalls (download JS -> render -> fetch).
+- **Calling `useNavigate()` or `useParams()` in `ui/`:** Makes presentational components impossible to render in Storybook or Vitest without a `MemoryRouter`.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Using `window.location.href` for Navigation** | Triggers full browser document reload, wiping React memory state. | Always use `<Link>` or `useNavigate()`. |
-| **Data Fetching Inside `useEffect` on Route Change**| Introduces sequential waterfall: download JS -> mount -> fetch data. | Use route `loader` functions to parallelize fetching. |
-| **Missing Catch-All 404 Route (`path: '*'`)** | Unknown URLs render blank screens without error feedback. | Provide a root error element and `path: '*'` fallback. |
-| **Directly Storing URL State in `useState`** | Breaks browser back button, sharing, and deep linking. | Sync query filters using `useSearchParams`. |
+React Router belongs in **`app/`** (route tree, `<RouterProvider>`) and **`model/`** (`useNavigate`, `useParams`, `useLoaderData` inside route containers / view-model hooks). `ui/` components receive plain values and `onNavigate`/`onBack` callbacks. This makes it straightforward to test `ui/` without a router or migrate between React Router and TanStack Router at the `app/` + `model/` boundary.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (reactrouter.com)](https://reactrouter.com/)
+- Deep dive in this track: [Routing](../10-routing/README.md) & [Frontend Architecture](../20-frontend-architecture/README.md)

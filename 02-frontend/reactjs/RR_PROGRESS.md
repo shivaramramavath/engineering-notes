@@ -16,7 +16,8 @@
 - [x] **Batch 6:** `20-frontend-architecture/` (8 notes), `08-accessibility/` (7 notes), `14-performance/` (9 notes), `15-concurrent-and-modern-react/` (9 notes)
 - [x] **Batch 7:** `25-browser-apis-in-react/` (NEW: 25 notes), `21-specializations/animation/` (19 Motion v15 notes)
 - [x] **Batch 8:** `07-styling/` (8), `09-ui-components/` (13), `10-routing/` (9), `11-api-integration/` (10), `16-advanced-react/` (7), `17-react-internals/` (6), `18-testing-and-debugging/` (9), `19-production/` (10), `21-specializations/` (`05`–`11` + `react-flow/`)
-- [ ] **Batch 9:** `_libraries/` (42 cards), `22-projects/` (19 self-contained layered projects)
+- [x] **Batch 9:** `_libraries/` (43 cards), `22-projects/` (19 self-contained layered projects)
+- [ ] **Batch 10:** `23-interview/`, `24-cheatsheets/`, Root files (`README.md`, `INDEX.md`, `ROADMAP.md`, `GLOSSARY.md`, `CONTRIBUTING.md`), full lint + `tree.txt` + `RR_FINAL_REPORT.md`
 - [ ] **Batch 5:** `13-state-management/` (17+ Zustand v5 + Jotai/RTK/XState notes)
 - [ ] **Batch 6:** `20-frontend-architecture/`, `08-accessibility/`, `14-performance/`, `15-concurrent-and-modern-react/`
 - [ ] **Batch 7:** `25-browser-apis-in-react/` (NEW), `21-specializations/animation/` (Motion v15)

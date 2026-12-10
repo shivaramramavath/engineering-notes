@@ -1,151 +1,161 @@
-# shadcn/ui — Basic to Advanced
+# shadcn/ui (`shadcn` CLI + Radix UI + Tailwind v4)
 
-A comprehensive reference card for the `shadcn/ui` component architecture in React 19.
-
-> **Architecture:** Copy-Paste Component Architecture (Not an NPM package dependency)  
-> **Foundation:** Radix UI Primitives + Tailwind CSS v4 + Class Variance Authority (CVA)  
-> **Philosophy:** You own the code; copy components directly into your `src/components/ui/` directory  
-
----
-
-## Level 0 — Concepts
-
-- **Not an NPM Dependency**: You do not install `npm install shadcn-ui`. Instead, the CLI copies clean, accessible source code directly into your repository. You have 100% control to modify, style, or extend components.
-- **The Holy Trinity**:
-  1. **Radix UI**: Provides 100% WAI-ARIA accessibility, keyboard navigation, and focus traps.
-  2. **Tailwind CSS**: Provides utility-first styling with dark mode and theme tokens.
-  3. **Class Variance Authority (CVA)**: Provides type-safe variant matrices (primary, secondary, destructive, sizes).
-- **Core Utilities**:
-
-| Utility | File | Purpose |
-| :--- | :--- | :--- |
-| `cn()` | `src/lib/utils.ts` | Merges Tailwind classes cleanly using `clsx` and `tailwind-merge` |
-| `cva()` | Component files | Declares variant matrices with full TypeScript inference |
-| `components.json` | Project Root | Configuration file for shadcn CLI aliases and styling defaults |
+- **Category**: UI Primitives & Design System
+- **Package**: CLI-copied source (`shadcn`) built on `@radix-ui/*`, `class-variance-authority`, `clsx`, `tailwind-merge`
+- **Version tested**: `shadcn@2.x` + Tailwind CSS `v4.x` + React `19.3` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `shared/ui/` | `ui/`
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Project Initialization
+`shadcn/ui` is a copy-paste component architecture, **not** a runtime npm component dependency. Its CLI copies accessible Radix UI + Tailwind CSS v4 + Class Variance Authority (CVA) source files directly into your `shared/ui/` directory so you own, customize, and maintain every line.
+
+**Use `shadcn/ui` when:**
+- You want a customizable, accessible design system in `shared/ui/` without fighting third-party theme overrides.
+- You already use Tailwind CSS v4 and Radix UI primitives.
+
+**Do NOT use `shadcn/ui` when:**
+- You want a pre-compiled, versioned npm design-system package managed by a separate platform team.
+- You are tempted to place feature business logic, `useQuery`, or `useForm` inside `shared/ui/` components — keep `shared/ui/` strictly presentational.
+
+---
+
+## 2. Installation & Setup
+
+Initialize in a Vite 8 + Tailwind v4 project:
+
 ```bash
 npx shadcn@latest init
+npx shadcn@latest add button dialog input
 ```
 
-### 1.2 Adding Components via CLI
-```bash
-npx shadcn@latest add button dialog dropdown-menu input
-```
+In `components.json`, point UI primitives to `src/shared/ui` (matching `RR_ARCHITECTURE_RULES.md`) and utilities to `src/shared/utils/cn.ts`:
 
-### 1.3 The Canonical `cn()` Utility
 ```ts
-// src/lib/utils.ts
+// src/shared/utils/cn.ts
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 export function cn(...inputs: ClassValue[]): string {
-  // Merges classes while intelligently overriding conflicting Tailwind utilities
   return twMerge(clsx(inputs));
 }
 ```
 
 ---
 
-## Level 2 — Intermediate: Component Variants with CVA
+## 3. Minimal Layered Example
+
+In React 19, `ref` is a regular prop — **do not** wrap new `shared/ui/` components in `React.forwardRef`:
 
 ```tsx
-// src/components/ui/button.tsx
-import * as React from 'react';
+// shared/ui/Button.tsx
+// React 19: ref is a regular prop; zero feature imports
 import { Slot } from '@radix-ui/react-slot';
 import { cva, type VariantProps } from 'class-variance-authority';
-import { cn } from '@/lib/utils';
+import type { ComponentPropsWithRef } from 'react';
+import { cn } from '../utils/cn';
 
 export const buttonVariants = cva(
   'inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50',
   {
     variants: {
       variant: {
-        default: 'bg-blue-600 text-white hover:bg-blue-700',
-        destructive: 'bg-red-600 text-white hover:bg-red-700',
-        outline: 'border border-gray-300 bg-transparent hover:bg-gray-100',
-        ghost: 'hover:bg-gray-100 text-gray-700',
+        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+        destructive: 'bg-destructive text-destructive-foreground hover:bg-destructive/90',
+        outline: 'border border-input bg-background hover:bg-accent',
+        ghost: 'hover:bg-accent hover:text-accent-foreground',
       },
       size: {
         default: 'h-10 px-4 py-2',
         sm: 'h-8 px-3 text-xs',
-        lg: 'h-12 px-8 text-base',
-        icon: 'h-10 w-10',
+        lg: 'h-11 px-8',
       },
     },
     defaultVariants: {
       variant: 'default',
       size: 'default',
     },
-  }
+  },
 );
 
 export interface ButtonProps
-  extends React.ButtonHTMLAttributes<HTMLButtonElement>,
+  extends ComponentPropsWithRef<'button'>,
     VariantProps<typeof buttonVariants> {
   asChild?: boolean;
 }
 
-export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, asChild = false, ...props }, ref) => {
-    const Comp = asChild ? Slot : 'button';
-    return (
-      <Comp
-        className={cn(buttonVariants({ variant, size, className }))}
-        ref={ref}
-        {...props}
-      />
-    );
-  }
-);
-Button.displayName = 'Button';
+export function Button({
+  className,
+  variant,
+  size,
+  asChild = false,
+  ref,
+  ...props
+}: ButtonProps) {
+  const Comp = asChild ? Slot : 'button';
+  return (
+    <Comp
+      ref={ref}
+      className={cn(buttonVariants({ variant, size }), className)}
+      {...props}
+    />
+  );
+}
 ```
 
----
-
-## Level 3 — Advanced: Composing Modals & Forms
-
 ```tsx
-import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from '@/components/ui/dialog';
+// features/team/ui/InviteTriggerBar.tsx
+// Presentational UI ONLY — composes shared/ui/Button via props
+import { Button } from '../../../shared/ui/Button';
 
-export function InviteMemberDialog() {
+export interface InviteTriggerBarProps {
+  pendingCount: number;
+  onOpenInvite: () => void;
+}
+
+export function InviteTriggerBar({ pendingCount, onOpenInvite }: InviteTriggerBarProps) {
   return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline">Invite Teammate</Button>
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Invite Teammate</DialogTitle>
-        </DialogHeader>
-        <div className="py-4">
-          <input placeholder="colleague@company.com" className="w-full border p-2 rounded text-sm" />
-        </div>
-        <Button className="w-full">Send Invitation</Button>
-      </DialogContent>
-    </Dialog>
+    <div className="flex items-center justify-between rounded-lg border p-4">
+      <span className="text-sm text-slate-600">{pendingCount} pending invites</span>
+      <Button type="button" variant="outline" onClick={onOpenInvite}>
+        Invite Teammate
+      </Button>
+    </div>
   );
 }
 ```
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 4. Key API Reference
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Concatenating Classes without `twMerge`** | Template literals like `` `p-2 ${className}` `` fail to override conflicting padding classes properly. | Always use `cn('p-2', className)`. |
-| **Treating shadcn as an Immutable Library** | Hesitating to edit components in `src/components/ui/` limits design freedom. | Edit and customize components directly; you own the code. |
-| **Hardcoding Hex Colors in Components** | Breaks Tailwind dark mode and global CSS theme variables. | Use CSS variable tokens: `bg-primary text-primary-foreground`. |
-| **Missing Accessible Labels on Icon Buttons** | Screen readers announce "Button" with no context. | Always add `aria-label="Delete"` on icon-only buttons. |
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `cn(...inputs)` | Merges conditional + conflicting Tailwind classes | `shared/utils/` | Combines `clsx` + `tailwind-merge` |
+| `cva(base, config)` | Typed variant matrix generator | `shared/ui/` | Pair with `VariantProps<typeof ...>` |
+| `asChild` (`<Slot>`) | Polymorphic rendering without extra DOM nodes | `shared/ui/` | Merges props onto single child element |
+| `npx shadcn@latest add` | Copies component source into your repo | CLI | Customize freely after copying |
+
+---
+
+## 5. Gotchas & Common Mistakes
+
+- **Keeping legacy `React.forwardRef` in React 19:** Modern React 19 accepts `ref` as a standard prop (`ComponentPropsWithRef<'button'>`). Refactor copied templates to drop `forwardRef` and `displayName`.
+- **Concatenating classes with template literals (`\`p-2 ${className}\``):** Conflicting Tailwind utilities (`p-4` vs `p-2`) are not deduplicated. Always use `cn()`.
+- **Hardcoding hex colors instead of theme tokens:** Breaks dark mode and Tailwind v4 `@theme` CSS variables. Use semantic tokens (`bg-primary`, `text-muted-foreground`).
+- **Importing `features/*` inside `shared/ui/`:** Violates dependency direction; `shared/ui/` must remain feature-agnostic.
+
+---
+
+## 6. Layer Fit & Replaceability
+
+`shadcn/ui` components live in **`shared/ui/`** as your application's owned design system. Feature `ui/` components compose them via props and events, while `model/` owns forms, queries, and state. Because you own every file in `shared/ui/`, you can swap underlying primitives (e.g. replacing a Radix primitive with React Aria or native `<dialog>`) in one place without changing feature `ui/` or `model/`.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (ui.shadcn.com)](https://ui.shadcn.com/)
+- Deep dive in this track: [UI Components](../09-ui-components/README.md) & [Tailwind CSS](./tailwind.md)

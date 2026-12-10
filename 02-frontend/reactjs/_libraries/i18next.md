@@ -1,61 +1,59 @@
-# react-i18next — Basic to Advanced
+# i18next (`i18next`, `react-i18next`)
 
-A comprehensive reference card for `react-i18next` and `i18next` in React 19.
-
-> **Target Version:** `react-i18next` v15+, `i18next` v24+  
-> **Philosophy:** Comprehensive enterprise internationalization (i18n) and localization (l10n)  
-> **Capabilities:** Pluralization, interpolation, language detection, lazy-loaded translation namespaces  
-
----
-
-## Level 0 — Concepts
-
-- **Namespaces**: Translation keys are split into logical files (`common.json`, `auth.json`, `billing.json`) to prevent downloading giant multi-megabyte language bundles on initial page load.
-- **Interpolation & Pluralization**: Dynamic variable replacement (`Welcome, {{name}}!`) and automated plural rules handling zero, singular, and plural quantities across languages.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `useTranslation()` | Hook | Provides the `t()` translation function and `i18n` instance |
-| `t('key', { ...params })` | Function | Translates a key with dynamic interpolations and plural counts |
-| `<Trans />` | Component | Translates complex JSX containing embedded links or bold tags |
-| `i18n.changeLanguage()` | Method | Switches active language dynamically without page reloads |
+- **Category**: Internationalization (i18n)
+- **Package**: `i18next`, `react-i18next`, `i18next-browser-languagedetector`
+- **Version tested**: `i18next@24.x`, `react-i18next@15.x` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `shared/` | `model/` (translated strings passed as props to `ui/`)
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+`i18next` + `react-i18next` provides full-featured internationalization (i18n) and localization (l10n) for React: namespaces, interpolation, CLDR pluralization (`_one`, `_other`), language detection, lazy-loaded JSON backends, and `<Trans>` for rich inline markup.
+
+**Use `i18next` when:**
+- Your app targets multiple locales with pluralization rules, gender/context variants, or lazy-loaded translation namespaces.
+- You need framework-agnostic translation outside React (e.g. `domain/` error messages or `api/` toast notifications via a `Translator` interface).
+
+**Do NOT use `i18next` when:**
+- Your app is strictly single-language with no localization roadmap — plain copy constants are simpler and add zero bundle weight.
+- You only need date/number/currency formatting — use native `Intl.NumberFormat` and `Intl.DateTimeFormat`.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install i18next react-i18next i18next-browser-languagedetector
 ```
 
-### 1.2 Configuration
+Initialize once in `src/shared/i18n/config.ts` and import it in `src/main.tsx`:
+
 ```ts
-// src/i18n/config.ts
+// src/shared/i18n/config.ts
 import i18n from 'i18next';
-import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
+import { initReactI18next } from 'react-i18next';
 
 i18n
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
     fallbackLng: 'en',
-    debug: false,
     interpolation: {
-      escapeValue: false, // React already escapes values safely!
+      escapeValue: false, // React already escapes interpolated values
     },
     resources: {
       en: {
-        translation: {
+        common: {
           welcome: 'Welcome, {{name}}!',
           notifications_one: 'You have {{count}} notification',
           notifications_other: 'You have {{count}} notifications',
         },
       },
       es: {
-        translation: {
+        common: {
           welcome: '¡Bienvenido, {{name}}!',
           notifications_one: 'Tienes {{count}} notificación',
           notifications_other: 'Tienes {{count}} notificaciones',
@@ -67,81 +65,98 @@ i18n
 export default i18n;
 ```
 
-### 1.3 Consuming in React
-```tsx
-import React from 'react';
+---
+
+## 3. Minimal Layered Example
+
+Keep `useTranslation()` in `model/` (or behind a `Translator` port) so `ui/` components stay pure, props-only, and trivial to test/story without an `I18nextProvider`:
+
+```ts
+// features/header/model/useGreetingViewModel.ts
 import { useTranslation } from 'react-i18next';
 
-export function UserGreeting({ username, unreadCount }: { username: string; unreadCount: number }) {
-  const { t, i18n } = useTranslation();
+export function useGreetingViewModel(username: string, unreadCount: number) {
+  const { t, i18n } = useTranslation('common');
 
+  return {
+    greetingText: t('welcome', { name: username }),
+    notificationText: t('notifications', { count: unreadCount }),
+    activeLanguage: i18n.language,
+    onChangeLanguage: (lang: 'en' | 'es') => {
+      void i18n.changeLanguage(lang);
+    },
+  };
+}
+```
+
+```tsx
+// features/header/ui/GreetingBanner.tsx
+// Presentational UI ONLY — zero react-i18next imports
+export interface GreetingBannerProps {
+  greetingText: string;
+  notificationText: string;
+  activeLanguage: string;
+  onChangeLanguage: (lang: 'en' | 'es') => void;
+}
+
+export function GreetingBanner({
+  greetingText,
+  notificationText,
+  activeLanguage,
+  onChangeLanguage,
+}: GreetingBannerProps) {
   return (
-    <div className="p-4 border rounded">
-      <h2>{t('welcome', { name: username })}</h2>
-      <p>{t('notifications', { count: unreadCount })}</p>
-
-      <div className="mt-4 flex gap-2">
-        <button onClick={() => i18n.changeLanguage('en')} className="px-2 py-1 text-xs border rounded">
-          EN
-        </button>
-        <button onClick={() => i18n.changeLanguage('es')} className="px-2 py-1 text-xs border rounded">
-          ES
-        </button>
+    <section className="rounded-lg border p-4">
+      <h2 className="text-lg font-semibold">{greetingText}</h2>
+      <p className="text-sm text-slate-600">{notificationText}</p>
+      <div className="mt-3 flex gap-2">
+        {(['en', 'es'] as const).map((lang) => (
+          <button
+            key={lang}
+            type="button"
+            aria-pressed={activeLanguage.startsWith(lang)}
+            onClick={() => onChangeLanguage(lang)}
+            className="rounded border px-2 py-1 text-xs uppercase"
+          >
+            {lang}
+          </button>
+        ))}
       </div>
-    </div>
+    </section>
   );
 }
 ```
 
 ---
 
-## Level 2 — Intermediate: Complex Markup with `<Trans />`
+## 4. Key API Reference
 
-Translating text that contains embedded interactive components (e.g. Terms of Service links):
-
-```tsx
-import { Trans } from 'react-i18next';
-import { Link } from 'react-router-dom';
-
-export function LegalDisclaimer() {
-  return (
-    <p className="text-xs text-gray-500">
-      <Trans i18nKey="legal_agreement">
-        By clicking submit, you agree to our <Link to="/terms" className="underline">Terms of Service</Link> and <Link to="/privacy" className="underline">Privacy Policy</Link>.
-      </Trans>
-    </p>
-  );
-}
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `useTranslation(ns)` | Returns `{ t, i18n, ready }` | `model/` | Suspends if `useSuspense: true` with async backend |
+| `t(key, params)` | Resolves translated string | `model/` / `shared/` | Supports `count` for CLDR pluralization |
+| `<Trans i18nKey="...">` | Interpolates React elements inside copy | `ui/` (exception) | Use only when copy embeds links/bold tags |
+| `i18n.changeLanguage(lng)` | Switches active locale asynchronously | `model/` | Sync `<html lang>` and `dir` (`rtl`/`ltr`) in an effect |
+| `initReactI18next` | Binds `i18next` instance to React | `shared/i18n/` | Configure once at app startup |
 
 ---
 
-## Level 3 — Advanced: Right-to-Left (RTL) Layout Switching
+## 5. Gotchas & Common Mistakes
 
-For Arabic, Hebrew, and Persian languages, automatically flip layout direction:
-
-```tsx
-import { useEffect } from 'react';
-import { useTranslation } from 'react-i18next';
-
-export function useDirectionSync() {
-  const { i18n } = useTranslation();
-
-  useEffect(() => {
-    const isRtl = ['ar', 'he', 'fa'].includes(i18n.language);
-    document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
-    document.documentElement.lang = i18n.language;
-  }, [i18n.language]);
-}
-```
+- **Enabling `escapeValue: true`:** Double-escapes HTML entities in React (`&amp;` instead of `&`). Always set `interpolation: { escapeValue: false }`.
+- **Splitting sentences across multiple keys:** Word order varies across languages (Subject-Object-Verb vs Subject-Verb-Object). Always translate complete sentences with `{{placeholders}}`.
+- **Bundling every language in `main.tsx`:** Bloats initial JS download. Use `i18next-http-backend` to lazy-load only the active locale and namespace.
+- **Forgetting `<html dir="rtl">` for Arabic/Hebrew/Persian:** Sync `document.documentElement.dir` and `document.documentElement.lang` whenever `i18n.language` changes.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Enabling `escapeValue: true`** | Double-escapes HTML characters in React (e.g. rendering `&amp;` instead of `&`). | Always set `interpolation: { escapeValue: false }`. |
-| **Splitting Sentences into Fragmented Keys** | Different languages order nouns and verbs differently, breaking grammatical word order. | Always translate complete, whole sentences with interpolation parameters. |
-| **Hardcoding Translations in Root Bundle** | Bloats initial client download for users who only read one language. | Lazy-load language files on demand via `i18next-http-backend`. |
-| **Omitting Plural Suffixes (`_one`, `_other`)** | Causes unnatural robotic grammar (e.g. "1 items found"). | Use built-in pluralization rules for each language. |
+`i18next` belongs in **`shared/i18n/`** (setup) and **`model/`** (calling `useTranslation` and passing resolved strings into `ui/` props). When `ui/` receives plain `string` props (`greetingText`, `submitLabel`), Storybook stories and Vitest `ui/` tests need zero `I18nextProvider` boilerplate. To make `domain/` or `api/` messages localizable without coupling to `i18next`, define a `Translator` interface `(key: string, params?: Record<string, unknown>) => string` and inject `i18n.t` at the composition root.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (react.i18next.com)](https://react.i18next.com/)
+- Deep dive in this track: [Specializations](../21-specializations/README.md) & [Accessibility](../08-accessibility/README.md)

@@ -1,60 +1,72 @@
-# TanStack Table v8 — Basic to Advanced
+# TanStack Table (`@tanstack/react-table`)
 
-A comprehensive reference card for `@tanstack/react-table` v8 (formerly React Table) in React 19.
-
-> **Target Version:** TanStack Table v8.20+  
-> **React Version:** 19.0.0+  
-> **Architecture:** Headless, 100% UI Agnostic  
-
----
-
-## Level 0 — Concepts
-
-- **Headless Architecture**: TanStack Table contains zero HTML, CSS, or UI elements. It is an algorithmic state engine that computes columns, row models, sorting indices, and pagination states, letting you render table markup using Tailwind, shadcn/ui, or plain HTML.
-- **Pipeline Architecture**: Data flows through a series of modular row models: `getCoreRowModel` -> `getFilteredRowModel` -> `getSortedRowModel` -> `getPaginationRowModel`.
-- **Core Primitives Table**:
-
-| API | Type | Purpose |
-| :--- | :--- | :--- |
-| `useReactTable()` | Hook | Central table hook returning the table instance |
-| `createColumnHelper()` | Utility | Type-safe column definition factory |
-| `flexRender()` | Function | Renders cell/header values (strings, numbers, or React components) |
-| `getCoreRowModel()` | Function | Mandatory baseline row model processor |
-| `getSortedRowModel()` | Function | Enables multi-column client-side sorting |
-| `getPaginationRowModel()` | Function | Enables client-side page slicing |
+- **Category**: UI Primitives (Headless Data Grid)
+- **Package**: `@tanstack/react-table`
+- **Version tested**: `8.21+` (verified late 2026)
+- **Maintenance status**: Active
+- **Architecture layer**: `ui/` (table rendering & column presentation) + `model/` (server-side sorting/pagination state)
 
 ---
 
-## Level 1 — Basic Setup & Usage
+## 1. Purpose & When to Use (and Not Use)
 
-### 1.1 Installation
+TanStack Table v8 is a 100% headless table engine: it outputs zero HTML or CSS and instead computes column definitions, row models (`getCoreRowModel`, `getSortedRowModel`, `getPaginationRowModel`), sorting indices, and selection state for you to render with Tailwind CSS or `shadcn/ui`.
+
+**Use `@tanstack/react-table` when:**
+- You need sortable, filterable, paginated, or row-selectable tables with full control over markup and styling.
+- You want server-driven tables (`manualSorting: true`, `manualPagination: true`) wired to URL search params or TanStack Query.
+
+**Do NOT use `@tanstack/react-table` when:**
+- You only display a static 3-column summary list — plain `<table>` JSX is simpler and smaller.
+- You have 50,000+ rows without virtualization — pair TanStack Table with `@tanstack/react-virtual` or push pagination/filtering to the server.
+
+---
+
+## 2. Installation & Setup
+
 ```bash
 npm install @tanstack/react-table
 ```
 
-### 1.2 Defining Columns and Rendering the Table
-```tsx
-import React, { useMemo } from 'react';
-import {
-  useReactTable,
-  getCoreRowModel,
-  flexRender,
-  createColumnHelper,
-} from '@tanstack/react-table';
+Define static `columns` at module scope (outside the React component) so column definitions maintain referential stability across renders.
 
-interface User {
+---
+
+## 3. Minimal Layered Example
+
+Keep data fetching and sorting/pagination state in `model/` (or `state/`), and keep `useReactTable` + `flexRender` strictly inside `ui/`:
+
+```ts
+// features/members/domain/member.ts
+// Pure TypeScript — zero React or TanStack Table imports
+export interface MemberRow {
   id: string;
   name: string;
   email: string;
-  role: string;
+  role: 'admin' | 'member' | 'guest';
 }
+```
 
-const columnHelper = createColumnHelper<User>();
+```tsx
+// features/members/ui/MembersTable.tsx
+// Presentational UI ONLY — receives rows & sorting callbacks via props
+import {
+  createColumnHelper,
+  flexRender,
+  getCoreRowModel,
+  getSortedRowModel,
+  useReactTable,
+  type SortingState,
+} from '@tanstack/react-table';
+import { useState } from 'react';
+import type { MemberRow } from '../domain/member';
 
-const columns = [
+const columnHelper = createColumnHelper<MemberRow>();
+
+const MEMBER_COLUMNS = [
   columnHelper.accessor('name', {
     header: 'Name',
-    cell: (info) => <span className="font-semibold">{info.getValue()}</span>,
+    cell: (info) => <span className="font-medium text-slate-900">{info.getValue()}</span>,
   }),
   columnHelper.accessor('email', {
     header: 'Email',
@@ -62,29 +74,42 @@ const columns = [
   columnHelper.accessor('role', {
     header: 'Role',
     cell: (info) => (
-      <span className="px-2 py-0.5 rounded text-xs bg-blue-100 text-blue-800">
-        {info.getValue()}
-      </span>
+      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs uppercase">{info.getValue()}</span>
     ),
   }),
 ];
 
-export function BasicTable({ data }: { data: User[] }) {
+export interface MembersTableProps {
+  rows: MemberRow[];
+}
+
+export function MembersTable({ rows }: MembersTableProps) {
+  const [sorting, setSorting] = useState<SortingState>([]);
+
   const table = useReactTable({
-    data,
-    columns,
+    data: rows,
+    columns: MEMBER_COLUMNS,
+    state: { sorting },
+    onSortingChange: setSorting,
     getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
   });
 
   return (
-    <div className="border rounded-lg overflow-x-auto">
-      <table className="w-full text-sm text-left">
-        <thead className="bg-gray-50 border-b text-gray-700">
+    <div className="overflow-x-auto rounded-lg border">
+      <table className="w-full text-left text-sm">
+        <thead className="border-b bg-slate-50 text-slate-700">
           {table.getHeaderGroups().map((headerGroup) => (
             <tr key={headerGroup.id}>
               {headerGroup.headers.map((header) => (
                 <th key={header.id} className="p-3">
-                  {flexRender(header.column.columnDef.header, header.getContext())}
+                  <button
+                    type="button"
+                    onClick={header.column.getToggleSortingHandler()}
+                    className="font-semibold hover:underline"
+                  >
+                    {flexRender(header.column.columnDef.header, header.getContext())}
+                  </button>
                 </th>
               ))}
             </tr>
@@ -92,7 +117,7 @@ export function BasicTable({ data }: { data: User[] }) {
         </thead>
         <tbody className="divide-y">
           {table.getRowModel().rows.map((row) => (
-            <tr key={row.id} className="hover:bg-gray-50">
+            <tr key={row.id} className="hover:bg-slate-50">
               {row.getVisibleCells().map((cell) => (
                 <td key={cell.id} className="p-3">
                   {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -109,54 +134,34 @@ export function BasicTable({ data }: { data: User[] }) {
 
 ---
 
-## Level 2 — Intermediate: Sorting & Pagination
+## 4. Key API Reference
 
-```tsx
-import {
-  useReactTable,
-  getCoreRowModel,
-  getSortedRowModel,
-  getPaginationRowModel,
-  SortingState,
-} from '@tanstack/react-table';
-
-export function SortableTable({ data, columns }: any) {
-  const [sorting, setSorting] = React.useState<SortingState>([]);
-
-  const table = useReactTable({
-    data,
-    columns,
-    state: { sorting },
-    onSortingChange: setSorting,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageSize: 10 } },
-  });
-
-  return (
-    <div>
-      {/* Table JSX with sorting indicators on headers */}
-      {/* Pagination controls: table.previousPage(), table.nextPage() */}
-    </div>
-  );
-}
-```
+| Export / Hook / Component | Role | Layer | Notes |
+| :--- | :--- | :--- | :--- |
+| `useReactTable(options)` | Creates headless table instance | `ui/` | Requires `data`, `columns`, `getCoreRowModel()` |
+| `createColumnHelper<T>()` | Type-safe column definition builder | `ui/` | Infers `info.getValue()` return types per accessor |
+| `flexRender(comp, ctx)` | Renders string or component cells/headers | `ui/` | Always use instead of calling `cell()` directly |
+| `getCoreRowModel()` / `getSortedRowModel()` | Modular row processing pipeline | `ui/` | Add `getPaginationRowModel()` for client pagination |
+| `manualSorting` / `manualPagination` | Delegates sorting/paging to backend | `ui/` + `model/` | Pair with `onSortingChange` prop from `model/` |
 
 ---
 
-## Level 3 — Advanced: Virtualization & Server-Side Filtering
+## 5. Gotchas & Common Mistakes
 
-- Combine TanStack Table with **TanStack Virtual (`useVirtualizer`)** for 100,000+ rows.
-- Set `manualPagination: true` and `manualSorting: true` to bypass client models and drive table state via URL search parameters or server APIs.
+- **Defining `columns` inline inside the component body:** Recreates column references every render, resetting column sizing and causing unnecessary table recalculations. Declare `columns` outside the component.
+- **Unstable `data` reference on every render:** Passing `data={items.filter(...)}` inline without memoization (when React Compiler is off) causes infinite re-render loops with controlled table state.
+- **Client-side sorting/filtering on 100k+ rows:** Blocks the main thread. Enable `manualSorting: true` and `manualPagination: true` and pass query parameters from `model/` -> `api/`.
+- **Using array index as `<tr key>`:** Breaks row selection and animations when sorting; always use `key={row.id}`.
 
 ---
 
-## Level 4 — Production Checklist & Anti-Patterns
+## 6. Layer Fit & Replaceability
 
-| Anti-Pattern | Why It Breaks | Recommended Practice |
-| :--- | :--- | :--- |
-| **Defining `columns` Inline in Component** | Recreates column definitions on every render, resetting column widths and state. | Declare `columns` outside component or wrap in `useMemo`. |
-| **Rendering Cell Values without `flexRender`** | Strings fail to render if cell definitions return JSX or custom render functions. | Always call `flexRender(cell.column.columnDef.cell, cell.getContext())`. |
-| **Missing Unique Key on Table Rows** | React warns on reconciliation and breaks row animations. | Use `row.id` as React `key`. |
-| **Unbounded Client-Side Sorting on 500k Rows** | Freezes the browser's main thread. | Enable `manualSorting: true` and push sorting to database indexes. |
+TanStack Table belongs in **`ui/`** (for rendering `<table>` markup and local client-side column/sort UI state). For server-driven grids, `model/` owns `sorting` / `pagination` state (often synced with URL via `nuqs` and fetched via TanStack Query) and passes `{ rows, sorting, onSortingChange }` down into the `ui/` table. Because `domain/` and `api/` never import `@tanstack/react-table`, you can swap it for AG Grid or a simple `<table>` inside `ui/` without touching other layers.
+
+---
+
+## 7. Official Links & Further Reading
+
+- [Official Docs (tanstack.com/table)](https://tanstack.com/table/latest)
+- Deep dive in this track: [UI Components](../09-ui-components/README.md) & [Performance](../14-performance/README.md)
