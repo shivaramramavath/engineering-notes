@@ -70,4 +70,4 @@ This module covers engineering production-grade, highly accessible, and high-per
 
 ## Next Steps
 
-Advance to **[10-routing/README.md](../10-routing/README.md)** to master React Router v7, TanStack Router v1, nested layouts, and loaders.
+Advance to **[10-routing/README.md](../10-routing/README.md)** to master React Router v8, TanStack Router v1, nested layouts, and loaders.

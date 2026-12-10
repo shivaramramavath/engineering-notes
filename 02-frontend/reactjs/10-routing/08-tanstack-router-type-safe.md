@@ -1,290 +1,72 @@
 # TanStack Router: 100% Type-Safe Routing & URL Search State
 
 - **Topic**: `10-routing`
-- **React version**: React 19+ (TanStack Router v1.0+)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0, `@tanstack/react-router` 1.80+
-- **Bundle / compiler notes**: Ground-up type-safe routing engine; treats URL search parameters as first-class validated state; features file-based route code generation.
+- **React version**: React 19.3+ (TanStack Router `v1.171+`, Zod v4)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, `@tanstack/react-router` 1.171, Zod 4.6
+- **Bundle / compiler notes**: Ground-up type-safe routing engine (~14 KB gzipped); generates `routeTree.gen.ts` via `@tanstack/router-plugin/vite` and treats Zod-validated search params as first-class reactive state.
 
 ---
 
 ## 1. Concept Overview
 
-In traditional client-side routing (like React Router v6), routing has historically lacked comprehensive TypeScript type safety:
-- **String Typos in Navigation**: Writing `<Link to="/dashbord" />` (typo) compiles with zero TypeScript errors and results in a 404 page at runtime.
-- **Untyped URL Search Parameters**: Query strings like `?page=2&filter=active` are parsed as loose string dictionaries (`string | null`). Developers must manually parse numbers, validate enums, and serialize JSON objects.
-- **Untyped Path Parameters**: `useParams()` returns `Record<string, string | undefined>`, requiring manual type assertions.
+Traditional SPA routing treats URLs as untyped strings: `<Link to="/dashbord" />` compiles without error and 404s at runtime, while `useSearchParams()` returns raw `string | null` dictionaries. **TanStack Router** (`@tanstack/react-router`) solves both at compile time:
 
-**TanStack Router** (`@tanstack/react-router`) is a groundbreaking, fully **type-safe** routing framework for React.
+1. **100% Type-Safe Paths & Params**: Every `<Link to="..." params={...} />` and `navigate(...)` call is checked against the generated `routeTree.gen.ts`. Missing a required `$projectId` param is a TypeScript compile error.
+2. **First-Class Validated Search State**: `validateSearch` parses query strings with Zod v4 into strictly typed objects (`page: number`, `status: 'ALL' | 'SETTLED' | 'DISPUTED'`).
+3. **Structural Sharing & Fine-Grained Selectors**: `useSearch({ select: (s) => s.page })` only re-renders when `page` changes, even if another query param updates.
+4. **Built-In Intent Prefetching**: `defaultPreload: 'intent'` preloads route chunks and `loader` data on hover/focus.
 
-Key Architectural Innovations:
-1. **100% Type-Safe Navigation**: All route paths, path parameters (`$postId`), and query parameters are strictly validated by TypeScript at compile-time. If a route requires a `postId` param, omitting it is a TypeScript compilation error!
-2. **Search Parameters as First-Class State**: URL query parameters are validated and coerced into strongly typed JavaScript objects using Zod or standard validator schemas. The URL becomes a type-safe global state store!
-3. **Automated File-Based Routing**: Generates a typed route tree (`routeTree.gen.ts`) automatically via `@tanstack/router-plugin/vite`.
-4. **Instant Prefetching**: Automatically pre-fetches route code and loader data on link hover or viewport entry.
-
-```
-Traditional Routing vs TanStack Router:
-┌──────────────────────────────────────┬──────────────────────────────────────┐
-│ Traditional React Router             │ TanStack Router                      │
-├──────────────────────────────────────┼──────────────────────────────────────┤
-│ <Link to="/posts/123" />             │ <Link to="/posts/$postId"            │
-│ (Raw string; typos never caught!)    │       params={{ postId: '123' }} />  │
-│                                      │ (TypeScript auto-completes & checks!)│
-│                                      │                                      │
-│ const { page } = useSearchParams();  │ const { page, sort } = useSearch({   │
-│ (page is string | null)              │   from: '/posts'                     │
-│                                      │ });                                  │
-│                                      │ (page is number, sort is 'asc'|'desc')│
-└──────────────────────────────────────┴──────────────────────────────────────┘
+```mermaid
+flowchart LR
+  Vite["@tanstack/router-plugin/vite"] --> Gen["routeTree.gen.ts"]
+  Domain["domain/: Zod v4 Search Schema"] --> Route["routes/: createFileRoute + validateSearch"]
+  Gen --> Route
+  Route --> Model["model/: Route Container (useSearch, useNavigate)"]
+  Model --> UI["ui/: Pure View (props + callbacks only)"]
 ```
 
-### When to Use
-- Applications with complex URL search parameters (filters, pagination, sorting, search queries).
-- Teams demanding strict end-to-end TypeScript safety and elimination of broken links.
-- High-performance web applications benefiting from automated route pre-fetching.
-
-### When NOT to Use
-- Full-stack SSR applications requiring full-stack server loaders and static generation today (unless paired with TanStack Start).
-- Simple SPAs where basic path routing without search validation is sufficient.
+**Architecture Rule:** Never call `Route.useSearch()`, `Route.useParams()`, or `useNavigate()` inside `ui/` components. Keep TanStack Router hooks in `model/` containers (or route files), passing plain typed props and callbacks to `ui/`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Search Parameter Validation with Zod
-TanStack Router allows attaching a `validateSearch` schema to any route:
-```ts
-import { createFileRoute } from '@tanstack/react-router';
-import { z } from 'zod';
+### React Router v7/v8 vs. TanStack Router v1
 
-const postsSearchSchema = z.object({
-  page: z.number().catch(1),
-  sort: z.enum(['asc', 'desc']).catch('desc'),
-  filter: z.string().optional(),
-});
-
-export const Route = createFileRoute('/posts')({
-  validateSearch: postsSearchSchema,
-  component: PostsComponent,
-});
-```
-When consuming `useSearch({ from: '/posts' })`, TypeScript knows with 100% certainty that `page` is a `number` and `sort` is `'asc' | 'desc'`.
+| Feature | React Router v7/v8 | TanStack Router v1.171 |
+| :--- | :--- | :--- |
+| **Type-Safe Links & Params** | Via Framework Mode `./+types/*` | Native compile-time safety across Library & File routing |
+| **Search Params Model** | String-based `URLSearchParams` (or `nuqs`) | Built-in `validateSearch` with Zod / Valibot |
+| **Route Generation** | `app/routes.ts` or manual objects | Automated `routeTree.gen.ts` via Vite plugin |
+| **Data Loading** | `loader` / `clientLoader` | `loader` + `loaderDeps` + TanStack Query `ensureQueryData` |
+| **Fine-Grained Search Selectors** | Manual memoization | Built-in `select` with structural sharing |
 
 ### Technical Characteristics Table
-| Feature | React Router v7 | TanStack Router v1 |
-| :--- | :--- | :--- |
-| **Type-Safe Links** | Partial (Framework mode) | Complete 100% TypeScript compile-time safety |
-| **Search Params Model**| String-based (`URLSearchParams`) | First-class parsed & validated state (Zod) |
-| **Route Generation** | Manual config or file paths | Automated `routeTree.gen.ts` via Vite |
-| **Data Loading** | `loader` / `clientLoader` | `loader` + seamless TanStack Query integration |
-| **Built-in DevTools** | None | First-class visual router inspection panel |
-| **Bundle Footprint** | ~11KB gzipped | ~12KB gzipped |
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `validateSearch` runs before `loaderDeps` and `loader`, so loaders receive already-validated typed search objects. |
+| **Batching Semantics** | `navigate({ search: (prev) => ... })` batches URL updates and notifies only subscribers whose selected slice changed. |
+| **StrictMode Behavior** | Double-render in dev works cleanly; router registration via `declare module '@tanstack/react-router'` is compile-time only. |
+| **React Compiler Impact** | React Compiler 1.0 memoizes `ui/` views receiving typed search props and `onPageChange` callbacks from `model/`. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern — Type-Safe Link Navigation
-Demonstrating compile-time link verification and path parameter enforcement.
+### Example 1: Basic — Router Registration & Type-Safe Links (`model/` Shell)
 
 ```tsx
-import React from 'react';
-import { Link } from '@tanstack/react-router';
-
-export function NavigationBar() {
-  return (
-    <nav className="flex gap-4 p-4 border-b bg-white text-sm font-semibold">
-      {/* Autocompleted & typechecked route path! */}
-      <Link to="/" className="[&.active]:text-blue-600">
-        Dashboard
-      </Link>
-
-      {/* Path parameters are strictly required by TypeScript! */}
-      <Link
-        to="/projects/$projectId"
-        params={{ projectId: 'prj_9021' }}
-        className="[&.active]:text-blue-600"
-      >
-        Active Project
-      </Link>
-
-      {/* Search parameters are strictly validated against route schema! */}
-      <Link
-        to="/audit"
-        search={{ page: 1, filter: 'critical' }}
-        className="[&.active]:text-blue-600"
-      >
-        Audit Log
-      </Link>
-    </nav>
-  );
-}
-```
-Output:
-```
-// If you misspell "/projects/$projectId" or omit `params`, TypeScript will refuse to compile!
-```
-
-### Example 2: Production / Real-World Integration — Search Params as State with Zod
-Managing table filters, page index, and sort order entirely in the URL query string with full type safety.
-
-```tsx
-import React from 'react';
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { z } from 'zod';
-
-// 1. Define strict Zod schema for query parameters
-const transactionSearchSchema = z.object({
-  page: z.number().catch(1),
-  status: z.enum(['ALL', 'SETTLED', 'DISPUTED']).catch('ALL'),
-  query: z.string().default(''),
-});
-
-// 2. Attach schema to route
-export const Route = createFileRoute('/transactions')({
-  validateSearch: (search) => transactionSearchSchema.parse(search),
-  component: TransactionsPage,
-});
-
-function TransactionsPage() {
-  // Strongly typed search state!
-  const { page, status, query } = Route.useSearch();
-  const navigate = useNavigate({ from: Route.fullPath });
-
-  return (
-    <div className="p-6 max-w-lg border rounded-xl space-y-4">
-      <h3 className="font-bold text-base">Transactions Ledger</h3>
-
-      <div className="flex gap-2">
-        <input
-          value={query}
-          onChange={(e) =>
-            navigate({
-              search: (prev) => ({ ...prev, query: e.target.value, page: 1 }),
-            })
-          }
-          placeholder="Filter customer..."
-          className="border p-1.5 text-xs rounded flex-1"
-        />
-
-        <select
-          value={status}
-          onChange={(e) =>
-            navigate({
-              search: (prev) => ({
-                ...prev,
-                status: e.target.value as 'ALL' | 'SETTLED' | 'DISPUTED',
-                page: 1,
-              }),
-            })
-          }
-          className="border p-1.5 text-xs rounded bg-white"
-        >
-          <option value="ALL">All Statuses</option>
-          <option value="SETTLED">Settled</option>
-          <option value="DISPUTED">Disputed</option>
-        </select>
-      </div>
-
-      <div className="text-xs text-zinc-500 font-mono">
-        Active Filter: status={status}, page={page}, query="{query}"
-      </div>
-
-      <div className="flex justify-between items-center text-xs">
-        <button
-          disabled={page <= 1}
-          onClick={() => navigate({ search: (p) => ({ ...p, page: p.page - 1 }) })}
-          className="border px-2 py-1 rounded disabled:opacity-40"
-        >
-          Previous
-        </button>
-        <span>Page {page}</span>
-        <button
-          onClick={() => navigate({ search: (p) => ({ ...p, page: p.page + 1 }) })}
-          className="border px-2 py-1 rounded"
-        >
-          Next
-        </button>
-      </div>
-    </div>
-  );
-}
-```
-Output:
-```
-// Changing status or typing in filter automatically synchronizes with URL ?status=SETTLED&query=abc&page=1
-// Refreshing or bookmarking the page restores exact state with 100% type safety.
-```
-
-### Example 3: Edge Case / Route Pre-fetching on Hover
-Pre-fetching route components and data before the user even clicks the link.
-
-```tsx
-import React from 'react';
-import { Link } from '@tanstack/react-router';
-
-export function FastNavLink({ userId }: { userId: string }) {
-  return (
-    <Link
-      to="/users/$userId"
-      params={{ userId }}
-      // Pre-fetches the route JS and executes loader on mouse hover:
-      preload="intent"
-      className="p-2 border rounded hover:bg-zinc-50 block text-xs"
-    >
-      View Profile for User #{userId}
-    </Link>
-  );
-}
-```
-Output:
-```
-// User hovers link: network tab immediately downloads JS chunk and data.
-// User clicks: navigation completes in 0ms with zero loading spinner.
-```
-
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Navigating to a dynamic route without providing required path parameters.
-
-```tsx
-// ❌ COMPILE ERROR: Missing required params!
-import { Link } from '@tanstack/react-router';
-
-export function BrokenNav() {
-  return (
-    // ⚠️ TYPESCRIPT ERROR: Property 'params' is missing in type '{ to: "/posts/$postId"; }'
-    // but required in type '{ to: "/posts/$postId"; params: { postId: string }; }'
-    <Link to="/posts/$postId">Read Post</Link>
-  );
-}
-
-// ✅ REMEDIATION: Supply the required typed params object!
-export function FixedNav() {
-  return (
-    <Link to="/posts/$postId" params={{ postId: '101' }}>
-      Read Post
-    </Link>
-  );
-}
-```
-
-### Example 5: Idiomatic Modern React 19 Integration
-Configuring the TanStack Router instance with DevTools in Vite.
-
-```tsx
-import React from 'react';
+// app/router.tsx
 import { createRouter, RouterProvider } from '@tanstack/react-router';
-import { TanStackRouterDevtools } from '@tanstack/router-devtools';
-
-// Auto-generated route tree from @tanstack/router-plugin/vite
 import { routeTree } from './routeTree.gen';
 
-const router = createRouter({
+export const router = createRouter({
   routeTree,
   defaultPreload: 'intent',
 });
 
-// Register router instance for type-safety across entire project:
+// Enables 100% autocomplete and typechecking on <Link> and useNavigate across the app
 declare module '@tanstack/react-router' {
   interface Register {
     router: typeof router;
@@ -292,13 +74,158 @@ declare module '@tanstack/react-router' {
 }
 
 export function App() {
+  return <RouterProvider router={router} />;
+}
+```
+
+### Example 2: Realistic Layered Feature — `domain/` Zod v4 Schema + `model/` Route + `ui/` View
+
+```ts
+// features/transactions/domain/transactionSearch.ts (pure TS + Zod v4 — zero React)
+import { z } from 'zod';
+
+export const transactionSearchSchema = z.object({
+  page: z.coerce.number().int().min(1).catch(1),
+  status: z.enum(['ALL', 'SETTLED', 'DISPUTED']).catch('ALL'),
+  query: z.string().catch(''),
+});
+
+export type TransactionSearch = z.infer<typeof transactionSearchSchema>;
+```
+
+```tsx
+// features/transactions/ui/TransactionsView.tsx (UI ONLY — zero TanStack Router imports)
+import type { TransactionSearch } from '../domain/transactionSearch';
+
+export interface TransactionsViewProps {
+  page: number;
+  status: TransactionSearch['status'];
+  query: string;
+  onQueryChange: (next: string) => void;
+  onStatusChange: (next: TransactionSearch['status']) => void;
+  onPageChange: (nextPage: number) => void;
+}
+
+export function TransactionsView({
+  page,
+  status,
+  query,
+  onQueryChange,
+  onStatusChange,
+  onPageChange,
+}: TransactionsViewProps) {
   return (
-    <>
-      <RouterProvider router={router} />
-      <TanStackRouterDevtools router={router} position="bottom-right" />
-    </>
+    <section className="max-w-lg space-y-4 rounded-xl border p-6">
+      <h1 className="text-base font-bold">Transactions Ledger</h1>
+      <div className="flex gap-2">
+        <input
+          value={query}
+          aria-label="Filter customer"
+          onChange={(e) => onQueryChange(e.target.value)}
+          placeholder="Filter customer..."
+          className="flex-1 rounded border p-1.5 text-xs"
+        />
+        <select
+          value={status}
+          aria-label="Filter status"
+          onChange={(e) => onStatusChange(e.target.value as TransactionSearch['status'])}
+          className="rounded border bg-white p-1.5 text-xs"
+        >
+          <option value="ALL">All Statuses</option>
+          <option value="SETTLED">Settled</option>
+          <option value="DISPUTED">Disputed</option>
+        </select>
+      </div>
+      <div className="flex items-center justify-between text-xs">
+        <button type="button" disabled={page <= 1} onClick={() => onPageChange(page - 1)}>
+          Previous
+        </button>
+        <span>Page {page}</span>
+        <button type="button" onClick={() => onPageChange(page + 1)}>
+          Next
+        </button>
+      </div>
+    </section>
   );
 }
+```
+
+```tsx
+// routes/transactions.tsx (model / route container owning TanStack Router hooks)
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { transactionSearchSchema } from '../features/transactions/domain/transactionSearch';
+import { TransactionsView } from '../features/transactions/ui/TransactionsView';
+
+export const Route = createFileRoute('/transactions')({
+  validateSearch: (search) => transactionSearchSchema.parse(search),
+  component: TransactionsContainer,
+});
+
+function TransactionsContainer() {
+  const { page, status, query } = Route.useSearch();
+  const navigate = useNavigate({ from: Route.fullPath });
+
+  return (
+    <TransactionsView
+      page={page}
+      status={status}
+      query={query}
+      onQueryChange={(next) =>
+        navigate({ search: (prev) => ({ ...prev, query: next, page: 1 }), replace: true })
+      }
+      onStatusChange={(next) =>
+        navigate({ search: (prev) => ({ ...prev, status: next, page: 1 }) })
+      }
+      onPageChange={(nextPage) =>
+        navigate({ search: (prev) => ({ ...prev, page: nextPage }) })
+      }
+    />
+  );
+}
+```
+
+### Example 3: Edge Case — `loaderDeps` + TanStack Query `ensureQueryData`
+
+In TanStack Router, loaders don't re-run on search param changes automatically unless you declare `loaderDeps`—preventing unnecessary refetches when unrelated params change:
+
+```tsx
+// routes/transactions-with-loader.tsx
+import { createFileRoute } from '@tanstack/react-router';
+import { queryOptions } from '@tanstack/react-query';
+import { transactionSearchSchema } from '../features/transactions/domain/transactionSearch';
+
+const txQuery = (deps: { page: number; status: string }) =>
+  queryOptions({
+    queryKey: ['transactions', deps] as const,
+    queryFn: () => fetch(`/api/tx?page=${deps.page}&status=${deps.status}`).then((r) => r.json()),
+  });
+
+export const Route = createFileRoute('/transactions')({
+  validateSearch: (search) => transactionSearchSchema.parse(search),
+  loaderDeps: ({ search: { page, status } }) => ({ page, status }),
+  loader: ({ context: { queryClient }, deps }) => queryClient.ensureQueryData(txQuery(deps)),
+});
+```
+
+### Example 4: Failure Mode & Fix — Missing Required `params` on `<Link>`
+
+```tsx
+// ❌ COMPILE ERROR: Property 'params' is missing in type '{ to: "/projects/$projectId"; }'
+<Link to="/projects/$projectId">Open Project</Link>
+
+// ✅ GOOD: TypeScript enforces exact param keys and types
+<Link to="/projects/$projectId" params={{ projectId: 'prj_9021' }} preload="intent">
+  Open Project
+</Link>
+```
+
+### Example 5: Modern React 19 Pattern — Fine-Grained `useSearch({ select })`
+
+In a deep `model/` container, subscribe only to the exact search field you need:
+
+```tsx
+// Only re-renders when `page` changes, ignoring `query` or `status` updates
+const page = Route.useSearch({ select: (s) => s.page });
 ```
 
 ---
@@ -307,68 +234,52 @@ export function App() {
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Omitting module registration declaration** | TypeScript cannot provide global link and route autocompletion. | Add `declare module '@tanstack/react-router' { interface Register ... }`. |
-| **Storing filter state in `useState` instead of search params** | Refreshing the page or sharing URLs loses all active filter selections. | Store filters in URL search params with `validateSearch`. |
-| **Using raw `URLSearchParams` manually** | Loses type safety and requires manual string casting. | Use TanStack Router's `Route.useSearch()`. |
-| **Hardcoding route path strings with typos** | Defeats the purpose of type-safe routing. | Always select paths from TypeScript autocomplete. |
-| **Editing `routeTree.gen.ts` manually** | File is auto-generated by Vite; manual edits will be overwritten. | Let the Vite router plugin maintain the generated file. |
-| **Not catching invalid search values with `.catch()` in Zod** | Malformed URL parameters crash the route with a validation error. | Use `z.number().catch(1)` to supply fallback defaults. |
+| **Calling `Route.useSearch()` / `useNavigate` inside `ui/`** | Couples presentational views to TanStack Router's generated route tree. | Keep `Route.useSearch()` in `model/` containers; pass plain props to `ui/`. |
+| **Forgetting `declare module '@tanstack/react-router'`** | `Link` and `useNavigate` lose all autocomplete and type checking. | Register `interface Register { router: typeof router }` once in `app/router.tsx`. |
+| **Using `.parse()` without `.catch()` in `validateSearch`** | A user hand-editing `?page=invalid` throws an uncaught validation error. | Use `.catch(defaultValue)` on Zod fields so invalid URLs fall back gracefully. |
+| **Expecting `loader` to read search params without `loaderDeps`** | TanStack Router only re-runs loaders when `params` or declared `loaderDeps` change. | Extract needed search keys in `loaderDeps: ({ search }) => ({ ... })`. |
+| **Editing `routeTree.gen.ts` by hand** | Overwritten automatically by `@tanstack/router-plugin/vite`. | Add/rename files in `src/routes/` and let Vite regenerate `routeTree.gen.ts`. |
+| **Passing `search={{ page: 1 }}` without `prev` spread when preserving filters** | Overwrites existing search params on the target route. | Use functional `search={(prev) => ({ ...prev, page: 1 })}`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside `@tanstack/react-router`:
-1. The router maintains a reactive tree of route nodes.
-2. The URL parser extracts path segments and query strings.
-3. Query strings pass through `validateSearch`. If valid, the resulting object is frozen and stored in router state.
-4. When a navigation occurs:
-   - TanStack Router compares the old search state with the new search state using structural comparison.
-   - It only re-executes loaders for subtrees whose parameters or dependencies have actually changed.
-5. In React 19, route transitions execute via `React.startTransition`, ensuring that typing in search inputs remains buttery smooth.
+1. **Structural Sharing**: TanStack Router runs structural sharing on parsed search params—if `?q=a` changes to `?q=b` while `page` stays `1`, `select: (s) => s.page` returns the identical primitive/reference and skips re-rendering.
+2. **Preload Cache**: Hovering a `<Link preload="intent">` triggers the route's `loader` and caches the result for `defaultPreloadStaleTime` (default 30s) before the user even clicks.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Zero Unused Route Payloads**: Routes are code-split automatically at the file boundary.
-- **Micro-Optimization**: Loader caching avoids duplicate requests if the user navigates back and forth between recent pages.
-- **React Compiler**: The React Compiler memoizes route components without interfering with TanStack Router's type-safe hook bindings.
+- **Code Splitting**: Pair `@tanstack/router-plugin/vite` (`autoCodeSplitting: true`) with `createFileRoute` so route components split into lazy chunks automatically while keeping `validateSearch` and `loader` lightweight.
+- **React Compiler 1.0**: Auto-memoizes `TransactionsView` props and `onQueryChange`/`onStatusChange` callbacks in `TransactionsContainer`.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Automatic Focus Management**: Automatically resets focus to the main content container on route transitions.
-- **Accessible Links**: `<Link>` components automatically attach `aria-current="page"` when the link corresponds to the active location.
+- **Active Link Styling**: TanStack Router's `<Link>` adds `data-status="active"` and `aria-current="page"` automatically when matched.
+- **Accessible Inputs in `ui/`**: Keep `aria-label` on filter inputs and `disabled={page <= 1}` on pagination buttons in `TransactionsView`.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing TanStack Router navigation in Vitest:
+Test `transactionSearchSchema` in `domain/` with zero React, and test `TransactionsView` (`ui/`) with plain props:
 
 ```tsx
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+// features/transactions/domain/transactionSearch.test.ts
 import { describe, it, expect } from 'vitest';
-import { createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router';
-import React from 'react';
+import { transactionSearchSchema } from './transactionSearch';
 
-const rootRoute = createRootRoute();
-const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => <div>Home</div> });
-const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: '/about', component: () => <div>About Us</div> });
-
-const routeTree = rootRoute.addChildren([indexRoute, aboutRoute]);
-const router = createRouter({ routeTree });
-
-describe('TanStack Router Testing', () => {
-  it('renders initial route and handles navigation', async () => {
-    render(<RouterProvider router={router} />);
-    expect(screen.getByText('Home')).toBeInTheDocument();
-
-    await router.navigate({ to: '/about' });
-    expect(screen.getByText('About Us')).toBeInTheDocument();
+describe('transactionSearchSchema', () => {
+  it('falls back safely on invalid query params', () => {
+    expect(transactionSearchSchema.parse({ page: '-3', status: 'BOGUS' })).toEqual({
+      page: 1,
+      status: 'ALL',
+      query: '',
+    });
   });
 });
 ```
@@ -377,207 +288,201 @@ describe('TanStack Router Testing', () => {
 
 ## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-| React Version | Behavior / API Status | Migration Notes |
+| Ecosystem Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **TanStack Router Alpha / Beta** | Experimental API. | Rapidly iterated on search param semantics. |
-| **TanStack Router v1.0+** | Stable, production-ready release with Vite plugin. | Industry standard for type-safe SPAs. |
-| **React 19** | Full compatibility with React 19 Transitions and compiler. | Used alongside TanStack Query v5. |
+| **React Location (Legacy)** | Predecessor to TanStack Router | Migrate to `@tanstack/react-router` v1. |
+| **TanStack Router v1.0–v1.80** | `createFileRoute`, `validateSearch`, `loaderDeps` | Upgrade to `v1.171+` for React 19.3 compatibility and `autoCodeSplitting`. |
+| **React 19.3 + TR v1.171 + Zod v4** | Zod v4 `.catch()` + `select` structural sharing | Keep Zod schemas in `domain/` and `Route.useSearch()` in `model/`. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Search Parameter Injection**: Malformed search parameters can cause denial of service if unhandled. Always use `.catch()` on Zod schemas to guarantee safe fallback defaults.
-2. **Open Redirects**: Validate destination paths in redirect handlers: `navigate({ to: safePath })`.
+- **Sanitize Validated Search Params**: Even with `validateSearch`, never pass `query` directly to `dangerouslySetInnerHTML` or raw SQL/HTML—treat validated strings as plain text.
+- **Auth Context in `beforeLoad`**: Use `beforeLoad` on protected layout routes to check auth context before child loaders run, and still enforce authorization on every backend API endpoint.
 
 ---
 
 ## 11. Real-World Case Study
 
-### SaaS Enterprise Analytics Dashboard
-
-A financial intelligence company migrated a 150-screen analytics dashboard from React Router v6 to TanStack Router:
-- **Zero 404s**: Compile-time path checks eliminated 100% of dead link regressions during refactoring.
-- **Shareable State**: All 18 dashboard filters (date ranges, currency, tenant, sort) were moved into validated URL search params, allowing analysts to copy/paste URLs that reproduce exact analytical views instantly.
+A financial operations dashboard with 35+ routes suffered frequent production 404s from refactored link strings and runtime `NaN` bugs in table pagination. Adopting TanStack Router with `transactionSearchSchema` in `domain/` and `TransactionsView` in `ui/` turned every broken `<Link>` into an immediate TypeScript build error and eliminated search-param parsing bugs across all data tables.
 
 ---
 
 ## 12. Interview Q&A
 
-<details>
-<summary>1. What makes TanStack Router "100% type-safe" compared to React Router?</summary>
+<details><summary>1. What problems does TanStack Router solve that traditional React Router Library Mode does not?</summary>
 
-In React Router, paths are plain strings (`<Link to="/users/1" />`) that can have typos, and search parameters return untyped strings.
-In TanStack Router, TypeScript validates that the path exists in the route tree, checks that all required path parameters (`params={{ userId: '1' }}`) are present, and validates that search parameters match the route's Zod schema. If any parameter is missing or misspelled, TypeScript throws a compilation error.
+TanStack Router provides 100% compile-time type safety for route paths, path params, and Zod-validated search params, plus built-in structural sharing on search selectors and intent-based preloading.
+
 </details>
 
-<details>
-<summary>2. Why does TanStack Router treat URL search parameters as first-class state?</summary>
+<details><summary>2. What is the purpose of `declare module '@tanstack/react-router' { interface Register { router: typeof router } }`?</summary>
 
-Most web applications manage state (filters, sorting, pagination, modals) in local `useState` or Redux, which disappears on page refresh and cannot be bookmarked or shared. TanStack Router treats search parameters as an observable, type-safe global state store, ensuring state is always shareable and bookmarkable without manual string parsing.
+It globally registers your app's generated `routeTree` types with TanStack Router's TypeScript module augmentation so every `<Link>` and `useNavigate` call autocompletes and type-checks routes across the codebase.
+
 </details>
 
-<details>
-<summary>3. What is the role of `validateSearch` in a route definition?</summary>
+<details><summary>3. Why should `validateSearch` fields use `.catch(defaultValue)` in Zod?</summary>
 
-`validateSearch` is a function or schema (e.g. Zod) that parses incoming URL query strings. It coerces strings to numbers or booleans, validates enums, supplies fallback defaults via `.catch()`, and defines the exact TypeScript type returned by `Route.useSearch()`.
+Users can hand-edit query strings to invalid values like `?page=abc`. Using `.catch(1)` prevents `validateSearch` from throwing an error and gracefully resets the field to a safe default.
+
 </details>
 
-<details>
-<summary>4. What is `routeTree.gen.ts`?</summary>
+<details><summary>4. Why does TanStack Router require `loaderDeps` to react to search params in a `loader`?</summary>
 
-It is an auto-generated file created by `@tanstack/router-plugin/vite`. It scans your `src/routes` directory, generates the hierarchical route tree, and exports TypeScript interfaces that power compile-time autocomplete across the entire project.
+Unlike React Router (which re-runs loaders on any URL change), TanStack Router caches loaders by path params + explicit `loaderDeps`. Declaring `loaderDeps` ensures the loader only re-runs when the specific search keys it depends on change.
+
 </details>
 
-<details>
-<summary>5. How does `preload="intent"` improve application responsiveness?</summary>
+<details><summary>5. How does `useSearch({ select })` prevent unnecessary re-renders?</summary>
 
-When a user moves their mouse over a `<Link preload="intent">`, TanStack Router anticipates that the user is about to click the link and immediately pre-fetches the route's JavaScript chunk and executes its loader in the background. When the click actually occurs, navigation is instantaneous.
+TanStack Router applies structural sharing and compares the selected slice. If `?filter=abc` changes while `page` remains `1`, a component selecting `s => s.page` will not re-render.
+
 </details>
 
-<details>
-<summary>6. How does TanStack Router integrate with TanStack Query?</summary>
+<details><summary>6. How do you keep `ui/` components decoupled from TanStack Router?</summary>
 
-They are built to complement each other. In a route loader, you can call `queryClient.ensureQueryData(myQueryOptions())`. The route loader waits for or prefetches the query before rendering, ensuring seamless Suspense hydration.
+Call `Route.useSearch()`, `Route.useParams()`, and `useNavigate()` only inside `model/` route containers, and pass plain primitive props and callbacks (`onPageChange`, `onStatusChange`) to `ui/`.
+
 </details>
 
-<details>
-<summary>7. How do you declare global TypeScript type safety for TanStack Router?</summary>
+<details><summary>7. What does `defaultPreload: 'intent'` do?</summary>
 
-By augmenting `@tanstack/react-router` in your root file:
-```ts
-declare module '@tanstack/react-router' {
-  interface Register {
-    router: typeof router;
-  }
-}
-```
+When a user hovers or focuses a `<Link>`, TanStack Router automatically preloads the target route's lazy JS chunk and executes its `loader` before the click occurs.
+
 </details>
 
-<details>
-<summary>8. Does TanStack Router support Server-Side Rendering (SSR)?</summary>
+<details><summary>8. When should you pick React Router Framework Mode instead of TanStack Router?</summary>
 
-Yes, via **TanStack Start**—a full-stack framework built directly on top of TanStack Router and Vite, supporting SSR, streaming, and server functions.
+Choose React Router Framework Mode when you want an integrated full-stack SSR/SSG framework out of the box today; choose TanStack Router when you want maximum compile-time type safety for SPAs (or pair it with TanStack Start for full-stack).
+
 </details>
 
 ---
 
 ## 13. Practical Challenges & Exercises
 
-<details>
-<summary>Exercise 1 (Easy): Type-Safe Link Component</summary>
+<details><summary>Exercise 1 (Easy): Register a TanStack Router Instance for Global Type Safety</summary>
 
-**Specification**: Render a navigation link to an article page passing a required `:articleId` param.
+Write the `declare module` block for `router` with `defaultPreload: 'intent'`.
 
-```tsx
-import { Link } from '@tanstack/react-router';
+```ts
+import { createRouter } from '@tanstack/react-router';
+import { routeTree } from './routeTree.gen';
 
-export function ArticleLink({ id, title }: { id: string; title: string }) {
-  return (
-    <Link to="/articles/$articleId" params={{ articleId: id }} className="text-blue-600 underline">
-      {title}
-    </Link>
-  );
+export const router = createRouter({ routeTree, defaultPreload: 'intent' });
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
 }
 ```
+
 </details>
 
-<details>
-<summary>Exercise 2 (Easy): Validated Pagination Search Hook</summary>
+<details><summary>Exercise 2 (Easy): Add a Zod v4 `validateSearch` Schema with Safe Fallbacks</summary>
 
-**Specification**: Define a Zod search schema with a `page` number defaulting to 1 on error.
+Define a `usersSearchSchema` in `domain/` with `page` (default 1) and `role` (`'all' | 'admin' | 'member'`, default `'all'`).
 
 ```ts
 import { z } from 'zod';
 
-export const pageSearchSchema = z.object({
-  page: z.number().catch(1),
+export const usersSearchSchema = z.object({
+  page: z.coerce.number().int().min(1).catch(1),
+  role: z.enum(['all', 'admin', 'member']).catch('all'),
 });
 ```
+
 </details>
 
-<details>
-<summary>Exercise 3 (Medium): URL-Driven Filter Bar</summary>
+<details><summary>Exercise 3 (Medium): Functional Search Update Preserving Other Params</summary>
 
-**Specification**: Build a filter bar that updates `?category=electronics` in the URL without page refresh.
+Write a `navigate` call from `Route.fullPath` that resets `page` to `1` when `status` changes while keeping `query`.
 
-```tsx
-import { useNavigate } from '@tanstack/react-router';
-
-export function CategorySelector() {
-  const navigate = useNavigate();
-
-  return (
-    <select onChange={(e) => navigate({ search: (prev: any) => ({ ...prev, category: e.target.value }) })}>
-      <option value="tech">Tech</option>
-      <option value="books">Books</option>
-    </select>
-  );
-}
+```ts
+navigate({
+  search: (prev) => ({ ...prev, status: 'SETTLED', page: 1 }),
+});
 ```
+
 </details>
 
-<details>
-<summary>Exercise 4 (Medium): Custom Route Loader with QueryClient</summary>
+<details><summary>Exercise 4 (Medium): `beforeLoad` Auth Guard in TanStack Router</summary>
 
-**Specification**: Implement a route loader that fetches user details using TanStack Query's `ensureQueryData`.
+Redirect unauthenticated users to `/login` inside `beforeLoad` using `throw redirect(...)`.
 
-```tsx
-import { createFileRoute } from '@tanstack/react-router';
+```ts
+import { createFileRoute, redirect } from '@tanstack/react-router';
 
-export const Route = createFileRoute('/users/$userId')({
-  loader: ({ context: { queryClient }, params }) => {
-    return queryClient.ensureQueryData({
-      queryKey: ['user', params.userId],
-      queryFn: () => fetch(`/api/users/${params.userId}`).then(r => r.json()),
-    });
+export const Route = createFileRoute('/_authenticated')({
+  beforeLoad: ({ context, location }) => {
+    if (!context.auth.isAuthenticated) {
+      throw redirect({ to: '/login', search: { redirect: location.href } });
+    }
   },
 });
 ```
+
 </details>
 
-<details>
-<summary>Exercise 5 (Hard): Multi-Filter Sync with Debounced Search</summary>
+<details><summary>Exercise 5 (Hard): Wire `loaderDeps` to TanStack Query `ensureQueryData`</summary>
 
-**Specification**: Build a search input that debounces updates to the URL query string by 300ms while retaining existing filters.
+Create a route definition that extracts `{ page, status }` in `loaderDeps` and warms `queryClient` in `loader`.
 
-```tsx
-import { useState, useEffect } from 'react';
-import { useNavigate } from '@tanstack/react-router';
+```ts
+import { createFileRoute } from '@tanstack/react-router';
+import { queryOptions } from '@tanstack/react-query';
+import { transactionSearchSchema } from '../features/transactions/domain/transactionSearch';
 
-export function DebouncedUrlSearch({ initialQuery = '' }: { initialQuery?: string }) {
-  const [val, setVal] = useState(initialQuery);
-  const navigate = useNavigate();
+const listQuery = (deps: { page: number; status: string }) =>
+  queryOptions({
+    queryKey: ['tx', deps] as const,
+    queryFn: () => fetch(`/api/tx?page=${deps.page}&status=${deps.status}`).then((r) => r.json()),
+  });
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      navigate({ search: (p: any) => ({ ...p, q: val || undefined }) });
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [val, navigate]);
-
-  return <input value={val} onChange={(e) => setVal(e.target.value)} placeholder="Search..." className="border p-1" />;
-}
-```
-</details>
-
-<details>
-<summary>Exercise 6 (Hard): Root Route Layout with Integrated DevTools</summary>
-
-**Specification**: Configure a root route layout with navigation, progress indicator, and conditionally mounted Router DevTools.
-
-```tsx
-import { createRootRoute, Outlet } from '@tanstack/react-router';
-import { TanStackRouterDevtools } from '@tanstack/router-devtools';
-
-export const Route = createRootRoute({
-  component: () => (
-    <div>
-      <header className="p-3 border-b">App Header</header>
-      <main><Outlet /></main>
-      {process.env.NODE_ENV === 'development' && <TanStackRouterDevtools />}
-    </div>
-  ),
+export const Route = createFileRoute('/transactions')({
+  validateSearch: (s) => transactionSearchSchema.parse(s),
+  loaderDeps: ({ search: { page, status } }) => ({ page, status }),
+  loader: ({ context: { queryClient }, deps }) => queryClient.ensureQueryData(listQuery(deps)),
 });
 ```
+
 </details>
+
+<details><summary>Exercise 6 (Hard): Props-Only Test for `TransactionsView` (`ui/`)</summary>
+
+Test `TransactionsView` in Vitest without any router provider, verifying `onStatusChange` fires with `'SETTLED'`.
+
+```tsx
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { TransactionsView } from './TransactionsView';
+
+describe('TransactionsView (props-only)', () => {
+  it('calls onStatusChange without router provider', async () => {
+    const user = userEvent.setup();
+    const onStatusChange = vi.fn();
+    render(
+      <TransactionsView
+        page={1}
+        status="ALL"
+        query=""
+        onQueryChange={vi.fn()}
+        onStatusChange={onStatusChange}
+        onPageChange={vi.fn()}
+      />
+    );
+    await user.selectOptions(screen.getByLabelText('Filter status'), 'SETTLED');
+    expect(onStatusChange).toHaveBeenCalledWith('SETTLED');
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 07 — React Router v7/v8 Library vs Framework Mode](./07-react-router-v7-library-vs-framework.md) | [Module Index](./README.md) | Next: —

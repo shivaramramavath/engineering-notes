@@ -2,280 +2,175 @@
 
 - **Topic**: `07-styling`
 - **React version**: React 19+ (RSC Era)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0
-- **Bundle / compiler notes**: Exhaustive analysis of the decline of runtime CSS-in-JS (Emotion, styled-components) and the rise of zero-runtime compile-time engines (Tailwind v4, Vanilla Extract, StyleX, Panda CSS, Pigment CSS).
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Tailwind CSS v4
+- **Bundle / compiler notes**: Analyzes why runtime CSS-in-JS (Emotion, styled-components) fails in React Server Components and why modern React standardizes on zero-runtime compile-time engines (Tailwind v4, Vanilla Extract, StyleX, Panda CSS).
 
 ---
 
 ## 1. Concept Overview
 
-From 2016 to 2021, **Runtime CSS-in-JS** libraries (principally **Styled Components** and **Emotion**) dominated the React styling landscape. Developers loved:
-- Colocating CSS directly inside React component files.
-- Dynamic styles based directly on component props (`props => props.primary ? 'blue' : 'gray'`).
-- Automatic unique class hashing preventing global style collisions.
+From 2016 to 2021, **Runtime CSS-in-JS** libraries (`styled-components`, Emotion) popularized colocated component styles and prop-driven rules. However, modern React (**React Server Components**, **Streaming SSR**, and **Concurrent Rendering**) broke that model:
+1. **RSC Incompatibility**: Server Components execute on the server with no client JS runtime, hooks, or Context to inject `<style>` tags.
+2. **Runtime CPU & Bundle Overhead**: Parsing template strings, hashing rules, and mutating `<head>` during render adds 15–25 KB of JS and hurts INP/TTI.
+3. **Layout Thrashing**: Injecting `<style>` tags mid-render forces browser style/layout invalidation.
 
-However, the architecture of modern React (specifically **React Server Components (RSC)**, **Streaming SSR**, and the **React Compiler**) fundamentally broke runtime CSS-in-JS:
-1. **RSC Incompatibility**: Server Components execute exclusively on the server and stream serialized JSON/HTML to the client. They contain zero client-side JavaScript execution context. Runtime CSS-in-JS libraries require client JS execution to evaluate style functions and inject `<style>` tags into the document `<head>`.
-2. **Performance Penalties**: Runtime CSS-in-JS must parse CSS strings in JavaScript at runtime, generate hashes, and inject DOM nodes on every render, adding significant CPU overhead and increasing Time to Interactive (TTI).
-3. **Layout Thrashing**: Injecting `<style>` tags during component rendering forces the browser layout engine to invalidate and recalculate layouts repeatedly.
+The modern ecosystem uses **Zero-Runtime (Compile-Time) Engines** that extract static `.css` files at build time, leaving **0 bytes of styling runtime JS** in `ui/` components.
 
-The modern React ecosystem has decisively shifted to **Zero-Runtime (Compile-Time) Styling Engines**:
-Styles are written with type safety and component colocation, but are **extracted into pure, static `.css` files at build time** by the bundler (Vite / Rollup / Webpack), leaving **zero bytes of runtime JavaScript** styling engine overhead.
-
+```text
+Runtime CSS-in-JS:   Render ──► Parse CSS in JS ──► Inject <style> (❌ Fails in RSC, CPU cost)
+Zero-Runtime Engine: Build  ──► Extract static .css ──► Render plain className (✅ 0 KB JS, RSC-safe)
 ```
-Runtime CSS-in-JS (Legacy - Emotion / Styled Components):
-Component Renders ──► JS parses CSS string ──► Computes Hash ──► Injects <style> at runtime!
-(❌ High CPU overhead, ❌ Fails in React Server Components)
-
-Zero-Runtime Styling (Modern - StyleX / Vanilla Extract / Tailwind v4):
-Build Time (Vite / Compiler) ──► Extracts CSS into static .css file!
-Component Renders ──► Renders plain <div className="c-x89a">
-(✅ 0KB JS runtime, ✅ 100% compatible with RSC & streaming SSR, ✅ 60 FPS)
-```
-
-### When to Use
-- **Zero-Runtime Solutions (Tailwind v4, StyleX, Vanilla Extract, CSS Modules)**: All modern React 18/19 applications, Next.js App Router, Vite apps, high-performance dashboards.
-- **Runtime CSS-in-JS (Emotion / Styled Components)**: Only for maintaining legacy SPAs (Pages Router, Webpack) that cannot migrate yet.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### The Zero-Runtime Landscape
+### Zero-Runtime Landscape
 
-| Library | Engine Model | Type Safety | Dynamic Styles Approach | RSC Support |
-| :--- | :--- | :--- | :--- | :---: |
-| **Tailwind CSS v4** | Utility-first compile-time (Oxide Rust) | via Tailwind CSS IntelliSense | CSS Custom Properties (`style={{ '--var': x }}`) | 100% |
-| **Vanilla Extract** | `.css.ts` build-time TypeScript compilation | 100% Static TS | CSS Variables (`assignInlineVars`) | 100% |
-| **Meta StyleX** | Babel / SWC compile-time atomic CSS | 100% Static TS | Style arrays / conditional objects | 100% |
-| **Panda CSS** | Build-time AST extraction + Recipe system | 100% Static TS | Type-safe design tokens / recipes | 100% |
-| **Pigment CSS** | MUI's zero-runtime replacement for Emotion | 100% Static TS | Zero-runtime CSS variable injection | 100% |
-| **Emotion / styled-comp**| **Runtime** JS parsing & dynamic `<style>` injection | Basic / String interpolation | Runtime functions `props => ...` | **0% (Fails in RSC)** |
+| Library | Engine Model | Type Safety | Dynamic Props | RSC Support |
+| :--- | :--- | :---: | :--- | :---: |
+| **Tailwind CSS v4** | Oxide Rust utility compiler | IntelliSense | CSS vars (`bg-(--c)`) | 100% |
+| **Vanilla Extract** | `.css.ts` build-time TS | 100% Static TS | `assignInlineVars` | 100% |
+| **Meta StyleX** | Compile-time atomic CSS | 100% Static TS | Conditional style arrays | 100% |
+| **Panda CSS** | Build-time AST + recipes | 100% Static TS | Tokens & recipes | 100% |
+| **Emotion / styled-comp** | Runtime JS `<style>` injection | Basic | `props => ...` | **0% (Fails)** |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Zero-runtime tools compile at build time; runtime CSS-in-JS runs during `useInsertionEffect` / render. |
+| **Batching Semantics** | Static `className` props batch in React's commit phase without `<style>` DOM mutations. |
+| **StrictMode Behavior** | Compile-time engines are pure; runtime CSS-in-JS risks orphaned `<style>` tags on aborted concurrent renders. |
+| **React Compiler Impact** | Static class strings and `stylex.props(...)` compile cleanly without de-optimizing memoization. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern — Vanilla Extract
-Writing type-safe zero-runtime styles in a `.css.ts` file.
-
+### Example 1: Basic — Vanilla Extract (`.css.ts` + `ui/`)
 ```ts
-// styles.css.ts (Evaluated ONLY at build time by Vite!)
-import { style } from '@vanilla-extract/css';
+// src/shared/ui/Card.css.ts (evaluated ONLY at build time)
+import { style } from "@vanilla-extract/css";
 
 export const cardStyle = style({
-  padding: '24px',
-  backgroundColor: '#ffffff',
-  borderRadius: '12px',
-  border: '1px solid #e4e4e7',
-  boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)',
-  ':hover': {
-    boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
-  },
-});
-
-export const titleStyle = style({
-  fontSize: '18px',
-  fontWeight: 700,
-  color: '#18181b',
-  marginBottom: '8px',
+  padding: "24px",
+  backgroundColor: "var(--surface, #ffffff)",
+  borderRadius: "12px",
+  border: "1px solid var(--border, #e4e4e7)",
 });
 ```
 
 ```tsx
-// Card.tsx (Zero runtime styling engine payload!)
-import React from 'react';
-import { cardStyle, titleStyle } from './styles.css';
+// src/shared/ui/VanillaCard.tsx
+import type { ReactNode } from "react";
+import { cardStyle } from "./Card.css";
 
-export function VanillaCard({ title, children }: { title: string; children: React.ReactNode }) {
+export function VanillaCard({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className={cardStyle}>
-      <h3 className={titleStyle}>{title}</h3>
-      <div className="text-sm text-zinc-600">{children}</div>
+      <h3 className="mb-2 text-lg font-bold">{title}</h3>
+      {children}
     </div>
   );
 }
 ```
+
 Output:
 ```html
-<!-- Compiled output in browser: Pure static CSS, zero JS runtime! -->
-<div class="styles_cardStyle__1x9f8"><h3 class="styles_titleStyle__1x9f9">Card Title</h3></div>
+<div class="Card_cardStyle__1x9f8"><h3 class="mb-2 text-lg font-bold">Summary</h3></div>
 ```
 
-### Example 2: Production / Real-World Integration — Meta StyleX
-Meta's open-source zero-runtime styling engine powering Facebook and Instagram.
-
+### Example 2: Realistic — Meta StyleX Atomic CSS
 ```tsx
-import React from 'react';
-import * as stylex from '@stylexjs/stylex';
+// src/shared/ui/StyleXButton.tsx
+import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 
 const styles = stylex.create({
-  button: {
-    padding: '8px 16px',
-    borderRadius: '8px',
-    fontSize: '14px',
-    fontWeight: 600,
-    cursor: 'pointer',
-    border: 'none',
-    transition: 'background-color 0.2s ease',
-  },
-  primary: {
-    backgroundColor: '#2563eb',
-    color: '#ffffff',
-    ':hover': {
-      backgroundColor: '#1d4ed8',
-    },
-  },
-  danger: {
-    backgroundColor: '#dc2626',
-    color: '#ffffff',
-    ':hover': {
-      backgroundColor: '#b91c1c',
-    },
-  },
-  disabled: {
-    opacity: 0.5,
-    cursor: 'not-allowed',
-  },
+  button: { padding: "8px 16px", borderRadius: "8px", fontWeight: 600, border: "none", cursor: "pointer" },
+  primary: { backgroundColor: "#2563eb", color: "#ffffff" },
+  danger: { backgroundColor: "#dc2626", color: "#ffffff" },
+  disabled: { opacity: 0.5, cursor: "not-allowed" },
 });
 
 export function StyleXButton({
-  variant = 'primary',
+  variant = "primary",
   disabled = false,
   children,
 }: {
-  variant?: 'primary' | 'danger';
+  variant?: "primary" | "danger";
   disabled?: boolean;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <button
+      type="button"
       disabled={disabled}
-      {...stylex.props(
-        styles.button,
-        variant === 'primary' && styles.primary,
-        variant === 'danger' && styles.danger,
-        disabled && styles.disabled
-      )}
+      {...stylex.props(styles.button, styles[variant], disabled && styles.disabled)}
     >
       {children}
     </button>
   );
 }
 ```
-Output:
-```
-// StyleX compiles to atomic CSS classes at build time with 100% collision-free determinism.
-```
 
-### Example 3: Edge Case / Handling Dynamic Props in Zero-Runtime Systems
-In runtime CSS-in-JS, you could do `${props => props.width}px`. How do zero-runtime systems achieve dynamic prop styling?
-**Answer: CSS Custom Properties!**
+### Example 3: Edge Case — Dynamic Props via CSS Custom Properties
+Zero-runtime systems replace `${props => props.color}` with CSS custom properties:
 
 ```tsx
-import React from 'react';
+import type { CSSProperties } from "react";
 
-export function DynamicZeroRuntimeProgressBar({
-  progress,
-  accentColor,
-}: {
-  progress: number;
-  accentColor: string;
-}) {
+export function StatusBar({ progress, accentColor }: { progress: number; accentColor: string }) {
   return (
-    <div className="w-full bg-zinc-100 h-3 rounded-full overflow-hidden">
-      {/* Dynamic values passed cleanly via CSS variables! */}
+    <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-100">
       <div
-        style={
-          {
-            '--progress-width': `${progress}%`,
-            '--progress-color': accentColor,
-          } as React.CSSProperties
-        }
-        className="h-full w-(--progress-width) bg-(--progress-color) transition-all duration-300"
+        style={{ "--pct": `${progress}%`, "--accent": accentColor } as CSSProperties}
+        className="h-full w-(--pct) bg-(--accent) transition-[width] duration-300"
       />
     </div>
   );
 }
 ```
-Output:
-```html
-<div class="w-full bg-zinc-100 ...">
-  <div style="--progress-width: 75%; --progress-color: #10b981;" class="h-full w-(--progress-width) bg-(--progress-color) ..."></div>
-</div>
-```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Attempting to use Emotion or Styled Components inside a React Server Component.
-
+### Example 4: Failure Mode & Fix — Runtime CSS-in-JS in a Server Component
 ```tsx
-// ❌ CRITICAL BUG: Using styled-components in a Server Component!
-// app/users/page.tsx (React Server Component)
-import styled from 'styled-components'; // ⚠️ ERROR!
+// ❌ BAD: styled-components relies on client Context & DOM <style> injection
+import styled from "styled-components";
+const Box = styled.div`padding: 20px;`; // Fails in React Server Components
 
-const Container = styled.div`
-  padding: 20px;
-`;
-
-export default async function UsersPage() {
-  const users = await db.users.findMany();
-  // ⚠️ CRASH: Error: createContext only works in Client Components.
-  // Add the 'use client' directive at the top of the file to use it.
-  return <Container>{users.map(u => u.name)}</Container>;
-}
-
-// ✅ REMEDIATION: Use Tailwind CSS v4 or CSS Modules for zero-runtime RSC compatibility!
-export default async function UsersPage() {
-  const users = await db.users.findMany();
-  return (
-    <div className="p-5">
-      {users.map((u) => (
-        <p key={u.id}>{u.name}</p>
-      ))}
-    </div>
-  );
+// ✅ GOOD: Zero-runtime utility or CSS Module works on both Server and Client
+export function BoxView({ children }: { children: React.ReactNode }) {
+  return <div className="p-5">{children}</div>;
 }
 ```
 
-### Example 5: Idiomatic Modern React 19 Architecture
-The modern React 19 recommended stack: Tailwind CSS v4 + `@tailwindcss/vite` + `clsx` / `twMerge`.
-
+### Example 5: Modern React 19 — Layered Tailwind v4 + `cn` UI Primitive
 ```tsx
-import React from 'react';
-import { clsx, type ClassValue } from 'clsx';
-import { twMerge } from 'tailwind-merge';
+import type { ReactNode } from "react";
+import { cn } from "@/shared/utils/cn";
 
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
-
-export function ModernBadge({
-  variant = 'default',
+export function StatusBadge({
+  tone = "neutral",
   className,
   children,
 }: {
-  variant?: 'default' | 'success' | 'warning';
+  tone?: "neutral" | "success" | "warning";
   className?: string;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
+  const toneMap = {
+    neutral: "bg-zinc-100 text-zinc-800",
+    success: "bg-emerald-100 text-emerald-800",
+    warning: "bg-amber-100 text-amber-800",
+  } as const;
+
   return (
-    <span
-      className={cn(
-        'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold',
-        variant === 'default' && 'bg-zinc-100 text-zinc-800',
-        variant === 'success' && 'bg-emerald-100 text-emerald-800',
-        variant === 'warning' && 'bg-amber-100 text-amber-800',
-        className
-      )}
-    >
+    <span className={cn("inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold", toneMap[tone], className)}>
       {children}
     </span>
   );
 }
-```
-Output:
-```
-// Clean, atomic, zero-runtime, server-component compatible styling.
 ```
 
 ---
@@ -284,68 +179,49 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Using Emotion/styled-components in RSC** | Runtime CSS-in-JS requires client-side React Context and DOM manipulation. | Use Tailwind v4, Vanilla Extract, or CSS Modules. |
-| **Creating dynamic styled components inside render** | Re-creates component type on every render pass, destroying DOM and state. | Declare styled components strictly outside component bodies. |
-| **Interpolating dynamic strings in Tailwind classes** | Build-time purgers cannot detect constructed strings (`text-${color}`). | Use inline CSS variables (`style={{ '--c': color }}`) with `text-(--c)`. |
-| **Neglecting CSS specificity in class overrides** | Raw string concatenation (`${base} ${custom}`) causes class clashes. | Use `tailwind-merge` to resolve utility precedence. |
-| **Shipping heavy runtime style parsers to mobile clients** | Emotion runtime adds 15KB+ gzipped of parsing overhead. | Migrate to zero-runtime solutions for instant mobile parse times. |
-| **Writing inline styles for static layouts** | Inline styles bypass browser stylesheet optimizations and pseudo-classes. | Use static compiled utility classes. |
+| **Using Emotion/styled-components in RSC** | Requires client Context and DOM `<style>` injection. | Use Tailwind v4, Vanilla Extract, StyleX, or CSS Modules. |
+| **Defining `styled.div` inside a component** | Re-creates component identity on every render, remounting DOM. | Always declare styled/stylex definitions at module top level. |
+| **Shipping runtime CSS parsers to mobile** | Adds 15–25 KB JS and runtime style serialization cost. | Compile styles at build time into static `.css`. |
+| **String interpolation in Tailwind (`bg-${c}`)** | Oxide cannot detect runtime-constructed class names. | Use static lookup maps or CSS vars (`bg-(--c)`). |
+| **Raw string concatenation for overrides** | Stylesheet order overrides caller classes unpredictably. | Use `cn()` (`clsx` + `tailwind-merge`). |
+| **Coupling `model/` to styling libraries** | Leaks UI dependencies into business/view-model layers. | Keep all styling libraries strictly in `ui/` / `shared/ui/`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Why React 18/19 Concurrent Mode broke Runtime CSS-in-JS:
-1. In Concurrent React, rendering can be interrupted and aborted.
-2. If Emotion injects a `<style>` tag during an interrupted render pass, that style tag remains in `<head>` even if the render is discarded (leaking memory).
-3. If styles are injected in `useLayoutEffect`, any component measuring geometry causes immediate layout thrashing.
-4. React 18 introduced `useInsertionEffect` specifically as a temporary workaround for Emotion and styled-components, but the React core team explicitly recommended moving away from runtime CSS-in-JS to compile-time CSS.
+React 18 introduced `useInsertionEffect` specifically so runtime CSS-in-JS libraries could inject `<style>` tags synchronously *before* `useLayoutEffect` measured DOM geometry—mitigating layout thrashing. Even with `useInsertionEffect`, runtime CSS-in-JS cannot execute inside Server Components and still incurs JS parsing overhead, which is why the React team recommends compile-time CSS.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Bundle Size**: Migrating from Emotion to Tailwind v4 typically eliminates 15KB–25KB of JavaScript runtime code.
-- **Rendering Throughput**: Eliminating runtime style parsing boosts component re-render performance by 30%–60% in high-frequency interactive apps.
-- **React Compiler**: Zero-runtime classes compile to static string literals that the React Compiler can memoize at build time without de-optimizations.
+- **Bundle savings**: Removing Emotion/styled-components eliminates 15–25 KB gzipped of JS runtime.
+- **Atomic CSS plateau**: Both StyleX and Tailwind v4 reuse atomic classes across components, so CSS bundle growth plateaus as an app scales.
+- **React Compiler 1.0**: Static class strings allow React Compiler to skip unnecessary JSX allocations.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Print & High-Contrast Modes**: Compile-time stylesheets are natively accessible to browser `@media print` and `@media (forced-colors: active)` user-agent overrides.
-- **Zero FOUC**: Static CSS files load before HTML paints, eliminating Flash of Unstyled Content (FOUC).
+- Static `.css` files load before first paint, preventing Flash of Unstyled Content (FOUC) and honoring `@media (forced-colors: active)` and `@media print` natively.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing zero-runtime components with Vitest:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { ModernBadge } from './ModernBadge';
+// src/shared/ui/StatusBadge.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, it, expect } from "vitest";
+import { StatusBadge } from "./StatusBadge";
 
-describe('ModernBadge', () => {
-  it('applies success variant classes correctly', () => {
-    render(<ModernBadge variant="success">Completed</ModernBadge>);
-
-    const badge = screen.getByText('Completed');
-    expect(badge).toHaveClass('bg-emerald-100', 'text-emerald-800');
-  });
-
-  it('allows class overrides via tailwind-merge', () => {
-    render(
-      <ModernBadge variant="success" className="bg-emerald-200">
-        Custom
-      </ModernBadge>
-    );
-
-    const badge = screen.getByText('Custom');
-    expect(badge).toHaveClass('bg-emerald-200');
-    expect(badge).not.toHaveClass('bg-emerald-100');
+describe("StatusBadge", () => {
+  it("applies success variant and resolves className overrides", () => {
+    render(<StatusBadge tone="success" className="bg-emerald-200">Done</StatusBadge>);
+    const badge = screen.getByText("Done");
+    expect(badge).toHaveClass("bg-emerald-200");
+    expect(badge).not.toHaveClass("bg-emerald-100");
   });
 });
 ```
@@ -356,84 +232,75 @@ describe('ModernBadge', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17** | Runtime CSS-in-JS (styled-components v5, Emotion 10) was standard. | High popularity in design systems. |
-| **React 18** | Introduced `useInsertionEffect` to patch layout thrashing bugs in runtime engines. | Warning signs from React Core team regarding RSC incompatibility. |
-| **React 19** | Zero-runtime styling (Tailwind v4, StyleX, Vanilla Extract) is the established standard. | Runtime CSS-in-JS deprecated for modern server architectures. |
+| **React 17** | Runtime CSS-in-JS (`styled-components` v5, Emotion) was mainstream. | Plan gradual migration via shared CSS variables. |
+| **React 18** | Added `useInsertionEffect` workaround; RSC highlighted runtime limits. | Adopt zero-runtime engines for new features. |
+| **React 19** | Zero-runtime CSS (Tailwind v4, StyleX, Vanilla Extract, CSS Modules) is standard. | Migrate legacy runtime CSS-in-JS off critical paths. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **CSS Injection Prevention**: Runtime CSS-in-JS interpolating user-supplied strings can be vulnerable to CSS injection. Zero-runtime engines with static tokens eliminate runtime CSS string injection.
-2. **CSP Compliance**: Static compile-time stylesheets allow running web applications with strict Content Security Policies (`style-src 'self'`), prohibiting `'unsafe-inline'`.
+1. **CSS Injection Prevention**: Static tokens and compile-time extraction prevent untrusted props from injecting arbitrary CSS rules.
+2. **Strict CSP**: Zero-runtime `.css` bundles allow `style-src 'self'` without `'unsafe-inline'`.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Meta's Migration from CSS-in-JS to StyleX
-
-Meta previously used a custom runtime CSS-in-JS solution across Facebook.com. As the site grew, the browser spent hundreds of milliseconds parsing JavaScript style objects on page load.
-Meta engineered **StyleX**:
-- Compiles styles to atomic static CSS at build time.
-- Guarantees that CSS bundle size plateaus (as new components reuse existing atomic classes, CSS bundle size stops growing).
-- Improved initial page load rendering speed by 40%.
+Meta migrated Facebook.com from runtime CSS-in-JS to **StyleX**:
+- Eliminated hundreds of milliseconds of client JS style-object parsing on initial load.
+- Atomic CSS deduplication caused overall CSS size to plateau and improved initial page render speed by ~40%.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. Why is runtime CSS-in-JS (e.g. Emotion, styled-components) considered an anti-pattern in modern React 19?</summary>
+<summary>1. Why is runtime CSS-in-JS incompatible with React Server Components?</summary>
 
-Runtime CSS-in-JS relies on executing JavaScript on the client to parse CSS rules, generate hashes, and inject `<style>` tags into the DOM. This causes three critical problems:
-1. **Incompatible with React Server Components (RSC)**: RSC executes on the server with zero client JS runtime; runtime CSS-in-JS cannot inject styles.
-2. **Performance Degradation**: Constant runtime parsing and hashing consumes CPU cycles on every render.
-3. **Layout Thrashing**: Dynamically inserting `<style>` tags forces the browser to recalculate layout multiple times per frame.
+Server Components execute only on the server and serialize UI without client JS execution, Context, or DOM access—so runtime libraries cannot evaluate style functions or inject `<style>` tags into `<head>`.
 </details>
 
 <details>
-<summary>2. What is a "Zero-Runtime" styling engine?</summary>
+<summary>2. What is a zero-runtime styling engine?</summary>
 
-A zero-runtime styling engine evaluates styles, class names, and design tokens entirely at build time (using bundler plugins like Vite, Babel, or Rust-based Oxide). The output shipped to production is a static `.css` file and standard HTML class names, requiring exactly 0 bytes of JavaScript runtime library code.
+A tool (Tailwind v4, Vanilla Extract, StyleX, Panda CSS) that extracts and compiles styles at build time into static `.css` files, shipping 0 bytes of styling engine JS to the browser.
 </details>
 
 <details>
-<summary>3. How do zero-runtime styling engines handle dynamic props?</summary>
+<summary>3. Why did React 18 introduce `useInsertionEffect`?</summary>
 
-Through **CSS Custom Properties (CSS Variables)**. Instead of generating new CSS rules at runtime, the component attaches inline CSS variables (`style={{ '--accent': props.color }}`), and the static stylesheet references that variable (`bg-(--accent)`).
+As an escape hatch for runtime CSS-in-JS libraries to inject `<style>` tags synchronously before `useLayoutEffect` reads layout measurements, avoiding repeated layout thrashing.
 </details>
 
 <details>
-<summary>4. What are the key differences between Tailwind CSS v4, Vanilla Extract, and StyleX?</summary>
+<summary>4. How do zero-runtime systems handle dynamic prop values?</summary>
 
-- **Tailwind CSS v4**: Utility-first CSS compiled via Rust Oxide engine directly in CSS files using `@theme`.
-- **Vanilla Extract**: Write CSS using TypeScript in `.css.ts` files; compiled to static CSS at build time.
-- **StyleX**: Meta's compile-time atomic CSS library with strict determinism and style collision resolution.
+Through CSS custom properties (`style={{ "--accent": color }}`) paired with static CSS rules (`bg-(--accent)` or Vanilla Extract's `assignInlineVars`).
 </details>
 
 <details>
-<summary>5. What was the purpose of `useInsertionEffect` in React 18?</summary>
+<summary>5. Compare Tailwind v4, Vanilla Extract, and StyleX.</summary>
 
-It was introduced as a temporary band-aid for runtime CSS-in-JS libraries. It fires synchronously before DOM mutations, allowing libraries like Emotion to inject `<style>` tags before `useLayoutEffect` runs, mitigating (but not completely solving) layout thrashing.
+Tailwind v4 is utility-first via CSS `@theme` and Rust Oxide; Vanilla Extract authors type-safe styles in `.css.ts` files; StyleX compiles colocated JS style objects into deterministic atomic CSS.
 </details>
 
 <details>
-<summary>6. How does `tailwind-merge` work with utility classes?</summary>
+<summary>6. What is Atomic CSS, and why does its bundle size plateau?</summary>
 
-`tailwind-merge` understands the utility hierarchy of Tailwind CSS. When two conflicting classes are applied (e.g. `'px-2 px-4'`), it ensures the later class wins and removes the conflicting property, preventing CSS cascade bugs.
+Atomic CSS creates one small class per property-value pair (e.g., `.p-4`). As new components reuse existing pairs, the stylesheet stops growing linearly with component count.
 </details>
 
 <details>
-<summary>7. How does Content Security Policy (CSP) favor zero-runtime styling?</summary>
+<summary>7. How does zero-runtime styling improve Content Security Policy (CSP)?</summary>
 
-Runtime CSS-in-JS creates inline `<style>` tags dynamically, requiring `'unsafe-inline'` in your CSP headers unless complex nonce mechanisms are wired up. Zero-runtime styling outputs static `.css` files, allowing strict `style-src 'self'` without `'unsafe-inline'`.
+Because styles live in external static `.css` files rather than dynamically injected `<style>` tags, apps can enforce strict `style-src 'self'` without `'unsafe-inline'`.
 </details>
 
 <details>
-<summary>8. What is "Atomic CSS" in StyleX and Tailwind?</summary>
+<summary>8. How should a legacy Emotion codebase migrate to Tailwind v4 or CSS Modules?</summary>
 
-Atomic CSS generates single-purpose CSS classes for individual CSS properties (e.g. `.m-0 { margin: 0; }`). This ensures maximum class reuse: as your application adds hundreds of new components, the overall CSS bundle size reaches a ceiling and stops growing.
+Export existing theme tokens as `:root` CSS custom properties, isolate legacy styles in `@layer`, build new `ui/` components with zero-runtime CSS, and convert old components incrementally.
 </details>
 
 ---
@@ -441,18 +308,16 @@ Atomic CSS generates single-purpose CSS classes for individual CSS properties (e
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Dynamic Inline CSS Variable Binder</summary>
-
-**Specification**: Build an avatar badge with a dynamic status color powered by a CSS custom property.
+<summary>Exercise 1 (Easy): Dynamic CSS Variable Status Dot</summary>
 
 ```tsx
-import React from 'react';
+import type { CSSProperties } from "react";
 
 export function StatusDot({ color }: { color: string }) {
   return (
     <span
-      style={{ '--dot-color': color } as React.CSSProperties}
-      className="inline-block w-2.5 h-2.5 rounded-full bg-(--dot-color)"
+      style={{ "--dot": color } as CSSProperties}
+      className="inline-block size-2.5 rounded-full bg-(--dot)"
     />
   );
 }
@@ -460,13 +325,11 @@ export function StatusDot({ color }: { color: string }) {
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Class Merging Utility (`cn`)</summary>
+<summary>Exercise 2 (Easy): `cn` Class Merger</summary>
 
-**Specification**: Implement the standard `cn` helper combining `clsx` and `twMerge`.
-
-```tsx
-import { clsx, type ClassValue } from 'clsx';
-import { twMerge } from 'tailwind-merge';
+```ts
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
@@ -475,30 +338,19 @@ export function cn(...inputs: ClassValue[]): string {
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): StyleX Button Recipe</summary>
-
-**Specification**: Write a typed button recipe with primary and secondary variants using StyleX syntax.
+<summary>Exercise 3 (Medium): StyleX Variant Button</summary>
 
 ```tsx
-import * as stylex from '@stylexjs/stylex';
+import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 
 const styles = stylex.create({
-  base: {
-    padding: '8px 16px',
-    borderRadius: '6px',
-    fontWeight: 600,
-  },
-  primary: {
-    backgroundColor: 'blue',
-    color: 'white',
-  },
-  secondary: {
-    backgroundColor: '#eee',
-    color: '#333',
-  },
+  base: { padding: "8px 16px", borderRadius: "6px", fontWeight: 600 },
+  primary: { backgroundColor: "#2563eb", color: "#ffffff" },
+  secondary: { backgroundColor: "#e4e4e7", color: "#18181b" },
 });
 
-export function Button({ variant, children }: { variant: 'primary' | 'secondary'; children: React.ReactNode }) {
+export function Button({ variant, children }: { variant: "primary" | "secondary"; children: ReactNode }) {
   return <button {...stylex.props(styles.base, styles[variant])}>{children}</button>;
 }
 ```
@@ -507,48 +359,23 @@ export function Button({ variant, children }: { variant: 'primary' | 'secondary'
 <details>
 <summary>Exercise 4 (Medium): Vanilla Extract Theme Contract</summary>
 
-**Specification**: Define a typed theme contract using `@vanilla-extract/css`.
-
 ```ts
-// theme.css.ts
-import { createThemeContract, createTheme } from '@vanilla-extract/css';
+import { createThemeContract, createTheme } from "@vanilla-extract/css";
 
-export const vars = createThemeContract({
-  color: {
-    brand: null,
-    background: null,
-  },
-});
-
-export const lightTheme = createTheme(vars, {
-  color: {
-    brand: '#4f46e5',
-    background: '#ffffff',
-  },
-});
+export const vars = createThemeContract({ color: { brand: null, background: null } });
+export const lightTheme = createTheme(vars, { color: { brand: "#4f46e5", background: "#ffffff" } });
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Zero-Runtime Responsive Grid Component</summary>
-
-**Specification**: Implement a zero-runtime grid system accepting responsive column counts via CSS variables.
+<summary>Exercise 5 (Hard): Zero-Runtime Dynamic Grid</summary>
 
 ```tsx
-import React from 'react';
+import type { CSSProperties, ReactNode } from "react";
 
-export function DynamicGrid({
-  cols,
-  children,
-}: {
-  cols: number;
-  children: React.ReactNode;
-}) {
+export function DynamicGrid({ cols, children }: { cols: number; children: ReactNode }) {
   return (
-    <div
-      style={{ '--grid-cols': cols } as React.CSSProperties}
-      className="grid grid-cols-(--grid-cols) gap-4 w-full"
-    >
+    <div style={{ "--cols": String(cols) } as CSSProperties} className="grid w-full grid-cols-(--cols) gap-4">
       {children}
     </div>
   );
@@ -557,21 +384,25 @@ export function DynamicGrid({
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Migration Script: Emotion to Tailwind v4</summary>
+<summary>Exercise 6 (Hard): Emotion to Tailwind v4 Refactor</summary>
 
-**Specification**: Document the automated migration steps for converting legacy styled-components to Tailwind CSS v4.
+```tsx
+// Before (Runtime Emotion):
+// const Pill = styled.span<{ active: boolean }>`padding: 4px 10px; background: ${p => p.active ? '#2563eb' : '#e4e7eb'};`;
 
-```md
-### Migration Guide: Emotion to Tailwind CSS v4
-1. **Identify Styled Components**: Scan for `styled.div` and `@emotion/styled`.
-2. **Convert Static Styles**: Translate CSS property rules into Tailwind v4 utility equivalents:
-   - `padding: 16px` -> `p-4`
-   - `background-color: #ffffff` -> `bg-white`
-   - `border-radius: 8px` -> `rounded-lg`
-3. **Convert Dynamic Props**: Map prop functions to CSS variables:
-   - `${props => props.active ? 'blue' : 'gray'}` -> conditional class `cn(active ? 'bg-blue-600' : 'bg-zinc-400')`.
-4. **Remove Emotion Dependencies**:
-   `npm uninstall @emotion/react @emotion/styled @emotion/babel-plugin`
-5. **Verify RSC Compatibility**: Verify that component files can now run in React Server Components without `'use client'`.
+// After (Zero-Runtime Tailwind v4 + cn):
+import { cn } from "@/shared/utils/cn";
+
+export function Pill({ active, label }: { active: boolean; label: string }) {
+  return (
+    <span className={cn("rounded-full px-2.5 py-1 text-xs font-medium", active ? "bg-blue-600 text-white" : "bg-zinc-200 text-zinc-800")}>
+      {label}
+    </span>
+  );
+}
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Tailwind CSS v4 Changes & Theming](./06-tailwind-v4-changes-and-theming.md) | [Module Index](./README.md) | Next: —

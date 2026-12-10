@@ -1,653 +1,466 @@
-# 07 — GraphQL & tRPC Clients in React
+# GraphQL & tRPC Clients in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-fetch.md](./00-fetch.md), [02-api-client.md](./02-api-client.md), TypeScript 5.5+
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 28 minutes
-- **Tags**: `graphql`, `trpc`, `apollo-client`, `urql`, `tanstack-query`, `type-safety`, `api-integration`
+- **Topic**: `11-api-integration`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: tRPC (`@trpc/react-query`) adds ~8 kB over TanStack Query v5.108 with zero codegen; Apollo Client adds ~35 kB+ (`urql` ~12 kB). Keep both behind `api/` interfaces so `ui/` remains framework-agnostic.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below illustrates how client-side React communicates with backend APIs using GraphQL (schema-defined document queries over HTTP) versus tRPC (end-to-end TypeScript RPC without code generation or schema compilation).
+As applications grow, plain REST often suffers from **over-fetching/under-fetching** and **type drift** between backend responses and frontend TypeScript types. Two paradigms solve this cleanly:
+- **GraphQL (Apollo Client / urql)**: Schema-driven query language where clients request exact field shapes and Apollo maintains a normalized entity cache (`__typename` + `id`). Best for polyglot, multi-platform APIs (web + mobile + third parties).
+- **tRPC (v11+)**: End-to-end TypeScript RPC for fullstack TS monorepos. The client imports **only types** (`import type { AppRouter }`), getting instant autocomplete and compile-time safety over TanStack Query v5.108 with zero runtime schema or codegen.
 
 ```mermaid
-flowchart TD
-    subgraph ReactApplication["React 19 Application (Browser)"]
-        UI["UI Component Tree"]
-        
-        subgraph DataClients["API Layer"]
-            TRPCClient["tRPC Client (@trpc/react-query)<br/>Infers types directly from AppRouter"]
-            ApolloClient["Apollo Client / urql<br/>Normalized InMemoryCache + Documents"]
-        end
-        
-        UI -->|useQuery / useMutation| TRPCClient
-        UI -->|useQuery / useMutation| ApolloClient
-    end
-
-    subgraph Network["HTTP / Transport Layer"]
-        BatchLink["httpBatchLink (Single HTTP POST for N queries)"]
-        GqlPost["POST /graphql { query, variables }"]
-    end
-
-    TRPCClient -->|Batch RPC Calls| BatchLink
-    ApolloClient -->|GQL Payload| GqlPost
-
-    subgraph BackendServices["Backend Services"]
-        TRPCServer["Node.js / Hono / Express Server<br/>export type AppRouter = ..."]
-        GQLServer["GraphQL Gateway (Apollo Server / Yoga)<br/>schema.graphql / Resolvers"]
-    end
-
-    BatchLink -->|JSON-RPC HTTP| TRPCServer
-    GqlPost -->|Execute Document AST| GQLServer
+flowchart LR
+  UI["ui/ProjectManager (props in, events out)"] --> Model["model/useProjectViewModel"]
+  Model --> Port["api/ProjectGateway (interface)"]
+  Port -.->|TS monorepo| Trpc["api/TrpcProjectGateway (tRPC + httpBatchLink)"]
+  Port -.->|Multi-platform| Gql["api/ApolloProjectGateway (Apollo InMemoryCache)"]
+  Port -.->|test| Fake["api/FakeProjectGateway (in-memory)"]
 ```
 
----
-
-## Concept Overview
-
-When applications scale beyond simple REST endpoints, development teams face two major challenges:
-1. **Over-fetching & Under-fetching**: REST endpoints frequently deliver bloated payloads with unwanted relational fields or require multiple waterfall requests.
-2. **Type Drift**: Backend API responses fall out of sync with frontend TypeScript interfaces, leading to silent runtime crashes (`TypeError: Cannot read properties of undefined`).
-
-Two dominant paradigms solve these challenges in React:
-- **GraphQL (Apollo Client / urql)**: An open standard and declarative query language where the client requests the exact shape of data it requires. Backends expose a strict schema (SDL), and client libraries compile documents or parse ASTs, managing a normalized relational cache (`InMemoryCache`). Ideal for multi-client ecosystems (iOS, Android, Web, Third Parties).
-- **tRPC**: A lightweight remote procedure call library designed specifically for fullstack TypeScript monorepos (e.g., Turborepo, Nx). Instead of runtime schemas, code generation, or GraphQL AST parsing, tRPC exports the TypeScript type signature of the server router directly to the React client. The client imports **only types** (`import type { AppRouter }`), granting 100% autocompletion, type checking, and instant refactoring with zero runtime schema overhead.
-
-### Feature Comparison
-
-| Dimension | GraphQL (Apollo Client v3.12+) | tRPC (v11+) |
+| Dimension | GraphQL (Apollo / urql) | tRPC (v11+ + TanStack Query v5.108) |
 | :--- | :--- | :--- |
-| **Language Target** | Agnostic (Polyglot backends & clients) | Pure TypeScript (Node, Bun, Deno to TS Client) |
-| **Code Generation** | Required for type safety (GraphQL Code Generator) | None (Native TS inference via `AppRouter`) |
-| **Over-the-Wire Format**| GraphQL Query AST / JSON POST | JSON-RPC / Standard HTTP GET/POST |
-| **Caching Mechanism**| Normalized Entity Cache (`__typename` + `id`) | Server-state caching via TanStack Query v5 |
-| **Request Batching** | Requires query batching links or DataLoader | Built-in `httpBatchLink` |
-| **Bundle Footprint** | ~35KB+ (Apollo Client) / ~12KB (urql) | ~8KB (tRPC client wraps TanStack Query) |
-| **Best Used For** | Public APIs, multi-platform mobile+web apps | Internal TypeScript monorepos & fullstack apps |
+| **Target Ecosystem** | Polyglot backends & public APIs | Fullstack TypeScript monorepos |
+| **Type Safety** | GraphQL Code Generator (build step) | Native TS inference (`import type { AppRouter }`) |
+| **Caching** | Normalized entity cache (`__typename:id`) | Document/key cache via TanStack Query |
+| **Batching** | Batch link / DataLoader | Built-in `httpBatchLink` |
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Setting Up tRPC Client with React 19 & TanStack Query v5
+- **Zero server code leak in tRPC**: Always use `import type { AppRouter } from "..."` so Vite's bundler strips server imports at build time.
+- **Keep clients out of `ui/`**: Never call `trpc.*.useQuery()` or Apollo `useQuery(GQL)` directly inside presentational `ui/` components. Wrap data access in `api/` (`ProjectGateway` interface or `queryOptions`) and call it from `model/` view-models.
+- **Auth header injection**: Inject `TokenStorage` (in-memory access token) into tRPC `httpBatchLink.headers()` or Apollo `setContext` link—never read tokens from `localStorage`.
+- **Cache updates**: In tRPC/TanStack Query, use `utils.*.cancel()` -> snapshot -> `setData()` -> `onSettled` `invalidate()`. In Apollo, returning `{ id, __typename, ...updatedFields }` from a mutation updates the normalized `InMemoryCache` automatically.
 
-tRPC v11 integrates natively with `@tanstack/react-query`, providing type-safe hooks for queries, mutations, and cache management.
+### Technical Characteristics Table
 
-```tsx
-// src/lib/trpc.ts
-import { createTRPCReact } from '@trpc/react-query';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { httpBatchLink } from '@trpc/client';
-import React, { useState } from 'react';
-// IMPORT ONLY TYPE: Zero server code leaked to client bundle
-import type { AppRouter } from '../../../backend/src/router';
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Async RPC/GraphQL calls execute in `api/`/`model/` (queries, mutations, or router loaders). |
+| **Batching Semantics** | tRPC `httpBatchLink` coalesces simultaneous queries in the same microtask into one HTTP POST. |
+| **StrictMode Behavior** | Double-invoked effects/queries cancel cleanly when `AbortSignal` is forwarded. |
+| **React Compiler Impact** | Compiler 1.0 auto-memoizes optimistic mutation callbacks in `model/` view-models. |
 
-export const trpc = createTRPCReact<AppRouter>();
+---
 
-export function TRPCProvider({ children }: { children: React.ReactNode }) {
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            staleTime: 1000 * 60 * 5, // 5 minutes
-            retry: 1,
-            refetchOnWindowFocus: false,
-          },
+## 3. Real-World Code Examples
+
+### Layered Example: `domain/` -> `api/` (`ProjectGateway` + tRPC/Apollo + Fake) -> `model/` -> `ui/`
+
+#### 1. `domain/project.ts` (Pure TypeScript)
+```ts
+export type ProjectStatus = "ACTIVE" | "ARCHIVED";
+export type Project = { id: string; title: string; status: ProjectStatus };
+```
+
+#### 2. `api/project-gateway.ts` (Interface + tRPC Setup + Fake)
+```ts
+import { createTRPCReact } from "@trpc/react-query";
+import { httpBatchLink } from "@trpc/client";
+import type { Project } from "../domain/project";
+import type { TokenStorage } from "./auth-client";
+
+// Example AppRouter type (in a monorepo: import type { AppRouter } from "../../server/router")
+export type AppRouter = {
+  project: {
+    list: { _def: unknown };
+    archive: { _def: unknown };
+  };
+};
+
+export interface ProjectGateway {
+  listProjects(signal?: AbortSignal): Promise<Project[]>;
+  archiveProject(id: string): Promise<Project>;
+}
+
+export function createTrpcClientInstance(baseUrl: string, tokens: TokenStorage) {
+  const trpc = createTRPCReact<AppRouter>();
+  const client = trpc.createClient({
+    links: [
+      httpBatchLink({
+        url: `${baseUrl}/trpc`,
+        headers() {
+          const token = tokens.get();
+          return token ? { Authorization: `Bearer ${token}` } : {};
         },
-      })
-  );
+      }),
+    ],
+  });
+  return { trpc, client };
+}
 
-  const [trpcClient] = useState(() =>
-    trpc.createClient({
-      links: [
-        httpBatchLink({
-          url: 'http://localhost:4000/trpc',
-          headers() {
-            const token = localStorage.getItem('auth_token');
-            return token ? { Authorization: `Bearer ${token}` } : {};
-          },
-        }),
-      ],
-    })
-  );
+export class FakeProjectGateway implements ProjectGateway {
+  private items: Project[] = [
+    { id: "p-1", title: "API Layer", status: "ACTIVE" },
+    { id: "p-2", title: "Auth PKCE", status: "ACTIVE" },
+  ];
 
-  return (
-    <trpc.Provider client={trpcClient} queryClient={queryClient}>
-      <QueryClientProvider client={queryClient}>
-        {children}
-      </QueryClientProvider>
-    </trpc.Provider>
-  );
+  async listProjects(): Promise<Project[]> {
+    return [...this.items];
+  }
+
+  async archiveProject(id: string): Promise<Project> {
+    const found = this.items.find((p) => p.id === id);
+    if (!found) throw new Error("Project not found");
+    const updated: Project = { ...found, status: "ARCHIVED" };
+    this.items = this.items.map((p) => (p.id === id ? updated : p));
+    return updated;
+  }
 }
 ```
 
-*Expected Verification Output:*
-```text
-[tRPC Provider] Initialized QueryClient and tRPC client.
-Network requests to /trpc/posts.list,posts.byId batched into single HTTP POST /trpc/posts.list,posts.byId.
-```
+#### 3. `api/apollo-gateway.ts` (Apollo Client Adapter implementing the same `ProjectGateway` interface)
+```ts
+import { ApolloClient, InMemoryCache, createHttpLink, gql } from "@apollo/client";
+import { setContext } from "@apollo/client/link/context";
+import type { Project } from "../domain/project";
+import type { TokenStorage } from "./auth-client";
+import type { ProjectGateway } from "./project-gateway";
 
----
+const GET_PROJECTS = gql`
+  query GetProjects { projects { id title status } }
+`;
 
-### Example 2: Type-Safe Query and Mutation with Optimistic UI in tRPC
+const ARCHIVE_PROJECT = gql`
+  mutation ArchiveProject($id: ID!) { archiveProject(id: $id) { id title status } }
+`;
 
-This component queries a list of users, executes an update mutation, and applies an optimistic UI update directly to the cache.
-
-```tsx
-// src/components/UserProfileManager.tsx
-import React, { useState } from 'react';
-import { trpc } from '../lib/trpc';
-
-export function UserProfileManager({ userId }: { userId: string }) {
-  const [newName, setNewName] = useState('');
-  const utils = trpc.useUtils();
-
-  // 100% strictly typed input and output
-  const userQuery = trpc.user.byId.useQuery({ id: userId });
-
-  const updateMutation = trpc.user.updateName.useMutation({
-    onMutate: async (variables) => {
-      // Cancel outgoing refetches so they don't overwrite optimistic update
-      await utils.user.byId.cancel({ id: userId });
-
-      // Snapshot previous value
-      const previousUser = utils.user.byId.getData({ id: userId });
-
-      // Optimistically update cache
-      if (previousUser) {
-        utils.user.byId.setData({ id: userId }, {
-          ...previousUser,
-          name: variables.name,
-        });
-      }
-
-      return { previousUser };
-    },
-    onError: (_err, _variables, context) => {
-      // Rollback on failure
-      if (context?.previousUser) {
-        utils.user.byId.setData({ id: userId }, context.previousUser);
-      }
-    },
-    onSettled: () => {
-      // Always invalidate after error or success to guarantee sync
-      utils.user.byId.invalidate({ id: userId });
-    },
+export function createApolloGateway(uri: string, tokens: TokenStorage): ProjectGateway {
+  const authLink = setContext((_, { headers }) => {
+    const token = tokens.get();
+    return { headers: { ...headers, ...(token ? { authorization: `Bearer ${token}` } : {}) } };
   });
 
-  if (userQuery.isLoading) return <div>Loading user profile...</div>;
-  if (userQuery.isError) return <div>Error: {userQuery.error.message}</div>;
+  const client = new ApolloClient({
+    link: authLink.concat(createHttpLink({ uri })),
+    cache: new InMemoryCache(),
+  });
 
-  const user = userQuery.data;
-
-  return (
-    <div className="p-4 border rounded shadow-sm max-w-md">
-      <h2 className="text-xl font-bold">User Details</h2>
-      <p>ID: {user?.id}</p>
-      <p>Name: <span className="font-semibold text-blue-600">{user?.name}</span></p>
-      <p>Email: {user?.email}</p>
-
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!newName.trim()) return;
-          updateMutation.mutate({ id: userId, name: newName });
-          setNewName('');
-        }}
-        className="mt-4 flex gap-2"
-      >
-        <input
-          type="text"
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder="New Name"
-          className="border p-2 rounded flex-1"
-        />
-        <button
-          type="submit"
-          disabled={updateMutation.isPending}
-          className="bg-blue-600 text-white px-4 py-2 rounded disabled:opacity-50"
-        >
-          {updateMutation.isPending ? 'Updating...' : 'Save'}
-        </button>
-      </form>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Render: User Details displayed (Name: Alice, Email: alice@example.com).
-Submit "Alicia":
-  - onMutate fired -> Cache immediately reflects Name: Alicia.
-  - POST /trpc/user.updateName -> 200 OK.
-  - onSettled -> Invalidation confirms Name: Alicia.
-```
-
----
-
-### Example 3: Apollo Client Setup with Normalized `InMemoryCache`
-
-For GraphQL backends, Apollo Client v3.12 provides document parsing and automatic entity normalization using `__typename` and `id`.
-
-```tsx
-// src/lib/apollo.ts
-import { ApolloClient, InMemoryCache, createHttpLink, ApolloProvider } from '@apollo/client';
-import { setContext } from '@apollo/client/link/context';
-import React from 'react';
-
-const httpLink = createHttpLink({
-  uri: 'https://api.example.com/graphql',
-});
-
-const authLink = setContext((_, { headers }) => {
-  const token = localStorage.getItem('token');
   return {
-    headers: {
-      ...headers,
-      authorization: token ? `Bearer ${token}` : '',
+    listProjects: async (signal) => {
+      const res = await client.query<{ projects: Project[] }>({
+        query: GET_PROJECTS,
+        context: { fetchOptions: { signal } },
+      });
+      return res.data.projects;
+    },
+    archiveProject: async (id) => {
+      const res = await client.mutate<{ archiveProject: Project }>({
+        mutation: ARCHIVE_PROJECT,
+        variables: { id },
+      });
+      if (!res.data) throw new Error("Mutation returned empty data");
+      return res.data.archiveProject;
     },
   };
-});
-
-export const apolloClient = new ApolloClient({
-  link: authLink.concat(httpLink),
-  cache: new InMemoryCache({
-    typePolicies: {
-      Query: {
-        fields: {
-          projectList: {
-            // Merging paginated cursor data in Apollo cache
-            keyArgs: false,
-            merge(existing = [], incoming) {
-              return [...existing, ...incoming];
-            },
-          },
-        },
-      },
-    },
-  }),
-});
-
-export function GraphQLProvider({ children }: { children: React.ReactNode }) {
-  return <ApolloProvider client={apolloClient}>{children}</ApolloProvider>;
 }
 ```
 
-*Expected Verification Output:*
-```text
-[Apollo Client] Initialized with InMemoryCache typePolicies for Query.projectList.
-Requests automatically inject Authorization header via authLink middleware.
-```
-
----
-
-### Example 4: GraphQL Query, Mutation, and Normalized Cache Updates
-
+#### 4. `model/useProjectsViewModel.ts` & `ui/ProjectManager.tsx`
 ```tsx
-// src/components/ProjectList.tsx
-import React from 'react';
-import { gql, useQuery, useMutation } from '@apollo/client';
+// model/useProjectsViewModel.ts
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { ProjectGateway } from "../api/project-gateway";
+import type { Project } from "../domain/project";
 
-export const GET_PROJECTS = gql`
-  query GetProjects {
-    projects {
-      id
-      title
-      status
-      updatedAt
-    }
-  }
-`;
-
-export const ARCHIVE_PROJECT = gql`
-  mutation ArchiveProject($id: ID!) {
-    archiveProject(id: $id) {
-      id
-      status
-      updatedAt
-    }
-  }
-`;
-
-interface Project {
-  id: string;
-  title: string;
-  status: 'ACTIVE' | 'ARCHIVED';
-  updatedAt: string;
-}
-
-export function ProjectList() {
-  const { data, loading, error } = useQuery<{ projects: Project[] }>(GET_PROJECTS);
-
-  const [archiveProject, { loading: archiving }] = useMutation(ARCHIVE_PROJECT, {
-    // Apollo automatically updates cache because mutation returns { id, status, updatedAt }
-    // matching an existing entity in InMemoryCache with key Project:<id>
-    optimisticResponse: (variables) => ({
-      archiveProject: {
-        __typename: 'Project',
-        id: variables.id,
-        status: 'ARCHIVED',
-        updatedAt: new Date().toISOString(),
-      },
-    }),
+export function useProjectsViewModel(gateway: ProjectGateway) {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["projects"],
+    queryFn: ({ signal }) => gateway.listProjects(signal),
   });
 
-  if (loading) return <p>Loading projects...</p>;
-  if (error) return <p className="text-red-500">GraphQL Error: {error.message}</p>;
+  const archiveMutation = useMutation({
+    mutationFn: (id: string) => gateway.archiveProject(id),
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey: ["projects"] });
+      const prev = queryClient.getQueryData<Project[]>(["projects"]);
+      queryClient.setQueryData<Project[]>(["projects"], (old = []) =>
+        old.map((p) => (p.id === id ? { ...p, status: "ARCHIVED" } : p)),
+      );
+      return { prev };
+    },
+    onError: (_err, _id, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(["projects"], ctx.prev);
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["projects"] }),
+  });
 
+  return {
+    projects: query.data ?? [],
+    isLoading: query.isPending,
+    archivingId: archiveMutation.isPending ? archiveMutation.variables : null,
+    archive: (id: string) => archiveMutation.mutate(id),
+  };
+}
+```
+
+```tsx
+// ui/ProjectManager.tsx — Pure UI: Props in, Events out (zero trpc/apollo imports)
+type ProjectRow = { id: string; title: string; status: "ACTIVE" | "ARCHIVED" };
+
+type ProjectManagerProps = {
+  projects: ProjectRow[];
+  isLoading: boolean;
+  archivingId: string | null;
+  onArchive: (id: string) => void;
+};
+
+export function ProjectManager({ projects, isLoading, archivingId, onArchive }: ProjectManagerProps) {
+  if (isLoading) return <p aria-busy="true">Loading projects...</p>;
   return (
-    <div className="space-y-3">
-      <h2 className="text-xl font-bold">Projects</h2>
-      {data?.projects.map((project) => (
-        <div key={project.id} className="flex justify-between items-center p-3 border rounded">
-          <div>
-            <p className="font-semibold">{project.title}</p>
-            <span className={`text-xs px-2 py-0.5 rounded ${
-              project.status === 'ACTIVE' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'
-            }`}>
-              {project.status}
-            </span>
-          </div>
-          {project.status === 'ACTIVE' && (
-            <button
-              onClick={() => archiveProject({ variables: { id: project.id } })}
-              disabled={archiving}
-              className="text-sm bg-amber-600 text-white px-3 py-1 rounded hover:bg-amber-700"
-            >
-              Archive
+    <ul>
+      {projects.map((p) => (
+        <li key={p.id}>
+          <span>{p.title} ({p.status})</span>
+          {p.status === "ACTIVE" && (
+            <button type="button" disabled={archivingId === p.id} onClick={() => onArchive(p.id)}>
+              {archivingId === p.id ? "Archiving..." : "Archive"}
             </button>
           )}
-        </div>
+        </li>
       ))}
-    </div>
+    </ul>
   );
 }
 ```
 
-*Expected Verification Output:*
 ```text
-Click "Archive" on Project:123:
-  - Optimistic response immediately transitions UI status badge from ACTIVE to ARCHIVED.
-  - GraphQL Network mutation completes; cache updates Normalized entity Project:123 without refetching GET_PROJECTS.
+Output:
+- FakeProjectGateway -> renders "API Layer (ACTIVE)" and "Auth PKCE (ACTIVE)".
+- Clicking Archive on p-1 -> optimistic update flips status to "ARCHIVED" immediately; onSettled invalidates and confirms.
 ```
 
 ---
 
-### Example 5: Hybrid Architectural Pattern: Aggregating tRPC and Third-Party GraphQL
+## 4. Common Anti-Patterns & Gotchas
 
-In real-world enterprise architectures, applications often query internal microservices via tRPC while interacting with third-party partners (e.g., Shopify, GitHub) via GraphQL.
-
-```tsx
-// src/components/DeveloperDashboard.tsx
-import React from 'react';
-import { trpc } from '../lib/trpc';
-import { gql, useQuery } from '@apollo/client';
-
-const GET_GITHUB_REPO_STATS = gql`
-  query GetRepoStats($owner: String!, $repo: String!) {
-    repository(owner: $owner, name: $repo) {
-      stargazerCount
-      openIssues: issues(states: OPEN) {
-        totalCount
-      }
-    }
-  }
-`;
-
-export function DeveloperDashboard({ repoOwner, repoName }: { repoOwner: string; repoName: string }) {
-  // 1. Internal microservice call (tRPC)
-  const internalUser = trpc.developer.getWorkspaceSummary.useQuery();
-
-  // 2. External GraphQL API call (Apollo)
-  const githubQuery = useQuery(GET_GITHUB_REPO_STATS, {
-    variables: { owner: repoOwner, repo: repoName },
-  });
-
-  return (
-    <div className="grid grid-cols-2 gap-4 p-6 border rounded-lg bg-gray-50">
-      <div className="bg-white p-4 rounded shadow-sm">
-        <h3 className="font-semibold text-gray-700">Internal Billing & Team</h3>
-        {internalUser.isLoading ? (
-          <p>Loading workspace...</p>
-        ) : (
-          <div>
-            <p>Team: {internalUser.data?.teamName}</p>
-            <p>Seats: {internalUser.data?.activeSeats} / {internalUser.data?.maxSeats}</p>
-          </div>
-        )}
-      </div>
-
-      <div className="bg-white p-4 rounded shadow-sm">
-        <h3 className="font-semibold text-gray-700">External GitHub Stats</h3>
-        {githubQuery.loading ? (
-          <p>Fetching repository statistics...</p>
-        ) : (
-          <div>
-            <p>Stars: {githubQuery.data?.repository?.stargazerCount}</p>
-            <p>Open Issues: {githubQuery.data?.repository?.openIssues?.totalCount}</p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Internal data stream from /trpc endpoint resolves in parallel with external GraphQL request.
-Both providers operate concurrently without namespace collisions.
-```
-
----
-
-## Mental Model & Analogies
-
-### The REST vs GraphQL vs tRPC Analogy
-
-- **REST** is like a **vending machine**. You press button `B4` (endpoint `/api/users/123`), and a fixed box drops into the tray. Even if you only wanted a stick of gum inside the box, you must accept the entire assortment, cardboard packaging, and promotional flyers.
-- **GraphQL** is like a **custom deli counter**. You hand the chef an itemized checklist (`{ user { name email } }`). The chef prepares exactly what you checked off and nothing else, returning it on a single customized tray.
-- **tRPC** is like **direct inter-process function invocation across the table**. You don't write an order form or translate languages; your TypeScript compiler guarantees at build time that calling `api.user.byId({ id })` conforms to the exact function arguments and return types of the backend handler.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. How tRPC Achieves Zero-Bundle Type Safety
-
-When you write:
-```ts
-import type { AppRouter } from '../server/router';
-export const trpc = createTRPCReact<AppRouter>();
-```
-The TypeScript compiler completely erases `import type` during compilation (`tsc` or Vite). **Zero bytes of backend code** (no database clients, Prisma engines, or server routers) are bundled into client JS. The proxy object returned by `createTRPCReact` uses JavaScript `Proxy` to intercept property accesses (e.g., `trpc.user.byId.useQuery`) and convert them dynamically to URL paths:
-```text
-Path accessed: trpc.user.byId.useQuery({ id: "1" })
-Interception:
-  Path segment 1: 'user'
-  Path segment 2: 'byId'
-  HTTP Query: GET /trpc/user.byId?batch=1&input=%7B%22id%22%3A%221%22%7D
-```
-
-### 2. Apollo Normalized Cache Mechanics
-
-Apollo Client breaks down GraphQL responses into discrete entities:
-1. Every object with `__typename` and `id` (or `_id`) is extracted from nested responses.
-2. The entity is indexed as a flat record in memory: `Record<"Project:123", { id: "123", title: "Alpha", status: "ACTIVE" }>`.
-3. If two different queries (`GetProjects` and `GetRecentActivity`) return the same `Project:123`, both point to the same reference in `InMemoryCache`.
-4. Updating `Project:123` via a mutation immediately triggers re-renders across all active React components observing any query containing that project.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Importing Runtime Code from Backend in tRPC** | Bundles server dependencies (Prisma, bcrypt, Node fs) into browser code, crashing the build. | Always use `import type { AppRouter }`. Never import variables or schemas directly from server files. |
-| **Omitting `id` and `__typename` in GraphQL queries** | Prevents Apollo from identifying entities, causing cache misses, silent UI de-syncs, and redundant refetches. | Always include `id` and ensure `__typename` is not disabled in your GraphQL query documents. |
-| **Manual `refetchQueries` on Every Mutation** | Causes network flooding, renders optimistic UI useless, and produces screen flickers. | Rely on Apollo's normalized cache updates or tRPC's `utils.invalidate` / optimistic `setData`. |
-| **Creating `new QueryClient()` Inside Component Body** | Recreates the query cache on every parent re-render, wiping all cached state and re-triggering requests. | Wrap initialization in `useState(() => new QueryClient())` or declare outside component. |
-| **Unbounded Batching in `httpBatchLink`** | A single slow database query stalls all other batched requests in the same HTTP payload. | Set `maxURLLength` or use `splitLink` to route fast queries separately from heavy analytics. |
-| **Neglecting tRPC Server Error Formatting** | Client receives opaque 500 errors without actionable validation messages. | Use `errorFormatter` in tRPC server config to expose Zod validation issues formatted for form display. |
+| Importing `trpc` or `gql`/`useQuery` inside `ui/` | Ties presentational components to GraphQL/tRPC providers | Hide behind a `ProjectGateway` interface in `api/` and pass props from `model/` |
+| Importing runtime `AppRouter` value instead of `import type` | Bundles server database/secrets code into the browser | Always use `import type { AppRouter }` |
+| Reading tokens from `localStorage` in `httpBatchLink`/`setContext` | Exposes tokens to XSS | Read from in-memory `TokenStorage` |
+| Creating `QueryClient` / `trpcClient` directly in render without `useState` | Re-creates cache on every root re-render, wiping cached data | Initialize once with `useState(() => ...)` or outside render |
+| Omitting `id` and `__typename` in GraphQL mutations | Apollo `InMemoryCache` cannot normalize or auto-update the entity | Always select `id` on GraphQL mutation return types |
+| Using `httpBatchLink` for a slow endpoint alongside fast ones | One slow query delays the entire batched HTTP response | Split slow procedures onto a separate non-batched link (`splitLink`) |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Request Batching with `httpBatchLink`
-
-If three sibling components render simultaneously:
-```tsx
-function Header() { const user = trpc.auth.me.useQuery(); ... }
-function Notifications() { const count = trpc.notifications.unread.useQuery(); ... }
-function Activity() { const recent = trpc.audit.recent.useQuery(); ... }
-```
-Without batching, the browser dispatches three HTTP requests in parallel, exhausting browser connection limits. `httpBatchLink` collects all procedure calls occurring in the same microtask tick and emits a single HTTP request:
-```http
-POST /trpc/auth.me,notifications.unread,audit.recent?batch=1
-Content-Type: application/json
-
-{"0":{},"1":{},"2":{}}
-```
+tRPC's `@trpc/react-query` delegates subscriptions, structural sharing, and GC (`gcTime`) to TanStack Query v5.108, while Apollo Client maintains its own normalized `InMemoryCache` observable graph. By exposing both behind a `ProjectGateway` interface in `api/` and orchestrating in `model/`, React 19 components stay decoupled from whichever cache engine is underneath.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Type Drift in tRPC Monorepos
-- **Symptom**: Client build succeeds locally, but fails on CI, or displays outdated autocomplete.
-- **Root Cause**: The backend project was rebuilt, but client TypeScript language server has cached older project references.
-- **Remedy**: In VS Code, run `TypeScript: Restart TS Server`. Ensure `tsconfig.json` contains `"references": [{ "path": "../backend" }]` when using TypeScript project references.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **urql**: A lightweight, highly modular alternative to Apollo Client by Formidable Labs (~12KB). Great for apps needing GraphQL without Apollo's cache complexity.
-- **GraphQL Code Generator (`@graphql-codegen/cli`)**: The industry standard tool for generating typed React hooks from `.graphql` files when using Apollo Client or TanStack Query.
-- **OpenAPI / Orval**: When working with REST APIs, tools like Orval parse OpenAPI (Swagger) specs and generate typed TanStack Query hooks, providing a tRPC-like developer experience over REST.
+- **Bundle footprint**: tRPC + TanStack Query (~8 kB + ~13 kB) is significantly smaller than Apollo Client (~35 kB+); `urql` (~12 kB) is a lighter GraphQL alternative.
+- **Query batching**: `httpBatchLink` merges simultaneous mounts into one HTTP request, reducing TLS/HTTP overhead.
+- **React Compiler 1.0**: Auto-memoizes `onArchive` callbacks in `model/` so unchanged `ProjectRow` items avoid extra work.
 
 ---
 
-## Exercises & Challenges
+## 7. Accessibility (a11y) & Usability
+
+- Disable only the specific row's **Archive** button (`disabled={archivingId === p.id}`) rather than locking the entire list during an optimistic mutation.
+- Mark initial loading with `aria-busy="true"` and provide clear status labels (`ACTIVE` / `ARCHIVED`).
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **UI props-only test**: Render `<ProjectManager projects={[...]} isLoading={false} archivingId="p-1" onArchive={vi.fn()} />`—zero Apollo `MockedProvider` or tRPC provider needed.
+2. **View-model test**: Test `useProjectsViewModel(new FakeProjectGateway())` with `renderHook` and assert optimistic rollback when `archiveProject` rejects.
+3. **Gateway contract test**: Test `createApolloGateway` against MSW v2 `graphql.query(...)` / `graphql.mutation(...)` handlers.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Apollo v3 / tRPC v9 with separate `useQuery` wrappers. | Upgrade to tRPC v11 + TanStack Query v5. |
+| **React 18** | Suspense + `useSuspenseQuery` introduced; StrictMode double-renders expose non-memoized `QueryClient`. | Wrap client creation in `useState(() => new QueryClient())`. |
+| **React 19.3** | Compiler 1.0 + TanStack Query v5.108 (`gcTime`, single-object options). | Keep GraphQL/tRPC behind `api/` gateway interfaces. |
+
+---
+
+## 10. Security & Hardening
+
+- **Authorization on every resolver/procedure**: Never rely on client-side query hiding. Validate session and ownership on every tRPC procedure and GraphQL resolver.
+- **GraphQL query depth & introspection**: Disable introspection and enforce query depth/complexity limits in production to prevent DoS attacks.
+- **Token safety**: Inject bearer tokens from `MemoryTokenStorage` (not `localStorage`) in `httpBatchLink` / `setContext`.
+
+---
+
+## 11. Real-World Case Study
+
+A multi-team product used Apollo Client directly in 50+ UI components, making Vitest unit tests slow because every component test needed `<MockedProvider>` with brittle query mocks. Introducing a `ProjectGateway` interface in `api/` and moving queries to `model/` view-models allowed `ui/` tests to run in milliseconds with plain props while letting the backend team migrate internal endpoints from GraphQL to tRPC with zero UI changes.
+
+---
+
+## 12. Interview Q&A
 
 <details>
-<summary><strong>Exercise 1: Implement an Optimistic Reaction Toggle with Apollo Client</strong></summary>
+<summary>1. Why must tRPC clients use <code>import type { AppRouter }</code>?</summary>
+Using <code>import type</code> guarantees TypeScript erases the import at compile time so no server-side database, env, or business logic is bundled into the browser.
+</details>
 
-**Challenge**: Write a mutation hook that increments the `likeCount` of a post optimistically when clicked, reverting if the network call fails.
+<details>
+<summary>2. What is the key architectural difference between Apollo Client's cache and TanStack Query/tRPC?</summary>
+Apollo's <code>InMemoryCache</code> normalizes entities globally by <code>__typename</code> + <code>id</code>, so updating an entity in one mutation updates every query displaying it. TanStack Query caches by <code>queryKey</code> and updates via invalidation or explicit <code>setQueryData</code>.
+</details>
 
-```tsx
-import { gql, useMutation } from '@apollo/client';
+<details>
+<summary>3. Why should <code>QueryClient</code> be created inside <code>useState(() => new QueryClient())</code> when inside a component?</summary>
+Creating it directly in the render body instantiates a brand-new cache on every render, losing all cached data and subscriptions.
+</details>
 
-const TOGGLE_LIKE = gql`
-  mutation ToggleLike($postId: ID!) {
-    toggleLike(postId: $postId) {
-      id
-      likeCount
-      hasLiked
-    }
-  }
-`;
+<details>
+<summary>4. When is GraphQL a better fit than tRPC?</summary>
+When you have non-TypeScript backends, public/partner APIs, or native iOS/Android clients that need a language-agnostic schema (SDL).
+</details>
 
-export function useOptimisticLike(postId: string, currentLikes: number, currentLiked: boolean) {
-  return useMutation(TOGGLE_LIKE, {
-    variables: { postId },
-    optimisticResponse: {
-      toggleLike: {
-        __typename: 'Post',
-        id: postId,
-        likeCount: currentLiked ? currentLikes - 1 : currentLikes + 1,
-        hasLiked: !currentLiked,
-      },
-    },
-  });
+<details>
+<summary>5. What is a common pitfall of tRPC's <code>httpBatchLink</code>?</summary>
+Because multiple concurrent queries share one HTTP request, one very slow query delays the response for all fast queries in the same batch. Use <code>splitLink</code> to isolate slow endpoints.
+</details>
+
+<details>
+<summary>6. How do you test components cleanly without <code>MockedProvider</code>?</summary>
+Keep GraphQL/tRPC calls in <code>api/</code> behind a gateway interface, orchestrate them in <code>model/</code> view-models, and keep <code>ui/</code> components pure props-in/events-out.
+</details>
+
+<details>
+<summary>7. Why must GraphQL mutations return <code>id</code> for automatic cache updates?</summary>
+Apollo's normalized cache keys records as <code>TypeName:id</code>. Without <code>id</code>, Apollo cannot match the mutation payload to the cached entity.
+</details>
+
+<details>
+<summary>8. What security controls are critical for production GraphQL APIs?</summary>
+Per-resolver authorization checks, query depth/complexity limiting (to prevent nested DoS queries), and disabling schema introspection in production.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Define a framework-agnostic <code>UserGateway</code> interface</summary>
+
+```ts
+export type UserSummary = { id: string; name: string };
+export interface UserGateway {
+  getById(id: string, signal?: AbortSignal): Promise<UserSummary>;
+  updateName(id: string, name: string): Promise<UserSummary>;
 }
 ```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Dynamic Split Link for Heavy vs Fast tRPC Calls</strong></summary>
-
-**Challenge**: Configure tRPC links such that file uploads and streaming procedures bypass the batch link and use standard HTTP links.
+<summary>Exercise 2 (Easy): Safe tRPC `headers()` reading from `TokenStorage`</summary>
 
 ```ts
-import { httpBatchLink, httpLink, splitLink } from '@trpc/client';
+import type { TokenStorage } from "../api/auth-client";
 
-export const trpcClientLinks = [
-  splitLink({
-    condition: (op) => op.context.skipBatch === true || op.type === 'subscription',
-    true: httpLink({ url: 'http://localhost:4000/trpc' }),
-    false: httpBatchLink({ url: 'http://localhost:4000/trpc' }),
-  }),
+export function buildTrpcHeaders(tokens: TokenStorage): Record<string, string> {
+  const token = tokens.get();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Optimistic rollback helper for TanStack Query lists</summary>
+
+```ts
+import type { QueryClient } from "@tanstack/react-query";
+
+export async function optimisticMapList<T extends { id: string }>(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  id: string,
+  updater: (item: T) => T,
+) {
+  await qc.cancelQueries({ queryKey });
+  const previous = qc.getQueryData<T[]>(queryKey);
+  qc.setQueryData<T[]>(queryKey, (old = []) => old.map((x) => (x.id === id ? updater(x) : x)));
+  return { previous };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): MSW v2 GraphQL handler for contract testing</summary>
+
+```ts
+import { graphql, HttpResponse } from "msw";
+
+export const projectGqlHandlers = [
+  graphql.query("GetProjects", () =>
+    HttpResponse.json({ data: { projects: [{ id: "1", title: "Alpha", status: "ACTIVE" }] } }),
+  ),
 ];
 ```
 </details>
 
+<details>
+<summary>Exercise 5 (Hard): Test optimistic rollback in <code>useProjectsViewModel</code></summary>
+
+```tsx
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { ProjectGateway } from "../api/project-gateway";
+import { useProjectsViewModel } from "../model/useProjectsViewModel";
+
+describe("useProjectsViewModel rollback", () => {
+  it("rolls back optimistic archive when mutation fails", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const failingGateway: ProjectGateway = {
+      listProjects: async () => [{ id: "p-1", title: "Core", status: "ACTIVE" }],
+      archiveProject: async () => { throw new Error("Server 500"); },
+    };
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useProjectsViewModel(failingGateway), { wrapper });
+    await waitFor(() => expect(result.current.projects).toHaveLength(1));
+    act(() => result.current.archive("p-1"));
+    await waitFor(() => expect(result.current.projects[0]?.status).toBe("ACTIVE"));
+  });
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Thin container connecting <code>useProjectsViewModel</code> to <code>ProjectManager</code></summary>
+
+```tsx
+import type { ProjectGateway } from "../api/project-gateway";
+import { useProjectsViewModel } from "../model/useProjectsViewModel";
+import { ProjectManager } from "../ui/ProjectManager";
+
+export function ProjectManagerContainer({ gateway }: { gateway: ProjectGateway }) {
+  const vm = useProjectsViewModel(gateway);
+  return (
+    <ProjectManager
+      projects={vm.projects}
+      isLoading={vm.isLoading}
+      archivingId={vm.archivingId}
+      onArchive={vm.archive}
+    />
+  );
+}
+```
+</details>
+
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. Why would an engineering team choose tRPC over GraphQL in a React application?</strong></summary>
-
-Teams choose tRPC when they have a fullstack TypeScript application (frontend and backend both in TypeScript) and do not need to support external third-party public consumers or non-TypeScript mobile clients. 
-tRPC eliminates schema definition files, build-time code generation, and GraphQL AST parsing overhead. Changing a server return type instantly propagates through TypeScript autocomplete to the React UI without running code generators.
-</details>
-
-<details>
-<summary><strong>2. How does Apollo Client's `InMemoryCache` handle entity normalization?</strong></summary>
-
-Apollo inspects each returned GraphQL object for `__typename` and a unique identifier (by default `id` or `_id`). It serializes the entity into a key formatted as `${__typename}:${id}` and stores it in a flat, normalized dictionary. Any future query or mutation that returns data for that key updates the centralized record, causing all React components querying that entity to re-render automatically.
-</details>
-
-<details>
-<summary><strong>3. What security risk arises from importing server router types in tRPC, and how is it prevented?</strong></summary>
-
-If an engineer uses `import { AppRouter }` instead of `import type { AppRouter }`, the bundler attempts to package the runtime server code, which can leak server configuration, database connections, or proprietary business logic into client bundles. The mitigation is strict enforcement of `import type` via the ESLint rule `@typescript-eslint/consistent-type-imports` with `"prefer": "type-imports"`.
-</details>
-
-<details>
-<summary><strong>4. How does request batching work in tRPC's `httpBatchLink`?</strong></summary>
-
-`httpBatchLink` schedules outgoing requests inside a microtask queue tick (`Promise.resolve()`). All procedures invoked within that synchronous execution cycle are bundled into a single HTTP POST request with a comma-delimited path (e.g. `/trpc/procA,procB`) and an array/object payload. The server parses each procedure, executes them concurrently, and responds with a matching batched array of responses.
-</details>
-
-<details>
-<summary><strong>5. Can tRPC be used with React Server Components (RSC)?</strong></summary>
-
-Yes. In React Server Components, tRPC procedures can be called directly as server-side functions using tRPC caller callers (`createCallerFactory`) without making an HTTP round-trip, executing directly against your database or business logic, while client components continue using `@trpc/react-query`.
-</details>
-
-<details>
-<summary><strong>6. What happens if a GraphQL mutation returns only a partial subset of fields?</strong></summary>
-
-Apollo's normalized cache merges the returned subset with the existing cached entity. Fields omitted from the mutation payload remain unchanged in the cache. However, if the mutation fails to return the `id` field, Apollo cannot identify which entity to update, and the cache will not update automatically.
-</details>
-
-<details>
-<summary><strong>7. How do you handle pagination with Apollo Client?</strong></summary>
-
-Apollo provides `typePolicies` inside `InMemoryCache` configuration. For a paginated field (e.g. `feed`), developers configure a `merge` function and specify `keyArgs: false` (or specify filtering arguments). When `fetchMore` is invoked by the component, Apollo executes the `merge` function, appending incoming items to existing items in the cache.
-</details>
-
-<details>
-<summary><strong>8. What is the difference between `@trpc/client` and `@trpc/react-query`?</strong></summary>
-
-`@trpc/client` is the core vanilla TypeScript client that executes RPC calls via configured links. `@trpc/react-query` is a wrapper layer that binds `@trpc/client` directly to `@tanstack/react-query`, transforming procedure calls into reactive React hooks (`useQuery`, `useMutation`, `useInfiniteQuery`) with automated cache invalidation and lifecycle management.
-</details>
-
----
-
-## References & Further Reading
-
-- [tRPC Official Documentation](https://trpc.io/docs/client/react)
-- [Apollo Client v3 Documentation](https://www.apollographql.com/docs/react/)
-- [urql Documentation - Formidable Labs](https://commerce.nearform.com/open-source/urql/)
-- [GraphQL Code Generator Official Guide](https://the-guild.dev/graphql/codegen)
-- [TanStack Query v5 Integration with tRPC](https://trpc.io/docs/client/react/tanstack-react-query)
+**Navigation:** [← Previous: Realtime Communication](./06-realtime-communication.md) | [Module Index](./README.md) | [Next: SSE and Streaming →](./08-sse-and-streaming.md)

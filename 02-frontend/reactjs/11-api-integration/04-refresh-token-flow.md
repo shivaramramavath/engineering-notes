@@ -1,217 +1,465 @@
 # Refresh Token Flow
 
-Access tokens should be **short-lived** (minutes), so a stolen one is useful only briefly. But nobody wants to log in every 10 minutes. The refresh flow solves this: a longer-lived **refresh token** silently obtains new access tokens, and the user never notices.
+- **Topic**: `11-api-integration`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Single-flight refresh logic lives in plain TypeScript (`api/`) with zero React bundle overhead; `model/` bridges session expiry to `AuthStore` and TanStack Query.
 
-This note assumes the setup from [03](./03-authentication.md): access token in memory, refresh token in an `HttpOnly` cookie, and the [API client](./02-api-client.md).
+---
 
-## The flow
+## 1. Concept Overview
 
-```text
-1. Request with access token ───────────────► API
-2.                              ◄──── 401 Unauthorized (token expired)
-3. POST /auth/refresh (refresh cookie) ─────► Auth server
-4.                              ◄──── new access token (+ rotated refresh cookie)
-5. Retry the original request ──────────────► API
-6.                              ◄──── 200 OK
+Access tokens should be **short-lived** (5–15 minutes) so a stolen token has a tiny blast radius. A longer-lived **refresh token** stored in an `HttpOnly` cookie silently obtains new access tokens so users stay signed in.
+
+```mermaid
+sequenceDiagram
+  participant Model as model/ + TanStack Query
+  participant Client as api/RefreshingApiClient
+  participant Refresher as api/SingleFlightRefresher
+  participant Server as Auth / Resource Server
+  Model->>Client: GET /projects (expired access token)
+  Client->>Server: Request
+  Server-->>Client: 401 Unauthorized
+  Client->>Refresher: refresh() (single-flight lock)
+  Refresher->>Server: POST /auth/refresh (HttpOnly cookie, bypasses Client)
+  Server-->>Refresher: 200 { accessToken } + rotated cookie
+  Refresher-->>Client: new accessToken
+  Client->>Server: Retry GET /projects ONCE
+  Server-->>Client: 200 OK
 ```
 
-From the caller's perspective, step 2–5 never happened. They just see a slightly slower response.
+| Strategy | Trigger | Pros | Cons |
+| :--- | :--- | :--- | :--- |
+| **Reactive (Recommended)** | Request fails with `401` | Simple, no clock-skew logic | One extra round trip on expiry |
+| **Proactive** | Timer fires before `exp` | Fewer `401`s | Background tabs throttle timers; clock skew |
 
-Two strategies for *when* to refresh:
+---
 
-| | Reactive | Proactive |
-|---|---|---|
-| Trigger | A request fails with `401` | A timer fires shortly before expiry |
-| Pros | Simple, no clock logic, always correct | Fewer failed requests |
-| Cons | One extra round trip when it happens | Needs expiry info, clock skew, timers that sleep in background tabs |
-
-**Do reactive.** It's simpler and robust. Proactive refresh is an optimization you can add later.
-
-## The three hard parts
+## 2. Key Mechanics & Architecture
 
 A naive "on 401, refresh and retry" breaks in three ways:
+1. **Stampede**: 10 concurrent `401`s trigger 10 `/auth/refresh` calls—breaking **refresh token rotation** (the server sees reuse and revokes the session).
+2. **Infinite loop**: The retry also returns `401`, or `/auth/refresh` itself `401`s and triggers another refresh.
+3. **Failed refresh**: The refresh token is revoked/expired, leaving the app stuck.
 
-1. **Stampede**: ten requests fail at once and trigger ten refresh calls.
-2. **Infinite loop**: the retry also gets a 401, or the *refresh* request itself 401s and tries to refresh.
-3. **Failed refresh**: the refresh token is expired or revoked and the app is stuck in limbo.
+**Solution:**
+- **Single-flight promise**: Cache the active `refreshPromise` in `api/` and reset it in `.finally()`. Concurrent `401`s await the exact same promise.
+- **Retry once & bypass**: The refresh call uses raw `fetch` (or a separate Axios instance), never the `RefreshingApiClient`. Original requests retry **at most once**, and login/refresh endpoints pass `skipAuthRefresh: true`.
+- **Event bridge**: When refresh fails, emit on an `AuthEventBus` interface so `model/` clears `TokenStorage`, calls `queryClient.clear()`, and transitions `AuthStore` to `unauthenticated` (never `window.location.href = "/login"`, which wipes in-memory state).
 
-## Single-flight refresh
+### Technical Characteristics Table
 
-Make concurrent callers **share one in-flight refresh promise**:
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Async network recovery inside `api/`; expiry listener runs in `model/` `useEffect`. |
+| **Batching Semantics** | `tokens.set(null)` + `queryClient.clear()` + `authStore.setUnauthenticated()` batch in React 19. |
+| **StrictMode Behavior** | Double-mounted expiry listener must return its unsubscribe cleanup (`authEvents.on(...)`). |
+| **React Compiler Impact** | Compiler 1.0 stabilizes `onReauthenticate` callbacks passed to `ui/SessionExpiredBanner`. |
 
+---
+
+## 3. Real-World Code Examples
+
+### Layered Example: `api/` (`TokenRefresher` + `RefreshingApiClient` + `FakeTokenRefresher`) -> `model/` -> `ui/`
+
+#### 1. `api/token-refresher.ts` (Interfaces + Single-Flight Real & Fake)
 ```ts
-// lib/api/refresh.ts
-import { BASE_URL } from "./config"        // shared with client.ts (avoids a circular import)
-import { tokenStore } from "./token-store"
+import type { TokenStorage } from "./auth-client";
 
-let refreshPromise: Promise<string> | null = null
-
-export function refreshAccessToken(): Promise<string> {
-  refreshPromise ??= (async () => {
-    const res = await fetch(`${BASE_URL}/auth/refresh`, {
-      method: "POST",
-      credentials: "include",                 // sends the refresh cookie
-    })
-    if (!res.ok) throw new RefreshFailedError()
-    const { accessToken } = (await res.json()) as { accessToken: string }
-    tokenStore.set(accessToken)
-    return accessToken
-  })().finally(() => { refreshPromise = null })
-
-  return refreshPromise
+export class RefreshFailedError extends Error {
+  constructor(message = "Refresh token expired or revoked") {
+    super(message);
+    this.name = "RefreshFailedError";
+  }
 }
 
-export class RefreshFailedError extends Error {}
-```
+export interface TokenRefresher {
+  refresh(): Promise<string>;
+}
 
-The first caller starts the request; everyone who arrives while it's pending gets **the same promise**. When it settles, the variable resets, so the next expiry starts a new refresh. This is the key idea of the whole topic.
+export interface AuthEventBus {
+  subscribe(listener: () => void): () => void;
+  emitSessionExpired(): void;
+}
 
-Note the refresh call uses raw `fetch`, not the API client. If it went through the client, a 401 from the refresh endpoint would trigger another refresh, which is the infinite loop.
+export function createAuthEventBus(): AuthEventBus {
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (l) => {
+      listeners.add(l);
+      return () => { listeners.delete(l); };
+    },
+    emitSessionExpired: () => listeners.forEach((l) => l()),
+  };
+}
 
-## Plugging it into the client
+export class SingleFlightRefresher implements TokenRefresher {
+  private inFlight: Promise<string> | null = null;
+  private readonly baseUrl: string;
+  private readonly tokens: TokenStorage;
 
-In [02's `request`](./02-api-client.md#the-client), split sending from error handling and retry **once** after a refresh:
-
-```ts
-type InternalOptions = RequestOptions & { skipAuthRefresh?: boolean }
-
-async function request<T>(method: string, path: string, options: InternalOptions = {}): Promise<T> {
-  const { skipAuthRefresh, ...rest } = options
-
-  let result = await send(method, path, rest)             // returns { res, data }
-
-  if (result.res.status === 401 && !skipAuthRefresh) {
-    try {
-      await refreshAccessToken()
-    } catch {
-      authEvents.emit()                                     // see below
-      throw toApiError(result)                            // surface the original 401
-    }
-    result = await send(method, path, rest)               // ONE retry with the new token
+  constructor(baseUrl: string, tokens: TokenStorage) {
+    this.baseUrl = baseUrl;
+    this.tokens = tokens;
   }
 
-  if (!result.res.ok) throw toApiError(result)
-  return result.data as T
+  refresh(): Promise<string> {
+    this.inFlight ??= (async () => {
+      // Raw fetch bypasses ApiClient's 401 handler to prevent infinite loops
+      const res = await fetch(`${this.baseUrl}/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!res.ok) throw new RefreshFailedError();
+      const { accessToken } = (await res.json()) as { accessToken: string };
+      this.tokens.set(accessToken);
+      return accessToken;
+    })().finally(() => {
+      this.inFlight = null;
+    });
+
+    return this.inFlight;
+  }
+}
+
+export class FakeTokenRefresher implements TokenRefresher {
+  calls = 0;
+  private shouldFail = false;
+  private readonly tokens: TokenStorage;
+
+  constructor(tokens: TokenStorage) { this.tokens = tokens; }
+  failNext() { this.shouldFail = true; }
+
+  async refresh(): Promise<string> {
+    this.calls += 1;
+    if (this.shouldFail) throw new RefreshFailedError();
+    const next = `refreshed-token-${this.calls}`;
+    this.tokens.set(next);
+    return next;
+  }
 }
 ```
 
-Guards against the loop:
-
-- **Retry exactly once.** If the retried request is still `401`, it falls through to the error branch; there's no recursion.
-- **`skipAuthRefresh`** on login/logout/refresh-style endpoints, where a 401 means "wrong credentials", not "expired token".
-- The refresh itself bypasses the client.
-
-`send` is the first half of the earlier `request` (build URL, headers, token, `fetch`, parse); `toApiError` is the second half (turn a non-OK response into an `ApiError`). Splitting them is a mechanical refactor of the client from 02. Because `send` reads the token from `tokenStore` each time, the retry automatically uses the new one.
-
-A caveat for retries: **a request with a stream or one-shot body can't always be re-sent.** JSON and `FormData` bodies are safe; they're rebuilt from your options each call.
-
-## When the refresh fails
-
-If the refresh token is expired, revoked, or the user logged out elsewhere, the session is over. The API client can't navigate or set React state itself, so it announces the event and the auth layer reacts:
-
+#### 2. `api/refreshing-client.ts` (Wraps `ApiClient` with 1x retry + `skipAuthRefresh`)
 ```ts
-// lib/api/auth-events.ts
-type Listener = () => void
-const listeners = new Set<Listener>()
-export const authEvents = {
-  on: (l: Listener) => { listeners.add(l); return () => listeners.delete(l) },
-  emit: () => listeners.forEach((l) => l()),
+import type { ApiClient, RequestOptions } from "./api-client";
+import type { AuthEventBus, TokenRefresher } from "./token-refresher";
+import { ApiError } from "../domain/api-error";
+
+export type RefreshRequestOptions = RequestOptions & { skipAuthRefresh?: boolean };
+
+export class RefreshingApiClient implements ApiClient {
+  private readonly inner: ApiClient;
+  private readonly refresher: TokenRefresher;
+  private readonly events: AuthEventBus;
+
+  constructor(inner: ApiClient, refresher: TokenRefresher, events: AuthEventBus) {
+    this.inner = inner;
+    this.refresher = refresher;
+    this.events = events;
+  }
+
+  private async withRefresh<T>(fn: () => Promise<T>, skip?: boolean): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && !skip) {
+        try {
+          await this.refresher.refresh();
+        } catch {
+          this.events.emitSessionExpired();
+          throw err;
+        }
+        return fn(); // Retry exactly once with updated TokenStorage
+      }
+      throw err;
+    }
+  }
+
+  get<T>(path: string, options?: RefreshRequestOptions) {
+    return this.withRefresh(() => this.inner.get<T>(path, options), options?.skipAuthRefresh);
+  }
+  post<T>(path: string, body?: unknown, options?: RefreshRequestOptions) {
+    return this.withRefresh(() => this.inner.post<T>(path, body, options), options?.skipAuthRefresh);
+  }
+  patch<T>(path: string, body?: unknown, options?: RefreshRequestOptions) {
+    return this.withRefresh(() => this.inner.patch<T>(path, body, options), options?.skipAuthRefresh);
+  }
+  delete<T = void>(path: string, options?: RefreshRequestOptions) {
+    return this.withRefresh(() => this.inner.delete<T>(path, options), options?.skipAuthRefresh);
+  }
+}
+```
+
+#### 3. `model/useSessionExpiryBridge.ts` & `ui/SessionExpiredBanner.tsx`
+```tsx
+// model/useSessionExpiryBridge.ts
+import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import type { AuthEventBus } from "../api/token-refresher";
+import type { TokenStorage } from "../api/auth-client";
+import type { AuthStore } from "../state/auth-store";
+
+export function useSessionExpiryBridge(deps: {
+  events: AuthEventBus;
+  tokens: TokenStorage;
+  authStore: AuthStore;
+}) {
+  const { events, tokens, authStore } = deps;
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return events.subscribe(() => {
+      tokens.set(null);
+      queryClient.clear();
+      authStore.setUnauthenticated();
+    });
+  }, [events, tokens, authStore, queryClient]);
 }
 ```
 
 ```tsx
-// in AuthProvider
-useEffect(() => authEvents.on(() => {
-  tokenStore.set(null)
-  queryClient.clear()
-  setState({ status: "unauthenticated" })
-}), [queryClient])
+// ui/SessionExpiredBanner.tsx — Pure UI: Props in, Events out
+type SessionExpiredBannerProps = {
+  isExpired: boolean;
+  onSignInAgain: () => void;
+};
+
+export function SessionExpiredBanner({ isExpired, onSignInAgain }: SessionExpiredBannerProps) {
+  if (!isExpired) return null;
+  return (
+    <div role="alert">
+      <p>Your session expired. Sign in again to continue.</p>
+      <button type="button" onClick={onSignInAgain}>Sign in</button>
+    </div>
+  );
+}
 ```
 
-[Route guards](../10-routing/04-route-protection.md) see `unauthenticated` and redirect to login (remembering the current location). Don't `window.location.href = "/login"`; a hard reload destroys all in-memory state and unsaved form data.
+```text
+Output:
+- 3 concurrent 401 responses -> SingleFlightRefresher executes 1 POST /auth/refresh; all 3 callers retry once and resolve.
+- Refresh returns 401 -> events.emitSessionExpired() -> tokens cleared, queryClient.clear(), AuthStore set to "unauthenticated".
+```
 
-## With axios
+---
 
-The same logic as an interceptor, using the same single-flight function:
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| No single-flight lock on refresh | N concurrent `401`s fire N refresh requests, triggering rotation-reuse revocation | Share one `inFlight` promise and reset in `.finally()` |
+| Calling `/auth/refresh` through the same `ApiClient` | A `401` from `/auth/refresh` triggers another refresh in an infinite loop | Use raw `fetch` (or an unintercepted client) inside `TokenRefresher` |
+| Retrying more than once | Recursive retries hammer the server when a token lacks permissions | Retry **at most once**, then throw the `401` `ApiError` |
+| Hard redirect `window.location.href = "/login"` | Destroys all React state and unsaved form input | Emit `sessionExpired`, transition `AuthStore` to `unauthenticated`, and let router guards navigate |
+| Storing refresh tokens in `localStorage` | Exposes long-lived credentials to XSS | Keep refresh tokens in `HttpOnly; Secure; SameSite=Lax` cookies |
+| Multi-tab rotation collision | Two tabs refresh with the same cookie simultaneously | Use server-side rotation grace windows or `navigator.locks.request("auth-refresh", ...)` |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+Because `SingleFlightRefresher` and `AuthEventBus` live outside React's Fiber tree in `api/`, concurrent `useQuery` hooks from different subtrees all share the same in-flight refresh promise without extra context renders. When refresh fails, `useSessionExpiryBridge` updates `AuthStore` (subscribed via `useSyncExternalStore`) and clears TanStack Query in one batched commit.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero extra dependencies**: `SingleFlightRefresher` and `navigator.locks` are native browser APIs.
+- **No wasted retries**: Single-flight ensures 10 parallel queries on page wake-up trigger exactly 1 refresh round trip instead of 10.
+- **React Compiler 1.0**: Automatically memoizes `onSignInAgain` callbacks in `model/` containers.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Render session-expiry notices in `role="alert"` so screen readers announce why work paused.
+- Avoid hard page reloads so users don't lose keyboard focus context or unsaved draft state; preserve the current path for post-login return.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **UI props-only test**: Render `<SessionExpiredBanner isExpired onSignInAgain={vi.fn()} />` and assert the alert and button click.
+2. **Single-flight unit test**: Mock slow `fetch` in `SingleFlightRefresher`, call `Promise.all([refresher.refresh(), refresher.refresh(), refresher.refresh()])`, and assert `fetch` was called **1 time**.
+3. **Bridge `renderHook` test**: Trigger `events.emitSessionExpired()` inside `renderHook(() => useSessionExpiryBridge(...))` and assert `tokens.get() === null`, `queryClient` is empty, and `authStore.getState().status === "unauthenticated"`.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Expiry callbacks outside React events were unbatched. | Upgrade to React 18+ for automatic batching. |
+| **React 18** | StrictMode double-mounts `useSessionExpiryBridge` `useEffect`. | Always return `events.subscribe(...)` cleanup. |
+| **React 19.3** | Compiler 1.0 + `useSyncExternalStore` + `navigator.locks` widely available. | Keep refresh mechanics in `api/` and bridge to `state/` via `model/`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Refresh token rotation**: Server issues a new `HttpOnly` refresh cookie on each `/auth/refresh` and invalidates the old one; single-flight prevents accidental false-positive reuse alarms.
+- **Cross-tab coordination**: Use `navigator.locks.request("auth-refresh", ...)` + `BroadcastChannel("auth")` so two tabs don't race on rotation and logout propagates across all tabs.
+- **Skip refresh on auth endpoints**: Pass `skipAuthRefresh: true` on `/auth/login` so a `401` (wrong password) never attempts a token refresh.
+
+---
+
+## 11. Real-World Case Study
+
+A collaborative analytics app experienced random user logouts every 15 minutes when dashboards mounted 6 parallel widgets. Each widget's `401` fired its own `/auth/refresh`, and the second request tripped the server's refresh-token reuse detector, revoking the entire session family. Wrapping `ApiClient` with `SingleFlightRefresher` and adding `navigator.locks` for multi-tab refreshes reduced refresh calls by 85% and eliminated false revocations.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is a "refresh stampede" and how do you prevent it?</summary>
+When multiple concurrent requests fail with 401 at once, each tries to refresh the token independently. Prevent it by caching a single in-flight promise (<code>this.inFlight ??= ...</code>) and clearing it in <code>.finally()</code>.
+</details>
+
+<details>
+<summary>2. Why must the refresh call bypass the main <code>ApiClient</code> 401 interceptor?</summary>
+If <code>/auth/refresh</code> returns 401 and goes through the same 401 handler, it will try to refresh itself infinitely.
+</details>
+
+<details>
+<summary>3. Why is <code>navigator.locks</code> useful with refresh token rotation across browser tabs?</summary>
+Tabs share the <code>HttpOnly</code> refresh cookie. Without cross-tab locking, two tabs refreshing simultaneously can cause the second tab to present an already-rotated token, triggering reuse revocation.
+</details>
+
+<details>
+<summary>4. Why should you avoid <code>window.location.href = "/login"</code> when refresh fails?</summary>
+A hard reload wipes all in-memory state and unsaved user work. Emit an event to transition <code>AuthStore</code> to <code>unauthenticated</code> and let the router guard redirect cleanly.
+</details>
+
+<details>
+<summary>5. Why retry a 401-failed request at most once?</summary>
+If the retried request with a brand-new token still returns 401, the issue is permissions or server rejection—retrying again would loop.
+</details>
+
+<details>
+<summary>6. What is the difference between reactive and proactive refresh?</summary>
+Reactive refreshes only when a request returns 401; proactive schedules a timer before JWT <code>exp</code>. Reactive is simpler and immune to background-tab timer throttling and clock skew.
+</details>
+
+<details>
+<summary>7. Why pass <code>skipAuthRefresh: true</code> on login requests?</summary>
+A 401 from <code>/auth/login</code> means invalid credentials, not an expired access token.
+</details>
+
+<details>
+<summary>8. What must happen in the UI/cache layer when refresh fails?</summary>
+Clear <code>TokenStorage</code>, call <code>queryClient.clear()</code> to drop private cached data, and set <code>AuthStore</code> to <code>unauthenticated</code>.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Single-flight promise wrapper</summary>
 
 ```ts
-http.interceptors.response.use(undefined, async (error) => {
-  const original = error.config
-  if (axios.isAxiosError(error) && error.response?.status === 401 && !original._retried && !original.skipAuthRefresh) {
-    original._retried = true                           // loop guard
-    try {
-      const token = await refreshAccessToken()         // shared promise
-      original.headers.Authorization = `Bearer ${token}`
-      return http(original)                            // replay
-    } catch {
-      authEvents.emit()
-    }
-  }
-  return Promise.reject(error)
-})
+export function createSingleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | null = null;
+  return () => {
+    pending ??= fn().finally(() => { pending = null; });
+    return pending;
+  };
+}
 ```
+</details>
 
-`_retried` is a custom flag you add to the request config (extend the axios types to declare it in TypeScript). The refresh call should use a **separate axios instance or `fetch`** with no response interceptor.
-
-## Refresh token rotation
-
-Best practice on the server: every refresh returns a **new** refresh token and invalidates the old one. If an old token is ever reused, the server knows it was stolen and revokes the whole family. Frontend implications:
-
-- You don't manage the refresh token (it's an `HttpOnly` cookie); you only call `/auth/refresh`.
-- **Races now matter more.** Two refresh calls with the same cookie can make the second one look like token reuse. Single-flight within a tab is mandatory.
-
-## Multiple tabs
-
-Each tab has its own in-memory access token and its own `refreshPromise`, but they **share the refresh cookie**. With rotation, two tabs refreshing at the same instant can collide: one succeeds, and the other presents an already-rotated token.
-
-Mitigations:
-
-- **Server-side grace window**: briefly accept the previous refresh token after rotation (many auth servers support this).
-- **Coordinate across tabs** with the Web Locks API so only one tab refreshes at a time:
+<details>
+<summary>Exercise 2 (Easy): Guard against retrying <code>/auth/login</code></summary>
 
 ```ts
-const token = await navigator.locks.request("auth-refresh", () => refreshAccessToken())
+export function shouldAttemptRefresh(status: number, skipAuthRefresh?: boolean): boolean {
+  return status === 401 && !skipAuthRefresh;
+}
 ```
+</details>
 
-  (After acquiring the lock, a robust implementation checks whether another tab already refreshed, for instance by sharing the new token through `BroadcastChannel`.)
-- **Logout everywhere**: broadcast on a `BroadcastChannel("auth")` so other tabs clear their state when one logs out.
+<details>
+<summary>Exercise 3 (Medium): Cross-tab lock using <code>navigator.locks</code></summary>
 
-For most apps, a server grace window plus `BroadcastChannel` logout sync is enough.
+```ts
+export async function refreshWithTabLock(refreshFn: () => Promise<string>): Promise<string> {
+  if (!("locks" in navigator)) return refreshFn();
+  return navigator.locks.request("auth-refresh", () => refreshFn());
+}
+```
+</details>
 
-## Page load: the first refresh
+<details>
+<summary>Exercise 4 (Medium): Multi-tab logout sync with <code>BroadcastChannel</code></summary>
 
-On a fresh page load the in-memory token is gone, so the bootstrap in [03](./03-authentication.md#auth-state-in-react) calls refresh once. While it's pending the auth status is `loading`, and guards show a spinner. If you also have loaders or queries firing at that moment, they'll hit `401`s and join the same single-flight refresh, which is exactly why the shared promise matters. A cleaner approach: don't render the authenticated app (or start its queries) until the bootstrap settles.
+```ts
+export function createLogoutSync(onRemoteLogout: () => void) {
+  const channel = new BroadcastChannel("auth");
+  channel.onmessage = (e) => {
+    if (e.data === "logout") onRemoteLogout();
+  };
+  return {
+    broadcastLogout: () => channel.postMessage("logout"),
+    close: () => channel.close(),
+  };
+}
+```
+</details>
 
-## Debugging
+<details>
+<summary>Exercise 5 (Hard): Vitest test verifying single-flight deduplication</summary>
 
-- **Refresh storm in the network tab** → no single-flight, or the refresh request goes through the interceptor.
-- **Endless redirect to login** → bootstrap treated as logged out too early, or the guard ignores `loading`.
-- **Works for 15 minutes, then everything 401s** → refresh isn't wired to the right status code (some APIs use `403` or a custom code for expiry), or cookies aren't sent (`credentials: "include"`, `SameSite`, CORS).
-- **Cookie not stored** → `Secure` on plain HTTP, `SameSite=None` without `Secure`, or a CORS wildcard with credentials.
-- **Intermittent logouts with multiple tabs** → rotation races; see above.
-- **Laptop wakes from sleep and requests fail** → expected; the reactive flow recovers on the first `401`.
+```ts
+import { describe, expect, it, vi } from "vitest";
+import { createSingleFlight } from "./single-flight";
 
-## Common mistakes
+describe("single-flight refresh", () => {
+  it("runs underlying refresh once for concurrent callers", async () => {
+    const spy = vi.fn(async () => "new-token");
+    const refresh = createSingleFlight(spy);
+    const results = await Promise.all([refresh(), refresh(), refresh()]);
+    expect(results).toEqual(["new-token", "new-token", "new-token"]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+```
+</details>
 
-- **No single-flight**, so N concurrent 401s trigger N refreshes (and rotation reuse errors).
-- **Refresh request through the same interceptor/client**, causing a loop.
-- **Retrying more than once**, or recursing.
-- **Refreshing on every non-2xx**, rather than specifically on expiry-related `401`s.
-- **Hard redirects on session expiry**, wiping app state.
-- **Forgetting to clear the query cache** when the refresh fails.
-- **Reading the refresh token from JavaScript.** If you can, it isn't `HttpOnly`.
-- **Retrying non-idempotent requests blindly** if the first attempt might have partially succeeded. (A `401` means the server rejected it before processing, so a single retry is safe.)
-- **Putting the refresh token in `localStorage`** for convenience, which undoes the point of the pattern.
+<details>
+<summary>Exercise 6 (Hard): Test <code>RefreshingApiClient</code> 401 -> refresh -> retry once</summary>
 
-## Quick summary
+```ts
+import { describe, expect, it } from "vitest";
+import { RefreshingApiClient } from "../api/refreshing-client";
+import { createAuthEventBus, FakeTokenRefresher } from "../api/token-refresher";
+import { MemoryTokenStorage } from "../api/auth-client";
+import { ApiError } from "../domain/api-error";
 
-- Short-lived access token + long-lived refresh token = security without constant logins.
-- Refresh **reactively**: on `401`, refresh once, retry once.
-- **Single-flight** the refresh with a shared promise; the refresh call bypasses the client's own 401 handling.
-- On refresh failure, clear tokens and cache and let the auth layer redirect (no hard reload).
-- Rotation and multiple tabs need a server grace window and/or cross-tab coordination.
-- Gate the app on the initial session bootstrap.
+describe("RefreshingApiClient", () => {
+  it("refreshes and retries once on 401", async () => {
+    const tokens = new MemoryTokenStorage();
+    let attempts = 0;
+    const inner = {
+      get: async <T>() => {
+        attempts += 1;
+        if (attempts === 1) throw new ApiError({ status: 401, message: "Expired" });
+        return { ok: true } as T;
+      },
+      post: async <T>() => ({} as T),
+      patch: async <T>() => ({} as T),
+      delete: async <T>() => undefined as T,
+    };
+    const client = new RefreshingApiClient(inner, new FakeTokenRefresher(tokens), createAuthEventBus());
+    await expect(client.get("/me")).resolves.toEqual({ ok: true });
+    expect(attempts).toBe(2);
+    expect(tokens.get()).toBe("refreshed-token-1");
+  });
+});
+```
+</details>
 
-## Next
+---
 
-[05 — API error handling](./05-api-error-handling.md)
+**Navigation:** [← Previous: Authentication](./03-authentication.md) | [Module Index](./README.md) | [Next: API Error Handling →](./05-api-error-handling.md)

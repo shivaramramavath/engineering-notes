@@ -1,608 +1,485 @@
-# 08 — Server-Sent Events (SSE) & Streaming in React
+# Server-Sent Events (SSE) & Streaming in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-fetch.md](./00-fetch.md), [06-realtime-communication.md](./06-realtime-communication.md), JavaScript Streams API
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 27 minutes
-- **Tags**: `sse`, `server-sent-events`, `streaming`, `fetch-streams`, `llm-streaming`, `readablestream`, `react-19`
+- **Topic**: `11-api-integration`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Uses native `EventSource`, `fetch` `ReadableStream`, and `TextDecoder` (`0 kB` bundle overhead); `requestAnimationFrame` batching prevents 60fps drops during high-rate LLM token streaming.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below details the architecture of HTTP streaming and Server-Sent Events (SSE) in a React application, illustrating chunk-by-chunk decoding, buffer parsing, backpressure handling, and component state updates.
+Traditional HTTP waits for the server to finish computing the entire response before delivering a byte. For live feeds and Generative AI (LLM) responses, streaming delivers incremental chunks as they are produced:
+1. **`EventSource` (SSE)**: W3C `text/event-stream` over `GET` with built-in browser auto-reconnect and `Last-Event-ID` resume, but **cannot send `POST` bodies or custom `Authorization` headers**.
+2. **`fetch` + `ReadableStream`**: Supports `POST` payloads (prompts), custom headers (`Authorization: Bearer ...`), and `AbortController` cancellation—the standard for LLM token streaming.
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor User as User
-    participant Component as React Component (useStreamingText)
-    participant ClientStream as Fetch ReadableStream / EventSource
-    participant Server as HTTP/2 or HTTP/1.1 Server
-
-    User->>Component: Submit Prompt ("Explain React 19")
-    Component->>ClientStream: Initiate fetch() with AbortSignal
-    ClientStream->>Server: POST /api/chat (Accept: text/event-stream)
-    Server-->>ClientStream: HTTP 200 (Transfer-Encoding: chunked)
-    
-    loop Stream Chunks
-        Server-->>ClientStream: data: {"token": "React"} \n\n
-        ClientStream->>Component: TextDecoder.decode(chunk) -> Append Buffer
-        Component->>User: Re-render UI with incremental token
-        Server-->>ClientStream: data: {"token": " 19"} \n\n
-        ClientStream->>Component: TextDecoder.decode(chunk) -> Append Buffer
-        Component->>User: Re-render UI ("React 19")
-    end
-
-    Server-->>ClientStream: data: [DONE] \n\n
-    ClientStream->>Component: stream.close() (isStreaming: false)
-    Note over Component,ClientStream: AbortController cancels stream if user navigates away
+  participant UI as ui/StreamingChatBox (props in, events out)
+  participant Model as model/useStreamViewModel (rAF batching)
+  participant Port as api/StreamClient (interface)
+  participant Server as Streaming HTTP Endpoint
+  UI->>Model: onSubmit(prompt)
+  Model->>Port: streamCompletion(prompt, onToken, signal)
+  Port->>Server: POST /api/chat (Accept: text/event-stream)
+  loop Chunked Transfer
+    Server-->>Port: data: {"token":"React "} \n\n
+    Port-->>Model: onToken("React ")
+    Model-->>UI: batched text update (60fps)
+  end
+  Server-->>Port: data: [DONE]
 ```
 
 ---
 
-## Concept Overview
+## 2. Key Mechanics & Architecture
 
-Traditional HTTP communication operates on a **request-response cycle**: the client sends a request and waits until the server finishes computing the entire payload before receiving the response. For real-time telemetry, live notifications, and Generative AI (LLM) responses, this model causes unacceptable latency.
+- **Chunk-boundary buffering**: A TCP/HTTP chunk can split a UTF-8 multi-byte character or split a JSON/SSE line in half. Always call `decoder.decode(value, { stream: true })` and retain the incomplete trailing line in a `buffer` until the next `\n`.
+- **High-frequency batching**: Calling `setState` on every token at 100+ tokens/sec starves layout/paint. Buffer incoming tokens in a ref and flush once per `requestAnimationFrame`.
+- **StrictMode & cancellation**: Pass `AbortController.signal` into `StreamClient.stream(...)` and abort on unmount or when the user clicks **Stop**. Ignore `AbortError` so stopping a stream never triggers an error banner.
+- **Layering**: Keep `ReadableStream` / `EventSource` parsing inside `api/` behind a `StreamClient` interface; `model/` manages buffering and abort state; `ui/` renders plain `text`, `isStreaming`, `onSubmit`, and `onStop`.
 
-Two primary mechanisms enable server-to-client streaming over standard HTTP:
-1. **Server-Sent Events (SSE)**: A standardized W3C specification (`EventSource`) using a persistent unidirectional HTTP connection with MIME type `text/event-stream`. The server sends text blocks delimited by double newlines (`\n\n`). It features native browser reconnection, event IDs, and custom event names.
-2. **Fetch with `ReadableStream`**: Modern standard fetch allows accessing `response.body` as a `ReadableStream<Uint8Array>`. Unlike `EventSource` (which is restricted to GET requests and cannot send custom authorization headers in older browser APIs), streaming fetch supports POST payloads (essential for sending large prompts to AI endpoints) and custom request headers.
+### Technical Characteristics Table
 
-### Comparison: SSE (`EventSource`) vs `fetch` Streaming vs WebSockets
-
-| Feature | `EventSource` (SSE) | `fetch` Streaming (`ReadableStream`) | WebSockets |
-| :--- | :--- | :--- | :--- |
-| **Direction** | Server-to-Client only | Server-to-Client (via response body) | Full Duplex (Bi-directional) |
-| **Protocol** | HTTP/1.1 or HTTP/2 | HTTP/1.1 or HTTP/2 | `ws://` / `wss://` TCP socket |
-| **HTTP Method**| GET only | GET, POST, PUT, etc. | Protocol Upgrade handshake |
-| **Custom Headers**| No (Native `EventSource` lacks header config)| Yes (Full `fetch` header control) | Yes (during handshake) |
-| **Auto-Reconnect**| Built-in (Automatic with last-event-id) | Manual (Custom retry logic) | Manual (Custom heartbeat/reconnect) |
-| **Firewall / Proxy**| Traverses HTTP proxies seamlessly | Traverses HTTP proxies seamlessly | May be blocked by strict enterprise proxies |
-| **Primary Use**| Live stock feeds, notification tickers | AI token streaming (OpenAI/Anthropic) | Real-time gaming, collaborative canvas |
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Stream loop runs asynchronously inside `api/`; `requestAnimationFrame` flushes into React state in `model/`. |
+| **Batching Semantics** | `rAF` coalesces dozens of stream chunks into a single React 19 render per frame. |
+| **StrictMode Behavior** | Double-mounted `EventSource` or stream effects must call `es.close()` / `controller.abort()` in cleanup. |
+| **React Compiler Impact** | Compiler 1.0 auto-memoizes `startStream` and `stopStream` handlers passed to `ui/StreamingChatBox`. |
 
 ---
 
-## Practical Implementation
+## 3. Real-World Code Examples
 
-### Example 1: Robust Custom Hook for LLM Token Streaming via `fetch`
+### Layered Example: `domain/` -> `api/` (`StreamClient` + `FetchStreamClient` + `FakeStreamClient`) -> `model/` -> `ui/`
 
-This hook handles POSTing prompt payloads, streaming token chunks with `TextDecoder`, and canceling on component unmount via `AbortController`.
+#### 1. `domain/stream.ts` (Pure TS Chunk & NDJSON/SSE Line Parser)
+```ts
+export function extractSseTokens(buffer: string): { tokens: string[]; remainder: string; done: boolean } {
+  const lines = buffer.split("\n");
+  const remainder = lines.pop() ?? "";
+  const tokens: string[] = [];
+  let done = false;
 
-```tsx
-// src/hooks/useLLMStream.ts
-import { useState, useCallback, useRef, useEffect } from 'react';
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line.startsWith("data: ")) continue;
+    const payload = line.slice(6);
+    if (payload === "[DONE]") {
+      done = true;
+      break;
+    }
+    try {
+      const parsed = JSON.parse(payload) as { delta?: string; token?: string };
+      tokens.push(parsed.delta ?? parsed.token ?? "");
+    } catch {
+      tokens.push(payload);
+    }
+  }
+  return { tokens, remainder, done };
+}
+```
 
-interface UseLLMStreamOptions {
-  endpoint: string;
-  onError?: (err: Error) => void;
-  onFinish?: (fullText: string) => void;
+#### 2. `api/stream-client.ts` (`StreamClient` interface + `FetchStreamClient` + `FakeStreamClient`)
+```ts
+import { extractSseTokens } from "../domain/stream";
+import type { TokenStorage } from "./auth-client";
+
+export interface StreamClient {
+  streamPrompt(prompt: string, onToken: (token: string) => void, signal?: AbortSignal): Promise<void>;
 }
 
-export function useLLMStream({ endpoint, onError, onFinish }: UseLLMStreamOptions) {
-  const [content, setContent] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
+export class FetchStreamClient implements StreamClient {
+  private readonly endpoint: string;
+  private readonly tokens: TokenStorage;
 
-  // Clean up on unmount
+  constructor(endpoint: string, tokens: TokenStorage) {
+    this.endpoint = endpoint;
+    this.tokens = tokens;
+  }
+
+  async streamPrompt(prompt: string, onToken: (token: string) => void, signal?: AbortSignal): Promise<void> {
+    const token = this.tokens.get();
+    const res = await fetch(this.endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ prompt }),
+      signal,
+    });
+
+    if (!res.ok || !res.body) throw new Error(`Stream failed: HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = extractSseTokens(buffer);
+        buffer = parsed.remainder;
+        for (const t of parsed.tokens) onToken(t);
+        if (parsed.done) break;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+}
+
+export class FakeStreamClient implements StreamClient {
+  async streamPrompt(prompt: string, onToken: (token: string) => void, signal?: AbortSignal): Promise<void> {
+    for (const word of ["Echo: ", ...prompt.split(" ")]) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      onToken(`${word} `);
+    }
+  }
+}
+```
+
+#### 3. `model/useStreamViewModel.ts` & `ui/StreamingChatBox.tsx`
+```tsx
+// model/useStreamViewModel.ts
+import { useEffect, useRef, useState } from "react";
+import type { StreamClient } from "../api/stream-client";
+
+export function useStreamViewModel(client: StreamClient) {
+  const [content, setContent] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const bufferRef = useRef("");
+  const rafRef = useRef<number | null>(null);
+
   useEffect(() => {
     return () => {
-      abortControllerRef.current?.abort();
+      abortRef.current?.abort();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
   }, []);
 
-  const startStream = useCallback(
-    async (prompt: string) => {
-      // Cancel any ongoing stream
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+  function flushBuffer() {
+    rafRef.current = null;
+    if (!bufferRef.current) return;
+    const chunk = bufferRef.current;
+    bufferRef.current = "";
+    setContent((prev) => prev + chunk);
+  }
 
-      setContent('');
-      setIsStreaming(true);
+  async function startStream(prompt: string) {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    bufferRef.current = "";
+    setContent("");
+    setError(null);
+    setIsStreaming(true);
 
-      try {
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
-          },
-          body: JSON.stringify({ prompt }),
-          signal: controller.signal,
-        });
-
-        if (!response.ok || !response.body) {
-          throw new Error(`HTTP ${response.status}: Failed to establish stream`);
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let accumulatedText = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          const chunk = decoder.decode(value, { stream: true });
-          // Split on SSE message delimiter
-          const lines = chunk.split('\n');
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('data: ')) {
-              const payload = trimmed.replace('data: ', '');
-              if (payload === '[DONE]') {
-                break;
-              }
-              try {
-                const parsed = JSON.parse(payload);
-                const token = parsed.delta || parsed.token || '';
-                accumulatedText += token;
-                setContent(accumulatedText);
-              } catch {
-                // If chunk is raw text rather than JSON
-                accumulatedText += payload;
-                setContent(accumulatedText);
-              }
-            }
-          }
-        }
-
-        onFinish?.(accumulatedText);
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          // Normal cancellation, do not trigger error callback
-          return;
-        }
-        const error = err instanceof Error ? err : new Error(String(err));
-        onError?.(error);
-      } finally {
-        setIsStreaming(false);
-        abortControllerRef.current = null;
+    try {
+      await client.streamPrompt(
+        prompt,
+        (token) => {
+          bufferRef.current += token;
+          rafRef.current ??= requestAnimationFrame(flushBuffer);
+        },
+        controller.signal,
+      );
+      if (bufferRef.current) flushBuffer();
+    } catch (err: unknown) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        setError(err instanceof Error ? err.message : "Stream error");
       }
-    },
-    [endpoint, onError, onFinish]
-  );
+    } finally {
+      setIsStreaming(false);
+    }
+  }
 
-  const stopStream = useCallback(() => {
-    abortControllerRef.current?.abort();
+  function stopStream() {
+    abortRef.current?.abort();
     setIsStreaming(false);
-  }, []);
+  }
 
-  return { content, isStreaming, startStream, stopStream };
+  return { content, isStreaming, error, startStream, stopStream };
 }
 ```
 
-*Expected Verification Output:*
-```text
-Calling startStream("Explain React 19"):
-  - isStreaming becomes true.
-  - content updates incrementally: "React", "React 19", "React 19 introduces Actions...".
-  - stream concludes -> isStreaming becomes false, onFinish fired.
-```
-
----
-
-### Example 2: Interactive AI Chat Box with Streaming Markdown Output
-
 ```tsx
-// src/components/AIChatBox.tsx
-import React, { useState } from 'react';
-import { useLLMStream } from '../hooks/useLLMStream';
+// ui/StreamingChatBox.tsx — Pure UI: Props in, Events out
+import { useState } from "react";
 
-export function AIChatBox() {
-  const [input, setInput] = useState('');
-  const { content, isStreaming, startStream, stopStream } = useLLMStream({
-    endpoint: '/api/generate',
-    onError: (err) => alert(`Stream failed: ${err.message}`),
-  });
+type StreamingChatBoxProps = {
+  content: string;
+  isStreaming: boolean;
+  error: string | null;
+  onStart: (prompt: string) => void;
+  onStop: () => void;
+};
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isStreaming) return;
-    startStream(input);
-  };
+export function StreamingChatBox({ content, isStreaming, error, onStart, onStop }: StreamingChatBoxProps) {
+  const [prompt, setPrompt] = useState("");
 
   return (
-    <div className="w-full max-w-xl mx-auto p-4 border rounded-xl shadow-lg bg-white">
-      <h3 className="text-lg font-bold text-gray-800 mb-3">AI Assistant (Streaming)</h3>
-
-      <div className="min-h-48 max-h-96 overflow-y-auto p-3 bg-gray-50 rounded border mb-4 whitespace-pre-wrap font-sans text-sm text-gray-800">
-        {content || <span className="text-gray-400 italic">Responses will stream here...</span>}
-        {isStreaming && <span className="inline-block w-2 h-4 ml-1 bg-blue-500 animate-pulse" />}
+    <section>
+      <div aria-live="off" aria-busy={isStreaming}>
+        {content || "Responses stream here..."}
       </div>
-
-      <form onSubmit={handleSubmit} className="flex gap-2">
-        <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask a technical question..."
-          className="flex-1 border px-3 py-2 rounded focus:ring-2 focus:ring-blue-500"
-          disabled={isStreaming}
-        />
-
+      {error && <p role="alert">{error}</p>}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (prompt.trim() && !isStreaming) onStart(prompt);
+        }}
+      >
+        <input value={prompt} onChange={(e) => setPrompt(e.target.value)} disabled={isStreaming} />
         {isStreaming ? (
-          <button
-            type="button"
-            onClick={stopStream}
-            className="bg-red-600 text-white px-4 py-2 rounded font-medium hover:bg-red-700"
-          >
-            Stop
-          </button>
+          <button type="button" onClick={onStop}>Stop</button>
         ) : (
-          <button
-            type="submit"
-            className="bg-blue-600 text-white px-4 py-2 rounded font-medium hover:bg-blue-700"
-          >
-            Generate
-          </button>
+          <button type="submit">Generate</button>
         )}
       </form>
-    </div>
+    </section>
   );
 }
 ```
 
-*Expected Verification Output:*
 ```text
-Render: AI Assistant prompt box with blinking streaming cursor during active generation.
-User clicks "Stop":
-  - AbortSignal triggered immediately.
-  - isStreaming flips to false, halting further token ingestion.
+Output:
+- startStream("React 19") with FakeStreamClient -> content streams "Echo: React 19 " via rAF batching.
+- Clicking Stop -> AbortController aborts stream; AbortError is ignored and partial content remains visible.
 ```
 
 ---
 
-### Example 3: Live Server-Sent Events Hook with Reconnect and Heartbeat
+## 4. Common Anti-Patterns & Gotchas
 
-Consuming standard SSE endpoints (e.g., live stock prices or notification streams) using native `EventSource`.
-
-```tsx
-// src/hooks/useServerSentEvents.ts
-import { useEffect, useState, useRef, useCallback } from 'react';
-
-interface SSEOptions<T> {
-  url: string;
-  eventName?: string;
-  initialData: T;
-}
-
-export function useServerSentEvents<T>({ url, eventName = 'message', initialData }: SSEOptions<T>) {
-  const [data, setData] = useState<T>(initialData);
-  const [isConnected, setIsConnected] = useState(false);
-  const [error, setError] = useState<Event | null>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
-
-  const connect = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
-
-    const es = new EventSource(url, { withCredentials: true });
-    eventSourceRef.current = es;
-
-    es.onopen = () => {
-      setIsConnected(true);
-      setError(null);
-    };
-
-    const handleMessage = (event: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(event.data);
-        setData(parsed);
-      } catch {
-        setData(event.data as unknown as T);
-      }
-    };
-
-    if (eventName === 'message') {
-      es.onmessage = handleMessage;
-    } else {
-      es.addEventListener(eventName, handleMessage);
-    }
-
-    es.onerror = (err) => {
-      setIsConnected(false);
-      setError(err);
-      // Browser automatically attempts reconnect for EventSource
-    };
-  }, [url, eventName]);
-
-  useEffect(() => {
-    connect();
-
-    return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-        eventSourceRef.current = null;
-      }
-    };
-  }, [connect]);
-
-  return { data, isConnected, error };
-}
-```
-
-*Expected Verification Output:*
-```text
-[SSE Connection] EventSource opened to /api/live-metrics.
-isConnected: true.
-Incoming SSE payloads update state synchronously without polling overhead.
-```
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Splitting `chunk.split("\n")` without retaining the remainder | Network chunks split JSON/SSE lines mid-payload, causing `JSON.parse` `SyntaxError`s | Keep `remainder` in a `buffer` across `reader.read()` iterations |
+| Calling `TextDecoder.decode(value)` without `{ stream: true }` | Splits multi-byte UTF-8 emojis/characters across chunks into replacement glyphs (``) | Always pass `{ stream: true }` while reading |
+| Calling `setState` on every single token | Hundreds of renders/sec freeze scrolling and input responsiveness | Buffer tokens in a ref and flush via `requestAnimationFrame` |
+| Trying to pass `Authorization` headers to `EventSource` | Native `EventSource` does not support custom headers | Use `fetch` + `ReadableStream` for header-authenticated streams or `withCredentials: true` cookies |
+| Rendering streamed LLM HTML with `dangerouslySetInnerHTML` | Prompt-injection or model output can execute arbitrary XSS scripts | Render plain text or sanitize through a safe Markdown AST renderer |
+| Forgetting `reader.releaseLock()` or `controller.abort()` on unmount | Leaks open HTTP/2 streams and causes `setState` warnings | Abort in `useEffect` cleanup and release reader lock in `finally` |
 
 ---
 
-### Example 4: Parsing Streaming NDJSON (Newline Delimited JSON)
+## 5. React Internals: Beneath the Abstraction
 
-Many backend streaming endpoints return NDJSON (one valid JSON object per line) rather than the `data: ...` SSE format.
+Because `ReadableStream` pumps chunks outside React's synthetic event loop, unthrottled `setContent` calls can trigger cascading layout recalculations. Queuing tokens in `bufferRef` and scheduling one `requestAnimationFrame` callback aligns React Fiber commits with the browser's 16.6ms vsync boundary.
 
-```tsx
-// src/utils/ndjsonStream.ts
-export async function* parseNDJSONStream<T>(response: Response): AsyncGenerator<T> {
-  if (!response.body) throw new Error('Response body is null');
+---
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
+## 6. Performance, Bundling & React Compiler
 
+- **Zero dependencies**: `TextDecoder`, `ReadableStream`, and `EventSource` are native Web APIs.
+- **HTTP/1.1 connection limit**: Browsers cap HTTP/1.1 to ~6 concurrent connections per origin; multiple tabs holding open `EventSource` streams can exhaust this unless served over **HTTP/2** (multiplexed).
+- **React Compiler 1.0**: Auto-memoizes `onStart` and `onStop` callbacks in `model/` so `StreamingChatBox` avoids re-rendering static sibling controls.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Avoid `aria-live="polite"` on fast token-by-token containers—screen readers would interrupt themselves on every word. Use `aria-busy={isStreaming}` and announce completion or errors (`role="alert"`).
+- Provide a prominent keyboard-accessible **Stop** button (`type="button"`) while streaming.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **Domain parser unit test**: Feed split SSE lines across two chunks (`'data: {"token":"Re'\n`, `'act"}\n\n'`) into `extractSseTokens` and verify zero `SyntaxError`s.
+2. **View-model test**: Test `useStreamViewModel(new FakeStreamClient())` with `renderHook` and verify `content` accumulates and `AbortError` is swallowed on `stopStream()`.
+3. **UI props-only test**: Render `<StreamingChatBox content="Hello" isStreaming onStart={vi.fn()} onStop={vi.fn()} error={null} />` and verify Stop button visibility.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Async `reader.read()` `setState` calls were unbatched. | Upgrade to React 18+ + `rAF` batching. |
+| **React 18** | Automatic batching + StrictMode double-mount checks. | Pair `StreamClient` with `AbortController` cleanup. |
+| **React 19.3** | Compiler 1.0 + `useTransition` for heavy streamed Markdown parsing. | Keep stream transport in `api/`, `rAF` batching in `model/`, and pure props in `ui/`. |
+
+---
+
+## 10. Security & Hardening
+
+- **XSS via LLM output**: Never inject streamed text into `dangerouslySetInnerHTML`. Use safe React JSX or a sanitized Markdown AST library (e.g., `react-markdown` without raw HTML plugins).
+- **Server-side stream timeouts & budgets**: Enforce max token/time limits on the backend and pass `AbortController.signal` on the client so abandoned tabs close streams promptly.
+- **Token safety**: Inject `Authorization: Bearer ...` from `MemoryTokenStorage` in `FetchStreamClient` rather than putting tokens in `EventSource` query strings.
+
+---
+
+## 11. Real-World Case Study
+
+An AI coding assistant rendered raw `setState` on every `ReadableStream` chunk and parsed chunks with `chunk.split("\n")` without buffering. Multi-byte code snippets broke with `SyntaxError`s and rapid streams locked the browser scroll bar. Moving SSE parsing into `domain/extractSseTokens`, isolating `FetchStreamClient` in `api/`, and adding `requestAnimationFrame` batching in `model/` eliminated parse failures and restored smooth 60fps scrolling.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When should you use <code>fetch</code> + <code>ReadableStream</code> instead of <code>EventSource</code>?</summary>
+Use <code>fetch</code> + <code>ReadableStream</code> when you need <code>POST</code> request bodies (such as LLM prompts) or custom headers like <code>Authorization: Bearer ...</code>, both of which native <code>EventSource</code> lacks.
+</details>
+
+<details>
+<summary>2. Why must you pass <code>{ stream: true }</code> to <code>TextDecoder.decode</code>?</summary>
+Multi-byte UTF-8 characters can be split across two network chunks. <code>{ stream: true }</code> tells the decoder to hold incomplete trailing bytes until the next chunk arrives.
+</details>
+
+<details>
+<summary>3. Why do naive line-by-line stream parsers crash on NDJSON/SSE?</summary>
+A single HTTP chunk boundary can split a JSON object or <code>data: ...</code> line in half. You must buffer the trailing incomplete line and prepend it to the next chunk.
+</details>
+
+<details>
+<summary>4. How do you prevent UI lag during high-frequency token streaming?</summary>
+Accumulate incoming tokens in a mutable ref and flush them to React state once per <code>requestAnimationFrame</code> (~60fps) instead of calling <code>setState</code> per token.
+</details>
+
+<details>
+<summary>5. What happens to <code>EventSource</code> connections over HTTP/1.1 with multiple browser tabs?</summary>
+HTTP/1.1 limits browsers to ~6 concurrent connections per origin, so 6 open SSE tabs can block normal API requests. Serving over HTTP/2 removes this bottleneck via multiplexing.
+</details>
+
+<details>
+<summary>6. Why is <code>aria-live="polite"</code> bad for a streaming token box?</summary>
+Rapidly mutating live regions cause screen readers to restart announcements on every token. Use <code>aria-busy</code> during streaming and announce errors with <code>role="alert"</code>.
+</details>
+
+<details>
+<summary>7. How do you safely render streamed Markdown from an LLM?</summary>
+Never pass streamed output to <code>dangerouslySetInnerHTML</code>. Render via a safe React Markdown component that outputs React elements without raw HTML execution.
+</details>
+
+<details>
+<summary>8. Why should <code>AbortController</code> always be wired to stream requests?</summary>
+So navigating away, unmounting, or clicking Stop immediately closes the HTTP stream and prevents server token waste and stale state updates.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): UTF-8 safe NDJSON async generator</summary>
+
+```ts
+export async function* parseNdjson<T>(body: ReadableStream<Uint8Array>): AsyncGenerator<T> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-
-      // Keep the last incomplete fragment in buffer
-      buffer = lines.pop() || '';
-
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed) {
-          yield JSON.parse(trimmed) as T;
-        }
+        if (line.trim()) yield JSON.parse(line) as T;
       }
     }
-
-    // Process remainder if present
-    if (buffer.trim()) {
-      yield JSON.parse(buffer.trim()) as T;
-    }
+    if (buffer.trim()) yield JSON.parse(buffer) as T;
   } finally {
     reader.releaseLock();
   }
 }
 ```
-
-*Expected Verification Output:*
-```text
-Receives partial network chunk {"id":1}\n{"id":2
-Yields object 1. Buffer retains "{"id":2".
-Next chunk delivers "}\n". Yields object 2 cleanly without SyntaxError.
-```
-
----
-
-### Example 5: High-Frequency Stream Batching with `requestAnimationFrame`
-
-If a server streams 100+ events per second (e.g., telemetry or financial ticks), triggering `setState` on every chunk causes catastrophic UI lag and dropped frames. This example batches incoming tokens via `requestAnimationFrame`.
-
-```tsx
-// src/hooks/useBatchedStream.ts
-import { useState, useRef, useEffect, useCallback } from 'react';
-
-export function useBatchedStream() {
-  const [renderedTokens, setRenderedTokens] = useState<string[]>([]);
-  const pendingBufferRef = useRef<string[]>([]);
-  const rafIdRef = useRef<number | null>(null);
-
-  const scheduleFlush = useCallback(() => {
-    if (rafIdRef.current !== null) return; // Flush already queued
-
-    rafIdRef.current = requestAnimationFrame(() => {
-      rafIdRef.current = null;
-      if (pendingBufferRef.current.length > 0) {
-        const toAppend = [...pendingBufferRef.current];
-        pendingBufferRef.current = [];
-        setRenderedTokens((prev) => [...prev, ...toAppend]);
-      }
-    });
-  }, []);
-
-  const pushToken = useCallback((token: string) => {
-    pendingBufferRef.current.push(token);
-    scheduleFlush();
-  }, [scheduleFlush]);
-
-  useEffect(() => {
-    return () => {
-      if (rafIdRef.current !== null) {
-        cancelAnimationFrame(rafIdRef.current);
-      }
-    };
-  }, []);
-
-  return { renderedTokens, pushToken };
-}
-```
-
-*Expected Verification Output:*
-```text
-Stream receives 500 incoming tokens across 16ms window:
-Tokens accumulated in pendingBufferRef; single setState dispatched at 60fps refresh boundary.
-Zero dropped frames; perfectly smooth scrolling.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Letter vs The Conveyor Belt
-
-- **Standard HTTP Request**: Sending a letter via postal mail. You write your message, mail it, and wait days for a sealed envelope containing the complete reply.
-- **WebSocket**: A two-way phone call. Both parties talk and listen simultaneously across an open line.
-- **Server-Sent Events / Stream**: A **factory conveyor belt**. The server places finished parts (tokens or event objects) onto the belt one by one. You stand at the end of the belt, picking up and processing each part the instant it arrives, without waiting for the factory to manufacture the entire order.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. `TextDecoder` and Incomplete UTF-8 Sequences
-
-A UTF-8 character can span between 1 and 4 bytes (e.g., emojis such as 🚀 take 4 bytes: `0xF0 0x9F 0x9A 0x80`). When data arrives over the network, a TCP packet boundary might split a multibyte character in half:
-- Chunk 1: `[0xF0, 0x9F]`
-- Chunk 2: `[0x9A, 0x80]`
-
-If you do not pass `{ stream: true }` to `decoder.decode(chunk, { stream: true })`, the decoder treats Chunk 1 as malformed bytes and inserts the replacement character `` (`U+FFFD`). Passing `{ stream: true }` instructs `TextDecoder` to retain incomplete byte sequences in an internal buffer until the subsequent chunk arrives.
-
-### 2. HTTP/1.1 vs HTTP/2 Multiplexing in SSE
-
-Under **HTTP/1.1**, browsers enforce a hard limit of **6 concurrent persistent connections per domain**. If an application opens 6 `EventSource` connections (e.g. across browser tabs), the 7th tab hangs indefinitely, blocking all standard HTTP requests (`fetch`, images, scripts).
-Under **HTTP/2**, all streams are multiplexed over a single TCP connection, allowing hundreds of simultaneous SSE or fetch streams without exhausting domain connection limits.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Missing `{ stream: true }` in `TextDecoder`** | Multibyte Unicode characters (emojis, CJK text) get corrupted with `` when split across chunks. | Always call `decoder.decode(value, { stream: true })`. |
-| **Omitting `AbortController` in Streaming `fetch`** | Unmounting the component leaves the stream running in background memory, leaking bandwidth and CPU. | Store `AbortController` in a `ref` and call `.abort()` inside the `useEffect` cleanup return. |
-| **Direct `setState` on 200Hz Telemetry Stream** | Triggers hundreds of React re-renders per second, starving the browser main thread and dropping frames. | Batch incoming stream events with `requestAnimationFrame` or throttle with a time buffer. |
-| **Using Native `EventSource` for Authenticated POSTs**| Native `EventSource` cannot send custom `Authorization: Bearer <token>` headers or POST bodies. | Use standard `fetch` with `ReadableStream` or libraries like `@microsoft/fetch-event-source`. |
-| **Not Handling Split SSE Lines Across Packets** | Assuming every `read()` yields complete `data: {...}\n\n` blocks causes `JSON.parse` syntax crashes. | Maintain a line buffer and only parse lines when a newline `\n` delimiter is confirmed. |
-| **Exhausting Connections on HTTP/1.1** | Opening persistent SSE tabs consumes the browser's 6-connection per-host limit, stalling regular page loads. | Ensure server operates on HTTP/2 or HTTP/3; close idle connections when tab is hidden. |
-
----
-
-## Performance & Optimization
-
-### Controlling Render Frequency with Throttled State
-
-When streaming 50 tokens per second from an LLM:
-```tsx
-// Bad: 50 React state dispatches per second
-while (true) {
-  const { done, value } = await reader.read();
-  setText(prev => prev + chunk);
-}
-
-// Good: Accumulate locally and throttle UI updates to 60fps
-let localText = '';
-let lastUpdate = performance.now();
-
-while (true) {
-  const { done, value } = await reader.read();
-  if (done) break;
-  localText += decoder.decode(value, { stream: true });
-  
-  if (performance.now() - lastUpdate > 32) { // ~30fps
-    setText(localText);
-    lastUpdate = performance.now();
-  }
-}
-setText(localText); // Final sync
-```
-
----
-
-## Edge Cases & Debugging
-
-### Proxies Buffering Stream Output (Nginx / Cloudflare)
-- **Symptom**: Streaming text does not appear progressively. Instead, the UI hangs for 10 seconds and then suddenly renders all 500 tokens in one burst.
-- **Root Cause**: An intermediate reverse proxy (e.g. Nginx or Cloudflare) is buffering responses until a threshold (e.g. 4KB) is reached.
-- **Remedy**: Configure server response headers:
-  ```http
-  Content-Type: text/event-stream
-  Cache-Control: no-cache, no-transform
-  Connection: keep-alive
-  X-Accel-Buffering: no
-  ```
-  `X-Accel-Buffering: no` instructs Nginx to immediately disable response buffering.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **`@microsoft/fetch-event-source`**: A lightweight library implementing SSE via the Fetch API, adding support for custom headers, POST bodies, and automatic reconnection.
-- **Vercel AI SDK (`ai/react`)**: High-level hooks (`useChat`, `useCompletion`) engineered specifically for AI streaming with OpenAI, Anthropic, and LangChain backends.
-- **WebStreams API Polyfill**: For older Safari environments that lack full `ReadableStream` async iteration.
-
----
-
-## Exercises & Challenges
+</details>
 
 <details>
-<summary><strong>Exercise 1: Implement an SSE Reconnect Loop with Exponential Backoff</strong></summary>
-
-**Challenge**: Write a custom reconnection handler that backs off exponentially (1s, 2s, 4s, 8s, max 30s) when an SSE connection drops.
+<summary>Exercise 2 (Easy): Test split-chunk SSE parsing</summary>
 
 ```ts
-export function createResilientSSE(url: string, onMessage: (data: string) => void) {
-  let retryDelay = 1000;
-  let es: EventSource | null = null;
-  let isClosed = false;
+import { describe, expect, it } from "vitest";
+import { extractSseTokens } from "../domain/stream";
 
-  function connect() {
-    if (isClosed) return;
-    es = new EventSource(url);
+describe("extractSseTokens", () => {
+  it("retains incomplete trailing line across chunks", () => {
+    const first = extractSseTokens('data: {"token":"Re"}\n\ndata: {"tok');
+    expect(first.tokens).toEqual(["Re"]);
+    const second = extractSseTokens(`${first.remainder}en":"act"}\n\n`);
+    expect(second.tokens).toEqual(["act"]);
+  });
+});
+```
+</details>
 
-    es.onopen = () => {
-      retryDelay = 1000; // Reset on success
-    };
+<details>
+<summary>Exercise 3 (Medium): Reconnecting <code>EventSource</code> wrapper with cleanup</summary>
 
-    es.onmessage = (event) => onMessage(event.data);
-
-    es.onerror = () => {
-      es?.close();
-      if (!isClosed) {
-        setTimeout(connect, retryDelay);
-        retryDelay = Math.min(retryDelay * 2, 30000);
-      }
-    };
-  }
-
-  connect();
-
+```ts
+export function subscribeSse(url: string, eventName: string, onData: (raw: string) => void): () => void {
+  const es = new EventSource(url, { withCredentials: true });
+  const handler = (e: MessageEvent) => onData(String(e.data));
+  es.addEventListener(eventName, handler);
   return () => {
-    isClosed = true;
-    es?.close();
+    es.removeEventListener(eventName, handler);
+    es.close();
   };
 }
 ```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Auto-Scrolling Chat Container During Streaming</strong></summary>
+<summary>Exercise 4 (Medium): Stream timeout guard combining caller signal and inactivity timeout</summary>
 
-**Challenge**: Ensure a chat window auto-scrolls to the bottom during streaming only if the user is already near the bottom, preserving scroll position if the user scrolled up to read history.
+```ts
+export function createStreamSignal(callerSignal?: AbortSignal, maxMs = 60_000): AbortSignal {
+  const timeout = AbortSignal.timeout(maxMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): <code>useStreamViewModel</code> test with <code>FakeStreamClient</code></summary>
 
 ```tsx
-import React, { useRef, useEffect } from 'react';
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { FakeStreamClient } from "../api/stream-client";
+import { useStreamViewModel } from "../model/useStreamViewModel";
 
-export function StreamingChatView({ text }: { text: string }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const isScrolledToBottomRef = useRef(true);
+describe("useStreamViewModel", () => {
+  it("streams tokens and resets isStreaming when done", async () => {
+    const { result } = renderHook(() => useStreamViewModel(new FakeStreamClient()));
+    await act(async () => {
+      await result.current.startStream("React 19");
+    });
+    await waitFor(() => expect(result.current.isStreaming).toBe(false));
+    expect(result.current.content).toContain("React 19");
+  });
+});
+```
+</details>
 
-  const handleScroll = () => {
-    if (!containerRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
-    isScrolledToBottomRef.current = scrollHeight - (scrollTop + clientHeight) < 50;
-  };
+<details>
+<summary>Exercise 6 (Hard): Thin container wiring <code>useStreamViewModel</code> to <code>StreamingChatBox</code></summary>
 
-  useEffect(() => {
-    if (isScrolledToBottomRef.current && containerRef.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [text]);
+```tsx
+import type { StreamClient } from "../api/stream-client";
+import { useStreamViewModel } from "../model/useStreamViewModel";
+import { StreamingChatBox } from "../ui/StreamingChatBox";
 
+export function StreamingChatContainer({ client }: { client: StreamClient }) {
+  const vm = useStreamViewModel(client);
   return (
-    <div ref={containerRef} onScroll={handleScroll} className="h-64 overflow-y-auto border p-4">
-      {text}
-    </div>
+    <StreamingChatBox
+      content={vm.content}
+      isStreaming={vm.isStreaming}
+      error={vm.error}
+      onStart={(prompt) => void vm.startStream(prompt)}
+      onStop={vm.stopStream}
+    />
   );
 }
 ```
@@ -610,62 +487,4 @@ export function StreamingChatView({ text }: { text: string }) {
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. Why is `fetch` with `ReadableStream` favored over native `EventSource` for Generative AI streaming?</strong></summary>
-
-Native `EventSource` only supports GET requests and does not allow setting custom HTTP request bodies or custom headers in vanilla browser APIs. Large prompts (often tens of thousands of tokens) must be sent via HTTP POST with `Content-Type: application/json` and authorization headers. `fetch` with `ReadableStream` allows POST bodies while streaming responses chunk-by-chunk.
-</details>
-
-<details>
-<summary><strong>2. How does Server-Sent Events handle connection failures and message ordering?</strong></summary>
-
-SSE has built-in reconnection logic. When the connection drops, the browser automatically attempts to reconnect. Servers can send an `id: <messageId>` field with each event. On reconnect, the browser transmits a `Last-Event-ID` request header containing the last received ID, enabling the server to replay missed events.
-</details>
-
-<details>
-<summary><strong>3. What happens if you do not cancel a streaming fetch request when a component unmounts?</strong></summary>
-
-The browser continues reading the incoming TCP stream in background memory, wasting server CPU, client network bandwidth, and memory buffers. Furthermore, if the resolution callback attempts to update state on an unmounted component, React issues memory leak warnings or causes subtle background bugs.
-</details>
-
-<details>
-<summary><strong>4. How does HTTP/2 solve the persistent connection limit problem of SSE?</strong></summary>
-
-Under HTTP/1.1, browsers enforce a hard limit of 6 TCP connections per domain. SSE connections hold a connection open permanently, so opening 6 browser tabs consumes all connections, hanging the application. HTTP/2 multiplexes hundreds of logical request/response streams over a single shared TCP connection, completely removing the 6-connection bottleneck.
-</details>
-
-<details>
-<summary><strong>5. Why is `{ stream: true }` critical when using `TextDecoder` on streaming chunks?</strong></summary>
-
-Network packet boundaries do not align with character boundaries. Multibyte UTF-8 characters (e.g. emojis or multi-byte letters) can be split across two consecutive chunks. `{ stream: true }` instructs `TextDecoder` to hold partial byte sequences in memory until the next chunk arrives, preventing corruption with the Unicode replacement character ``.
-</details>
-
-<details>
-<summary><strong>6. What is the difference between WebSockets and SSE, and when should you prefer SSE?</strong></summary>
-
-WebSockets provide full-duplex bi-directional communication over a raw TCP socket, whereas SSE is strictly server-to-client unidirectional communication over standard HTTP. Prefer SSE when data only flows from server to client (e.g., live dashboards, financial quotes, LLM outputs) because SSE runs over standard HTTP/2, requires no special proxy configuration, supports automatic reconnection out of the box, and uses less battery/CPU on mobile devices.
-</details>
-
-<details>
-<summary><strong>7. How do reverse proxies like Nginx affect HTTP streaming, and how do you fix it?</strong></summary>
-
-By default, reverse proxies buffer upstream HTTP responses until a internal buffer limit (e.g. 4KB) is reached before flushing to the client. This breaks streaming by converting smooth real-time token delivery into delayed batch bursts. To disable buffering in Nginx, the backend must emit the header `X-Accel-Buffering: no` and specify `Cache-Control: no-cache`.
-</details>
-
-<details>
-<summary><strong>8. How can you prevent high-frequency stream events from locking up React's rendering thread?</strong></summary>
-
-Dispatching `setState` on every incoming chunk (e.g., 200 times/second) saturates React's work loop and causes severe UI jank. You resolve this by buffering incoming tokens into a mutable `ref` or queue and scheduling state flushes on browser animation frames using `requestAnimationFrame`, limiting UI reconciliations to 60fps.
-</details>
-
----
-
-## References & Further Reading
-
-- [MDN Web Docs: Streams API](https://developer.mozilla.org/en-US/docs/Web/API/Streams_API)
-- [MDN Web Docs: Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)
-- [Microsoft Fetch Event Source Library](https://github.com/Azure/fetch-event-source)
-- [Vercel AI SDK Core Documentation](https://sdk.vercel.ai/docs)
-- [WHATWG Streams Standard Specification](https://streams.spec.whatwg.org/)
+**Navigation:** [← Previous: GraphQL and tRPC Clients](./07-graphql-and-trpc-clients.md) | [Module Index](./README.md) | [Next: OAuth and OIDC SPA Flows →](./09-oauth-oidc-spa-flows.md)

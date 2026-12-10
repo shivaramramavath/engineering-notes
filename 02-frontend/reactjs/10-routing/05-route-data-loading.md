@@ -1,257 +1,503 @@
-# Route Data Loading
+# Route Data Loading: Loaders, Actions, Fetchers & TanStack Query
 
-The classic way to load data in React is: render the component, then fetch in an effect, then show a spinner. That produces **waterfalls** (a parent fetches, then the child mounts and fetches) and a lot of loading-state boilerplate.
+- **Topic**: `10-routing`
+- **React version**: React 19.3+ (React Router v7/v8 `react-router`, TanStack Query v5)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Data routers eliminate fetch-on-render waterfalls by running matched `loader`s in parallel at navigation start; pair with `queryClient.ensureQueryData` in `api/`/`model/` for full caching.
 
-Data routers invert it: each route declares a **loader**, and React Router runs the loaders for the *entire matched route tree in parallel* **as the navigation starts**, before the page renders.
+---
 
-```text
-Click link
-   │
-   ├─► match routes: Root → Dashboard → Project
-   ├─► run loaders in parallel ─────────┐
-   │                                    ▼
-   └─► (old page stays visible)    all resolved
-                                        │
-                                        ▼
-                                  render new page with data
+## 1. Concept Overview
+
+Traditional React data fetching (`render → useEffect → fetch → setState`) creates **network waterfalls**: a parent layout fetches, mounts a child, and only then does the child start fetching. Data routers (`createBrowserRouter`) invert this by running all matched route `loader`s **in parallel as soon as navigation begins**, before rendering the new screen.
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant Router
+  participant Loaders as Parallel Loaders (Root + Project)
+  participant Model as model/: ProjectContainer
+  participant UI as ui/: ProjectView
+  User->>Router: Click /projects/42
+  Router->>Loaders: Match routes & run loaders in parallel
+  Note over User,Router: Previous screen stays visible (navigation.state === 'loading')
+  Loaders-->>Router: Resolved data (or thrown 404 Response)
+  Router->>Model: Render with useLoaderData() / query cache
+  Model->>UI: Pass plain props
 ```
 
-Loaders and actions need a **data router** (`createBrowserRouter`), not `<BrowserRouter>`. See [00](./00-react-router.md).
+**Architecture Rule:** Loaders, actions, `useLoaderData`, `useActionData`, `useFetcher`, and `useNavigation` belong strictly in `model/` (and `api/`). Presentational `ui/` components receive plain props (`project`, `isSubmitting`, `errorMessage`, `onToggleFavorite`).
 
-## Loaders
+---
+
+## 2. Key Mechanics & Architecture
+
+### Loaders, Actions, Fetchers & Deferring
+
+1. **Loaders (`loader`)**: Receive `{ request, params }`. Forward `request.signal` to `fetch` so abandoned navigations abort automatically. Throw a `Response` (e.g., 404) to render the route's `errorElement`.
+2. **Actions (`action`)**: Handle mutations via `<Form method="post">`. Returning data exposes it via `useActionData()`; returning `redirect()` navigates. After an action succeeds, React Router **automatically revalidates** active loaders.
+3. **Fetchers (`useFetcher`)**: Run loaders or actions **without navigating** (e.g., inline favorite toggle or row delete). Reading `fetcher.formData` while in flight provides instant optimistic UI.
+4. **Streaming Slow Data**: Return an **unawaited promise** alongside critical awaited data and render it with `<Suspense>` + `<Await>` (v7/v8 no longer requires `defer()`).
+5. **Loaders + TanStack Query**: Warm the cache with `queryClient.ensureQueryData(queryOptions)` in the loader and read via `useSuspenseQuery` in the `model/` container.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Loaders execute *before* the target route renders; actions execute on `<Form>`/`useSubmit` submission before revalidation. |
+| **Batching Semantics** | All matched nested loaders dispatch concurrently via `Promise.all`; revalidation after an action batches into one transition commit. |
+| **StrictMode Behavior** | Loaders run outside React's render cycle and are not double-invoked by `<StrictMode>`. |
+| **React Compiler Impact** | React Compiler 1.0 memoizes `ui/` views receiving `useLoaderData` / `useSuspenseQuery` props from `model/`. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Basic — Parallel Loader with `request.signal` & `errorElement`
 
 ```tsx
-import { useLoaderData, type LoaderFunctionArgs } from "react-router"
+// features/projects/model/projectLoader.ts
+import { isRouteErrorResponse, useLoaderData, useRouteError, type LoaderFunctionArgs } from 'react-router';
+import { ProjectDetailView } from '../ui/ProjectDetailView';
 
-export async function projectLoader({ params, request }: LoaderFunctionArgs) {
-  const res = await fetch(`/api/projects/${params.projectId}`, { signal: request.signal })
-  if (res.status === 404) throw new Response("Not found", { status: 404 })
-  if (!res.ok) throw new Response("Failed to load project", { status: res.status })
-  return (await res.json()) as Project
+export interface ProjectData {
+  id: string;
+  name: string;
+  status: 'active' | 'archived';
 }
 
-export function ProjectPage() {
-  const project = useLoaderData() as Awaited<ReturnType<typeof projectLoader>>
-  return <h1>{project.name}</h1>
-}
-```
-
-```tsx
-{ path: "projects/:projectId", loader: projectLoader, element: <ProjectPage /> }
-```
-
-- A loader receives `{ request, params }`. `request` is a standard `Request`: read the URL with `new URL(request.url)`, and pass `request.signal` to `fetch` so a superseded navigation **cancels** the in-flight request.
-- Return data (or a `Response`). `useLoaderData()` gives it to the component with **no loading state**; the component only renders once data exists.
-- Throwing (any error or a `Response`) renders the route's `errorElement` instead.
-- `useLoaderData` is typed loosely by default; cast it as shown, or use the typing helpers your version of React Router provides.
-
-Loaders run **in the browser**, so no secrets belong in them, and they hit your API like any other client code. For server rendering, see [server components and SSR](../15-concurrent-and-modern-react/07-server-components-and-ssr.md).
-
-## Pending UI and no spinners
-
-The previous page stays visible while loaders run, so show progress with `useNavigation`:
-
-```tsx
-const navigation = useNavigation()
-const isLoading = navigation.state === "loading"
-```
-
-(see [03](./03-navigation.md)). Per-link feedback comes from `NavLink`'s `isPending`.
-
-## Actions and forms
-
-An **action** handles writes (POST/PUT/PATCH/DELETE) for a route. Submit with React Router's `<Form>`:
-
-```tsx
-import { Form, redirect, useActionData, useNavigation, type ActionFunctionArgs } from "react-router"
-
-export async function newProjectAction({ request }: ActionFunctionArgs) {
-  const formData = await request.formData()
-  const name = String(formData.get("name") ?? "").trim()
-
-  if (name.length < 2) return { error: "Name must be at least 2 characters" }
-
-  const project = await createProject({ name })
-  return redirect(`/projects/${project.id}`)
+export async function projectLoader({ params, request }: LoaderFunctionArgs): Promise<ProjectData> {
+  const res = await fetch(`/api/projects/${params.projectId}`, { signal: request.signal });
+  if (res.status === 404) throw new Response('Not Found', { status: 404 });
+  if (!res.ok) throw new Response('Failed to load project', { status: res.status });
+  return res.json() as Promise<ProjectData>;
 }
 
-export function NewProjectPage() {
-  const actionData = useActionData() as { error?: string } | undefined
-  const navigation = useNavigation()
-  const submitting = navigation.state === "submitting"
-
-  return (
-    <Form method="post">
-      <input name="name" aria-invalid={!!actionData?.error} />
-      {actionData?.error && <p role="alert">{actionData.error}</p>}
-      <button disabled={submitting}>{submitting ? "Creating…" : "Create"}</button>
-    </Form>
-  )
+export function ProjectRouteContainer() {
+  const project = useLoaderData() as ProjectData;
+  return <ProjectDetailView id={project.id} name={project.name} status={project.status} onEditClick={() => {}} />;
 }
-```
 
-```tsx
-{ path: "projects/new", action: newProjectAction, element: <NewProjectPage /> }
-```
-
-- `<Form>` serializes the fields, calls the action **without a page reload**, and works even before JavaScript hydrates.
-- Returning data (like validation errors) exposes it via `useActionData`; returning `redirect()` navigates.
-- **Revalidation:** after a successful action, React Router automatically **re-runs the loaders** of the current routes so the UI shows fresh data. That's why lists update after a create/delete without manual refetching.
-
-This is a different philosophy from [React Hook Form](../06-forms/02-react-hook-form.md) plus a mutation hook. Both are valid. Actions suit simple form-per-route flows and progressive enhancement; RHF + mutations suit complex client-side validation and multi-step flows. You can mix: use RHF for the form UI and `useSubmit`/`fetcher.submit` to hand off to an action.
-
-## Fetchers: mutations without navigation
-
-Not every write should change the URL: toggling a favorite, deleting a row, inline edits. `useFetcher` calls loaders/actions **without navigating**:
-
-```tsx
-import { useFetcher } from "react-router"
-
-function FavoriteButton({ project }: { project: Project }) {
-  const fetcher = useFetcher()
-  const isFavorite =
-    fetcher.formData ? fetcher.formData.get("favorite") === "true" : project.favorite  // optimistic
-
-  return (
-    <fetcher.Form method="post" action={`/projects/${project.id}/favorite`}>
-      <button name="favorite" value={String(!isFavorite)}>
-        {isFavorite ? "★" : "☆"}
-      </button>
-    </fetcher.Form>
-  )
-}
-```
-
-Each fetcher has its own `state` (`idle | submitting | loading`) and `data`, so many can run at once. Reading `fetcher.formData` while it's in flight gives you a simple **optimistic UI**. After the action, affected loaders revalidate.
-
-## Errors
-
-Throw from loaders/actions; handle at the route boundary:
-
-```tsx
-import { isRouteErrorResponse, useRouteError } from "react-router"
-
-export function ProjectError() {
-  const error = useRouteError()
-
-  if (isRouteErrorResponse(error)) {
-    if (error.status === 404) return <p>That project doesn't exist.</p>
-    return <p>Request failed ({error.status}).</p>
+export function ProjectErrorBoundary() {
+  const error = useRouteError();
+  if (isRouteErrorResponse(error) && error.status === 404) {
+    return <p role="alert">Project not found.</p>;
   }
-  return <p>Something went wrong.</p>
+  return <p role="alert">Could not load project.</p>;
 }
 ```
 
-```tsx
-{ path: "projects/:projectId", loader: projectLoader, element: <ProjectPage />, errorElement: <ProjectError /> }
+### Example 2: Realistic — Loader + TanStack Query (`ensureQueryData`)
+
+Keep `queryOptions` in `api/`, warm the cache in the `model/` loader, and read via `useSuspenseQuery` in the `model/` container:
+
+```ts
+// features/projects/api/projectQueries.ts
+import { queryOptions } from '@tanstack/react-query';
+import type { ProjectApiClient } from './projectClient';
+
+export const projectDetailQuery = (client: ProjectApiClient, id: string) =>
+  queryOptions({
+    queryKey: ['projects', 'detail', id] as const,
+    queryFn: ({ signal }) => client.getById(id, signal),
+    staleTime: 30_000,
+  });
 ```
 
-The error renders in place of that route only; parent layouts (navigation, sidebar) stay intact. Put `errorElement` on layout routes to contain failures. Without one, errors bubble to the next parent's boundary, and finally to a router default. See [error boundaries](../15-concurrent-and-modern-react/04-error-boundaries.md) and [API error handling](../11-api-integration/05-api-error-handling.md).
+```tsx
+// features/projects/model/ProjectSuspenseContainer.tsx
+import type { QueryClient } from '@tanstack/react-query';
+import { useSuspenseQuery } from '@tanstack/react-query';
+import { useParams, type LoaderFunctionArgs } from 'react-router';
+import { projectDetailQuery } from '../api/projectQueries';
+import type { ProjectApiClient } from '../api/projectClient';
+import { ProjectDetailView } from '../ui/ProjectDetailView';
 
-## Deferring slow data
+export const makeProjectLoader =
+  (queryClient: QueryClient, client: ProjectApiClient) =>
+  async ({ params }: LoaderFunctionArgs) => {
+    await queryClient.ensureQueryData(projectDetailQuery(client, params.projectId ?? ''));
+    return null;
+  };
 
-Awaiting everything delays the whole page. For non-critical data, return the promise **without awaiting** and render it with `Await`:
+export function ProjectSuspenseContainer({ client }: { client: ProjectApiClient }) {
+  const { projectId = '' } = useParams();
+  const { data } = useSuspenseQuery(projectDetailQuery(client, projectId));
+  return <ProjectDetailView id={data.id} name={data.name} status={data.status} onEditClick={() => {}} />;
+}
+```
+
+### Example 3: Edge Case — Optimistic Non-Navigating Mutation (`useFetcher`)
 
 ```tsx
-export async function dashboardLoader() {
-  const summary = await getSummary()           // critical: awaited
-  const activity = getActivity()               // slow: promise, not awaited
-  return { summary, activity }
-}
-
-function Dashboard() {
-  const { summary, activity } = useLoaderData() as DashboardData
+// features/projects/ui/FavoriteButtonView.tsx (UI ONLY — zero router imports)
+export function FavoriteButtonView({
+  isFavorite,
+  onToggle,
+}: {
+  isFavorite: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <>
-      <Summary data={summary} />
-      <Suspense fallback={<ActivitySkeleton />}>
-        <Await resolve={activity} errorElement={<p>Couldn't load activity.</p>}>
-          {(items) => <ActivityList items={items} />}
+    <button type="button" aria-pressed={isFavorite} onClick={onToggle}>
+      {isFavorite ? '★ Favorited' : '☆ Favorite'}
+    </button>
+  );
+}
+```
+
+```tsx
+// features/projects/model/FavoriteButtonContainer.tsx (model owns useFetcher)
+import { useFetcher } from 'react-router';
+import { FavoriteButtonView } from '../ui/FavoriteButtonView';
+
+export function FavoriteButtonContainer({ projectId, initialFavorite }: { projectId: string; initialFavorite: boolean }) {
+  const fetcher = useFetcher();
+  const optimisticFavorite = fetcher.formData
+    ? fetcher.formData.get('favorite') === 'true'
+    : initialFavorite;
+
+  return (
+    <FavoriteButtonView
+      isFavorite={optimisticFavorite}
+      onToggle={() =>
+        fetcher.submit(
+          { favorite: String(!optimisticFavorite) },
+          { method: 'post', action: `/projects/${projectId}/favorite` }
+        )
+      }
+    />
+  );
+}
+```
+
+### Example 4: Failure Mode & Fix — Copying Loader Data into `useState`
+
+```tsx
+// ❌ BAD: Copies loader data into local state, going stale after action revalidation
+function BrokenPage() {
+  const initial = useLoaderData() as ProjectData;
+  const [project, setProject] = useState(initial); // Never updates when loader revalidates!
+  return <h1>{project.name}</h1>;
+}
+
+// ✅ GOOD: Read useLoaderData() directly; it updates automatically on revalidation
+function CleanPage() {
+  const project = useLoaderData() as ProjectData;
+  return <h1>{project.name}</h1>;
+}
+```
+
+### Example 5: Modern React 19 Pattern — Streaming Slow Data with `<Suspense>` + `<Await>`
+
+In React Router v7/v8, return unawaited promises directly from the loader (no `defer()` wrapper needed):
+
+```tsx
+// features/dashboard/model/DashboardLoaderContainer.tsx
+import { Suspense } from 'react';
+import { Await, useLoaderData } from 'react-router';
+
+export async function dashboardLoader() {
+  const summary = await fetch('/api/summary').then((r) => r.json()); // Critical: awaited
+  const activity = fetch('/api/activity').then((r) => r.json());      // Slow: unawaited promise
+  return { summary, activity };
+}
+
+export function DashboardLoaderContainer() {
+  const { summary, activity } = useLoaderData() as { summary: { total: number }; activity: Promise<string[]> };
+  return (
+    <div>
+      <h1>Total: {summary.total}</h1>
+      <Suspense fallback={<p>Loading activity...</p>}>
+        <Await resolve={activity} errorElement={<p>Failed to load activity.</p>}>
+          {(items) => <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul>}
         </Await>
       </Suspense>
-    </>
-  )
+    </div>
+  );
 }
 ```
 
-Critical content blocks navigation; the rest streams in under [Suspense](../15-concurrent-and-modern-react/03-suspense.md). In React Router v7, promises returned inside the loader result can be used this way directly; v6 required a `defer()` wrapper, so check which you're on if you copy older examples.
+---
 
-## Loaders with TanStack Query
+## 4. Common Anti-Patterns & Gotchas
 
-Loaders and [TanStack Query](../12-server-state/03-tanstack-query.md) overlap, and they combine well: the loader **warms the cache** at navigation time, and the component reads from the cache with hooks.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Calling `useLoaderData` / `useFetcher` inside `ui/`** | Couples presentational components to a data router, breaking isolated unit tests. | Read router data in `model/` containers and pass plain props to `ui/`. |
+| **Using loaders with `<BrowserRouter>`** | Declarative `<BrowserRouter>` ignores `loader` and `action` functions. | Use `createBrowserRouter` + `RouterProvider`. |
+| **Ignoring `request.signal` in `fetch`** | Superseded navigations continue wasting bandwidth and can race. | Pass `{ signal: request.signal }` to `fetch` or `queryFn`. |
+| **Awaiting slow secondary data in loaders** | Blocks the entire page transition until the slowest endpoint resolves. | Return non-critical promises unawaited and wrap `<Await>` in `<Suspense>`. |
+| **Storing `useLoaderData()` in `useState`** | Creates a stale snapshot that misses automatic action revalidation. | Derive directly from `useLoaderData()`. |
+| **Assuming parent loaders finish before child loaders** | Nested loaders run in parallel; child loaders cannot read parent loader results. | Fetch independent data per route or share via `queryClient.ensureQueryData`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+1. **Automatic Revalidation**: After any `action` or `fetcher.submit` completes, React Router compares active route `shouldRevalidate` predicates and re-runs matching loaders before committing the updated tree.
+2. **Await + React 19 `use()` Semantics**: `<Await>` tracks the promise's settled state and suspends to the nearest `<Suspense>` boundary until resolved, or throws to its `errorElement` if rejected.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Route `lazy` Splitting**: Combine code splitting with loader splitting via `lazy: async () => ({ Component, loader })` so a route's JS and data-fetching logic load on demand.
+- **Cache Warming**: `queryClient.ensureQueryData` resolves synchronously from cache on repeat visits, making Back/Forward navigation instantaneous.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Action Validation Errors**: Render returned `useActionData()` errors with `role="alert"` and wire `aria-invalid={Boolean(error)}` + `aria-describedby` on the invalid input.
+- **Optimistic Toggle Semantics**: Use `aria-pressed={isFavorite}` on `FavoriteButtonView` so screen readers announce the immediate optimistic toggle state.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `loader` functions directly as plain async functions, and test route integration with `createMemoryRouter`:
 
 ```tsx
-const projectQuery = (id: string) => queryOptions({
-  queryKey: ["projects", id],
-  queryFn: () => fetchProject(id),
-})
+// features/projects/model/projectLoader.test.tsx
+import { describe, it, expect } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router';
 
-export const projectLoader = (queryClient: QueryClient) =>
-  async ({ params }: LoaderFunctionArgs) => {
-    await queryClient.ensureQueryData(projectQuery(params.projectId!))
-    return null
-  }
+describe('Data router loader + errorElement', () => {
+  it('renders errorElement when loader throws 404 Response', async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          path: 'projects/:id',
+          loader: async () => {
+            throw new Response('Not Found', { status: 404 });
+          },
+          element: <p>Loaded</p>,
+          errorElement: <p role="alert">Project not found.</p>,
+        },
+      ],
+      { initialEntries: ['/projects/missing'] }
+    );
+    render(<RouterProvider router={router} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Project not found.');
+  });
+});
+```
 
-function ProjectPage() {
-  const { projectId } = useParams()
-  const { data: project } = useSuspenseQuery(projectQuery(projectId!))
-  // …
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React / Router Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + RR v5** | No built-in loaders/actions; `useEffect` fetch-on-render | Migrate to `createBrowserRouter` + `loader`s to eliminate waterfalls. |
+| **React 18 + RR v6.4+** | `defer()` required for streaming promises | Replace `defer({ ... })` with plain object `{ summary, activity }` in v7+. |
+| **React 19.3 + RR v7/v8** | Direct promise returns from loaders, TanStack Query v5 `ensureQueryData` | Pair `queryOptions` (`api/`) with `loader` cache warming (`model/`). |
+
+---
+
+## 10. Security & Hardening
+
+- **Loaders Run in the Browser**: In Library Mode SPAs, `loader` and `action` functions execute in the client browser—never embed API secrets or private keys in them.
+- **Validate Action Payloads**: Treat `request.formData()` as untrusted user input; validate with a `domain/` Zod schema before calling mutations.
+
+---
+
+## 11. Real-World Case Study
+
+A CRM dashboard suffered a 3-second waterfall on `/accounts/42`: `RootLayout` fetched user permissions, then `AccountLayout` mounted and fetched account metadata, then `DealsTab` mounted and fetched deals. Moving all three queries into route `loader`s backed by `queryClient.ensureQueryData` parallelized all three requests at link-click time, cutting Time-to-Interactive by 1.8 seconds while preserving TanStack Query caching.
+
+---
+
+## 12. Interview Q&A
+
+<details><summary>1. How do React Router loaders eliminate fetch-on-render waterfalls?</summary>
+
+React Router matches the entire route tree as soon as navigation starts and runs all matched loaders concurrently before rendering the new components, instead of waiting for parent components to mount and trigger `useEffect`.
+
+</details>
+
+<details><summary>2. Why should you forward `request.signal` to `fetch` inside a loader?</summary>
+
+If the user clicks a different link before the current loader finishes, React Router aborts `request.signal`, allowing `fetch` to cancel the obsolete in-flight network request.
+
+</details>
+
+<details><summary>3. What is the difference between an `action` and `useFetcher`?</summary>
+
+A route `<Form>` + `action` represents a navigation-level mutation (often ending in `redirect()`). `useFetcher` executes a loader or action in the background *without* changing the URL, ideal for inline toggles or row edits.
+
+</details>
+
+<details><summary>4. How does automatic revalidation work after an action?</summary>
+
+Once an `action` (or `fetcher.submit`) resolves, React Router automatically re-runs the loaders for all currently active routes so lists and counts stay fresh without manual refetching.
+
+</details>
+
+<details><summary>5. Why combine React Router loaders with TanStack Query's `ensureQueryData`?</summary>
+
+Loaders provide optimal *timing* (prefetching at navigation start), while TanStack Query provides *caching, background refetching, deduplication, and optimistic mutations*. Together they eliminate waterfalls without losing client cache features.
+
+</details>
+
+<details><summary>6. How do you defer slow data in React Router v7/v8 without blocking navigation?</summary>
+
+Await critical data, return slow promises *unawaited* in the loader's return object, and render them inside `<Suspense>` + `<Await resolve={promise}>`. (`defer()` is no longer needed in v7+.)
+
+</details>
+
+<details><summary>7. Why should you never copy `useLoaderData()` into `useState()`?</summary>
+
+`useState(initialData)` ignores subsequent updates to `initialData`. When an action triggers loader revalidation, `useLoaderData()` updates automatically, whereas `useState` stays frozen on stale data.
+
+</details>
+
+<details><summary>8. Where do `useLoaderData` and `useFetcher` belong in our layered architecture?</summary>
+
+They belong in `model/` containers or view-model hooks. Presentational `ui/` components must remain router-agnostic and receive plain data and event callbacks via props.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details><summary>Exercise 1 (Easy): Abortable Loader Fetch</summary>
+
+Write a `usersLoader` that forwards `request.signal` and throws a 500 `Response` on non-OK status.
+
+```ts
+import type { LoaderFunctionArgs } from 'react-router';
+
+export async function usersLoader({ request }: LoaderFunctionArgs) {
+  const res = await fetch('/api/users', { signal: request.signal });
+  if (!res.ok) throw new Response('Failed to fetch users', { status: res.status });
+  return res.json();
 }
 ```
 
-```tsx
-const router = createBrowserRouter([
-  { path: "projects/:projectId", loader: projectLoader(queryClient), element: <ProjectPage /> },
-])
-```
+</details>
 
-You get loader-timed fetching (no waterfall) *and* query features: caching, background refetch, mutations with invalidation, optimistic updates. `ensureQueryData` returns cached data immediately when present, so repeat visits are instant.
+<details><summary>Exercise 2 (Easy): Lazy Route Splitting</summary>
 
-**When to use which:**
+Configure a `/reports` route using `lazy` so `ReportsContainer` and `reportsLoader` split into their own chunk.
 
-| Use | When |
-|---|---|
-| Plain loaders | Small apps, simple fetching, you like actions + `<Form>` |
-| Loaders + TanStack Query | Real server state: caching, refetching, mutations, shared data across screens |
-| Query only (no loaders) | Fine for many apps; accept that fetching starts after render |
-
-## Lazy routes (code splitting)
-
-```tsx
-{
-  path: "reports",
+```ts
+const reportsRoute = {
+  path: 'reports',
   lazy: async () => {
-    const { ReportsPage, reportsLoader } = await import("./pages/reports")
-    return { Component: ReportsPage, loader: reportsLoader }
+    const { ReportsContainer, reportsLoader } = await import('./features/reports/model/ReportsContainer');
+    return { Component: ReportsContainer, loader: reportsLoader };
   },
+};
+```
+
+</details>
+
+<details><summary>Exercise 3 (Medium): Validated Action with Zod v4</summary>
+
+Parse `formData` in a `newProjectAction` using a `domain/` Zod schema and return field errors on failure.
+
+```ts
+import { redirect, type ActionFunctionArgs } from 'react-router';
+import { z } from 'zod';
+
+const createSchema = z.object({ name: z.string().trim().min(2, 'Name too short') });
+
+export async function newProjectAction({ request }: ActionFunctionArgs) {
+  const formData = await request.formData();
+  const parsed = createSchema.safeParse({ name: formData.get('name') });
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? 'Invalid input' };
+  }
+  return redirect('/projects');
 }
 ```
 
-`lazy` loads the route's code **and** its loader when the route is navigated to. See [code splitting](../14-performance/03-code-splitting-and-lazy-loading.md).
+</details>
 
-## Common mistakes
+<details><summary>Exercise 4 (Medium): Optimistic Delete Row with `useFetcher`</summary>
 
-- **Using loaders with `<BrowserRouter>`.** They're ignored; you need a data router.
-- **Not forwarding `request.signal`**, so abandoned navigations keep fetching.
-- **Awaiting everything** and making the page wait on slow, non-critical data. Defer it.
-- **Storing loader data in `useState`** (a stale copy). Read `useLoaderData()` directly; it updates on revalidation.
-- **Redirecting inside the component** when a loader/action could `redirect()` before render.
-- **Returning a `Response` object from a non-error loader** and expecting the parsed body; return plain data.
-- **No `errorElement`**, so any thrown error falls to the root default.
-- **Assuming parent loaders finish first.** Nested loaders run in parallel; don't make child loaders depend on parent results.
-- **Using actions for everything**, even when a fetcher or a mutation hook fits better (writes that shouldn't navigate).
-- **Secrets in loaders.** They run in the browser.
+Hide a deleted row optimistically in `model/` while `fetcher.state !== 'idle'` and `fetcher.formData?.get('intent') === 'delete'`.
 
-## Quick summary
+```tsx
+import { useFetcher } from 'react-router';
 
-- Loaders run in parallel at navigation start, so no render-then-fetch waterfalls and no loading state in the component.
-- `useLoaderData` reads the result; throw responses/errors to hit `errorElement`; pass `request.signal` to cancel.
-- Actions + `<Form>` handle writes; loaders revalidate automatically afterward.
-- `useFetcher` mutates without navigating and enables simple optimistic UI.
-- Defer slow data with promises + `Await` + Suspense.
-- Pair loaders with TanStack Query via `ensureQueryData` for caching and refetching.
-- Use `lazy` to split route code.
+export function ProjectRowContainer({ id, name }: { id: string; name: string }) {
+  const fetcher = useFetcher();
+  const isDeleting = fetcher.formData?.get('intent') === 'delete';
+  if (isDeleting) return null;
 
-## Next
+  return (
+    <li>
+      <span>{name}</span>
+      <button type="button" onClick={() => fetcher.submit({ intent: 'delete' }, { method: 'post', action: `/projects/${id}` })}>
+        Delete
+      </button>
+    </li>
+  );
+}
+```
 
-[06 — Search, filter, and URL state](./06-search-filter-and-url-state.md)
+</details>
+
+<details><summary>Exercise 5 (Hard): Loader + TanStack Query Cache Warming</summary>
+
+Write a `projectsListLoader(queryClient, client)` that warms `['projects', 'list']` via `ensureQueryData` and cancels via `signal` if supported.
+
+```ts
+import { queryOptions, type QueryClient } from '@tanstack/react-query';
+
+export const projectsListQuery = (fetchList: (signal?: AbortSignal) => Promise<unknown[]>) =>
+  queryOptions({
+    queryKey: ['projects', 'list'] as const,
+    queryFn: ({ signal }) => fetchList(signal),
+  });
+
+export const makeProjectsListLoader = (queryClient: QueryClient, fetchList: (signal?: AbortSignal) => Promise<unknown[]>) =>
+  async () => {
+    await queryClient.ensureQueryData(projectsListQuery(fetchList));
+    return null;
+  };
+```
+
+</details>
+
+<details><summary>Exercise 6 (Hard): Test Optimistic `useFetcher` UI</summary>
+
+Write a Vitest test with `createMemoryRouter` verifying `FavoriteButtonContainer` immediately flips `aria-pressed` when clicked before the action resolves.
+
+```tsx
+import { describe, it, expect } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import { FavoriteButtonContainer } from './FavoriteButtonContainer';
+
+describe('FavoriteButtonContainer optimistic UI', () => {
+  it('updates aria-pressed optimistically while action is pending', async () => {
+    const user = userEvent.setup();
+    let resolveAction!: () => void;
+    const router = createMemoryRouter([
+      { path: '/', element: <FavoriteButtonContainer projectId="1" initialFavorite={false} /> },
+      {
+        path: '/projects/1/favorite',
+        action: () => new Promise<null>((res) => { resolveAction = () => res(null); }),
+      },
+    ]);
+    render(<RouterProvider router={router} />);
+    const btn = screen.getByRole('button');
+    await user.click(btn);
+    expect(btn).toHaveAttribute('aria-pressed', 'true');
+    resolveAction();
+  });
+});
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 04 — Route Protection](./04-route-protection.md) | [Module Index](./README.md) | [Next: 06 — Search, Filter, and URL State →](./06-search-filter-and-url-state.md)

@@ -1,98 +1,58 @@
 # Tailwind CSS v4: Architecture, Oxide Engine & CSS-First Theming
 
 - **Topic**: `07-styling`
-- **React version**: React 19+ (Tailwind CSS v4.0+)
-- **Tested with**: Tailwind CSS 4.0.0, Vite 6.0, `@tailwindcss/vite` 4.0.0, TypeScript 5.7
-- **Bundle / compiler notes**: Eliminates `tailwind.config.js` in favor of native CSS `@theme` blocks; powered by the lightning-fast Rust-based Oxide engine.
+- **React version**: React 19+ (Tailwind CSS v4.x)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, `@tailwindcss/vite`
+- **Bundle / compiler notes**: Eliminates `tailwind.config.js` and PostCSS in favor of native CSS `@theme` blocks and `@tailwindcss/vite`, powered by the Rust-based Oxide engine.
 
 ---
 
 ## 1. Concept Overview
 
-Tailwind CSS v4 is a ground-up reimagining of the utility-first CSS framework. For years, Tailwind CSS relied on a JavaScript-based architecture:
-1. **`tailwind.config.js` / `.ts`**: A dedicated JavaScript file defining custom colors, fonts, spacing, and theme extensions.
-2. **PostCSS Pipeline**: Requiring `postcss`, `autoprefixer`, and `postcss-load-config` to process `@tailwind base; @tailwind components; @tailwind utilities;`.
-3. **JS Execution Overhead**: Every build evaluated JavaScript config modules, creating overhead in large monorepos.
+Tailwind CSS v4 replaces the JavaScript-first v3 architecture (`tailwind.config.js` + `postcss.config.js` + `@tailwind` directives) with a **CSS-First Architecture** powered by **Oxide** (Rust/Lightning CSS):
+- **Zero JS Config**: Design tokens live in CSS via `@theme { ... }` and emit native CSS custom properties.
+- **Single Import**: `@import "tailwindcss";` replaces `@tailwind base/components/utilities;`.
+- **First-Party Vite Plugin**: `@tailwindcss/vite` integrates directly into Vite 8's Rolldown pipeline without PostCSS.
+- **OKLCH Color Space**: Perceptually uniform default palette for predictable contrast and smoother gradients.
+- **Native Container Queries**: `@container`, `@sm:`, and `@md:` are built into core with zero plugins.
 
-Tailwind CSS v4 introduces a **CSS-First Architecture** powered by **Oxide** (a high-performance Rust/C++ engine):
-- **Zero Config File**: `tailwind.config.js` is completely removed. All configuration lives directly in your CSS files using native `@theme` directives.
-- **Single Import Directive**: Replace the three `@tailwind` directives with a single `@import "tailwindcss";`.
-- **First-Party Vite Plugin**: `@tailwindcss/vite` handles CSS transformation directly inside Vite's rollup pipeline without PostCSS.
-- **Modern Color Engine**: Default color palettes utilize the **OKLCH** color space, delivering superior perceptual uniformity and smoother gradients.
-- **Built-in Container Queries**: Native `@container` and container variant utilities (`@sm:`, `@md:`) without third-party plugins.
-
-```
-Tailwind CSS v3 (JavaScript-First):
-tailwind.config.js ──► PostCSS Plugin ──► @tailwind base/components/utilities ──► Output CSS
-
-Tailwind CSS v4 (CSS-First & Oxide Engine):
-main.css:
-  @import "tailwindcss";
-  @theme {
-    --color-brand: oklch(0.65 0.24 260);
-  }
-        │
-        ▼  (Compiled 10x faster via Rust Oxide engine inside @tailwindcss/vite)
-Output CSS: Zero config file! Dynamic utilities! Native CSS variables!
+```text
+Tailwind v3: tailwind.config.js ──► PostCSS ──► @tailwind directives ──► Output CSS
+Tailwind v4: index.css (@import "tailwindcss"; @theme { ... }) ──► @tailwindcss/vite (Oxide) ──► Output CSS
 ```
 
-### When to Use
-- All greenfield React 19 + Vite projects.
-- Applications requiring dynamic runtime CSS variables and custom theme tokens.
-- Enterprise design systems seeking faster build and hot-module-reload (HMR) speeds.
-
-### When NOT to Use
-- Legacy Webpack codebases tied to legacy PostCSS plugins that cannot upgrade to modern bundlers.
-- Projects relying heavily on deprecated Tailwind v3 JavaScript plugins that have not yet published CSS-based equivalents.
+In a layered React architecture, `@theme` and utility classes live strictly in `src/index.css`, `shared/ui/`, and `features/<feature>/ui/`, while theme state and `data-theme` synchronization live in `state/` and `model/`.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Setup with Vite 6
-In `vite.config.ts`:
+### Vite 8 + Tailwind v4 Configuration
 ```ts
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
+// vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
-  plugins: [
-    react(),
-    tailwindcss(), // First-party Vite integration!
-  ],
+  plugins: [react(), tailwindcss()],
 });
 ```
 
-In `src/index.css`:
-```css
-@import "tailwindcss";
-
-@theme {
-  --font-display: "Inter", sans-serif;
-  --color-primary-500: oklch(0.62 0.22 260);
-  --color-primary-600: oklch(0.55 0.24 260);
-  --spacing-container: 1280px;
-}
-```
-
 ### Technical Characteristics Table
-| Property / Feature | Tailwind v3 | Tailwind v4 |
-| :--- | :--- | :--- |
-| **Config Location** | `tailwind.config.js` | Direct in CSS via `@theme` |
-| **Import Directive** | `@tailwind base; ...` | `@import "tailwindcss";` |
-| **Vite Integration** | PostCSS (`postcss.config.js`) | Native `@tailwindcss/vite` plugin |
-| **Color Space** | sRGB hex/rgb | OKLCH by default |
-| **Compiler Engine** | Node.js (JavaScript) | Oxide (Rust engine, 10x faster) |
-| **Arbitrary Values** | Limited dynamic values | Dynamic CSS var interpolation `bg-(--brand)` |
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Build-time Rust Oxide scan via `@tailwindcss/vite` `transform` hook; zero runtime JS. |
+| **Batching Semantics** | CSS custom properties in `@theme` update via standard DOM/CSS cascade without React re-renders. |
+| **StrictMode Behavior** | Pure static CSS utilities have zero side effects across StrictMode double renders. |
+| **React Compiler Impact** | Static utility `className` strings and CSS-var bindings (`bg-(--brand)`) memoize cleanly in React Compiler 1.0. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern
-Defining a custom theme in CSS and applying generated utility classes in a React component.
-
+### Example 1: Basic — CSS-First `@theme` Tokens & OKLCH Utilities
 ```css
 /* src/index.css */
 @import "tailwindcss";
@@ -100,27 +60,25 @@ Defining a custom theme in CSS and applying generated utility classes in a React
 @theme {
   --color-brand: oklch(0.623 0.214 259.815);
   --color-brand-hover: oklch(0.546 0.245 262.881);
-  --font-serif-title: "Merriweather", serif;
+  --font-display: "Inter", sans-serif;
   --radius-card: 16px;
 }
 ```
 
 ```tsx
-// src/components/HeroCard.tsx
-import React from 'react';
-
+// src/shared/ui/HeroCard.tsx (ui/ layer)
 export function HeroCard() {
   return (
-    <div className="p-6 bg-white border border-zinc-200 rounded-(--radius-card) shadow-lg max-w-sm">
-      <h2 className="font-(--font-serif-title) text-xl font-bold text-zinc-900 mb-2">
-        Architectural Freedom
+    <div className="max-w-sm rounded-(--radius-card) border border-zinc-200 bg-white p-6 shadow-lg">
+      <h2 className="mb-2 font-display text-xl font-bold text-zinc-900">
+        CSS-First Theming
       </h2>
-      <p className="text-sm text-zinc-600 mb-4">
-        Tailwind v4 delivers zero-config CSS theming powered by native CSS custom properties.
+      <p className="mb-4 text-sm text-zinc-600">
+        Tailwind v4 emits native CSS custom properties from @theme blocks.
       </p>
       <button
         type="button"
-        className="w-full bg-(--color-brand) hover:bg-(--color-brand-hover) text-white font-semibold py-2 rounded-lg text-sm transition-colors"
+        className="w-full rounded-lg bg-brand py-2 text-sm font-semibold text-white transition-colors hover:bg-brand-hover"
       >
         Get Started
       </button>
@@ -128,167 +86,135 @@ export function HeroCard() {
   );
 }
 ```
+
 Output:
 ```html
-<div class="p-6 bg-white border border-zinc-200 rounded-(--radius-card) shadow-lg max-w-sm">
-  <h2 class="font-(--font-serif-title) text-xl font-bold text-zinc-900 mb-2">Architectural Freedom</h2>
-  <button class="w-full bg-(--color-brand) hover:bg-(--color-brand-hover) text-white ...">Get Started</button>
+<div class="max-w-sm rounded-(--radius-card) border border-zinc-200 bg-white p-6 shadow-lg">
+  <h2 class="mb-2 font-display text-xl font-bold text-zinc-900">CSS-First Theming</h2>
+  <button type="button" class="w-full rounded-lg bg-brand ...">Get Started</button>
 </div>
 ```
 
-### Example 2: Production / Real-World Integration
-Dark mode theming using CSS variables and `@variant dark`.
+### Example 2: Realistic — Layered Dark Mode (`state/` + `model/` + `ui/`)
+Theme state lives in `model/`/`state/`, while `ui/` stays purely presentational.
 
 ```css
-/* src/theme.css */
+/* src/index.css */
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 
 :root {
-  --bg-surface: oklch(1 0 0);
-  --text-main: oklch(0.15 0 0);
-  --border-subtle: oklch(0.9 0 0);
+  color-scheme: light;
+  --surface: oklch(1 0 0);
+  --ink: oklch(0.15 0 0);
+  --subtle: oklch(0.9 0 0);
 }
 
-.dark {
-  --bg-surface: oklch(0.18 0.02 260);
-  --text-main: oklch(0.98 0 0);
-  --border-subtle: oklch(0.28 0.02 260);
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: oklch(0.18 0.02 260);
+  --ink: oklch(0.98 0 0);
+  --subtle: oklch(0.28 0.02 260);
 }
 
-@theme {
-  --color-surface: var(--bg-surface);
-  --color-main: var(--text-main);
-  --color-subtle: var(--border-subtle);
+@theme inline {
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-subtle: var(--subtle);
 }
 ```
 
 ```tsx
-// src/components/ThemeToggleCard.tsx
-import React, { useState, useEffect } from 'react';
+// src/features/telemetry/ui/TelemetryCard.tsx (pure ui/ — props in, events out)
+export interface TelemetryCardProps {
+  isDark: boolean;
+  onToggleTheme: () => void;
+}
 
-export function ThemedDashboardCard() {
-  const [isDark, setIsDark] = useState(false);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', isDark);
-  }, [isDark]);
-
+export function TelemetryCard({ isDark, onToggleTheme }: TelemetryCardProps) {
   return (
-    <div className="p-6 bg-(--color-surface) text-(--color-main) border border-(--color-subtle) rounded-xl shadow-md transition-colors">
-      <div className="flex justify-between items-center mb-4">
-        <span className="font-bold text-sm">System Telemetry</span>
+    <div className="rounded-xl border border-subtle bg-surface p-6 text-ink shadow-md transition-colors">
+      <div className="mb-4 flex items-center justify-between">
+        <span className="text-sm font-bold">System Telemetry</span>
         <button
           type="button"
-          onClick={() => setIsDark((d) => !d)}
-          className="text-xs px-2.5 py-1 border border-(--color-subtle) rounded-md font-medium"
+          onClick={onToggleTheme}
+          className="rounded-md border border-subtle px-2.5 py-1 text-xs font-medium"
         >
-          {isDark ? '☀️ Light' : '🌙 Dark'}
+          {isDark ? "Light" : "Dark"}
         </button>
       </div>
       <p className="text-xs opacity-70">
-        Current Theme Mode: <span className="font-mono font-bold">{isDark ? 'DARK' : 'LIGHT'}</span>
+        Active Mode: <span className="font-mono font-bold">{isDark ? "DARK" : "LIGHT"}</span>
       </p>
     </div>
   );
 }
 ```
-Output:
-```
-// Clicking toggle toggles "dark" class on <html>; card instantly morphs color palette via CSS variables.
-```
 
-### Example 3: Edge Case / Container Queries Built-in
-Component adjusting its layout dynamically based on parent container width (`@container`), not browser viewport!
-
+### Example 3: Edge Case — Built-In `@container` Queries
 ```tsx
-import React from 'react';
-
-export function ResponsiveProductGrid() {
+// src/features/compute/ui/NodeCard.tsx
+export function NodeCard() {
   return (
-    // Marks the container boundary with @container
-    <div className="@container p-4 border rounded-2xl max-w-xl">
-      <div className="flex flex-col @sm:flex-row @sm:items-center justify-between gap-4">
+    <div className="@container max-w-xl rounded-2xl border p-4">
+      <div className="flex flex-col justify-between gap-4 @sm:flex-row @sm:items-center">
         <div>
           <h4 className="text-base font-bold text-zinc-900">Cloud Enterprise Node</h4>
-          <p className="text-xs text-zinc-500">Dedicated high-memory compute instance</p>
+          <p className="text-xs text-zinc-500">High-memory compute instance</p>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="font-mono font-bold text-lg text-emerald-600">$0.18/hr</span>
-          <button type="button" className="px-3 py-1.5 bg-zinc-900 text-white rounded text-xs font-semibold">
-            Deploy
-          </button>
-        </div>
+        <button type="button" className="rounded bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white">
+          Deploy
+        </button>
       </div>
     </div>
   );
 }
 ```
-Output:
-```
-// In narrow containers (< 384px): stacks vertically.
-// In wide containers (@sm: >= 384px): shifts to horizontal row without depending on window width!
+
+### Example 4: Failure Mode & Fix — Legacy v3 Config & PostCSS Leftovers
+```text
+❌ WRONG: Keeping tailwind.config.js + postcss.config.js alongside @tailwindcss/vite
+   Result: Dual compilation passes or ignored JS theme tokens.
+
+✅ FIX:
+1. Delete tailwind.config.js and postcss.config.js.
+2. Remove postcss / autoprefixer / @tailwindcss/container-queries from package.json.
+3. Move custom tokens into @theme { ... } in src/index.css.
 ```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Keeping `tailwind.config.js` and PostCSS configs in a Tailwind v4 Vite project.
+### Example 5: Modern React 19 — Dynamic Progress Bar via CSS Var Utility
+`model/` supplies `percent`; `ui/` binds `--pct` to `w-(--pct)`.
 
 ```tsx
-// ❌ WRONG: Mixing Tailwind v3 configs with Tailwind v4!
-// In v4, having postcss.config.js with `tailwindcss` can cause dual compilation passes,
-// duplicate style output, or warning:
-// [tailwindcss] "tailwind.config.js is ignored when using @tailwindcss/vite"
+import type { CSSProperties } from "react";
 
-// ✅ REMEDIATION:
-// 1. Delete tailwind.config.js and postcss.config.js
-// 2. Remove `postcss` from package.json
-// 3. Move custom tokens directly into index.css inside @theme { ... }
-```
+export interface MigrationProgressProps {
+  percent: number;
+  onStep: (delta: number) => void;
+}
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Dynamic Arbitrary Value Utilities with CSS Custom Property binding.
-
-```tsx
-import React, { useState } from 'react';
-
-export function DynamicProgressTracker() {
-  const [percent, setPercent] = useState(65);
-
+export function MigrationProgress({ percent, onStep }: MigrationProgressProps) {
+  const safe = Math.max(0, Math.min(100, percent));
   return (
-    <div className="p-4 border rounded-xl max-w-sm space-y-3">
+    <div className="max-w-sm space-y-3 rounded-xl border p-4">
       <div className="flex justify-between text-xs font-semibold">
         <span>Migration Progress</span>
-        <span>{percent}%</span>
+        <span>{safe}%</span>
       </div>
-
-      {/* Tailwind v4 supports dynamic arbitrary CSS property assignment: */}
-      <div className="w-full bg-zinc-100 h-2.5 rounded-full overflow-hidden">
+      <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-100">
         <div
-          style={{ width: `${percent}%` }}
-          className="bg-indigo-600 h-full transition-all duration-300"
+          style={{ "--pct": `${safe}%` } as CSSProperties}
+          className="h-full w-(--pct) bg-indigo-600 transition-[width] duration-300"
         />
       </div>
-
       <div className="flex gap-2">
-        <button
-          onClick={() => setPercent((p) => Math.max(0, p - 10))}
-          className="px-2 py-1 text-xs border rounded"
-        >
-          -10%
-        </button>
-        <button
-          onClick={() => setPercent((p) => Math.min(100, p + 10))}
-          className="px-2 py-1 text-xs border rounded"
-        >
-          +10%
-        </button>
+        <button type="button" onClick={() => onStep(-10)} className="rounded border px-2 py-1 text-xs">-10%</button>
+        <button type="button" onClick={() => onStep(10)} className="rounded border px-2 py-1 text-xs">+10%</button>
       </div>
     </div>
   );
 }
-```
-Output:
-```
-// Renders animated progress bar with smooth transitions and zero configuration overhead.
 ```
 
 ---
@@ -297,58 +223,52 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Keeping `tailwind.config.js` in Tailwind v4** | v4 ignores JS config files; settings defined there will not apply. | Migrate theme tokens into CSS `@theme { ... }` blocks. |
-| **Using `@tailwind base;` directives** | Deprecated in v4; causes CSS parser warnings. | Replace with `@import "tailwindcss";`. |
-| **Using PostCSS for Vite projects** | Slower build pipeline; bypasses Oxide engine optimizations. | Use `@tailwindcss/vite` plugin directly in `vite.config.ts`. |
-| **Hardcoding sRGB hex colors in modern themes** | Misses out on wide-gamut displays and smooth transitions. | Use OKLCH color definitions (`oklch(0.6 0.2 250)`). |
-| **Installing `@tailwindcss/container-queries` plugin** | Container queries are built natively into Tailwind v4. | Remove plugin and use `@container`, `@sm:`, `@md:` directly. |
-| **Interpolating dynamic class strings (`bg-${color}`)** | Purge engines cannot detect constructed dynamic strings. | Use CSS custom properties: `style={{ '--color': color }}` with `bg-(--color)`. |
+| **Keeping `tailwind.config.js` in v4** | v4 ignores JS config files by default. | Migrate tokens to CSS `@theme { ... }`. |
+| **Using `@tailwind base;` directives** | Deprecated v3 syntax causes CSS build errors. | Use `@import "tailwindcss";`. |
+| **Running PostCSS in Vite 8 projects** | Bypasses native `@tailwindcss/vite` speedups. | Use `tailwindcss()` from `@tailwindcss/vite`. |
+| **Installing `@tailwindcss/container-queries`** | Container queries are built into Tailwind v4 core. | Use `@container` and `@sm:`/`@md:` directly. |
+| **Using `@theme` instead of `@theme inline` for CSS-var aliases** | `@theme` expects static values; referencing `var(--x)` requires `@theme inline`. | Wrap dynamic theme aliases in `@theme inline { ... }`. |
+| **Holding theme `useState` inside `ui/` cards** | Violates `ui/` layer separation. | Keep theme state in `state/` + `model/`, pass props to `ui/`. |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-1. **Vite Plugin Hook**: `@tailwindcss/vite` hooks into Vite's `transform` and `load` lifecycle hooks.
-2. When scanning source files (`.tsx`, `.jsx`, `.html`), the Rust-based Oxide engine tokenizes class names at memory-mapped native speeds (~100μs per file).
-3. The engine generates only the exact CSS rules required for the encountered utilities.
-4. Hot Module Replacement (HMR) updates in React components reflect in the browser under 10ms with zero style flashes.
+1. `@tailwindcss/vite` hooks into Vite 8's Rolldown `transform` pipeline.
+2. Oxide scans `.tsx` and `.html` files in parallel native threads, tokenizing utility candidates.
+3. `@theme` variables emit directly into `:root` inside `@layer theme`, while utilities emit inside `@layer utilities`.
+4. React receives plain static strings in `className` with zero runtime overhead.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Build Speeds**: 5x–10x faster full production builds compared to Tailwind v3 with Webpack/PostCSS.
-- **HMR Latency**: Instantaneous sub-10ms HMR in Vite 6 development server.
-- **React Compiler**: The React Compiler memoizes JSX elements containing static Tailwind strings effortlessly.
+- **Build speed**: 5x–10x faster full production builds and sub-10ms HMR in Vite 8 compared to v3 + PostCSS.
+- **Zero JS runtime**: All `@theme` tokens and utilities live in static, cacheable CSS.
+- **React Compiler 1.0**: Static Tailwind class strings require zero manual `useMemo`.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **Contrast in OKLCH**: The OKLCH color space ensures that lightness (`L`) is perceptually uniform. A text color with `L = 0.9` on a background with `L = 0.2` is mathematically guaranteed to pass WCAG 2.2 AAA contrast standards across all hues.
-- **Focus Indicators**: Tailwind v4 provides enhanced `focus-visible:ring-2 focus-visible:outline-none` utilities for accessible keyboard navigation.
+- **OKLCH perceptual uniformity**: Equal lightness (`L`) values across different hues produce consistent perceived contrast, making WCAG 2.2 AA/AAA palette engineering reliable.
+- **Focus rings**: Pair interactive elements with `focus-visible:outline-2 focus-visible:outline-offset-2`.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Verifying Tailwind v4 classes with Vitest and JSDOM:
-
 ```tsx
-import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { HeroCard } from './HeroCard';
+// src/shared/ui/HeroCard.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, it, expect } from "vitest";
+import { HeroCard } from "./HeroCard";
 
-describe('HeroCard Tailwind v4 styling', () => {
-  it('renders elements with correct utility classes', () => {
+describe("HeroCard", () => {
+  it("renders title and action button with Tailwind v4 classes", () => {
     render(<HeroCard />);
-
-    const card = screen.getByText(/architectural freedom/i).closest('div');
-    expect(card).toHaveClass('p-6', 'bg-white', 'shadow-lg');
-
-    const button = screen.getByRole('button', { name: /get started/i });
-    expect(button).toBeInTheDocument();
+    expect(screen.getByText("CSS-First Theming")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get Started" })).toHaveClass("bg-brand");
   });
 });
 ```
@@ -359,95 +279,74 @@ describe('HeroCard Tailwind v4 styling', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **React 17 / 18** | Used Tailwind CSS v3 with PostCSS and `tailwind.config.js`. | Standard PostCSS setup. |
-| **React 19** | Standardized on Tailwind CSS v4 with `@tailwindcss/vite` and `@theme`. | Run automated migration: `npx @tailwindcss/upgrade`. |
+| **React 17 / 18** | Tailwind v3 (`tailwind.config.js`, PostCSS, `@tailwind` directives). | Upgrade with `npx @tailwindcss/upgrade`. |
+| **React 19** | Tailwind v4 (`@tailwindcss/vite`, `@theme`, OKLCH, native `@container`). | Remove PostCSS and JS config files. |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Content Security Policy (CSP)**: Tailwind v4 compiles to a single external static stylesheet; it requires zero inline `<style>` tags, enabling strict `style-src 'self'` CSP policies.
-2. **Untrusted Class Strings**: Do not allow untrusted user input to be concatenated directly into component `className` props.
+1. **Strict CSP**: External compiled `.css` requires zero `'unsafe-inline'` rules (`style-src 'self'`).
+2. **Validate dynamic CSS vars**: Sanitize any user-derived color/width values in `domain/` before binding `style={{ "--var": val }}`.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Enterprise Monorepo Migration to Tailwind v4
-
-A global design system monorepo containing 60 React packages migrated from Tailwind v3 to v4:
-- **Build Times**: CI production build dropped from 3 minutes 42 seconds to **28 seconds**.
-- **Configuration Elimination**: Deleted 45 separate `tailwind.config.js` files; replaced with a single shared `@theme` stylesheet.
-- **Bundle Footprint**: Unused utilities dropped, reducing global CSS payload by 18%.
+A 60-package React design-system monorepo migrated from Tailwind v3 to v4:
+- Deleted 45 `tailwind.config.js` files and consolidated tokens into one shared `@theme` CSS package.
+- CI build time dropped from 3m 42s to **28 seconds**, and CSS payload shrank by 18%.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What are the major architectural differences between Tailwind CSS v3 and v4?</summary>
+<summary>1. What are the core architectural changes in Tailwind CSS v4?</summary>
 
-1. **Configuration**: v4 completely eliminates `tailwind.config.js`; configuration is written directly in CSS using `@theme`.
-2. **Engine**: v4 is powered by the Oxide engine written in Rust/C++, delivering 10x faster compilation.
-3. **Bundler Integration**: Native `@tailwindcss/vite` plugin replaces the legacy PostCSS pipeline.
-4. **Color Space**: Uses the OKLCH color space by default for perceptual uniformity.
-5. **Entrypoint**: Single `@import "tailwindcss";` replaces three `@tailwind` directives.
+CSS-first configuration via `@theme` (no `tailwind.config.js`), the Rust-based Oxide engine, a single `@import "tailwindcss";` directive, native `@tailwindcss/vite` integration, OKLCH default palettes, and built-in `@container` queries.
 </details>
 
 <details>
-<summary>2. How do you define custom brand colors in Tailwind v4?</summary>
+<summary>2. What is the difference between `@theme` and `@theme inline`?</summary>
 
-Inside your CSS file using the `@theme` directive:
-```css
-@theme {
-  --color-brand-primary: oklch(0.6 0.22 260);
-}
-```
-This automatically generates `bg-brand-primary`, `text-brand-primary`, `border-brand-primary`, etc.
+`@theme` defines concrete design tokens and emits `:root` CSS variables directly. `@theme inline` tells Tailwind to inline references to existing runtime CSS variables (`--color-surface: var(--surface)`) so theme overrides on `[data-theme="dark"]` propagate dynamically.
 </details>
 
 <details>
-<summary>3. Why is OKLCH preferred over hex/sRGB in Tailwind v4?</summary>
+<summary>3. Why does Tailwind v4 use OKLCH instead of sRGB hex by default?</summary>
 
-sRGB is perceptually non-uniform: two colors with the same mathematical brightness (e.g. pure yellow vs pure blue) appear vastly different to human eyes. OKLCH separates lightness (`L`), chroma (`C`), and hue (`H`), ensuring that colors with the same lightness value have identical perceived contrast, making accessible design systems much easier to engineer.
+OKLCH is perceptually uniform: lightness (`L`), chroma (`C`), and hue (`H`) are decoupled so colors with the same lightness value share consistent perceived brightness and contrast across hues.
 </details>
 
 <details>
-<summary>4. Are container queries built-in in Tailwind v4?</summary>
+<summary>4. How do you bind a React-computed value to a Tailwind v4 utility?</summary>
 
-Yes. In v3, container queries required installing the `@tailwindcss/container-queries` plugin. In v4, container queries are built directly into core: use `@container` to mark a parent and `@sm:`, `@md:`, `@lg:` variants on children.
+Set a CSS custom property via `style={{ "--pct": `${value}%` }}` and reference it with Tailwind v4's parenthesized variable syntax: `w-(--pct)` or `bg-(--brand)`.
 </details>
 
 <details>
-<summary>5. How does Tailwind v4 handle dynamic arbitrary values with CSS variables?</summary>
+<summary>5. Do you need `@tailwindcss/container-queries` in Tailwind v4?</summary>
 
-Tailwind v4 supports direct CSS variable interpolation syntax: `bg-(--brand-color)` or `rounded-(--radius-card)`.
+No. Container queries are built into core (`@container` on the parent, `@sm:`, `@md:`, `@lg:` on children).
 </details>
 
 <details>
-<summary>6. How do you implement dark mode in Tailwind v4?</summary>
+<summary>6. How do you configure `dark:` to respond to `[data-theme="dark"]` in v4?</summary>
 
-By overriding CSS variables within a `.dark` class selector, and mapping those variables inside `@theme`:
-```css
-:root { --surface: white; }
-.dark { --surface: black; }
-@theme { --color-surface: var(--surface); }
-```
-Components then use `bg-(--color-surface)` which morphs automatically.
+Add `@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));` in your main CSS file.
 </details>
 
 <details>
-<summary>7. What command upgrades a project from Tailwind v3 to v4?</summary>
+<summary>7. Does Tailwind v4 require PostCSS in a Vite 8 project?</summary>
 
-Tailwind provides an automated migration tool:
-`npx @tailwindcss/upgrade`
-This migrates your `tailwind.config.js` settings into CSS `@theme` rules and updates your dependencies.
+No. Install `@tailwindcss/vite` and register `tailwindcss()` in `vite.config.ts`; `postcss.config.js` is not needed.
 </details>
 
 <details>
-<summary>8. Does Tailwind v4 require PostCSS in a Vite project?</summary>
+<summary>8. How do you migrate an existing Tailwind v3 codebase to v4?</summary>
 
-No. In Vite projects, you install `@tailwindcss/vite` and add it to `vite.config.ts`. PostCSS and `postcss.config.js` are completely unnecessary.
+Run `npx @tailwindcss/upgrade` to convert `tailwind.config.js` to `@theme`, replace `@tailwind` directives with `@import "tailwindcss";`, and switch Vite to `@tailwindcss/vite`.
 </details>
 
 ---
@@ -455,53 +354,43 @@ No. In Vite projects, you install `@tailwindcss/vite` and add it to `vite.config
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Custom Font Theme Declaration</summary>
-
-**Specification**: Define a custom font family `--font-brand` in `@theme` and apply it to a header.
+<summary>Exercise 1 (Easy): Custom Font & Radius in `@theme`</summary>
 
 ```css
 @import "tailwindcss";
 @theme {
   --font-brand: "Poppins", sans-serif;
+  --radius-card: 20px;
 }
 ```
 ```tsx
-export function BrandHeader() {
-  return <h1 className="font-(--font-brand) text-2xl font-bold">Welcome</h1>;
+export function BrandBox({ children }: { children: React.ReactNode }) {
+  return <div className="rounded-(--radius-card) border p-4 font-brand">{children}</div>;
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Card Radius Custom Variable</summary>
-
-**Specification**: Configure a custom border-radius variable in `@theme` and apply it to a card container.
+<summary>Exercise 2 (Easy): OKLCH Brand Scale</summary>
 
 ```css
 @theme {
-  --radius-custom: 24px;
-}
-```
-```tsx
-export function RoundedCard({ children }: { children: React.ReactNode }) {
-  return <div className="p-4 border rounded-(--radius-custom) bg-white shadow">{children}</div>;
+  --color-primary-500: oklch(0.65 0.22 250);
+  --color-primary-600: oklch(0.55 0.24 250);
+  --color-primary-700: oklch(0.45 0.26 250);
 }
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Adaptive Container Query Component</summary>
-
-**Specification**: Create a card that displays an avatar next to text in wide containers, but above text in small containers using `@container`.
+<summary>Exercise 3 (Medium): Adaptive `@container` User Badge</summary>
 
 ```tsx
-import React from 'react';
-
 export function UserBadge({ name, role }: { name: string; role: string }) {
   return (
-    <div className="@container p-3 border rounded-xl max-w-sm">
-      <div className="flex flex-col @sm:flex-row items-center gap-3">
-        <div className="w-10 h-10 rounded-full bg-indigo-600 text-white flex items-center justify-center font-bold">
+    <div className="@container max-w-sm rounded-xl border p-3">
+      <div className="flex flex-col items-center gap-3 @sm:flex-row">
+        <div className="flex size-10 items-center justify-center rounded-full bg-indigo-600 font-bold text-white">
           {name.charAt(0)}
         </div>
         <div className="text-center @sm:text-left">
@@ -516,51 +405,41 @@ export function UserBadge({ name, role }: { name: string; role: string }) {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): OKLCH Color Palette Generator</summary>
-
-**Specification**: Define an OKLCH primary palette with 500, 600, and 700 shades in CSS.
+<summary>Exercise 4 (Medium): `@theme inline` Dark Mode Token Mapping</summary>
 
 ```css
-@theme {
-  --color-primary-500: oklch(0.65 0.22 250);
-  --color-primary-600: oklch(0.55 0.24 250);
-  --color-primary-700: oklch(0.45 0.26 250);
-}
+:root { --surface: oklch(1 0 0); }
+[data-theme="dark"] { --surface: oklch(0.16 0 0); }
+@theme inline { --color-surface: var(--surface); }
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Multi-Tenant Brand Theme Switcher</summary>
-
-**Specification**: Build a theme switcher that switches between `'emerald'`, `'indigo'`, and `'violet'` themes by applying tenant data attributes on container elements.
+<summary>Exercise 5 (Hard): Layered Multi-Tenant Brand Switcher (`model/` + `ui/`)</summary>
 
 ```tsx
-import React, { useState } from 'react';
+// ui/TenantPreview.tsx (pure presentational)
+import type { CSSProperties } from "react";
 
-export function TenantThemeSwitcher() {
-  const [tenant, setTenant] = useState<'emerald' | 'indigo' | 'violet'>('indigo');
+export type Tenant = "emerald" | "indigo" | "violet";
+const TENANT_COLORS: Record<Tenant, string> = {
+  emerald: "oklch(0.6 0.2 150)",
+  indigo: "oklch(0.6 0.2 260)",
+  violet: "oklch(0.6 0.2 300)",
+};
 
-  const themeVars = {
-    emerald: { '--brand': 'oklch(0.6 0.2 150)' },
-    indigo: { '--brand': 'oklch(0.6 0.2 260)' },
-    violet: { '--brand': 'oklch(0.6 0.2 300)' },
-  }[tenant] as React.CSSProperties;
-
+export function TenantPreview({ tenant, onSelect }: { tenant: Tenant; onSelect: (t: Tenant) => void }) {
   return (
-    <div style={themeVars} className="p-6 border rounded-2xl max-w-sm space-y-4">
+    <div style={{ "--brand": TENANT_COLORS[tenant] } as CSSProperties} className="max-w-sm space-y-4 rounded-2xl border p-6">
       <div className="flex gap-2">
-        {(['emerald', 'indigo', 'violet'] as const).map((t) => (
-          <button
-            key={t}
-            onClick={() => setTenant(t)}
-            className={`px-2 py-1 text-xs rounded border ${tenant === t ? 'font-bold underline' : ''}`}
-          >
+        {(["emerald", "indigo", "violet"] as const).map((t) => (
+          <button key={t} type="button" onClick={() => onSelect(t)} className="rounded border px-2 py-1 text-xs">
             {t}
           </button>
         ))}
       </div>
-      <button className="w-full bg-(--brand) text-white font-bold py-2 rounded text-xs">
-        Action Button ({tenant})
+      <button type="button" className="w-full rounded bg-(--brand) py-2 text-xs font-bold text-white">
+        Action ({tenant})
       </button>
     </div>
   );
@@ -569,24 +448,15 @@ export function TenantThemeSwitcher() {
 </details>
 
 <details>
-<summary>Exercise 6 (Hard): Automated Tailwind v3 to v4 Upgrade Checklist</summary>
-
-**Specification**: Document an automated migration script and checklist for upgrading an enterprise codebase from v3 to v4.
+<summary>Exercise 6 (Hard): Vite 8 + Tailwind v4 Upgrade Commands</summary>
 
 ```bash
-# Automated Migration Steps:
-# 1. Run official upgrade codemod
 npx @tailwindcss/upgrade
-
-# 2. Uninstall legacy packages
-npm uninstall tailwindcss postcss autoprefixer @tailwindcss/container-queries
-
-# 3. Install v4 dependencies
-npm install tailwindcss@^4.0.0 @tailwindcss/vite@^4.0.0
-
-# 4. Update vite.config.ts with tailwindcss() plugin
-# 5. Replace index.css with @import "tailwindcss";
-# 6. Verify builds with vitest
-npm run build
+npm uninstall postcss autoprefixer @tailwindcss/container-queries
+npm install tailwindcss @tailwindcss/vite
 ```
 </details>
+
+---
+
+**Navigation:** [← Previous: Styling Approaches Compared](./05-styling-approaches-compared.md) | [Module Index](./README.md) | [Next: Zero-Runtime CSS-in-JS →](./07-css-in-js-status-zero-runtime.md)

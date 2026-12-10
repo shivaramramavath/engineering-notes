@@ -1,147 +1,108 @@
 # Floating UI: High-Precision Positioning for Tooltips, Popovers & Menus
 
 - **Topic**: `09-ui-components`
-- **React version**: React 19+ (`@floating-ui/react` v0.26+)
-- **Tested with**: React 19.0.0, Vite 6.0, TypeScript 5.7, Vitest 3.0, `@floating-ui/react` 0.26.28
-- **Bundle / compiler notes**: Evolution of Popper.js; lightweight (~3.5KB) positioning and interaction engine; powers Radix Popovers and Shadcn Tooltips.
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `@floating-ui/react` (~3.5 KB core) is the modern successor to Popper.js and powers Radix UI positioning; React Compiler 1.0 memoizes interaction prop getters (`getReferenceProps`, `getFloatingProps`).
 
 ---
 
 ## 1. Concept Overview
 
-Positioning floating UI elements (tooltips, popovers, dropdown menus, hover cards, comboboxes) relative to an anchor element is deceptively complex:
-- If a button sits near the bottom edge of the viewport, an opening menu must **flip** above the button to stay visible.
-- If a user scrolls the page or resizes the browser, the floating menu must **track** the reference element in real time without lag.
-- If a menu threatens to overflow the screen horizontally, it must **shift** inward along the viewport axis.
-- Anchored arrows pointing from the floating box to the trigger must accurately track diagonal boundaries.
-- Context menus must anchor to dynamic **virtual coordinates** (mouse click X/Y) rather than a static DOM node.
+Positioning floating UI—tooltips, popovers, context menus, and inline selection toolbars—relative to an anchor element requires solving viewport collisions, scroll tracking, and dynamic arrows:
+- **`offset(8)`**: Adds gap spacing between anchor and floating element.
+- **`flip()`**: Inverts placement (`bottom` → `top`) when hitting a viewport boundary.
+- **`shift({ padding: 8 })`**: Slides along the cross-axis to prevent horizontal clipping.
+- **`arrow({ element })`**: Computes exact coordinates for a pointing `<FloatingArrow>`.
+- **`autoUpdate`**: Keeps floating elements locked to their anchor during scroll and resize.
 
-**Floating UI** (formerly Popper.js) is the industry-standard positioning engine for the web.
+**`@floating-ui/react`** provides both this composable middleware pipeline (`useFloating`) and accessible interaction hooks (`useHover`, `useFocus`, `useClick`, `useDismiss`, `useRole`). In our layered architecture, floating primitives belong in **`shared/ui/`** or **`ui/`** (handling purely visual open/hover state locally, or receiving controlled `open` / `onOpenChange` props from `model/`).
 
-Key Architectural Advantages:
-- **Modular Middleware Pipeline**: Calculations run through a composable pipeline (`offset()`, `flip()`, `shift()`, `arrow()`, `size()`).
-- **Interaction Hooks**: `@floating-ui/react` provides complete interaction management (`useHover`, `useFocus`, `useDismiss`, `useRole`, `useId`).
-- **Zero Layout Shifts (`autoUpdate`)**: Real-time position tracking across parent scroll containers, window resizes, and dynamic element mutations.
-- **Virtual Reference Support**: Position tooltips against mouse cursors or highlighted text selections effortlessly.
-
+```text
+  Anchor Element (refs.setReference) ──▶ useFloating({ middleware: [offset, flip, shift, arrow] })
+                                                │
+                                                ▼
+                                     <FloatingPortal> + style={floatingStyles}
 ```
-Floating UI Positioning Pipeline:
-[ Reference Anchor Element ]
-             │
-             ├──► 1. `offset(8)` (Adds 8px gap)
-             ├──► 2. `flip()` (Flips from bottom -> top if hitting screen edge)
-             ├──► 3. `shift({ padding: 5 })` (Shifts left/right to stay in view)
-             └──► 4. `arrow()` (Computes exact X/Y for pointing triangle)
-             │
-             ▼
-Computed Coordinates: { x: 142px, y: 388px, placement: "top" }
-Applied via style={floatingStyles} directly to Floating Element
-```
-
-### When to Use
-- Tooltips, popovers, contextual dropdowns, hover cards, flyout sub-menus.
-- Custom context menus anchored to mouse right-click coordinates.
-- Rich-text editor floating formatting toolbars anchored to highlighted text selections.
-
-### When NOT to Use
-- Full-screen modal dialogs centered in the viewport (use standard CSS `fixed inset-0` or `<dialog>`).
-- Static sidebar drawers docked to a window edge.
 
 ---
 
 ## 2. Key Mechanics & Architecture
 
-### Core Building Blocks in `@floating-ui/react`
-1. **`useFloating()`**: The primary positioning hook. Computes `{ x, y, strategy, refs, floatingStyles, middlewareData }`.
-2. **`autoUpdate`**: Function passed to `whileElementsMounted` ensuring position updates continuously during scrolls and resizes.
-3. **Middleware**:
-   - `offset(px)`: Displaces floating element from reference.
-   - `flip()`: Inverts placement (e.g. `'bottom'` to `'top'`) upon viewport boundary collision.
-   - `shift()`: Shifts floating element along cross-axis to keep it on screen.
-   - `arrow({ element })`: Positions an arrow element along the reference edge.
-4. **Interactions (`useInteractions`)**:
-   - `useHover`: Triggers on pointer hover with delay options.
-   - `useFocus`: Triggers on keyboard focus.
-   - `useDismiss`: Closes on `Escape` key or click-outside.
-   - `useRole`: Applies proper ARIA roles (`role="tooltip"` or `role="dialog"`).
+### Core Hooks in `@floating-ui/react`
+
+1. **`useFloating({ open, onOpenChange, placement, whileElementsMounted: autoUpdate, middleware })`**: Computes `{ refs, floatingStyles, context }`.
+2. **`useInteractions([useHover, useFocus, useDismiss, useRole])`**: Merges ARIA attributes and event handlers into `getReferenceProps()` and `getFloatingProps()`.
+3. **`<FloatingPortal>`**: Renders the floating node at `document.body` to escape ancestor `overflow: hidden`.
+4. **Virtual References (`refs.setPositionReference`)**: Anchors a context menu or text-selection toolbar to `{ getBoundingClientRect: () => DOMRect }` without a DOM anchor element.
 
 ### Technical Characteristics Table
-| Property / Feature | Behavior / Specification |
+
+| Characteristic | Behavior in `@floating-ui/react` + React 19 |
 | :--- | :--- |
-| **Positioning Engine** | GPU-accelerated CSS `transform` or `top`/`left` coords |
-| **Collision Detection** | Automated boundary checks via `flip()` and `shift()` |
-| **Tracking Mode** | `autoUpdate` registers resize and scroll listeners automatically |
-| **Portals Support** | Works with `<FloatingPortal>` to escape `overflow: hidden` containers |
-| **Bundle Footprint** | ~3.5KB gzipped core |
-| **React 19 Compatibility** | Full compatibility with React 19 native refs and compiler |
+| **Execution Phase** | Layout measurements run via `autoUpdate` (`ResizeObserver` + scroll listeners) in effect/layout phase. |
+| **Batching Semantics** | `onOpenChange` transitions batch cleanly in React 19. |
+| **StrictMode Behavior** | `whileElementsMounted: autoUpdate` automatically invokes its cleanup on StrictMode unmount. |
+| **React Compiler Impact** | Compiler 1.0 stabilizes `middleware` arrays and `getReferenceProps` outputs. |
 
 ---
 
 ## 3. Real-World Code Examples
 
-### Example 1: Basic / Foundational Pattern — Accessible Hover Tooltip
-A complete accessible tooltip with hover delay, keyboard focus trigger, and escape dismiss.
+### Basic: Accessible Hover/Focus Tooltip (`shared/ui/`)
 
 ```tsx
-import React, { useState } from 'react';
+// src/shared/ui/Tooltip.tsx
+import { useState, type ReactNode } from "react";
 import {
-  useFloating,
   autoUpdate,
-  offset,
   flip,
-  shift,
-  useHover,
-  useFocus,
-  useDismiss,
-  useRole,
-  useInteractions,
   FloatingPortal,
-} from '@floating-ui/react';
+  offset,
+  shift,
+  useDismiss,
+  useFloating,
+  useFocus,
+  useHover,
+  useInteractions,
+  useRole,
+} from "@floating-ui/react";
 
-export function AccessibleTooltip({
-  text,
-  children,
-}: {
+export interface TooltipProps {
   text: string;
-  children: React.ReactNode;
-}) {
+  children: ReactNode;
+}
+
+export function Tooltip({ text, children }: TooltipProps) {
   const [isOpen, setIsOpen] = useState(false);
 
   const { refs, floatingStyles, context } = useFloating({
     open: isOpen,
     onOpenChange: setIsOpen,
-    placement: 'top',
+    placement: "top",
     whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip(), shift({ padding: 8 })],
   });
 
-  const hover = useHover(context, { delay: { open: 200, close: 100 } });
-  const focus = useFocus(context);
-  const dismiss = useDismiss(context);
-  const role = useRole(context, { role: 'tooltip' });
-
   const { getReferenceProps, getFloatingProps } = useInteractions([
-    hover,
-    focus,
-    dismiss,
-    role,
+    useHover(context, { delay: { open: 200, close: 100 } }),
+    useFocus(context),
+    useDismiss(context),
+    useRole(context, { role: "tooltip" }),
   ]);
 
   return (
     <>
-      {/* Anchor Element */}
       <span ref={refs.setReference} {...getReferenceProps()} className="inline-block">
         {children}
       </span>
-
-      {/* Floating Tooltip in Portal */}
       <FloatingPortal>
         {isOpen && (
           <div
             ref={refs.setFloating}
             style={floatingStyles}
             {...getFloatingProps()}
-            className="z-50 bg-zinc-900 text-white text-[11px] font-medium px-2.5 py-1 rounded shadow-lg pointer-events-none animate-fade-in"
+            className="pointer-events-none z-50 rounded bg-foreground px-2.5 py-1 text-xs font-medium text-background shadow-md"
           >
             {text}
           </div>
@@ -150,308 +111,114 @@ export function AccessibleTooltip({
     </>
   );
 }
-
-// Consumer Usage:
-export function TooltipDemo() {
-  return (
-    <div className="p-8">
-      <AccessibleTooltip text="Export project as high-res PNG">
-        <button className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 rounded text-xs font-semibold">
-          Export Image
-        </button>
-      </AccessibleTooltip>
-    </div>
-  );
-}
-```
-Output:
-```
-// Hovering button displays tooltip above button; if near top edge, flips below automatically.
 ```
 
-### Example 2: Production / Real-World Integration — Popover with Floating Arrow
-Interactive popover with click-outside dismiss and dynamic arrow alignment.
+### Realistic: Controlled Popover with `<FloatingArrow>` (`shared/ui/`)
+
+Accept `open` / `onOpenChange` from `model/` or manage local visual toggle, while keeping business filter state outside `shared/ui/`:
 
 ```tsx
-import React, { useState, useRef } from 'react';
+// src/shared/ui/AnchoredPopover.tsx
+import { useRef, useState, type ReactNode } from "react";
 import {
-  useFloating,
-  autoUpdate,
-  offset,
-  flip,
-  shift,
   arrow,
+  autoUpdate,
+  flip,
+  FloatingArrow,
+  FloatingPortal,
+  offset,
+  shift,
   useClick,
   useDismiss,
-  useRole,
+  useFloating,
   useInteractions,
-  FloatingPortal,
-  FloatingArrow,
-} from '@floating-ui/react';
+  useRole,
+} from "@floating-ui/react";
 
-export function FilterPopover() {
+export interface AnchoredPopoverProps {
+  trigger: ReactNode;
+  children: ReactNode;
+}
+
+export function AnchoredPopover({ trigger, children }: AnchoredPopoverProps) {
   const [isOpen, setIsOpen] = useState(false);
   const arrowRef = useRef<SVGSVGElement>(null);
 
   const { refs, floatingStyles, context } = useFloating({
     open: isOpen,
     onOpenChange: setIsOpen,
-    placement: 'bottom-start',
+    placement: "bottom-start",
     whileElementsMounted: autoUpdate,
     middleware: [
       offset(10),
       flip(),
-      shift({ padding: 12 }),
+      shift({ padding: 8 }),
       arrow({ element: arrowRef }),
     ],
   });
 
-  const click = useClick(context);
-  const dismiss = useDismiss(context);
-  const role = useRole(context, { role: 'dialog' });
-
-  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss, role]);
+  const { getReferenceProps, getFloatingProps } = useInteractions([
+    useClick(context),
+    useDismiss(context),
+    useRole(context, { role: "dialog" }),
+  ]);
 
   return (
-    <div className="p-4">
-      <button
-        ref={refs.setReference}
-        {...getReferenceProps()}
-        className="px-3 py-1.5 bg-indigo-600 text-white rounded-md text-xs font-semibold"
-      >
-        Filter Results ▼
-      </button>
-
+    <>
+      <span ref={refs.setReference} {...getReferenceProps()} className="inline-block">
+        {trigger}
+      </span>
       <FloatingPortal>
         {isOpen && (
           <div
             ref={refs.setFloating}
             style={floatingStyles}
             {...getFloatingProps()}
-            className="z-50 bg-white border border-zinc-200 rounded-xl shadow-2xl p-4 w-64 text-xs"
+            className="z-50 rounded-lg border bg-popover p-4 text-popover-foreground shadow-lg"
           >
-            {/* SVG Arrow automatically tracks anchor border */}
-            <FloatingArrow
-              ref={arrowRef}
-              context={context}
-              className="fill-white [&>path]:stroke-zinc-200"
-            />
-
-            <h4 className="font-bold mb-2">Filter Parameters</h4>
-            <div className="space-y-2">
-              <label className="flex items-center gap-2">
-                <input type="checkbox" defaultChecked />
-                <span>Active Users Only</span>
-              </label>
-              <label className="flex items-center gap-2">
-                <input type="checkbox" />
-                <span>Verified Emails</span>
-              </label>
-            </div>
-            <button
-              onClick={() => setIsOpen(false)}
-              className="mt-3 w-full bg-zinc-900 text-white py-1 rounded text-xs font-medium"
-            >
-              Apply Filter
-            </button>
+            <FloatingArrow ref={arrowRef} context={context} className="fill-popover" />
+            {children}
           </div>
         )}
       </FloatingPortal>
-    </div>
+    </>
   );
 }
 ```
-Output:
-```
-// Popover opens below trigger; SVG arrow points directly to button center.
-```
 
-### Example 3: Edge Case / Virtual Positioning (Context Menu at Mouse X/Y)
-Opening a context menu anchored to the user's right-click mouse coordinates using virtual references.
+### Edge Case: Virtual Reference for Right-Click Context Menus
 
-```tsx
-import React, { useState } from 'react';
-import {
-  useFloating,
-  offset,
-  flip,
-  shift,
-  useDismiss,
-  useRole,
-  useInteractions,
-  FloatingPortal,
-} from '@floating-ui/react';
+Anchor a floating menu to pointer coordinates `(clientX, clientY)` using `refs.setPositionReference`:
 
-export function RightClickContextMenu() {
-  const [isOpen, setIsOpen] = useState(false);
-
-  const { refs, floatingStyles, context } = useFloating({
-    open: isOpen,
-    onOpenChange: setIsOpen,
-    placement: 'bottom-start',
-    middleware: [offset(4), flip(), shift({ padding: 8 })],
+```ts
+function handleContextMenu(
+  e: React.MouseEvent,
+  setPositionReference: (el: { getBoundingClientRect: () => DOMRect }) => void,
+  setOpen: (open: boolean) => void,
+) {
+  e.preventDefault();
+  const { clientX, clientY } = e;
+  setPositionReference({
+    getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0),
   });
-
-  const dismiss = useDismiss(context);
-  const role = useRole(context, { role: 'menu' });
-  const { getFloatingProps } = useInteractions([dismiss, role]);
-
-  function handleContextMenu(e: React.MouseEvent) {
-    e.preventDefault();
-
-    // Virtual Element representing mouse cursor point:
-    refs.setPositionReference({
-      getBoundingClientRect() {
-        return {
-          width: 0,
-          height: 0,
-          x: e.clientX,
-          y: e.clientY,
-          top: e.clientY,
-          left: e.clientX,
-          right: e.clientX,
-          bottom: e.clientY,
-        };
-      },
-    });
-
-    setIsOpen(true);
-  }
-
-  return (
-    <div
-      onContextMenu={handleContextMenu}
-      className="h-48 border-2 border-dashed rounded-xl flex items-center justify-center bg-zinc-50 select-none cursor-context-menu"
-    >
-      <span className="text-xs text-zinc-500">Right click anywhere inside this box</span>
-
-      <FloatingPortal>
-        {isOpen && (
-          <div
-            ref={refs.setFloating}
-            style={floatingStyles}
-            {...getFloatingProps()}
-            className="z-50 bg-white border rounded-lg shadow-xl p-1 min-w-[140px] text-xs"
-          >
-            <div className="p-2 hover:bg-zinc-100 rounded cursor-pointer" onClick={() => setIsOpen(false)}>
-              Inspect File
-            </div>
-            <div className="p-2 hover:bg-zinc-100 rounded cursor-pointer" onClick={() => setIsOpen(false)}>
-              Download Copy
-            </div>
-            <div className="p-2 hover:bg-red-50 text-red-600 rounded cursor-pointer" onClick={() => setIsOpen(false)}>
-              Delete Record
-            </div>
-          </div>
-        )}
-      </FloatingPortal>
-    </div>
-  );
+  setOpen(true);
 }
 ```
-Output:
-```
-// Right clicking anywhere inside boundary anchors context menu directly under mouse pointer.
-```
 
-### Example 4: Failure Mode / Pitfall & Remediation
-**Pitfall**: Forgetting `FloatingPortal`, causing popovers to be clipped by parent `overflow: hidden`.
+### Failure Mode & Fix: Missing `whileElementsMounted: autoUpdate`
 
 ```tsx
-// ❌ WRONG: Rendering floating element inside an overflow-hidden card!
-export function ClippedPopover() {
-  return (
-    <div className="overflow-hidden border rounded-xl h-24">
-      <button ref={refs.setReference}>Open Menu</button>
-      {/* ⚠️ BUG: The floating menu will be cut off and clipped by parent overflow: hidden! */}
-      {isOpen && (
-        <div ref={refs.setFloating} style={floatingStyles}>
-          Menu items (Clipped!)
-        </div>
-      )}
-    </div>
-  );
-}
+// Failure: Without autoUpdate, scrolling the page leaves the floating popover
+// stranded at its initial coordinates!
+useFloating({ open: isOpen, onOpenChange: setIsOpen });
 
-// ✅ REMEDIATION: Always wrap floating elements with <FloatingPortal>!
-export function FixedPopover() {
-  return (
-    <div className="overflow-hidden border rounded-xl h-24">
-      <button ref={refs.setReference}>Open Menu</button>
-      <FloatingPortal>
-        {/* Safe: Rendered in document.body outside all overflow clipping boundaries! */}
-        {isOpen && (
-          <div ref={refs.setFloating} style={floatingStyles}>
-            Menu items (Visible!)
-          </div>
-        )}
-      </FloatingPortal>
-    </div>
-  );
-}
+// Fix: Pass whileElementsMounted: autoUpdate so scroll/resize listeners stay active while open.
+useFloating({ open: isOpen, onOpenChange: setIsOpen, whileElementsMounted: autoUpdate });
 ```
 
-### Example 5: Idiomatic Modern React 19 Pattern
-Floating Rich Text Toolbar positioned over selected browser text range.
-
-```tsx
-import React, { useState, useEffect } from 'react';
-import { useFloating, offset, flip, shift, FloatingPortal } from '@floating-ui/react';
-
-export function SelectionToolbar() {
-  const [isOpen, setIsOpen] = useState(false);
-
-  const { refs, floatingStyles } = useFloating({
-    open: isOpen,
-    onOpenChange: setIsOpen,
-    placement: 'top',
-    middleware: [offset(8), flip(), shift({ padding: 8 })],
-  });
-
-  useEffect(() => {
-    function handleSelectionChange() {
-      const selection = window.getSelection();
-      if (!selection || selection.isCollapsed || !selection.rangeCount) {
-        setIsOpen(false);
-        return;
-      }
-
-      const range = selection.getRangeAt(0);
-
-      // Anchor floating toolbar to highlighted text range!
-      refs.setPositionReference({
-        getBoundingClientRect() {
-          return range.getBoundingClientRect();
-        },
-      });
-
-      setIsOpen(true);
-    }
-
-    document.addEventListener('selectionchange', handleSelectionChange);
-    return () => document.removeEventListener('selectionchange', handleSelectionChange);
-  }, [refs]);
-
-  return (
-    <FloatingPortal>
-      {isOpen && (
-        <div
-          ref={refs.setFloating}
-          style={floatingStyles}
-          className="z-50 bg-zinc-900 text-white rounded-lg shadow-xl px-2 py-1 flex gap-2 text-xs font-bold"
-        >
-          <button onClick={() => document.execCommand('bold')}>B</button>
-          <button onClick={() => document.execCommand('italic')}>I</button>
-          <button onClick={() => document.execCommand('underline')}>U</button>
-        </div>
-      )}
-    </FloatingPortal>
-  );
-}
-```
-Output:
-```
-// Highlighting any text on the page displays floating formatting toolbar directly above selection.
+```text
+Failure (no autoUpdate):  User scrolls 200px -> Popover stays frozen in mid-air!
+Fixed   (autoUpdate):     User scrolls 200px -> Popover tracks anchor frame-by-frame
 ```
 
 ---
@@ -460,69 +227,62 @@ Output:
 
 | Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Omitting `whileElementsMounted: autoUpdate`** | Floating element fails to reposition when page scrolls. | Pass `whileElementsMounted: autoUpdate` into `useFloating`. |
-| **Rendering floating elements without `FloatingPortal`** | Popovers get clipped by parent `overflow: hidden` or `z-index` stacks. | Wrap floating output in `<FloatingPortal>`. |
-| **Hardcoding `placement` without `flip()` middleware** | Menu goes offscreen when anchor is close to window border. | Add `flip()` to middleware pipeline. |
-| **Omitting `shift()` middleware** | Long dropdowns overflow the right or left edge of the viewport. | Add `shift({ padding: 8 })`. |
-| **Mutating `floatingStyles` manually** | Overwriting `position: absolute` or transform math breaks tracking. | Spread `style={floatingStyles}` and merge extra styles carefully. |
-| **Missing `useDismiss` hook** | Users cannot close the popover by pressing Escape or clicking outside. | Include `useDismiss(context)` in `useInteractions`. |
+| Omitting `whileElementsMounted: autoUpdate` | Popover freezes in place when container scrolls or window resizes | Always pass `whileElementsMounted: autoUpdate` |
+| Placing `arrow()` *before* `flip()` and `shift()` in `middleware` | Arrow computes coordinates before final flipped/shifted placement | Always put `arrow({ element })` **last** (or after `flip`/`shift`) |
+| Rendering floating element inside `overflow: hidden` parent without `<FloatingPortal>` | Parent clips the popover or tooltip | Wrap floating markup in `<FloatingPortal>` |
+| Attaching `useHover` to a disabled `<button disabled>` | Disabled buttons do not fire pointer events in browsers | Wrap or use `aria-disabled="true"` so keyboard/hover tooltips still trigger |
+| Calling `useFloating` for a centered full-screen modal | Overkill; modals don't anchor to triggers | Use CSS `fixed inset-0` or Radix `Dialog` ([02-dialogs-and-modals](./02-dialogs-and-modals.md)) |
+| Importing business stores (`zustand`) inside `shared/ui/AnchoredPopover.tsx` | Couples positioning primitive to feature state | Keep `shared/ui/` props-only; pass content via `children` |
 
 ---
 
 ## 5. React Internals: Beneath the Abstraction
 
-Inside Floating UI:
-1. `useFloating` attaches an internal ResizeObserver and scroll listener via `autoUpdate`.
-2. When the pipeline runs:
-   - Floating UI queries `reference.getBoundingClientRect()` and `floating.getBoundingClientRect()`.
-   - It computes base `x` and `y` offsets based on `placement` (`'top'`, `'bottom'`, etc.).
-   - It sequentially passes the coordinates through each middleware (`offset`, `flip`, `shift`, `arrow`).
-   - If collision is detected with viewport boundaries (checked via `computePosition`), `flip` alters the placement.
-3. The final result is returned as `floatingStyles` containing `position: 'fixed'` or `'absolute'` with optimized transform translation coordinates.
+`whileElementsMounted: autoUpdate` attaches `ResizeObserver` and scroll listeners only during the window when both `refs.reference.current` and `refs.floating.current` are mounted in the DOM. When `isOpen` flips to `false`, Floating UI immediately invokes the returned cleanup function, preventing memory leaks and idle observer overhead.
 
 ---
 
 ## 6. Performance, Bundling & React Compiler
 
-- **Bundle Footprint**: ~3.5KB gzipped core.
-- **Scroll Throttling**: Updates are batched inside `requestAnimationFrame`, eliminating scroll stutter.
-- **React Compiler**: The React Compiler memoizes interaction prop getters (`getReferenceProps`, `getFloatingProps`), ensuring stable bindings.
+- **Tiny footprint**: `@floating-ui/react` is ~3.5 KB gzipped for core positioning, and middleware functions (`flip`, `shift`, `offset`) tree-shake cleanly.
+- **Lazy listeners**: `autoUpdate` runs zero listeners when closed.
+- **React Compiler 1.0**: Automatically memoizes `middleware` arrays and interaction hooks.
 
 ---
 
 ## 7. Accessibility (a11y) & Usability
 
-- **ARIA Role Assignment**: `useRole` automatically sets `role="tooltip"`, `role="dialog"`, or `role="menu"`.
-- **Keyboard Traversal**: `useDismiss` automatically wires the `Escape` key to close the floating element and restores focus to the reference trigger.
+- **`useRole(context, { role: "tooltip" })`** wires `aria-describedby` automatically; **`role: "dialog"`** wires `aria-controls` / `aria-expanded` for popovers.
+- **`useDismiss(context)`** handles `Escape` key and outside pointer clicks consistently (WCAG 2.2 SC 1.4.13 Content on Hover or Focus—tooltips must be dismissible via `Esc` and hoverable when interactive).
+- **Focus management**: Wrap interactive popover bodies in `<FloatingFocusManager context={context} modal={false}>` so `Tab` enters the popover and `Esc` returns focus to the trigger.
 
 ---
 
 ## 8. Testing & Verification Patterns
 
-Testing Floating UI popovers with Vitest and `@testing-library/react`:
+Test `Tooltip` hover/focus/Escape behavior in Vitest + Testing Library:
 
 ```tsx
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { describe, it, expect } from 'vitest';
-import React from 'react';
-import { FilterPopover } from './FilterPopover';
+// src/shared/ui/Tooltip.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { Tooltip } from "./Tooltip";
 
-describe('FilterPopover with Floating UI', () => {
-  it('opens popover on click and closes on escape', async () => {
+describe("Tooltip", () => {
+  it("shows on focus and dismisses on Escape", async () => {
     const user = userEvent.setup();
-    render(<FilterPopover />);
+    render(
+      <Tooltip text="Export PNG">
+        <button type="button">Export</button>
+      </Tooltip>,
+    );
 
-    const button = screen.getByRole('button', { name: /filter results/i });
-    await user.click(button);
+    await user.tab();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Export PNG");
 
-    // Popover is open
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    expect(screen.getByText(/filter parameters/i)).toBeInTheDocument();
-
-    // Escape closes popover
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 });
 ```
@@ -533,83 +293,64 @@ describe('FilterPopover with Floating UI', () => {
 
 | React Version | Behavior / API Status | Migration Notes |
 | :--- | :--- | :--- |
-| **Popper.js v2** | Legacy DOM-based positioning library. | Cumbersome React wrappers; heavy bundle. |
-| **Floating UI v0.10+** | Rewrite of Popper.js; modular middleware, interaction hooks. | Official replacement for Popper. |
-| **React 19** | Full compatibility with React 19 native refs and compiler. | Used internally in Radix UI / shadcn/ui. |
+| **React 17** | Popper.js v2 (`react-popper`) common | Larger bundle; manual React ref wrapping |
+| **React 18** | `@floating-ui/react` replaced Popper.js with middleware + `useInteractions` | Adopted internally by Radix UI Popper |
+| **React 19** | `@floating-ui/react` fully compatible with React 19 `ref` props & StrictMode | Pass `refs.setReference` / `refs.setFloating` directly without `forwardRef` |
 
 ---
 
 ## 10. Security & Hardening
 
-1. **Virtual Element Sanitation**: When positioning context menus against user selection ranges, ensure text content is not executed as unescaped HTML.
-2. **Clickjacking in Portals**: Ensure `FloatingPortal` containers have appropriate `z-index` boundaries so malicious elements cannot overlay invisible click traps.
+- **Safe portal content**: Render tooltip/popover text as JSX children, never `dangerouslySetInnerHTML`, to prevent XSS when displaying user-supplied labels.
 
 ---
 
 ## 11. Real-World Case Study
 
-### Notion / Slack Floating Formatting Toolbars
-
-Rich document editors like Notion and Slack require a formatting toolbar that floats directly above selected text:
-- When a user highlights text with the mouse, Floating UI sets a virtual reference to the DOM `Range`.
-- If the text is near the top of the browser window, Floating UI flips the toolbar to appear *below* the selected line.
-- The entire interaction runs in a 3KB bundle with zero frame lag.
+A rich-text document editor needed a floating formatting bar above highlighted text selections inside a scrollable container. Using `@floating-ui/react` with a virtual reference (`window.getSelection()?.getRangeAt(0).getBoundingClientRect()`), `offset(8)`, `flip()`, `shift()`, and `autoUpdate`, the toolbar stayed anchored accurately across viewport edges and scroll containers in ~40 lines of `ui/` code.
 
 ---
 
 ## 12. Interview Q&A
 
 <details>
-<summary>1. What is Floating UI, and why did it replace Popper.js?</summary>
-
-Floating UI is the complete rewrite and successor of Popper.js. It features a modular middleware architecture, a much smaller bundle footprint (~3.5KB vs ~10KB), framework-agnostic core calculations, and dedicated React interaction hooks (`useHover`, `useClick`, `useDismiss`, `useRole`) that manage complete accessible floating element lifecycles.
+<summary>1. Why does middleware order matter in `useFloating`?</summary>
+Middleware executes sequentially. `offset()` should run first, then `flip()` and `shift()` adjust the final placement, and `arrow()` must run after `flip()`/`shift()` so the arrow points accurately along the resolved edge.
 </details>
 
 <details>
-<summary>2. Why is `whileElementsMounted: autoUpdate` required in `useFloating`?</summary>
-
-Without `autoUpdate`, Floating UI computes the floating element's position only once when it mounts. If the user scrolls the page, resizes the window, or content changes dynamically, the floating element will become detached from its anchor. `autoUpdate` registers efficient listeners that recalculate coordinates on every animation frame during layout changes.
+<summary>2. What does `whileElementsMounted: autoUpdate` do?</summary>
+It registers scroll and `ResizeObserver` listeners only while both the reference and floating elements are mounted, keeping coordinates synchronized during scrolling and resizing and cleaning up automatically on close.
 </details>
 
 <details>
-<summary>3. What is the difference between `flip()` and `shift()` middleware?</summary>
-
-- **`flip()`**: Changes the placement to the opposite side (e.g. flips `'top'` to `'bottom'`) when there is insufficient space along the primary axis.
-- **`shift()`**: Keeps the floating element on screen by sliding it along the cross-axis (e.g. sliding left or right) when it overflows viewport boundaries.
+<summary>3. How do you position a context menu at mouse click coordinates?</summary>
+Call `refs.setPositionReference({ getBoundingClientRect: () => new DOMRect(e.clientX, e.clientY, 0, 0) })` inside `onContextMenu` after `e.preventDefault()`.
 </details>
 
 <details>
-<summary>4. What is a "Virtual Element" in Floating UI?</summary>
-
-A virtual element is an object that implements `getBoundingClientRect()` without being backed by a static DOM node. This allows positioning floating elements against dynamic coordinates, such as mouse pointer positions (for context menus) or highlighted text ranges (for formatting toolbars).
+<summary>4. Why use `<FloatingPortal>`?</summary>
+It portals the floating element to `document.body` so ancestor `overflow: hidden`, `transform`, or `z-index` contexts cannot clip or hide the popover.
 </details>
 
 <details>
-<summary>5. Why should floating elements be rendered inside a `<FloatingPortal>`?</summary>
-
-If a floating element is rendered inside a parent container with `overflow: hidden`, `overflow: scroll`, or a restrictive CSS `z-index` stacking context, the popover will be clipped or hidden behind sibling elements. `<FloatingPortal>` teleports the floating element to `document.body`, escaping all clipping contexts.
+<summary>5. What does `useInteractions` return and why is it needed?</summary>
+It merges event handlers and ARIA props from `useHover`, `useFocus`, `useClick`, `useDismiss`, and `useRole` into `getReferenceProps()` and `getFloatingProps()` without handler collisions.
 </details>
 
 <details>
-<summary>6. How does the `arrow()` middleware work?</summary>
-
-`arrow({ element: arrowRef })` inspects the reference element and floating element geometry, computing the exact `x` or `y` coordinates for an arrow indicator so it stays centered against the reference element while clamping within the floating element's border radius.
+<summary>6. How do you satisfy WCAG 2.2 SC 1.4.13 (Content on Hover or Focus) for tooltips?</summary>
+Ensure the tooltip opens on both hover (`useHover`) and keyboard focus (`useFocus`), and can be dismissed with `Escape` (`useDismiss`) without moving focus.
 </details>
 
 <details>
-<summary>7. How do you implement hover delay in Floating UI?</summary>
-
-Using the `useHover` hook options:
-```ts
-const hover = useHover(context, { delay: { open: 300, close: 150 } });
-```
-This prevents tooltips from flickering when the user quickly moves the cursor across multiple elements.
+<summary>7. Why shouldn't tooltips be attached directly to `<button disabled>`?</summary>
+Native `disabled` buttons suppress pointer and focus events, preventing `useHover` and `useFocus` from firing. Use `aria-disabled="true"` with custom click guarding or wrap in a focusable container when a tooltip is required.
 </details>
 
 <details>
-<summary>8. Does Floating UI work with React Server Components (RSC)?</summary>
-
-The floating component requires client-side event listeners and DOM measurements, so it must be declared in a Client Component (`'use client'`). Its content, however, can render server-rendered children seamlessly.
+<summary>8. When should you use Radix `Popover`/`Tooltip` vs. `@floating-ui/react` directly?</summary>
+Use Radix `Popover`/`Tooltip` for standard UI triggers (less boilerplate); use `@floating-ui/react` directly when you need virtual references (text selections, canvas nodes, mouse coordinates) or custom `size()` middleware.
 </details>
 
 ---
@@ -617,82 +358,73 @@ The floating component requires client-side event listeners and DOM measurements
 ## 13. Practical Challenges & Exercises
 
 <details>
-<summary>Exercise 1 (Easy): Basic Top-Aligned Tooltip</summary>
-
-**Specification**: Build a simple tooltip that appears above a button on hover.
+<summary>Exercise 1 (Easy): Build a `Tooltip` with `offset(8)`, `flip()`, and `shift()`</summary>
+Ensure the tooltip stays inside the viewport with 8px padding.
 
 ```tsx
-import React, { useState } from 'react';
-import { useFloating, offset, useHover, useInteractions } from '@floating-ui/react';
-
-export function SimpleTooltip({ text, children }: { text: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const { refs, floatingStyles, context } = useFloating({ open, onOpenChange: setOpen, middleware: [offset(4)] });
-  const hover = useHover(context);
-  const { getReferenceProps, getFloatingProps } = useInteractions([hover]);
-
-  return (
-    <>
-      <span ref={refs.setReference} {...getReferenceProps()}>{children}</span>
-      {open && <div ref={refs.setFloating} style={floatingStyles} {...getFloatingProps()} className="bg-black text-white text-xs p-1 rounded">{text}</div>}
-    </>
-  );
-}
+const { refs, floatingStyles, context } = useFloating({
+  open: isOpen,
+  onOpenChange: setIsOpen,
+  placement: "top",
+  whileElementsMounted: autoUpdate,
+  middleware: [offset(8), flip(), shift({ padding: 8 })],
+});
 ```
 </details>
 
 <details>
-<summary>Exercise 2 (Easy): Click-Activated Dropdown Menu</summary>
-
-**Specification**: Build a menu that opens on click and closes when clicking outside.
+<summary>Exercise 2 (Easy): Add `useFocus` Alongside `useHover` for Keyboard Users</summary>
+Combine both interaction hooks so `Tab` reveals the tooltip just like mouse hover.
 
 ```tsx
-import React, { useState } from 'react';
-import { useFloating, useClick, useDismiss, useInteractions } from '@floating-ui/react';
-
-export function ClickMenu() {
-  const [open, setOpen] = useState(false);
-  const { refs, floatingStyles, context } = useFloating({ open, onOpenChange: setOpen });
-  const click = useClick(context);
-  const dismiss = useDismiss(context);
-  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss]);
-
-  return (
-    <div>
-      <button ref={refs.setReference} {...getReferenceProps()} className="border p-1 text-xs">Menu ▼</button>
-      {open && <div ref={refs.setFloating} style={floatingStyles} {...getFloatingProps()} className="border bg-white p-2 text-xs shadow">Menu Body</div>}
-    </div>
-  );
-}
+const { getReferenceProps, getFloatingProps } = useInteractions([
+  useHover(context, { delay: { open: 150, close: 100 } }),
+  useFocus(context),
+  useDismiss(context),
+  useRole(context, { role: "tooltip" }),
+]);
 ```
 </details>
 
 <details>
-<summary>Exercise 3 (Medium): Popover with SVG Arrow Pointing to Anchor</summary>
-
-**Specification**: Implement an arrow that dynamically rotates and points toward the trigger.
+<summary>Exercise 3 (Medium): Position a Virtual Context Menu at `(clientX, clientY)`</summary>
+Anchor a floating menu to right-click coordinates.
 
 ```tsx
-import React, { useRef, useState } from 'react';
-import { useFloating, arrow, FloatingArrow, offset } from '@floating-ui/react';
+import { useState } from "react";
+import { autoUpdate, flip, FloatingPortal, shift, useDismiss, useFloating, useInteractions } from "@floating-ui/react";
 
-export function ArrowPopover() {
-  const [open, setOpen] = useState(true);
-  const arrowRef = useRef(null);
+export function VirtualContextMenu() {
+  const [open, setOpen] = useState(false);
   const { refs, floatingStyles, context } = useFloating({
     open,
-    middleware: [offset(8), arrow({ element: arrowRef })],
+    onOpenChange: setOpen,
+    placement: "bottom-start",
+    whileElementsMounted: autoUpdate,
+    middleware: [flip(), shift({ padding: 8 })],
   });
+  const { getFloatingProps } = useInteractions([useDismiss(context)]);
 
   return (
-    <div>
-      <button ref={refs.setReference}>Anchor</button>
-      {open && (
-        <div ref={refs.setFloating} style={floatingStyles} className="bg-white border p-3 rounded">
-          <FloatingArrow ref={arrowRef} context={context} className="fill-white" />
-          Content
-        </div>
-      )}
+    <div
+      onContextMenu={(e) => {
+        e.preventDefault();
+        const { clientX, clientY } = e;
+        refs.setPositionReference({
+          getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0),
+        });
+        setOpen(true);
+      }}
+      className="rounded border p-8 text-sm"
+    >
+      Right-click anywhere here
+      <FloatingPortal>
+        {open && (
+          <div ref={refs.setFloating} style={floatingStyles} {...getFloatingProps()} className="z-50 rounded border bg-popover p-2 shadow-md">
+            Copy
+          </div>
+        )}
+      </FloatingPortal>
     </div>
   );
 }
@@ -700,49 +432,69 @@ export function ArrowPopover() {
 </details>
 
 <details>
-<summary>Exercise 4 (Medium): Custom Cursor Follower Tooltip</summary>
+<summary>Exercise 4 (Medium): Constrain Dropdown Height to Available Viewport Space (`size`)</summary>
+Use Floating UI's `size` middleware so long popovers scroll internally instead of overflowing the viewport.
 
-**Specification**: Floating tooltip that tracks the exact mouse coordinates across a canvas.
+```ts
+import { size } from "@floating-ui/react";
 
-```tsx
-import React, { useState } from 'react';
-import { useFloating, offset } from '@floating-ui/react';
-
-export function CursorTracker() {
-  const { refs, floatingStyles } = useFloating({ placement: 'right-start', middleware: [offset(10)] });
-
-  const onMouseMove = (e: React.MouseEvent) => {
-    refs.setPositionReference({
-      getBoundingClientRect: () => ({ width: 0, height: 0, x: e.clientX, y: e.clientY, top: e.clientY, left: e.clientX, right: e.clientX, bottom: e.clientY }),
+const maxHeightMiddleware = size({
+  padding: 12,
+  apply({ availableHeight, elements }) {
+    Object.assign(elements.floating.style, {
+      maxHeight: `${Math.max(120, availableHeight)}px`,
+      overflowY: "auto",
     });
-  };
+  },
+});
+```
+</details>
 
-  return (
-    <div onMouseMove={onMouseMove} className="h-32 border p-2 text-xs">
-      Move cursor here
-      <div ref={refs.setFloating} style={floatingStyles} className="bg-black text-white p-1 text-[10px] rounded pointer-events-none">Coordinates Follower</div>
+<details>
+<summary>Exercise 5 (Hard): Add `<FloatingFocusManager>` for Interactive Popovers</summary>
+Trap or manage non-modal focus inside an interactive popover and restore focus on close.
+
+```tsx
+import { FloatingFocusManager, FloatingPortal } from "@floating-ui/react";
+
+// Inside AnchoredPopover when isOpen is true:
+<FloatingPortal>
+  <FloatingFocusManager context={context} modal={false}>
+    <div ref={refs.setFloating} style={floatingStyles} {...getFloatingProps()}>
+      {/* Interactive buttons/inputs */}
     </div>
-  );
-}
+  </FloatingFocusManager>
+</FloatingPortal>
 ```
 </details>
 
 <details>
-<summary>Exercise 5 (Hard): Cascading Nested Sub-Menus</summary>
-
-**Specification**: Multi-level flyout menu where hovering an item opens a secondary sub-menu flipped along the right edge.
+<summary>Exercise 6 (Hard): Test `Tooltip` Keyboard Focus & `Escape` in Vitest</summary>
+Verify `Tooltip` opens on `Tab` focus and closes on `Escape`.
 
 ```tsx
-// Using placement: 'right-start' with nested FloatingPortals and flip({ fallbackPlacements: ['left-start'] })
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { Tooltip } from "./Tooltip";
+
+describe("Tooltip accessibility", () => {
+  it("opens on focus and closes on Escape", async () => {
+    const user = userEvent.setup();
+    render(
+      <Tooltip text="Save changes">
+        <button type="button">Save</button>
+      </Tooltip>,
+    );
+    await user.tab();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Save changes");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+});
 ```
 </details>
 
-<details>
-<summary>Exercise 6 (Hard): Highlighted Text Selection Annotator</summary>
+---
 
-**Specification**: Floating popover that opens above user text selection with a "Comment" button.
-
-```tsx
-// Using document.addEventListener('selectionchange') with range.getBoundingClientRect() virtual reference.
-```
-</details>
+**Navigation:** [← Previous: Drag and Drop (dnd-kit)](./11-drag-and-drop-dnd-kit.md) | [Module Index](./README.md) | Next: —

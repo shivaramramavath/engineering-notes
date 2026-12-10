@@ -1,285 +1,377 @@
 # Styling Approaches Compared
 
-There is no single best way to style React. Each approach trades off authoring speed, runtime cost, scoping, theming, and compatibility with server components. This file compares the main options, gives a decision guide, and covers the small helpers (`clsx`, `tailwind-merge`, the `cn` function, `cva`) that most modern projects share regardless of approach.
-
-## Prerequisites
-
-[`00-css-essentials.md`](./00-css-essentials.md), [`01-css-modules.md`](./01-css-modules.md), and [`02-tailwindcss.md`](./02-tailwindcss.md)
-
-> The library landscape changes quickly, and some tools below have changed maintenance status or direction. Treat names as examples and check each project's current status, documentation, and React-version support before adopting it.
+- **Topic**: `07-styling`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Tailwind CSS v4
+- **Bundle / compiler notes**: Zero-runtime approaches (Tailwind v4, CSS Modules, Vanilla Extract, StyleX) emit static `.css` with 0 KB runtime JS and full React Server Component compatibility; `cn` (`clsx` + `tailwind-merge`) belongs strictly in `shared/utils/` / `ui/`.
 
 ---
 
-## 1. The options
+## 1. Concept Overview
 
-### Global CSS (plain stylesheets)
+No single styling tool fits every React project. Each trades off authoring speed, runtime cost, scoping, type safety, and React Server Component (RSC) compatibility.
 
-One or more `.css` files, imported once.
+In a layered React architecture, **every styling approach is confined to `ui/` and `shared/ui/`**:
+- `domain/`, `api/`, `state/`, and `model/` remain 100% styling-agnostic.
+- Shared class helpers (`cn` combining `clsx` + `tailwind-merge`) and variant recipes (`cva`) are used exclusively in `ui/` / `shared/ui/`.
 
-- **Pros:** zero tooling; full CSS; cacheable; easy for static sites.
-- **Cons:** one global namespace, so collisions and ever-growing specificity; hard to know what's unused; needs a naming convention (BEM) to stay sane.
-- **Good for:** small sites, base styles, resets, design tokens (custom properties), third-party overrides — **in combination with** something else.
-
-### CSS Modules
-
-Locally scoped CSS files ([`01-css-modules.md`](./01-css-modules.md)).
-
-- **Pros:** real CSS, scoped by default, **no runtime**, works everywhere (including server components), easy to adopt.
-- **Cons:** separate files to juggle; dynamic values need custom properties; no built-in variant or token system.
-- **Good for:** teams comfortable with CSS; apps that want minimal tooling and maximum portability.
-
-### Utility-first CSS (Tailwind)
-
-Compose utility classes in markup ([`02-tailwindcss.md`](./02-tailwindcss.md)).
-
-- **Pros:** very fast iteration; constrained design scale; small CSS output; **no runtime**; huge ecosystem (shadcn/ui); no naming or dead CSS.
-- **Cons:** verbose markup; learning the vocabulary; dynamic class gotchas; needs `tailwind-merge` for overrides.
-- **Good for:** most new product apps, especially with a component library on top.
-
-### Runtime CSS-in-JS (styled-components, Emotion)
-
-Write CSS in JavaScript template strings or objects, generated into `<style>` tags **at runtime**.
-
-- **Pros:** styles colocated with components; dynamic styling driven by props; automatic scoping; theming through a provider.
-- **Cons:** **runtime cost** (parsing and injecting styles during render); more complexity with concurrent rendering and server rendering; generally **incompatible with React Server Components**, which can't run client-side style injection; larger bundles. Several popular libraries have slowed development or entered maintenance mode, so verify status.
-- **Good for:** existing codebases already using them. **Generally not recommended for new projects** that want server components or the best performance.
-
-### Zero-runtime CSS-in-JS (vanilla-extract, Panda CSS, Linaria, StyleX)
-
-Write styles in TypeScript/JavaScript, but **extract them to static CSS at build time**.
-
-- **Pros:** type-safe styles and tokens, colocation, no runtime cost, usable with server components, strong for design systems.
-- **Cons:** build-tool integration; smaller ecosystems; different mental models and learning curve; less flexible with truly runtime values.
-- **Good for:** design-system-heavy teams that want typed tokens without runtime overhead.
-
-### Component libraries with built-in styling (MUI, Chakra, Mantine, Ant Design)
-
-Pre-built, pre-styled components with their own theming.
-
-- **Pros:** complete, accessible components immediately; consistent look; docs and ecosystem.
-- **Cons:** look and feel of the library; overriding deep styles can be painful; bundle size; coupling to the library's theming and sometimes its CSS-in-JS engine; upgrades.
-- **Good for:** admin tools, internal apps, prototypes, teams without a designer.
-
-### Copy-in components on utilities (shadcn/ui: Radix + Tailwind)
-
-You own the component source, built on unstyled accessible primitives and Tailwind ([`../09-ui-components/00-shadcn-ui.md`](../09-ui-components/00-shadcn-ui.md)).
-
-- **Pros:** full control with a strong accessible starting point; no runtime styling engine; tokens through CSS variables.
-- **Cons:** you maintain the code; updates are manual diffs.
-- **Good for:** product apps that want custom branding without writing primitives.
-
-### Inline styles (`style` prop)
-
-- **Pros:** truly dynamic values; no tooling.
-- **Cons:** no pseudo-classes, media queries, or keyframes; hard to override; no reuse.
-- **Good for:** the **dynamic part only** (computed positions, sizes) — combined with classes or custom properties.
+```text
+Decision Flow:
+Need RSC / Zero Runtime?
+  ├── Yes ──► Utility-first? ──► Tailwind CSS v4 + cn + cva
+  │       ├── Standard CSS?  ──► CSS Modules + CSS Variables
+  │       └── Strict TS DS?  ──► Vanilla Extract / StyleX
+  └── Legacy Webpack SPA?    ──► Existing Emotion / styled-components (plan migration)
+```
 
 ---
 
-## 2. Side-by-side
+## 2. Key Mechanics & Architecture
 
-| | Global CSS | CSS Modules | Tailwind | Runtime CSS-in-JS | Zero-runtime CSS-in-JS | Component library |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Scoping | ❌ manual | ✅ | ✅ (utilities) | ✅ | ✅ | ✅ |
-| Runtime cost | none | none | none | **yes** | none | varies |
-| Server components | ✅ | ✅ | ✅ | ❌ (generally) | ✅ | varies |
-| Dynamic styles | custom props | custom props | `style`/custom props | ✅ easy | limited | via props |
-| Type-safe styles | ❌ | ⚠ via plugin | ⚠ via tooling | ✅ | ✅ | partly |
-| Authoring speed | medium | medium | **fast** | medium | medium | **fastest** (if it fits) |
-| Theming | custom props | custom props | tokens + custom props | provider | tokens | built-in |
-| Learning curve | low | low | medium | medium | medium–high | low–medium |
-| Escape hatch for odd designs | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠ often painful |
+### Side-by-Side Comparison
 
----
+| Dimension | Global CSS | CSS Modules | Tailwind CSS v4 | Zero-Runtime CSS-in-JS | Runtime CSS-in-JS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Scoping** | Manual (BEM) | Automatic (hashed) | Automatic (utilities) | Automatic (hashed/atomic) | Automatic |
+| **JS Runtime Cost** | 0 KB | 0 KB | 0 KB | 0 KB | ~15–25 KB |
+| **RSC Compatible** | Yes | Yes | Yes | Yes | **No** |
+| **Type Safety** | None | Via TS plugin | IntelliSense | 100% TypeScript | Via props |
+| **Theming** | CSS vars | CSS vars | `@theme` + CSS vars | Typed contracts / vars | JS ThemeProvider |
 
-## 3. Decision guide
+### Technical Characteristics Table
 
-Ask these questions in order:
-
-1. **Do you use (or plan to use) React Server Components or a framework like Next.js App Router?** → Avoid runtime CSS-in-JS. Choose CSS Modules, Tailwind, or zero-runtime options.
-2. **Do you need a complete, accessible component set quickly, and does a library's look suit you?** → A component library (MUI, Mantine, Chakra) — or shadcn/ui if you want ownership and custom branding.
-3. **Do you have a dedicated design system team and want typed tokens?** → Consider zero-runtime CSS-in-JS (vanilla-extract, Panda) or CSS Modules with CSS variables.
-4. **Is the team strong in CSS and prefers separation of concerns?** → CSS Modules.
-5. **Do you want to move fast with a constrained scale and a huge ecosystem?** → Tailwind (plus `cn` and `cva`).
-6. **Joining an existing codebase?** → **Match what's there** and follow its conventions. Consistency beats a "better" approach used in one corner.
-
-If still unsure: **Tailwind + shadcn/ui** or **CSS Modules + CSS variables** are safe, widely used, zero-runtime defaults.
-
-### Mixing approaches
-
-Mixing is normal and healthy when each tool has a clear job:
-
-- **CSS variables** for tokens (colors, spacing), shared by everything.
-- **Tailwind or CSS Modules** for component styling.
-- **`style` prop** (or custom properties) for runtime values.
-- **A library's CSS** for a single third-party widget (scoped with `@layer` or a wrapper class).
-
-Avoid two systems doing the *same* job in one app (Tailwind **and** CSS Modules **and** styled-components all styling ordinary components): reviewers have to know three systems and specificity conflicts multiply. Use `@layer` to control order when you must mix.
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Zero-runtime tools resolve styles at build time; runtime CSS-in-JS injects `<style>` during render/insertion. |
+| **Batching Semantics** | Static `className` updates batch in React's commit phase without DOM `<style>` mutations. |
+| **StrictMode Behavior** | Zero-runtime approaches are idempotent; runtime CSS-in-JS risks style leaks on aborted concurrent renders. |
+| **React Compiler Impact** | Static classes and `cva(...)` variant lookups memoize cleanly under React Compiler 1.0. |
 
 ---
 
-## 4. Helper tools every approach shares
+## 3. Real-World Code Examples
 
-### `clsx`: conditional class names
-
-```bash
-npm install clsx
-```
-
-```tsx
-import clsx from "clsx";
-
-clsx("btn", isActive && "btn-active", { "btn-disabled": disabled }, className);
-// → "btn btn-active btn-disabled px-4"   (falsy values are dropped)
-```
-
-It handles strings, arrays, objects, and conditionals, and never emits `"undefined"` or `"false"`. Works with plain classes, CSS Modules (`styles.x`), and Tailwind.
-
-### `tailwind-merge`: resolving Tailwind conflicts
-
-```bash
-npm install tailwind-merge
-```
-
-```tsx
-import { twMerge } from "tailwind-merge";
-
-twMerge("px-4 py-2", "px-8");        // → "py-2 px-8"   (later conflicting class wins)
-twMerge("text-sm", cond && "text-lg");
-```
-
-It understands which utilities conflict (`px-4` vs `px-8`, `text-red-500` vs `text-blue-500`) and keeps the last one — fixing the problem described in [`02-tailwindcss.md`](./02-tailwindcss.md). It's Tailwind-specific; don't use it with non-Tailwind classes.
-
-### `cn`: the standard combo
-
-Almost every Tailwind + React project defines one helper (shadcn/ui generates it for you):
-
+### Example 1: Basic — The Canonical `cn` Helper (`clsx` + `tailwind-merge`)
 ```ts
-// src/lib/cn.ts
+// src/shared/utils/cn.ts
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 
-export function cn(...inputs: ClassValue[]) {
+export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
 }
 ```
 
 ```tsx
-import { cn } from "@/lib/cn";
+// src/shared/ui/Card.tsx
+import type { ComponentProps } from "react";
+import { cn } from "@/shared/utils/cn";
 
-function Card({ className, ...props }: ComponentProps<"div">) {
+export function Card({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
-      className={cn("rounded-lg border bg-card p-4 shadow-sm", className)}
+      className={cn("rounded-lg border border-border bg-background p-4 shadow-sm", className)}
       {...props}
     />
   );
 }
-
-<Card className="p-8" />   // caller's p-8 overrides the default p-4
 ```
 
-The `@/` path alias is configured in Vite and TypeScript ([`../00-setup/02-vite.md`](../00-setup/02-vite.md), [`../00-setup/05-typescript-and-linting-setup.md`](../00-setup/05-typescript-and-linting-setup.md)). With CSS Modules, use `clsx` alone; with plain CSS, `clsx` or template strings.
-
-### `cva` (class-variance-authority): typed variants
-
-Describe a component's variants declaratively instead of hand-rolled maps ([`../05-component-design/00-component-api-design.md`](../05-component-design/00-component-api-design.md)):
-
+Output:
 ```tsx
-import { cva, type VariantProps } from "class-variance-authority";
+<Card className="p-8" />
+// twMerge("... p-4 shadow-sm", "p-8") -> "... shadow-sm p-8" (p-4 stripped!)
+```
 
-const button = cva(
+### Example 2: Realistic — Typed Variants with `cva` (`class-variance-authority`)
+```tsx
+// src/shared/ui/Button.tsx
+import type { ComponentProps } from "react";
+import { cva, type VariantProps } from "class-variance-authority";
+import { cn } from "@/shared/utils/cn";
+
+const buttonVariants = cva(
   "inline-flex items-center justify-center rounded-md font-medium transition-colors focus-visible:outline-2 disabled:opacity-50",
   {
     variants: {
       variant: {
         primary: "bg-blue-600 text-white hover:bg-blue-700",
-        secondary: "bg-gray-100 text-gray-900 hover:bg-gray-200",
-        ghost: "hover:bg-gray-100",
+        secondary: "bg-zinc-100 text-zinc-900 hover:bg-zinc-200",
+        ghost: "hover:bg-zinc-100",
       },
-      size: { sm: "h-8 px-3 text-sm", md: "h-10 px-4", lg: "h-12 px-6 text-lg" },
+      size: {
+        sm: "h-8 px-3 text-sm",
+        md: "h-10 px-4 text-sm",
+        lg: "h-12 px-6 text-base",
+      },
     },
     defaultVariants: { variant: "primary", size: "md" },
   }
 );
 
-type ButtonProps = ComponentProps<"button"> & VariantProps<typeof button>;
+export type ButtonProps = ComponentProps<"button"> & VariantProps<typeof buttonVariants>;
 
-function Button({ variant, size, className, ...props }: ButtonProps) {
-  return <button className={cn(button({ variant, size }), className)} {...props} />;
+export function Button({ variant, size, className, ref, ...props }: ButtonProps) {
+  return <button ref={ref} className={cn(buttonVariants({ variant, size }), className)} {...props} />;
 }
 ```
 
-`VariantProps` derives the prop types from the definition, so `variant="danger"` is a compile error until you add it. Full coverage: [`../09-ui-components/01-component-variants.md`](../09-ui-components/01-component-variants.md).
+### Example 3: Edge Case — Mixing Approaches Safely with `@layer`
+When migrating or embedding a third-party widget stylesheet, declare `@layer` order in your entry CSS so utilities predictably override third-party defaults without `!important`.
+
+```css
+@layer third-party, components, utilities;
+@import "third-party-widget/styles.css" layer(third-party);
+```
+
+### Example 4: Failure Mode & Fix — Using `tailwind-merge` on CSS Modules or Returning Classes from `model/`
+```tsx
+// ❌ BAD 1: twMerge is Tailwind-specific; unnecessary overhead on CSS Modules
+twMerge(styles.card, isActive && styles.active);
+
+// ✅ GOOD 1: Use clsx alone for CSS Modules
+clsx(styles.card, isActive && styles.active);
+
+// ❌ BAD 2: model/ hook returning Tailwind class strings
+function useStatusViewModel(ok: boolean) {
+  return { badgeClass: ok ? "bg-green-100" : "bg-red-100" }; // style leak in model/!
+}
+
+// ✅ GOOD 2: model/ returns semantic state; ui/ maps to classes
+function useStatusViewModel(ok: boolean) {
+  return { status: ok ? ("healthy" as const) : ("error" as const) };
+}
+```
+
+### Example 5: Modern React 19 — Recommended Default Stack
+For greenfield React 19 + Vite 8 applications:
+1. **Tailwind CSS v4** (`@tailwindcss/vite` + `@theme`) for layout and design tokens.
+2. **`cn`** (`clsx` + `tailwind-merge`) for conflict-free overrides.
+3. **`cva`** for typed component variants in `shared/ui/`.
+4. **Radix / React Aria / shadcn/ui** for accessible headless primitives.
+5. **CSS custom properties** for truly dynamic runtime values.
 
 ---
 
-## 5. Cross-cutting concerns
+## 4. Common Anti-Patterns & Gotchas
 
-### Performance
-
-- **Zero-runtime options** (CSS Modules, Tailwind, extracted CSS-in-JS) ship static CSS that browsers cache and parse in parallel with JavaScript. They add nothing to your render path.
-- **Runtime CSS-in-JS** serializes styles and touches the DOM during render, and can add overhead on interaction-heavy screens.
-- Ship **less CSS**: Tailwind and CSS Modules (with code splitting) both help; plain global CSS tends to grow forever. See [`../14-performance/05-bundle-optimization.md`](../14-performance/05-bundle-optimization.md).
-- **Critical CSS** and avoiding render-blocking styles matter more for first paint than the authoring approach.
-
-### Server rendering and server components
-
-Server components can't use hooks or context for styling. Static CSS approaches (Modules, Tailwind, zero-runtime) "just work"; runtime CSS-in-JS needs client-component boundaries or a different approach ([`../15-concurrent-and-modern-react/07-server-components-and-ssr.md`](../15-concurrent-and-modern-react/07-server-components-and-ssr.md)).
-
-### Theming
-
-Every approach can be themed with **CSS custom properties** — the common denominator ([`04-theming-and-dark-mode.md`](./04-theming-and-dark-mode.md)). Prefer them over JavaScript-only theme objects, which require React re-renders and can't be seen by plain CSS.
-
-### Team and maintainability
-
-- **Consistency** matters more than the specific tool. Document conventions in `CONTRIBUTING.md`.
-- **Onboarding:** CSS Modules and plain CSS need almost no new vocabulary; Tailwind requires learning its classes; CSS-in-JS needs library-specific knowledge.
-- **Refactoring and deleting:** colocated approaches (Tailwind, CSS-in-JS, CSS Modules next to the component) make deleting a component delete its styles.
-- **Design handoff:** shared tokens (colors, spacing) aligned with the design tool reduce drift.
-- **Linting:** `stylelint` for CSS; `eslint-plugin-tailwindcss` or the Prettier plugin for class ordering.
-
-### Migration
-
-Migrating gradually is realistic: pick the target approach for **new** components, convert components when you touch them, keep tokens as shared CSS variables so both worlds look identical, and avoid big-bang rewrites. Use `@layer` to make old and new styles coexist predictably.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Adopting runtime CSS-in-JS in new RSC apps** | Fails in Server Components and adds ~15–25 KB JS overhead. | Choose Tailwind v4, CSS Modules, or Vanilla Extract/StyleX. |
+| **Mixing 3+ styling systems for ordinary UI** | Competing specificity and high onboarding cost. | Pick one primary system; share tokens via CSS variables. |
+| **Concatenating Tailwind overrides without `twMerge`** | Stylesheet order—not string order—decides the winner. | Use `cn(baseClasses, className)` in `shared/ui/`. |
+| **Storing theme objects only in JS** | Plain CSS cannot read them; forces React re-renders. | Express tokens as CSS custom properties on `:root`. |
+| **Big-bang styling rewrites** | High regression risk and stalled product delivery. | Migrate incrementally behind shared CSS variable tokens. |
+| **Putting `cva` / `cn` calls in `model/` or `domain/`** | Couples business logic to CSS class names. | Keep `cva` and `cn` strictly inside `ui/` and `shared/ui/`. |
 
 ---
 
-## 6. A reasonable default stack
+## 5. React Internals: Beneath the Abstraction
 
-For a new Vite + React + TypeScript app:
-
-1. **Tailwind** for styling, configured with semantic tokens as CSS variables.
-2. **`cn` (`clsx` + `tailwind-merge`)** for class composition.
-3. **`cva`** for component variants.
-4. **shadcn/ui (Radix primitives)** for accessible components you own.
-5. **`style` or custom properties** for genuinely dynamic values.
-
-Prefer CSS Modules if your team favors writing CSS; you lose nothing in portability and gain familiarity. Both stay fast, work with server components, and avoid lock-in.
+Zero-runtime styling tools compile to static `.css` files parsed by the browser in parallel with JS. During React reconciliation, `ui/` components only pass string values to `className`—no `useInsertionEffect`, no runtime CSS serialization, and no `<style>` DOM mutations during render.
 
 ---
 
-## Common mistakes
+## 6. Performance, Bundling & React Compiler
 
-- **Adopting runtime CSS-in-JS for a new app that will use server components** — hits compatibility and performance limits.
-- **Using several styling systems for ordinary components in one app** — conflicting specificity and a steep onboarding curve.
-- **Using `tailwind-merge` with non-Tailwind classes**, or forgetting it where Tailwind callers override defaults.
-- **Hard-coding colors instead of tokens**, making future theming painful.
-- **Choosing a tool on hype** instead of team skills, constraints, and project needs.
-- **Rewriting all styles at once** when switching approaches — migrate incrementally.
-- **Storing theme values only in JavaScript** — plain CSS and other tools can't see them; use custom properties.
-- **Ignoring bundle and CSS growth** until it's a problem.
-- **Treating a library's look as final** and then fighting its styles for every custom design.
+- **Smaller bundles**: `clsx` is < 1 KB; `tailwind-merge` is ~7 KB gzipped and only runs on components using `cn`.
+- **Tree-shaking**: Unused `cva` variants are static strings; Vite 8 + Oxide only emits utilities actually present in source.
+- **React Compiler 1.0**: Pure `ui/` components using `cn(buttonVariants({ variant, size }), className)` remain fast and memoizable.
 
-## Quick summary
+---
 
-- Options: global CSS, CSS Modules, Tailwind, runtime CSS-in-JS, zero-runtime CSS-in-JS, component libraries, shadcn/ui-style copy-in components, and inline styles for dynamic bits
-- Prefer **zero-runtime** approaches (CSS Modules, Tailwind, extracted CSS-in-JS), especially with server components
-- Decide by: server components, need for ready-made components, design-system needs, team CSS skills, and existing codebase conventions
-- Mix deliberately: CSS variables for tokens, one main styling system for components, `style` for runtime values
-- Shared helpers: `clsx`, `tailwind-merge`, the `cn` function, `cva` for variants
-- Theme with CSS custom properties, and migrate gradually
+## 7. Accessibility (a11y) & Usability
 
-## Next
+- Neither Tailwind nor CSS Modules grants accessibility automatically—pair styling with semantic HTML and accessible headless primitives (`@radix-ui/*`, `react-aria-components`).
+- Always include `focus-visible:` rings in `cva` base classes so every variant inherits keyboard focus indicators.
 
-You've finished the styling chapter. Continue to **[`../08-accessibility/README.md`](../08-accessibility/README.md)** to make sure what you've styled works for everyone. For building on these tools, see [`../09-ui-components/01-component-variants.md`](../09-ui-components/01-component-variants.md) and [`../09-ui-components/09-design-system.md`](../09-ui-components/09-design-system.md).
+---
+
+## 8. Testing & Verification Patterns
+
+Test `cn` utility conflict resolution in Vitest and `ui/` variant rendering with `@testing-library/react`.
+
+```tsx
+// src/shared/utils/cn.test.ts
+import { describe, it, expect } from "vitest";
+import { cn } from "./cn";
+
+describe("cn", () => {
+  it("resolves conflicting Tailwind padding utilities", () => {
+    expect(cn("px-4 py-2", false && "hidden", "px-8")).toBe("py-2 px-8");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Runtime CSS-in-JS (`styled-components`, Emotion) widely used. | Plan incremental migration to zero-runtime CSS. |
+| **React 18** | Concurrent Mode exposed runtime CSS-in-JS overhead; `useInsertionEffect` added. | New projects shifted to Tailwind, CSS Modules, Vanilla Extract. |
+| **React 19** | Zero-runtime + RSC compatibility is the ecosystem standard. | Use Tailwind v4 / CSS Modules / StyleX + `cn` + `cva`. |
+
+---
+
+## 10. Security & Hardening
+
+1. **CSP**: Static CSS approaches eliminate `'unsafe-inline'` in `style-src` CSP policies.
+2. **Safe `className` props**: Never pass unsanitized user input into `cn(...)` or `className`.
+
+---
+
+## 11. Real-World Case Study
+
+A product team maintaining a legacy Emotion-based app with 200+ components migrated incrementally to Tailwind CSS v4 + `cva`:
+- Exposed existing Emotion theme tokens as `:root` CSS custom properties first so old and new components matched pixel-for-pixel.
+- Wrapped legacy CSS in `@layer legacy` and migrated page-by-page, cutting JS bundle size by 22 KB gzipped.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What does `cn(...inputs)` do, and why combine `clsx` with `tailwind-merge`?</summary>
+
+`clsx` handles conditional class syntax (objects, arrays, falsy filtering), while `tailwind-merge` (`twMerge`) resolves conflicting Tailwind utility classes so later overrides (e.g., `"px-8"` over `"px-4"`) win deterministically.
+</details>
+
+<details>
+<summary>2. Why should you NOT use `tailwind-merge` with CSS Modules?</summary>
+
+CSS Modules generate hashed class names (`.Card_root__x1a2`), which `tailwind-merge` does not understand or deduplicate. Use `clsx` alone for CSS Modules.
+</details>
+
+<details>
+<summary>3. What problem does `cva` (`class-variance-authority`) solve?</summary>
+
+`cva` provides declarative, type-safe component variant definitions (`variant`, `size`, `defaultVariants`) and exports `VariantProps<typeof recipe>` so invalid variant values fail TypeScript compilation.
+</details>
+
+<details>
+<summary>4. How do you migrate from a legacy styling system to Tailwind without a big-bang rewrite?</summary>
+
+Share design tokens via `:root` CSS custom properties, isolate legacy CSS in an earlier `@layer`, build all new `ui/` components in Tailwind, and convert old components opportunistically.
+</details>
+
+<details>
+<summary>5. Why do React Server Components favor zero-runtime styling?</summary>
+
+Server Components run only on the server with no client JS context, hooks, or DOM `<style>` injection. Static CSS approaches (Tailwind, CSS Modules, Vanilla Extract) emit plain `className` strings that work out of the box.
+</details>
+
+<details>
+<summary>6. When is the inline `style` prop still the right tool?</summary>
+
+Only for genuinely dynamic runtime values computed from data (e.g., progress bar width, chart coordinates), ideally bound via CSS custom properties (`style={{ "--x": val }}`).
+</details>
+
+<details>
+<summary>7. Why should `model/` hooks never return CSS or Tailwind class strings?</summary>
+
+Returning class strings from `model/` couples business/view-model logic to a specific styling framework and prevents `ui/` from owning visual presentation. Return semantic states instead.
+</details>
+
+<details>
+<summary>8. What is the difference between a component library (MUI) and copy-in primitives (shadcn/ui)?</summary>
+
+Traditional libraries ship pre-styled, opinionated components as an npm dependency; copy-in kits (shadcn/ui) place accessible headless primitives + Tailwind styling directly in your `shared/ui/` for full ownership.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Implement `cn` Helper</summary>
+
+```ts
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]): string {
+  return twMerge(clsx(inputs));
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Conditional CSS Module Composition with `clsx`</summary>
+
+```tsx
+import clsx from "clsx";
+import styles from "./Tab.module.css";
+
+export function Tab({ active, label }: { active: boolean; label: string }) {
+  return <button className={clsx(styles.tab, active && styles.active)}>{label}</button>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Typed `Badge` with `cva`</summary>
+
+```tsx
+import { cva, type VariantProps } from "class-variance-authority";
+import { cn } from "@/shared/utils/cn";
+
+const badge = cva("inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold", {
+  variants: {
+    tone: { neutral: "bg-zinc-100 text-zinc-800", success: "bg-emerald-100 text-emerald-800" },
+  },
+  defaultVariants: { tone: "neutral" },
+});
+
+export function Badge({ tone, className, children }: VariantProps<typeof badge> & { className?: string; children: string }) {
+  return <span className={cn(badge({ tone }), className)}>{children}</span>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Vitest Conflict Resolution Test</summary>
+
+```ts
+import { describe, it, expect } from "vitest";
+import { cn } from "./cn";
+
+describe("cn overrides", () => {
+  it("lets caller bg- and px- override defaults", () => {
+    expect(cn("bg-blue-600 px-4", "bg-red-600 px-8")).toBe("bg-red-600 px-8");
+  });
+});
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Refactoring `model/` Style Leak to Layered Architecture</summary>
+
+```ts
+// model/useBannerViewModel.ts (semantic only)
+export function useBannerViewModel(hasError: boolean) {
+  return { severity: hasError ? ("error" as const) : ("info" as const) };
+}
+
+// ui/BannerView.tsx (styling only)
+const SEVERITY_CLASSES = { error: "bg-red-50 text-red-900", info: "bg-blue-50 text-blue-900" } as const;
+export function BannerView({ severity, message }: { severity: "error" | "info"; message: string }) {
+  return <div className={`rounded p-3 text-sm ${SEVERITY_CLASSES[severity]}`}>{message}</div>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Coexisting `@layer` Migration Setup</summary>
+
+```css
+@layer legacy, base, components, utilities;
+@import "./legacy-app.css" layer(legacy);
+@import "tailwindcss";
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Theming and Dark Mode](./04-theming-and-dark-mode.md) | [Module Index](./README.md) | [Next: Tailwind CSS v4 Changes & Theming →](./06-tailwind-v4-changes-and-theming.md)

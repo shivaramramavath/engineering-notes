@@ -1,182 +1,458 @@
-# Axios
+# Axios in React
 
-Axios is an HTTP client library that wraps the browser's networking and smooths over the rough edges of [`fetch`](./00-fetch.md): it rejects on HTTP errors, parses JSON for you, and provides **interceptors**, which are hooks that run on every request and response.
+- **Topic**: `11-api-integration`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Adds ~13–15 kB gzipped over zero-cost `fetch`; keep Axios isolated in `api/` behind an `ApiClient` interface so it stays replaceable and tree-shakable out of `ui/` tests.
 
-```bash
-npm install axios
+---
+
+## 1. Concept Overview
+
+Axios is a promise-based HTTP client that smooths over the ergonomics of [`fetch`](./00-fetch.md): it automatically serializes/parses JSON, rejects on non-`2xx` status codes, supports upload progress events (`onUploadProgress`), and provides **request/response interceptors**.
+
+Modern `fetch` plus a small [`ApiClient`](./02-api-client.md) wrapper covers most React apps. Choose Axios when you specifically need upload progress, built-in interceptor chains, or team consistency—and always hide it in `api/` behind an interface so `model/` and `ui/` never import `axios`.
+
+```mermaid
+flowchart LR
+  UI["ui/UploadPanel (props in, events out)"] --> Model["model/useUploadViewModel"]
+  Model --> Port["api/UploadClient (interface)"]
+  Port -.->|prod| AxiosImpl["api/AxiosUploadClient (axios.create + interceptors)"]
+  Port -.->|test| FakeImpl["api/FakeUploadClient (in-memory)"]
 ```
 
-## Do you need it?
+---
 
-Modern `fetch` plus a ~50-line wrapper ([02](./02-api-client.md)) covers most apps. Axios earns its place when you want:
+## 2. Key Mechanics & Architecture
 
-- **Interceptors** out of the box (auth headers, token refresh, logging)
-- **Upload progress** (`onUploadProgress`)
-- **Automatic JSON** and consistent error objects without writing a wrapper
-- A team that already knows it, and consistent behavior across older environments
+- **Configured instance**: Never mutate the global `axios` default. Call `axios.create({ baseURL, timeout, withCredentials })` once in `api/`. Note that `timeout: 0` (the default) means no timeout.
+- **Request interceptors**: Attach `Authorization` headers or correlation IDs before dispatch. Register once at module initialization—never inside React components or `useEffect`.
+- **Response interceptors**: Centralize `401` refresh or error mapping, and **always `return Promise.reject(error)`** in the failure branch; omitting it swallows the error and resolves callers with `undefined`.
+- **Three-shape error model**:
+  1. `err.response`: server replied with non-`2xx` (`status`, `data`).
+  2. `err.request`: no reply received (offline, CORS, timeout `ECONNABORTED`, cancel `ERR_CANCELED`).
+  3. Neither: request setup bug in client code.
+- **Cancellation & progress**: Pass standard `AbortController.signal` (`CancelToken` is deprecated). Use `onUploadProgress` for file upload bars (where `fetch` has no built-in equivalent).
 
-It costs bundle size and one more dependency to keep updated. Neither choice is wrong; pick one and use it **consistently**.
+### Technical Characteristics Table
 
-## Basic usage
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Async side effect in `api/` called by `model/` view-models, TanStack Query `queryFn`, or mutations. |
+| **Batching Semantics** | State updates in `then`/`catch` or React Query `onSuccess`/`onError` are automatically batched in React 18/19. |
+| **StrictMode Behavior** | Double-mounted effects cancel the first Axios request if `signal` is forwarded; ignore `ERR_CANCELED` (`axios.isCancel(err)`). |
+| **React Compiler Impact** | Compiler 1.0 stabilizes upload/retry handlers in `model/` without manual `useCallback`. |
 
+---
+
+## 3. Real-World Code Examples
+
+### Layered Example: `domain/` -> `api/` (`AxiosApiClient` + `FakeApiClient`) -> `model/` -> `ui/`
+
+#### 1. `domain/upload.ts` (Pure TypeScript)
 ```ts
-import axios from "axios"
+export type UploadResult = { id: string; url: string };
 
-const { data } = await axios.get<Project[]>("/api/projects", {
-  params: { status: "open", page: 2 },     // → ?status=open&page=2
-})
-
-await axios.post("/api/projects", { name: "Roadmap" })   // object auto-serialized as JSON
-```
-
-Differences from `fetch` you'll notice immediately:
-
-- The result is a response object; the parsed body is `response.data`.
-- Request bodies can be plain objects (JSON is the default).
-- `params` builds the query string. `undefined` values are skipped.
-- **Non-2xx responses reject.** No `res.ok` check needed.
-
-## Create an instance
-
-Never use the global `axios` for app requests. Create a configured instance:
-
-```ts
-// lib/api/axios-client.ts
-import axios from "axios"
-
-export const http = axios.create({
-  baseURL: import.meta.env.VITE_API_URL ?? "/api",
-  timeout: 10_000,
-  headers: { Accept: "application/json" },
-  withCredentials: true,                    // send cookies cross-origin (like fetch's credentials: "include")
-})
-```
-
-One instance = one place for base URL, timeout, and interceptors. `timeout` is in milliseconds, and `0` (the default) means no timeout.
-
-## Interceptors
-
-### Request: attach the auth token
-
-```ts
-http.interceptors.request.use((config) => {
-  const token = tokenStore.get()
-  if (token) config.headers.Authorization = `Bearer ${token}`
-  return config
-})
-```
-
-### Response: handle errors centrally
-
-```ts
-http.interceptors.response.use(
-  (response) => response,                    // 2xx passes through
-  (error) => {
-    if (axios.isAxiosError(error) && error.response?.status === 401) {
-      // refresh the token or log out; see 04
-    }
-    return Promise.reject(error)             // always re-throw so callers can still catch
-  }
-)
-```
-
-The second argument runs for failures. Forgetting to re-reject **swallows the error**, and callers then receive `undefined` as if the request had succeeded.
-
-## Errors
-
-An axios failure comes in three shapes; check which one you have:
-
-```ts
-try {
-  await http.get("/projects")
-} catch (err) {
-  if (axios.isAxiosError(err)) {
-    if (err.response) {
-      // Server responded with non-2xx
-      err.response.status      // 404
-      err.response.data        // parsed error body
-    } else if (err.request) {
-      // Request sent, no response (network down, timeout, CORS)
-      err.code                 // "ERR_NETWORK", "ECONNABORTED" (timeout), "ERR_CANCELED"
-    }
-  } else {
-    // Something else threw (bug in your code)
+export class HttpClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "HttpClientError";
+    this.status = status;
+    this.code = code;
   }
 }
 ```
 
-`axios.isAxiosError` is a type guard, so inside the branch TypeScript knows the shape. See [05 — API error handling](./05-api-error-handling.md) for turning this into one app-wide error type.
-
-## Cancellation
-
-Axios accepts the standard `AbortController` signal, exactly like `fetch`:
-
+#### 2. `api/axios-instance.ts` & `api/upload-client.ts` (Interface + Axios + Fake)
 ```ts
-const controller = new AbortController()
-http.get("/search", { params: { q }, signal: controller.signal })
-controller.abort()     // rejects with a CanceledError (code "ERR_CANCELED")
+import axios from "axios";
+import { HttpClientError, type UploadResult } from "../domain/upload";
+import type { TokenStorage } from "./token-storage"; // interface { get(): string | null }
+
+export interface UploadClient {
+  uploadFile(file: File, onProgress: (pct: number) => void, signal?: AbortSignal): Promise<UploadResult>;
+}
+
+export function createAxiosInstance(tokenStorage: TokenStorage) {
+  const http = axios.create({
+    baseURL: import.meta.env.VITE_API_URL ?? "/api",
+    timeout: 10_000,
+    headers: { Accept: "application/json" },
+    withCredentials: true,
+  });
+
+  http.interceptors.request.use((config) => {
+    const token = tokenStorage.get();
+    if (token) config.headers.Authorization = `Bearer ${token}`;
+    return config;
+  });
+
+  http.interceptors.response.use(
+    (res) => res,
+    (error: unknown) => {
+      if (axios.isAxiosError(error)) {
+        if (error.code === "ERR_CANCELED") return Promise.reject(error);
+        const status = error.response?.status ?? 0;
+        const code = error.code ?? "HTTP_ERROR";
+        return Promise.reject(new HttpClientError(status, code, error.message));
+      }
+      return Promise.reject(error);
+    },
+  );
+
+  return http;
+}
+
+export class AxiosUploadClient implements UploadClient {
+  private readonly http: ReturnType<typeof axios.create>;
+  constructor(http: ReturnType<typeof axios.create>) {
+    this.http = http;
+  }
+
+  async uploadFile(
+    file: File,
+    onProgress: (pct: number) => void,
+    signal?: AbortSignal,
+  ): Promise<UploadResult> {
+    const form = new FormData();
+    form.append("file", file);
+    const { data } = await this.http.post<UploadResult>("/upload", form, {
+      signal,
+      onUploadProgress: (e) => {
+        if (e.total) onProgress(Math.round((e.loaded / e.total) * 100));
+      },
+    });
+    return data;
+  }
+}
+
+export class FakeUploadClient implements UploadClient {
+  async uploadFile(file: File, onProgress: (pct: number) => void): Promise<UploadResult> {
+    onProgress(50);
+    onProgress(100);
+    return { id: "u-1", url: `https://cdn.fake.test/${encodeURIComponent(file.name)}` };
+  }
+}
 ```
 
-The older `CancelToken` API is deprecated; use `signal`.
+#### 3. `model/useUploadViewModel.ts` & `ui/UploadPanel.tsx`
+```tsx
+// model/useUploadViewModel.ts
+import { useRef, useState } from "react";
+import axios from "axios";
+import type { UploadClient } from "../api/upload-client";
 
-## Upload progress
+export function useUploadViewModel(client: UploadClient) {
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
 
-```ts
-await http.post("/upload", formData, {
-  onUploadProgress: (e) => {
-    if (e.total) setProgress(Math.round((e.loaded / e.total) * 100))
-  },
-})
+  async function startUpload(file: File) {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setIsUploading(true);
+    setError(null);
+    setProgress(0);
+
+    try {
+      await client.uploadFile(file, setProgress, controller.signal);
+    } catch (err: unknown) {
+      if (!axios.isCancel(err)) {
+        setError(err instanceof Error ? err.message : "Upload failed");
+      }
+    } finally {
+      setIsUploading(false);
+    }
+  }
+
+  function cancelUpload() {
+    controllerRef.current?.abort();
+  }
+
+  return { progress, error, isUploading, startUpload, cancelUpload };
+}
 ```
 
-Like `fetch`, pass `FormData` and let the browser set the multipart header. `fetch` has no equivalent for upload progress.
+```tsx
+// ui/UploadPanel.tsx — Props in, Events out (zero axios/api imports)
+type UploadPanelProps = {
+  progress: number;
+  isUploading: boolean;
+  error: string | null;
+  onSelectFile: (file: File) => void;
+  onCancel: () => void;
+};
 
-## Adapters
-
-By default in browsers Axios uses `XMLHttpRequest` under the hood. Recent versions also offer a `fetch`-based adapter (`adapter: "fetch"`), which can be useful for streaming responses. Check the axios docs for your version before relying on it.
-
-## Typing
-
-```ts
-const { data } = await http.get<Project>(`/projects/${id}`)
+export function UploadPanel({ progress, isUploading, error, onSelectFile, onCancel }: UploadPanelProps) {
+  return (
+    <section>
+      <input
+        type="file"
+        disabled={isUploading}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onSelectFile(file);
+        }}
+      />
+      {isUploading && (
+        <div>
+          <progress value={progress} max={100} aria-label="Upload progress" />
+          <button type="button" onClick={onCancel}>Cancel</button>
+        </div>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
 ```
 
-The generic types `data`, but as with `fetch` it's an assertion, not validation. Validate with a schema when you don't control the server ([02](./02-api-client.md#validating-responses)).
-
-## Using it with TanStack Query
-
-Axios plugs straight into `queryFn`:
-
-```ts
-useQuery({
-  queryKey: ["projects", filters],
-  queryFn: async ({ signal }) => (await http.get<Project[]>("/projects", { params: filters, signal })).data,
-})
+```text
+Output:
+- Selecting avatar.png invokes AxiosUploadClient -> progress updates 0 -> 50 -> 100.
+- Clicking Cancel triggers controller.abort() -> Axios rejects with ERR_CANCELED, ignored by model/.
 ```
 
-Pass the `signal` from the query context so that TanStack Query can cancel outdated requests. See [fetching data](../12-server-state/01-fetching-data.md).
+---
 
-## Common mistakes
+## 4. Common Anti-Patterns & Gotchas
 
-- **Using the global `axios`** instead of an instance, so there's no shared config.
-- **Forgetting `.data`**: `const projects = await http.get(...)` gives you the whole response.
-- **Not re-rejecting in a response interceptor**, silently swallowing errors.
-- **Assuming `error.response` always exists.** Network errors and timeouts have none.
-- **Registering interceptors inside components or effects**, which stacks a new one every render. Register once at module level (or eject with `interceptors.request.eject(id)`).
-- **Setting `Content-Type` manually for `FormData`.**
-- **Mixing axios and fetch** in the same codebase without a reason, which gives two error models.
-- **Using `CancelToken`** in new code.
-- **Refresh logic that triggers itself**: the refresh call goes through the same instance and hits the same 401 interceptor ([04](./04-refresh-token-flow.md)).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Using global `axios.get(...)` in components | No shared `baseURL`, timeout, or interceptors; leaks transport into `ui/` | Create a single `axios.create(...)` instance inside `api/` behind an interface |
+| Registering interceptors inside `useEffect` | Every mount/StrictMode pass stacks duplicate interceptors | Register interceptors once at client creation time |
+| Omitting `return Promise.reject(error)` in error interceptor | Swallows the failure and resolves callers with `undefined` | Always re-reject (or return a retried `http(originalConfig)` promise) |
+| Assuming `error.response` is always defined | Network failures and timeouts have `error.request`, not `error.response` | Guard with `axios.isAxiosError(err)` and check `err.response` before reading `.status` |
+| Using deprecated `CancelToken` | Legacy API removed/deprecated in modern Axios | Pass standard `AbortController.signal` |
+| Mixing `axios` and raw `fetch` across features | Produces two incompatible error shapes and auth header paths | Standardize on one HTTP transport inside `api/` |
 
-## Quick summary
+---
 
-- Axios = `fetch` + JSON handling + rejection on HTTP errors + interceptors.
-- Always create an **instance** with `baseURL`, `timeout`, and credentials settings.
-- Request interceptors add headers; response interceptors centralize errors, and must re-reject.
-- Errors have a `response` (server replied), a `request` (no reply), or neither (your bug).
-- Cancel with `AbortController`; upload progress is a real advantage over `fetch`.
-- Choose axios **or** a fetch wrapper, not both.
+## 5. React Internals: Beneath the Abstraction
 
-## Next
+By default in browsers, Axios uses `XMLHttpRequest` (which exposes `upload.onprogress` events), though modern Axios also supports `adapter: "fetch"` when streaming is needed. In React, `onUploadProgress` fires asynchronously from the browser's network task queue; React 19 batches any state updates inside the callback and schedules a normal-priority Fiber render. Passing TanStack Query's `({ signal })` into `http.get(url, { signal })` lets React Query abort superseded requests when a component unmounts or query keys change.
 
-[02 — API client](./02-api-client.md)
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Bundle impact**: Axios adds ~13–15 kB gzipped. Do not import `axios` in `ui/` files so component unit tests and lazy UI chunks stay lightweight.
+- **TanStack Query integration**: Always forward `{ signal }` inside `queryFn` so inactive queries cancel in-flight XHRs immediately.
+- **React Compiler 1.0**: Automatically memoizes `onSelectFile` and `onCancel` passed from `model/` to `UploadPanel`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Use native `<progress value={progress} max={100} aria-label="Upload progress" />` or `role="progressbar"` with `aria-valuenow` / `aria-valuemax`.
+- Disable the file `<input>` while `isUploading` is true and expose a keyboard-accessible **Cancel** button.
+- Announce failed uploads via `role="alert"`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **UI props-only test**: Render `<UploadPanel progress={42} isUploading error={null} onSelectFile={vi.fn()} onCancel={vi.fn()} />` and assert the progress bar and Cancel button—zero Axios mocks.
+2. **View-model test**: Call `renderHook(() => useUploadViewModel(new FakeUploadClient()))` and verify `progress` reaches `100` and `isUploading` resets to `false`.
+3. **Interceptor & HTTP test**: Test `createAxiosInstance` with **MSW v2** to verify `Authorization` header injection, `timeout` handling, and `HttpClientError` mapping.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `onUploadProgress` state updates were unbatched outside React events. | Upgrade to React 18+ for automatic batching. |
+| **React 18** | StrictMode double-effects expose leaked interceptors if registered in `useEffect`. | Move `axios.create` + interceptors to module/factory level in `api/`. |
+| **React 19.3** | Native `fetch` + `AbortSignal.any` covers most apps; Axios remains useful for `onUploadProgress`. | Hide Axios behind `ApiClient` so switching transports never touches `ui/`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Same-origin & CSRF**: Setting `withCredentials: true` sends cookies cross-origin; combine with `SameSite=Lax/Strict` or a CSRF token header, and ensure the server never uses `Access-Control-Allow-Origin: *` with credentials.
+- **Token injection**: Read the access token from an in-memory `TokenStorage` interface in the request interceptor—never `localStorage` for long-lived tokens.
+- **Error redaction**: Map `AxiosError` to a sanitized `HttpClientError` before surfacing to `ui/` so internal URLs, headers, or `config` objects never leak into UI alerts or error logs.
+
+---
+
+## 11. Real-World Case Study
+
+A media portal suffered duplicate `Authorization` headers and swallowed `500` errors because three teams each registered `axios.interceptors.response.use` inside a root `useEffect` without re-rejecting errors. Consolidating onto a single `createAxiosInstance(tokenStorage)` factory in `api/`, removing global `axios` imports via ESLint `no-restricted-imports`, and wrapping upload calls behind `UploadClient` eliminated the duplicate interceptors and made upload progress testable with `FakeUploadClient`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When does Axios still have a clear advantage over native <code>fetch</code>?</summary>
+When you need built-in upload progress (<code>onUploadProgress</code>) or out-of-the-box request/response interceptor chains without writing a custom wrapper.
+</details>
+
+<details>
+<summary>2. Why should you never use the global <code>axios</code> import directly?</summary>
+Mutating global defaults and interceptors couples unrelated parts of the app. Use <code>axios.create()</code> in <code>api/</code> for isolated base URLs, timeouts, and interceptors.
+</details>
+
+<details>
+<summary>3. What happens if a response error interceptor forgets <code>return Promise.reject(error)</code>?</summary>
+The rejected promise is converted into a resolved promise with <code>undefined</code>, causing callers to treat failed HTTP requests as successes.
+</details>
+
+<details>
+<summary>4. What are the three failure shapes in Axios?</summary>
+(1) <code>err.response</code> (server responded non-2xx), (2) <code>err.request</code> (network/timeout/cancel with no response), and (3) neither (code/config error before sending).
+</details>
+
+<details>
+<summary>5. Why is registering interceptors inside <code>useEffect</code> an anti-pattern?</summary>
+Each mount (and React StrictMode double-mount) adds another interceptor to the stack without removing the previous one, causing duplicate headers or refresh loops.
+</details>
+
+<details>
+<summary>6. How do you cancel an Axios request in modern React?</summary>
+Pass an <code>AbortController</code>'s <code>signal</code> in the request config (<code>http.get(url, { signal })</code>) and ignore <code>axios.isCancel(err)</code> in your error handler.
+</details>
+
+<details>
+<summary>7. How do you keep Axios out of <code>ui/</code> components?</summary>
+Define an <code>ApiClient</code> or <code>UploadClient</code> interface in <code>api/</code>, implement it with Axios, and inject it into a <code>model/</code> view-model hook that passes plain props to <code>ui/</code>.
+</details>
+
+<details>
+<summary>8. How does Axios integrate with TanStack Query v5?</summary>
+Forward the <code>signal</code> provided to <code>queryFn: async ({ signal }) => (await http.get("/items", { signal })).data</code> so stale queries abort automatically.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Create a configured Axios instance with timeout and credentials</summary>
+
+```ts
+import axios from "axios";
+
+export const apiHttp = axios.create({
+  baseURL: import.meta.env.VITE_API_URL ?? "/api",
+  timeout: 10_000,
+  headers: { Accept: "application/json" },
+  withCredentials: true,
+});
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Distinguish Axios error shapes safely</summary>
+
+```ts
+import axios from "axios";
+
+export function classifyAxiosError(err: unknown): string {
+  if (!axios.isAxiosError(err)) return "Unexpected client error";
+  if (axios.isCancel(err)) return "Canceled";
+  if (err.response) return `Server error ${err.response.status}`;
+  if (err.request) return `Network error (${err.code ?? "UNKNOWN"})`;
+  return err.message;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Response interceptor that always re-rejects</summary>
+
+```ts
+import type { AxiosInstance } from "axios";
+
+export function attachLoggingInterceptor(http: AxiosInstance, log: (status: number) => void) {
+  return http.interceptors.response.use(
+    (res) => res,
+    (error) => {
+      if (error?.response?.status) log(error.response.status);
+      return Promise.reject(error);
+    },
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): TanStack Query queryFn with Axios and Zod v4 validation</summary>
+
+```ts
+import { queryOptions } from "@tanstack/react-query";
+import { z } from "zod";
+import type { AxiosInstance } from "axios";
+
+const ItemSchema = z.object({ id: z.string(), title: z.string() });
+
+export const itemsQueryOptions = (http: AxiosInstance) =>
+  queryOptions({
+    queryKey: ["items"],
+    queryFn: async ({ signal }) => {
+      const { data } = await http.get<unknown>("/items", { signal });
+      return z.array(ItemSchema).parse(data);
+    },
+  });
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Thin container wiring AxiosUploadClient to pure UploadPanel</summary>
+
+```tsx
+import { useMemo } from "react";
+import { createAxiosInstance, AxiosUploadClient } from "../api/upload-client";
+import { useUploadViewModel } from "../model/useUploadViewModel";
+import { UploadPanel } from "../ui/UploadPanel";
+
+export function UploadContainer({ getToken }: { getToken: () => string | null }) {
+  const client = useMemo(
+    () => new AxiosUploadClient(createAxiosInstance({ get: getToken })),
+    [getToken],
+  );
+  const vm = useUploadViewModel(client);
+  return (
+    <UploadPanel
+      progress={vm.progress}
+      isUploading={vm.isUploading}
+      error={vm.error}
+      onSelectFile={vm.startUpload}
+      onCancel={vm.cancelUpload}
+    />
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): FakeUploadClient test verifying cancellation behavior</summary>
+
+```ts
+import { describe, it, expect } from "vitest";
+import type { UploadClient } from "../api/upload-client";
+
+describe("Upload cancellation contract", () => {
+  it("aborts cleanly when signal is triggered", async () => {
+    const controller = new AbortController();
+    const slowClient: UploadClient = {
+      uploadFile: (_file, _onProgress, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    };
+    const promise = slowClient.uploadFile(new File(["a"], "a.txt"), () => {}, controller.signal);
+    controller.abort();
+    await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Fetch](./00-fetch.md) | [Module Index](./README.md) | [Next: API Client →](./02-api-client.md)

@@ -1,165 +1,230 @@
 # Command Palette
 
-A command palette is a searchable list opened with a shortcut (usually `Ctrl/Cmd + K`) that lets users jump to pages and run actions by typing. The same underlying component also powers **searchable selects (comboboxes)**.
+- **Topic**: `09-ui-components`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `cmdk` is mature, lightweight, and unstyled; pair with `use-debounce` (in `model/`) for server-side search and `Popover` for searchable comboboxes. React Compiler 1.0 memoizes filtered command lists.
 
-shadcn's `Command` wraps **[cmdk](https://github.com/pacocoursey/cmdk)**, an unstyled React component that handles filtering, keyboard navigation, and ARIA for you.
+---
 
-```bash
-npx shadcn@latest add command
+## 1. Concept Overview
+
+A **command palette** (`Ctrl/Cmd + K`) lets power users navigate routes, trigger actions, and search records without touching the mouse. The same engine also powers **searchable selects (comboboxes)** when a dropdown has too many items to scan visually.
+
+shadcn/ui's `Command` wraps **`cmdk`**, which handles fuzzy scoring, keyboard navigation (`ArrowUp`/`ArrowDown`/`Enter`), `aria-activedescendant` focus management, and group visibility. In our layered architecture:
+- **Command registry, global shortcut listener, debounced server search, and router navigation** live in `model/` (and `domain/`/`api/`).
+- **The palette modal and list rendering** live in `ui/` as a purely presentational component (`CommandPaletteView`).
+
+```text
+  model/ (useCommandPaletteViewModel)
+    ├── state: open, query, results, isSearching
+    ├── shortcut: Ctrl/Cmd+K listener + useNavigate + api.searchUsers
+    └── actions: onOpenChange, onQueryChange, onSelectItem
+          │
+          ▼ (props in, events out)
+  ui/ (CommandPaletteView) ──▶ CommandDialog + cmdk (aria-activedescendant + filtering)
 ```
 
-## Basic palette in a dialog
+---
+
+## 2. Key Mechanics & Architecture
+
+### Client Filtering vs. Server-Side Search
+
+1. **Client-side filtering (default)**: `cmdk` scores each `CommandItem`'s text + `keywords` against `CommandInput` and automatically hides empty groups.
+2. **Server-side search (`shouldFilter={false}`)**: When results come from an API (TanStack Query), **disable `cmdk` filtering**; otherwise `cmdk` will re-filter your already-filtered server hits and may hide valid matches (e.g., searching by email when only name is rendered).
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in `cmdk` + React 19 |
+| :--- | :--- |
+| **Execution Phase** | `cmdk` maintains internal subscription store for search score & active value; updates commit cleanly. |
+| **Batching Semantics** | `setOpen(false)` + action execution in `onSelect` batch cleanly in React 19. |
+| **StrictMode Behavior** | Global `keydown` listener in `model/` must return a cleanup function to avoid duplicate listeners. |
+| **React Compiler Impact** | Compiler 1.0 memoizes `CommandGroup` and `CommandItem` trees when command arrays are stable. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Basic: Presentational Command Palette (`ui/`)
+
+Zero `useNavigate`, `useQuery`, or `keydown` listeners inside `ui/`:
 
 ```tsx
-import { useEffect, useState } from "react"
-import { useNavigate } from "react-router"
+// src/features/command/ui/CommandPaletteView.tsx
 import {
-  CommandDialog, CommandEmpty, CommandGroup, CommandInput,
-  CommandItem, CommandList, CommandSeparator, CommandShortcut,
-} from "@/components/ui/command"
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandShortcut,
+} from "../../../shared/ui/Command";
 
-export function CommandPalette() {
-  const [open, setOpen] = useState(false)
-  const navigate = useNavigate()
+export interface PaletteCommand {
+  id: string;
+  label: string;
+  group: "Navigate" | "Actions";
+  keywords?: string[];
+  shortcut?: string;
+}
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault()
-        setOpen((o) => !o)
-      }
-    }
-    document.addEventListener("keydown", onKeyDown)
-    return () => document.removeEventListener("keydown", onKeyDown)
-  }, [])
+export interface CommandPaletteViewProps {
+  open: boolean;
+  commands: readonly PaletteCommand[];
+  onOpenChange: (open: boolean) => void;
+  onSelectCommand: (id: string) => void;
+}
 
-  function run(action: () => void) {
-    setOpen(false)
-    action()
-  }
+export function CommandPaletteView({
+  open,
+  commands,
+  onOpenChange,
+  onSelectCommand,
+}: CommandPaletteViewProps) {
+  const navCommands = commands.filter((c) => c.group === "Navigate");
+  const actionCommands = commands.filter((c) => c.group === "Actions");
 
   return (
-    <CommandDialog open={open} onOpenChange={setOpen}>
-      <CommandInput placeholder="Type a command or search…" />
+    <CommandDialog open={open} onOpenChange={onOpenChange}>
+      <CommandInput placeholder="Type a command or search..." />
       <CommandList>
         <CommandEmpty>No results found.</CommandEmpty>
-
         <CommandGroup heading="Navigate">
-          <CommandItem onSelect={() => run(() => navigate("/dashboard"))}>Dashboard</CommandItem>
-          <CommandItem onSelect={() => run(() => navigate("/settings"))}>
-            Settings <CommandShortcut>⌘,</CommandShortcut>
-          </CommandItem>
+          {navCommands.map((cmd) => (
+            <CommandItem
+              key={cmd.id}
+              value={cmd.id}
+              keywords={cmd.keywords}
+              onSelect={() => onSelectCommand(cmd.id)}
+            >
+              {cmd.label}
+              {cmd.shortcut && <CommandShortcut>{cmd.shortcut}</CommandShortcut>}
+            </CommandItem>
+          ))}
         </CommandGroup>
-
-        <CommandSeparator />
-
         <CommandGroup heading="Actions">
-          <CommandItem onSelect={() => run(createProject)}>New project</CommandItem>
+          {actionCommands.map((cmd) => (
+            <CommandItem
+              key={cmd.id}
+              value={cmd.id}
+              keywords={cmd.keywords}
+              onSelect={() => onSelectCommand(cmd.id)}
+            >
+              {cmd.label}
+            </CommandItem>
+          ))}
         </CommandGroup>
       </CommandList>
     </CommandDialog>
-  )
+  );
 }
 ```
 
-Mount `<CommandPalette />` **once** near the app root (inside the router, since it uses `useNavigate`).
+### Realistic: View-Model with `Ctrl/Cmd+K` Shortcut & Navigation (`model/`)
 
-- `preventDefault()` on the shortcut stops the browser's own handling of the key combo.
-- Toggling with `o => !o` lets the same shortcut close it.
-- `CommandDialog` is a regular Radix [Dialog](./02-dialogs-and-modals.md) with a `Command` inside, so you get focus trapping, `Esc`, and portal behavior.
-- Close *then* act in `run()`. If the action opens another dialog, you don't want two modals fighting over focus.
+Close the palette *before* running the action so two dialogs never fight over focus.
 
-## How filtering works
+```ts
+// src/features/command/model/useCommandPaletteViewModel.ts
+import { useEffect, useState } from "react";
+import { useNavigate } from "react-router";
+import type { PaletteCommand } from "../ui/CommandPaletteView";
 
-As the user types, cmdk scores each item's text against the search and **reorders and hides** items. Arrow keys move the highlighted item; `Enter` triggers its `onSelect`.
+const COMMANDS: PaletteCommand[] = [
+  { id: "nav-dashboard", label: "Dashboard", group: "Navigate", keywords: ["home"] },
+  { id: "nav-settings", label: "Settings", group: "Navigate", keywords: ["prefs"], shortcut: "⌘," },
+  { id: "act-new-project", label: "New project", group: "Actions" },
+];
 
-- Matching uses the item's text content by default. To match different text, set `value`.
-- To match extra terms without showing them, use `keywords`:
+export function useCommandPaletteViewModel(onOpenCreateProject: () => void) {
+  const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
 
-```tsx
-<CommandItem value="settings" keywords={["preferences", "config", "account"]}>
-  Settings
-</CommandItem>
-```
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setOpen((prev) => !prev);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-Typing "prefs" or "config" now finds Settings.
+  const onSelectCommand = (id: string) => {
+    setOpen(false);
+    if (id === "nav-dashboard") navigate("/dashboard");
+    if (id === "nav-settings") navigate("/settings");
+    if (id === "act-new-project") onOpenCreateProject();
+  };
 
-- Items whose group has no matching items hide the group heading automatically.
-
-### Custom or disabled filtering
-
-```tsx
-<Command filter={(value, search, keywords) => /* return 0..1 */ 1}>
-<Command shouldFilter={false}>   {/* you filter; cmdk only renders */}
-```
-
-## Async search (server-side)
-
-For results from an API, turn off client-side filtering. Otherwise cmdk will filter your already-filtered server results against the same text and may hide valid hits.
-
-```tsx
-function UserSearch({ onPick }: { onPick: (u: User) => void }) {
-  const [query, setQuery] = useState("")
-  const debounced = useDebouncedValue(query, 250)
-
-  const { data = [], isFetching } = useQuery({
-    queryKey: ["users", "search", debounced],
-    queryFn: () => searchUsers(debounced),
-    enabled: debounced.length > 1,
-  })
-
-  return (
-    <Command shouldFilter={false}>
-      <CommandInput value={query} onValueChange={setQuery} placeholder="Search users…" />
-      <CommandList>
-        {isFetching && <CommandLoading>Searching…</CommandLoading>}
-        {!isFetching && debounced.length > 1 && data.length === 0 && (
-          <CommandEmpty>No users found.</CommandEmpty>
-        )}
-        {data.map((u) => (
-          <CommandItem key={u.id} value={String(u.id)} onSelect={() => onPick(u)}>
-            {u.name}
-          </CommandItem>
-        ))}
-      </CommandList>
-    </Command>
-  )
+  return { open, commands: COMMANDS, onOpenChange: setOpen, onSelectCommand };
 }
 ```
 
-- `useDebouncedValue` is your own small hook (see [custom hooks](../03-hooks/09-custom-hooks.md)).
-- Query keys include the search text so [TanStack Query](../12-server-state/03-tanstack-query.md) caches per term.
-- Give items a stable `value` (an ID) so highlighting survives re-renders when results change.
-- `CommandLoading` is exported by cmdk; shadcn's `command.tsx` may not re-export it, so import it from `cmdk` or add the wrapper yourself if your generated file lacks it.
+### Edge Case: Searchable Combobox (`Popover` + `Command` in `ui/`)
 
-## Combobox: searchable select
-
-shadcn doesn't ship a single "Combobox" component; it's a **Popover + Command** composition:
+Note that `cmdk` may lowercase the string passed to `onSelect(value)`. Always close over the original item (`onSelect={() => onChange(opt.value)}`) rather than trusting the callback parameter for case-sensitive IDs.
 
 ```tsx
-export function FrameworkCombobox({ value, onChange }: Props) {
-  const [open, setOpen] = useState(false)
+// src/shared/ui/Combobox.tsx
+import { useState } from "react";
+import { Button } from "./Button";
+import {
+  Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList,
+} from "./Command";
+import { Popover, PopoverContent, PopoverTrigger } from "./Popover";
+
+export interface ComboboxOption {
+  value: string;
+  label: string;
+}
+
+export function Combobox({
+  value,
+  options,
+  placeholder = "Select option...",
+  onChange,
+}: {
+  value: string;
+  options: readonly ComboboxOption[];
+  placeholder?: string;
+  onChange: (nextValue: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selectedLabel = options.find((o) => o.value === value)?.label;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" role="combobox" aria-expanded={open} className="w-56 justify-between">
-          {frameworks.find((f) => f.value === value)?.label ?? "Select framework…"}
+        <Button
+          variant="outline"
+          role="combobox"
+          aria-expanded={open}
+          className="w-56 justify-between"
+        >
+          {selectedLabel ?? placeholder}
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-56 p-0">
         <Command>
-          <CommandInput placeholder="Search…" />
+          <CommandInput placeholder="Search..." />
           <CommandList>
-            <CommandEmpty>No framework found.</CommandEmpty>
+            <CommandEmpty>No match found.</CommandEmpty>
             <CommandGroup>
-              {frameworks.map((f) => (
+              {options.map((opt) => (
                 <CommandItem
-                  key={f.value}
-                  value={f.value}
-                  onSelect={(v) => { onChange(v === value ? "" : v); setOpen(false) }}
+                  key={opt.value}
+                  value={opt.label}
+                  onSelect={() => {
+                    onChange(opt.value === value ? "" : opt.value);
+                    setOpen(false);
+                  }}
                 >
-                  {f.label}
+                  {opt.label}
                 </CommandItem>
               ))}
             </CommandGroup>
@@ -167,55 +232,319 @@ export function FrameworkCombobox({ value, onChange }: Props) {
         </Command>
       </PopoverContent>
     </Popover>
-  )
+  );
 }
 ```
 
-Use this instead of [Select](./03-dropdowns-and-menus.md) when the list is long enough that scrolling is painful. Note that cmdk lowercases `onSelect`'s value argument in some versions; if your values are case-sensitive IDs, close over the item (`onSelect={() => onChange(f.value)}`) instead of trusting the parameter.
-
-## Designing the command list
-
-A palette is only as good as its commands. Keep them as **data**, not hardcoded JSX:
+### Failure Mode & Fix: Client Filtering Enabled on Server Search
 
 ```tsx
-type Command = {
-  id: string
-  label: string
-  group: "Navigate" | "Actions"
-  keywords?: string[]
-  shortcut?: string
-  run: () => void
-}
+// Failure: Server returns { name: "Ada Lovelace", email: "ada@example.com" } for query "ada@".
+// cmdk client filter checks item text "Ada Lovelace" against "ada@" -> 0 match -> hidden!
+<Command>
+  <CommandInput value={query} onValueChange={onQueryChange} />
+  {/* ... */}
+</Command>
+
+// Fix: Disable cmdk client filtering when TanStack Query filters on the server.
+<Command shouldFilter={false}>
+  <CommandInput value={query} onValueChange={onQueryChange} />
+  {/* ... */}
+</Command>
 ```
 
-Build the list in one place (or let features register commands) and render by group. Good palettes include navigation, creation actions ("New project"), and toggles (theme). Poor ones dump every button in the app.
+```text
+Failure (shouldFilter=true):  query="ada@" -> server returns 1 user -> cmdk hides it -> "No results found"
+Fixed   (shouldFilter=false): query="ada@" -> server returns 1 user -> rendered directly
+```
 
-## Accessibility notes
+---
 
-- cmdk uses a listbox pattern with `aria-activedescendant`: focus stays in the input while the highlighted option changes. That's intended — don't move DOM focus onto items.
-- Make sure there's also a **visible** way to open it (a search button in the header). A hidden shortcut helps power users but isn't discoverable.
-- Avoid shortcuts that collide with browser or screen reader keys. `Ctrl/Cmd+K` is conventional but is also "focus the address bar" in some browsers, hence `preventDefault()`.
-- Give `CommandDialog` a title for screen readers if your shadcn version supports it (it wraps a Dialog, so the title requirement from [02](./02-dialogs-and-modals.md) applies).
+## 4. Common Anti-Patterns & Gotchas
 
-## Common mistakes
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Leaving `shouldFilter={true}` on server-side search | `cmdk` re-filters API results against rendered text and hides matches | Pass `shouldFilter={false}` when results come from `api/` |
+| Firing API search on every keystroke without debounce | Floods backend and causes out-of-order responses | Debounce `query` in `model/` (e.g., `useDebounce` 250ms) + TanStack Query |
+| Mounting `<CommandPalette />` in multiple pages | Registers duplicate `Ctrl/Cmd+K` listeners | Mount one instance at the app shell |
+| Using `onSelect={(val) => onChange(val)}` for case-sensitive IDs | `cmdk` normalizes/lowercases `value` internally in some versions | Close over the original `item.id` in `onSelect={() => onSelectCommand(item.id)}` |
+| Opening a second modal before closing the palette | Two Radix `Dialog`s fight over focus trap and scroll lock | Call `setOpen(false)` before invoking the action |
+| Using array index as `CommandItem` `value` | Selection highlight jumps unpredictably when results filter | Use a stable unique `id` as `value` |
 
-- **Leaving client filtering on for server results**, causing results to disappear.
-- **No debounce** on async search → a request per keystroke.
-- **Opening a second dialog before closing the palette.** Close first, then act.
-- **Registering the key listener without cleanup**, stacking handlers on every render or hot reload.
-- **Mounting the palette in many places.** One instance, one shortcut listener.
-- **Unstable item `value`s** (array indexes) so selection jumps when results change.
-- **Using `onSelect`'s argument as an ID** without checking how cmdk transforms it.
-- **Giant static lists.** cmdk renders all items; thousands of rows need server search or virtualization.
+---
 
-## Quick summary
+## 5. React Internals: Beneath the Abstraction
 
-- shadcn `Command` = cmdk: filtering, keyboard nav, ARIA built in.
-- `CommandDialog` + a global `Ctrl/Cmd+K` listener (with cleanup and `preventDefault`) = command palette.
-- Use `keywords` to widen matches; `shouldFilter={false}` for server-side search with debounce.
-- Combobox = Popover + Command.
-- Model commands as data and close the palette before running an action.
+Unlike `DropdownMenu`, `cmdk` keeps DOM focus **inside `<CommandInput />`** at all times and updates `aria-activedescendant` on the input to point to the currently highlighted `CommandItem`. This lets users continue typing seamlessly while pressing `ArrowDown` or `ArrowUp` to move the selection.
 
-## Next
+---
 
-[06 — Form controls](./06-form-controls.md)
+## 6. Performance, Bundling & React Compiler
+
+- **Debounced server search**: Keeping `useDebounce(query, 250)` in `model/` prevents redundant network calls while keeping `CommandInput` responsive at 60fps.
+- **Large static lists**: `cmdk` renders all `CommandItem` nodes in the list; if you have >1,000 items, switch to server-side search (`shouldFilter={false}`) or virtualize the list with `@tanstack/react-virtual`.
+- **React Compiler 1.0**: Automatically memoizes `navCommands` and `actionCommands` filtering in `ui/`.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Discoverable trigger**: Always provide a visible "Search… (`⌘K`)" button in the header alongside the keyboard shortcut; keyboard shortcuts alone are undiscoverable for mouse and assistive-tech users.
+- **Dialog title**: `CommandDialog` wraps Radix `Dialog`—ensure it includes a `<DialogTitle className="sr-only">Command Palette</DialogTitle>` so screen readers announce the dialog name.
+- **`preventDefault()` on `Ctrl/Cmd+K`**: Prevents browsers (such as Firefox/Edge) from focusing the browser address bar when the shortcut is pressed.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `ui/` command palette rendering and selection with props only:
+
+```tsx
+// src/features/command/ui/CommandPaletteView.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { CommandPaletteView } from "./CommandPaletteView";
+
+describe("CommandPaletteView", () => {
+  it("filters commands by keyword and emits selected id", async () => {
+    const user = userEvent.setup();
+    const onSelectCommand = vi.fn();
+
+    render(
+      <CommandPaletteView
+        open={true}
+        commands={[
+          { id: "nav-settings", label: "Settings", group: "Navigate", keywords: ["prefs"] },
+          { id: "act-new", label: "New project", group: "Actions" },
+        ]}
+        onOpenChange={vi.fn()}
+        onSelectCommand={onSelectCommand}
+      />,
+    );
+
+    await user.type(screen.getByPlaceholderText(/Type a command/i), "prefs");
+    expect(screen.queryByText("New project")).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Settings"));
+    expect(onSelectCommand).toHaveBeenCalledWith("nav-settings");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `cmdk` required `forwardRef` on all `Command*` wrappers | Manual `useEffect` scroll-into-view quirks |
+| **React 18** | `useId()` stabilized `aria-activedescendant` IDs | Automatic batching smoothed rapid typing updates |
+| **React 19** | `ref` prop replaces `forwardRef` in `shared/ui/Command.tsx`; `useTransition` for heavy filtering | Remove `forwardRef` wrappers around `cmdk` primitives |
+
+---
+
+## 10. Security & Hardening
+
+- **Authorization-filtered commands**: Never register admin-only commands in the palette and rely solely on route guards; filter `commands` in `model/`/`domain/` based on user permissions and enforce authorization on the backend API.
+- **Query sanitization**: Encode search queries via `URLSearchParams` in `api/` when fetching server-side results.
+
+---
+
+## 11. Real-World Case Study
+
+A developer platform added a `⌘K` palette that searched 15,000 documentation pages and repositories. Initially, all 15,000 items were rendered statically into `cmdk`, causing a 900ms freeze on open. Switching to `shouldFilter={false}`, debouncing the query in `model/` (250ms), and fetching top-15 server hits via TanStack Query dropped open latency under 16ms.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How does `cmdk` manage focus while the user types and presses arrow keys?</summary>
+`cmdk` keeps DOM focus inside `<CommandInput>` and updates `aria-activedescendant` to point to the highlighted `<CommandItem>`, so typing and arrow navigation work simultaneously without losing input focus.
+</details>
+
+<details>
+<summary>2. Why must `shouldFilter={false}` be set when using server-side search?</summary>
+Otherwise `cmdk` applies its own client-side text filter to the server's already-filtered results, hiding valid matches that matched on non-rendered fields like email or ID.
+</details>
+
+<details>
+<summary>3. How do you build a searchable Combobox in shadcn/ui?</summary>
+Compose `Popover` (`role="combobox"` trigger) with `Command` inside `PopoverContent`, closing the popover and updating the selected value inside `onSelect`.
+</details>
+
+<details>
+<summary>4. Why should you close over the item's `id` in `onSelect` instead of using `onSelect`'s string argument?</summary>
+`cmdk` normalizes/lowercases `value` internally in some versions, which corrupts case-sensitive IDs or UUIDs if read from the `onSelect(value)` parameter.
+</details>
+
+<details>
+<summary>5. Why should `setOpen(false)` run before executing a command's action?</summary>
+If the command opens another dialog (e.g., "Create Project"), closing the palette first prevents two Radix `Dialog`s from competing over focus traps and `body` scroll locks.
+</details>
+
+<details>
+<summary>6. How do `keywords` improve command palette UX?</summary>
+`keywords={["prefs", "config"]}` lets `cmdk` match aliases and synonyms without cluttering the visible `CommandItem` label.
+</details>
+
+<details>
+<summary>7. Where should the `Ctrl/Cmd+K` listener and `useNavigate` live?</summary>
+In `model/` (e.g., `useCommandPaletteViewModel`) mounted once at the app shell, keeping the `ui/` palette component purely presentational.
+</details>
+
+<details>
+<summary>8. How do you handle `CommandDialog` accessibility requirements?</summary>
+Since `CommandDialog` wraps Radix `Dialog`, include a `<DialogTitle className="sr-only">` so screen readers announce the dialog's accessible name.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Add Hidden Search Keywords to `CommandItem`</summary>
+Allow users typing `"theme"` or `"dark"` to match a `"Switch Appearance"` command.
+
+```tsx
+<CommandItem value="toggle-theme" keywords={["theme", "dark", "light", "appearance"]}>
+  Switch Appearance
+</CommandItem>
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Add a Visible Header Button to Open the Palette</summary>
+Provide an accessible trigger button alongside `⌘K` so mouse and screen-reader users can discover the palette.
+
+```tsx
+import { Button } from "../shared/ui/Button";
+
+export function CommandTriggerButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Button variant="outline" size="sm" onClick={onOpen} className="gap-2">
+      <span>Search...</span>
+      <kbd className="rounded bg-muted px-1.5 text-xs">⌘K</kbd>
+    </Button>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Build a Presentational Server-Search Results View (`ui/`)</summary>
+Render `isLoading`, `hasQuery`, and `users` props with `shouldFilter={false}`.
+
+```tsx
+import {
+  Command, CommandEmpty, CommandInput, CommandItem, CommandList,
+} from "../shared/ui/Command";
+
+export function UserSearchCommand({
+  query,
+  users,
+  isLoading,
+  onQueryChange,
+  onSelectUser,
+}: {
+  query: string;
+  users: readonly { id: string; name: string }[];
+  isLoading: boolean;
+  onQueryChange: (q: string) => void;
+  onSelectUser: (id: string) => void;
+}) {
+  return (
+    <Command shouldFilter={false}>
+      <CommandInput value={query} onValueChange={onQueryChange} placeholder="Search users..." />
+      <CommandList>
+        {isLoading && <div className="p-3 text-sm text-muted-foreground">Searching...</div>}
+        {!isLoading && query.length > 1 && users.length === 0 && (
+          <CommandEmpty>No users found.</CommandEmpty>
+        )}
+        {users.map((u) => (
+          <CommandItem key={u.id} value={u.id} onSelect={() => onSelectUser(u.id)}>
+            {u.name}
+          </CommandItem>
+        ))}
+      </CommandList>
+    </Command>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Filter Commands by User Role in `domain/`</summary>
+Write a pure function filtering `PaletteCommand[]` by `isAdmin` before passing to `ui/`.
+
+```ts
+export interface RoleCommand {
+  id: string;
+  label: string;
+  adminOnly?: boolean;
+}
+
+export function getVisibleCommands(commands: readonly RoleCommand[], isAdmin: boolean) {
+  return commands.filter((cmd) => !cmd.adminOnly || isAdmin);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Wire Debounced Search in `model/` with `use-debounce`</summary>
+Combine `useDebounce` with TanStack Query in `model/` so `UserSearchCommand` stays props-only.
+
+```ts
+import { useState } from "react";
+import { useDebounce } from "use-debounce";
+import { useQuery } from "@tanstack/react-query";
+
+export function useUserSearchViewModel(searchUsers: (q: string) => Promise<{ id: string; name: string }[]>) {
+  const [query, setQuery] = useState("");
+  const [debounced] = useDebounce(query, 250);
+
+  const { data = [], isFetching } = useQuery({
+    queryKey: ["users", "search", debounced],
+    queryFn: () => searchUsers(debounced),
+    enabled: debounced.trim().length > 1,
+  });
+
+  return { query, users: data, isLoading: isFetching, onQueryChange: setQuery };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test `Combobox` Selection and Close Behavior in Vitest</summary>
+Verify selecting an option emits the original case-sensitive `value` and closes the popover.
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { Combobox } from "./Combobox";
+
+describe("Combobox", () => {
+  it("emits case-sensitive value on select", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <Combobox
+        value=""
+        options={[{ value: "React19", label: "React 19" }]}
+        onChange={onChange}
+      />,
+    );
+
+    await user.click(screen.getByRole("combobox"));
+    await user.click(screen.getByText("React 19"));
+    expect(onChange).toHaveBeenCalledWith("React19");
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: Tabs](./04-tabs.md) | [Module Index](./README.md) | [Next: Form Controls →](./06-form-controls.md)

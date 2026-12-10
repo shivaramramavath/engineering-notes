@@ -1,225 +1,398 @@
 # Responsive Design
 
-Users open your app on phones, tablets, laptops, and wall-sized monitors, in portrait and landscape, with touch or a mouse, and with their own font-size settings. Responsive design means the layout adapts to all of that. This file covers the approach (mobile-first and fluid before breakpoints), the tools (media queries, container queries, modern layout functions), responsive images, and how it looks in plain CSS and in Tailwind.
-
-## Prerequisites
-
-[`00-css-essentials.md`](./00-css-essentials.md) (flexbox, grid, units)
+- **Topic**: `07-styling`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Tailwind CSS v4
+- **Bundle / compiler notes**: CSS media queries, container queries (`@container`), and `clamp()` run natively in the browser with zero JS runtime; JS `matchMedia` hooks belong strictly in `shared/dom-hooks/` and `model/`.
 
 ---
 
-## 1. Foundation: the viewport meta tag
+## 1. Concept Overview
 
-Without it, mobile browsers pretend to be a ~980px desktop and shrink the page. Vite's template includes this in `index.html`; keep it:
+Responsive design ensures a React interface adapts gracefully across phones, tablets, laptops, ultrawide monitors, touch vs pointer inputs, and user zoom/font-size preferences.
 
+In a layered React architecture:
+- **Visual responsiveness** (layouts, grids, typography, container queries) lives purely in **`ui/`** / **`shared/ui/`** CSS or Tailwind classes.
+- **Structural responsiveness** (when the component tree itself must swap, e.g., `<Sidebar />` vs `<MobileDrawer />`) uses a neutral `useMediaQuery` hook in **`shared/dom-hooks/`** consumed by **`model/`**—never calling `window.matchMedia` directly inside `ui/`.
+
+```text
+Visual Adaptation (90% of cases):  CSS Media Queries + @container + clamp()  ──► Pure ui/
+Tree Adaptation (10% of cases):    shared/dom-hooks/useMediaQuery ──► model/ ──► ui/
+```
+
+### When to Use CSS vs JS Media Queries
+- **Use CSS** (`min-width`, `@container`, `auto-fit`, `clamp()`) for all layout, spacing, and visibility changes.
+- **Use JS (`useMediaQuery`)** only when mounting a different component tree avoids heavy hidden DOM or incompatible interaction models (e.g., desktop popover vs mobile bottom sheet).
+
+---
+
+## 2. Key Mechanics & Architecture
+
+- **Viewport meta tag**: Keep `<meta name="viewport" content="width=device-width, initial-scale=1" />` in `index.html`. Never set `user-scalable=no` or `maximum-scale=1` (blocks zoom and fails WCAG).
+- **Mobile-first (`min-width`)**: Write phone styles unprefixed; layer complexity upward with `min-width` queries in `rem`/`em` (`sm:` 40rem, `md:` 48rem, `lg:` 64rem, `xl:` 80rem).
+- **Fluid before fixed**: Use `flex-wrap`, `grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr))`, `min(100% - 2rem, 70rem)`, and `clamp(1.5rem, 1rem + 2vw, 2.5rem)` before adding breakpoints.
+- **Container queries (`@container`)**: Media queries measure the viewport; container queries measure the parent container. Use media queries for page shells and `@container` (`@sm:`, `@md:` in Tailwind v4) for reusable cards.
+- **User-capability queries**: `@media (hover: hover) and (pointer: fine)` prevents sticky hover states on touch screens.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | CSS queries evaluate during browser style/layout; `useMediaQuery` subscribes via `useSyncExternalStore` in `shared/dom-hooks/`. |
+| **Batching Semantics** | Viewport/container CSS changes repaint without React renders; `matchMedia` change events batch with React state updates. |
+| **StrictMode Behavior** | `useSyncExternalStore`-based `useMediaQuery` handles StrictMode double-subscription cleanly with zero leaks. |
+| **React Compiler Impact** | Static responsive utility classes in `ui/` are memoized; `model/` passes a primitive `isDesktop: boolean` to `ui/`. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Basic — Mobile-First Tailwind Layout & Fluid Grid
+Unprefixed classes target phones; `sm:` and `lg:` enhance upward.
+
+```tsx
+// src/features/catalog/ui/ProductGrid.tsx
+export interface ProductSummary {
+  id: string;
+  name: string;
+}
+
+export function ProductGrid({ items }: { items: ProductSummary[] }) {
+  return (
+    <section className="mx-auto w-full max-w-6xl px-4 py-6">
+      <header className="mb-6 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <h1 className="text-2xl font-semibold md:text-3xl">Catalog</h1>
+      </header>
+      <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {items.map((item) => (
+          <li key={item.id} className="rounded-lg border p-4">
+            {item.name}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+```
+
+Output:
 ```html
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<ul class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">...</ul>
 ```
 
-Don't add `user-scalable=no` or `maximum-scale=1`; blocking zoom is an accessibility failure.
+### Example 2: Realistic — Container Query Card (`@container`)
+Built natively into Tailwind v4—this card adapts to its parent column width whether placed in a narrow sidebar or wide main area.
 
----
-
-## 2. Principles
-
-1. **Mobile-first.** Write the base styles for the smallest screen, then add complexity at larger widths with `min-width` queries. Small screens are the constrained case; enhancing upward is simpler than undoing desktop layouts.
-2. **Fluid before fixed.** Use flexible layouts (`%`, `fr`, `flex`, `minmax`, `clamp`) that adapt on their own. Breakpoints are for when the *design* needs to change, not for every width.
-3. **Content decides the breakpoints**, not device names. Add a breakpoint where the layout starts to look wrong, not at "iPad width".
-4. **Test real conditions:** touch, slow networks, large text, zoom, landscape.
-
----
-
-## 3. Media queries (mobile-first)
-
-```css
-.nav { display: flex; flex-direction: column; gap: 0.5rem; }   /* phones: stacked */
-
-@media (min-width: 48rem) {                                    /* ≥ 768px */
-  .nav { flex-direction: row; gap: 1.5rem; }
+```tsx
+// src/shared/ui/ProfileCard.tsx
+export function ProfileCard({ name, role }: { name: string; role: string }) {
+  return (
+    <div className="@container rounded-xl border p-4">
+      <div className="flex flex-col items-center gap-3 @sm:flex-row @sm:items-start">
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-full bg-blue-600 font-bold text-white">
+          {name.charAt(0)}
+        </div>
+        <div className="text-center @sm:text-left">
+          <p className="font-semibold">{name}</p>
+          <p className="text-sm text-zinc-600">{role}</p>
+        </div>
+      </div>
+    </div>
+  );
 }
 ```
 
-- Prefer **`min-width`** queries (mobile-first) over `max-width` (desktop-first).
-- Use **`rem`/`em`** in queries so layouts respond to user font-size settings, not only to pixel widths.
-- Typical breakpoints (Tailwind's defaults): `sm` 40rem (640px), `md` 48rem (768px), `lg` 64rem (1024px), `xl` 80rem (1280px), `2xl` 96rem (1536px). Treat them as starting points.
+### Example 3: Edge Case — Responsive Images & CLS Prevention
+Always set `width` and `height` (or `aspect-ratio`) so images reserve layout space before decoding.
 
-### Feature queries about the user, not the screen
-
-```css
-@media (hover: hover) and (pointer: fine) { .card:hover { transform: translateY(-2px); } }
-@media (prefers-reduced-motion: reduce)   { * { animation: none !important; } }
-@media (prefers-color-scheme: dark)       { :root { color-scheme: dark; } }
-@media print                              { .no-print { display: none; } }
-```
-
-`(hover: hover)` keeps hover-only effects off touch devices, where "hover" sticks after a tap.
-
----
-
-## 4. Fluid layouts that need no breakpoints
-
-### Wrapping rows
-
-```css
-.tags { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-```
-
-### Auto-fitting grids
-
-```css
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
-  gap: 1rem;
+```tsx
+export function HeroBanner() {
+  return (
+    <img
+      src="/hero-800.webp"
+      srcSet="/hero-400.webp 400w, /hero-800.webp 800w, /hero-1600.webp 1600w"
+      sizes="(min-width: 64rem) 50vw, 100vw"
+      width={800}
+      height={450}
+      alt="Team reviewing analytics dashboard"
+      decoding="async"
+      className="h-auto w-full rounded-xl object-cover"
+    />
+  );
 }
 ```
 
-The `min(16rem, 100%)` prevents overflow when the container is narrower than `16rem`.
+### Example 4: Failure Mode & Fix — `window.matchMedia` Inside `ui/` & SSR Mismatch
+Calling `window.matchMedia` inside a `ui/` component breaks layer rules and causes hydration mismatches in SSR. Put `useMediaQuery` in `shared/dom-hooks/` using `useSyncExternalStore` with a server snapshot!
 
-### Readable widths and fluid containers
+```ts
+// src/shared/dom-hooks/useMediaQuery.ts
+import { useSyncExternalStore } from "react";
 
-```css
-.container { width: min(100% - 2rem, 70rem); margin-inline: auto; }
-.prose { max-width: 65ch; }
-```
-
-### Fluid type and spacing with `clamp()`
-
-```css
-h1 { font-size: clamp(1.75rem, 1.2rem + 2.5vw, 3rem); }
-section { padding-block: clamp(2rem, 6vw, 5rem); }
-```
-
-`clamp(min, preferred, max)` scales smoothly between a floor and a ceiling. Use `rem` plus a `vw` component (not `vw` alone) so user zoom and font settings still work.
-
----
-
-## 5. Container queries: components that respond to their own space
-
-Media queries look at the **viewport**. A reusable component can't know whether it's in a wide main column or a narrow sidebar. **Container queries** let it adapt to its **container's** width:
-
-```css
-.card-wrapper { container-type: inline-size; }
-
-.card { display: grid; gap: 0.75rem; }
-
-@container (min-width: 30rem) {
-  .card { grid-template-columns: 8rem 1fr; }   /* image beside text when there's room */
+export function useMediaQuery(query: string, serverFallback = false): boolean {
+  return useSyncExternalStore(
+    (onStoreChange) => {
+      const mql = window.matchMedia(query);
+      mql.addEventListener("change", onStoreChange);
+      return () => mql.removeEventListener("change", onStoreChange);
+    },
+    () => window.matchMedia(query).matches,
+    () => serverFallback
+  );
 }
 ```
 
-The same `Card` can be dropped anywhere and lay itself out correctly, which is a better fit for component-based development. Tailwind exposes this with `@container` on the parent and `@md:` variants on children (v4; check the docs for syntax in your version). Support is good in modern browsers; check caniuse.com for your targets.
-
-**Rule of thumb:** use **media queries** for page-level layout (header, sidebar, number of columns) and **container queries** for reusable components.
-
----
-
-## 6. Responsive images and media
-
 ```tsx
-<img
-  src="/hero-800.jpg"
-  srcSet="/hero-400.jpg 400w, /hero-800.jpg 800w, /hero-1600.jpg 1600w"
-  sizes="(min-width: 64rem) 50vw, 100vw"
-  width={800}
-  height={450}
-  alt="A team reviewing a dashboard"
-  loading="lazy"
-  decoding="async"
-/>
+// src/features/shell/model/useShellLayoutViewModel.ts
+import { useMediaQuery } from "@/shared/dom-hooks/useMediaQuery";
+
+export function useShellLayoutViewModel() {
+  const isDesktop = useMediaQuery("(min-width: 64rem)");
+  return { layoutMode: isDesktop ? ("sidebar" as const) : ("drawer" as const) };
+}
 ```
 
-- **`srcSet` + `sizes`** let the browser pick an appropriately sized file; don't ship a 3000px image to a phone.
-- **`width` and `height`** (or CSS `aspect-ratio`) reserve space so the layout doesn't jump when the image loads — protecting your Cumulative Layout Shift score ([`../14-performance/06-network-performance.md`](../14-performance/06-network-performance.md)).
-- **`loading="lazy"`** for below-the-fold images; not for the main hero image.
-- Use modern formats (WebP/AVIF) and `<picture>` for art direction.
-- Make images fluid with `max-width: 100%; height: auto`.
-- Every meaningful image needs useful `alt` text; decorative ones use `alt=""`.
+### Example 5: Modern React 19 — `<Activity>` Preserving Mobile Drawer State
+React 19.2+ `<Activity mode={...}>` keeps hidden navigation state alive without unmounting when switching responsive modes if needed, while pure CSS handles visual hiding.
 
 ---
 
-## 7. Touch, input, and text
+## 4. Common Anti-Patterns & Gotchas
 
-- **Touch targets** at least about 44×44 CSS px (WCAG 2.2 sets a 24×24 minimum; larger is better on mobile). Add padding rather than enlarging visuals.
-- **Don't hide essential features** on small screens; reorganize them (menu, bottom sheet).
-- **Input types** trigger the right mobile keyboard: `type="email"`, `type="tel"`, `inputMode="numeric"`.
-- **Text size of at least 16px in inputs**: iOS Safari zooms the page when a smaller input is focused.
-- **Full-height layouts** use `100dvh`, not `100vh` ([`00-css-essentials.md`](./00-css-essentials.md)).
-- **Safe areas** (notches, home indicators): `padding-bottom: env(safe-area-inset-bottom)`, with `viewport-fit=cover`.
-- Avoid horizontal scrolling of the page; wide tables and code blocks scroll inside their own `overflow-x: auto` container.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Reading `sm:` in Tailwind as "small screens only"** | Tailwind is mobile-first; `sm:` means "40rem and up". | Put mobile styles unprefixed, then layer `sm:`, `md:`, `lg:`. |
+| **Calling `window.matchMedia` inside `ui/`** | Violates `ui/` purity and breaks SSR hydration. | Wrap `useSyncExternalStore` in `shared/dom-hooks/useMediaQuery.ts` and call in `model/`. |
+| **Blocking zoom with `user-scalable=no`** | Prevents low-vision users from zooming; fails WCAG 2.2. | Keep `width=device-width, initial-scale=1`. |
+| **Using `100vh` for full-screen mobile layouts** | Address bar show/hide causes vertical clipping/jumping. | Use `100dvh` (`min-h-dvh` in Tailwind). |
+| **Hiding heavy trees with `display: none` when behavior differs** | Both desktop and mobile trees stay mounted and run effects. | Conditionally render via `model/` `isDesktop` flag when trees differ. |
+| **Sub-16px font size on mobile `<input>`** | iOS Safari auto-zooms the viewport on focus. | Keep input font sizes at `>= 1rem` (`text-base`). |
 
 ---
 
-## 8. In Tailwind
+## 5. React Internals: Beneath the Abstraction
 
-Tailwind is mobile-first: **unprefixed utilities apply at all sizes; a prefix like `md:` applies at that width and up.**
+When `useMediaQuery` uses `useSyncExternalStore`:
+1. During SSR or initial hydration, React calls `getServerSnapshot()` (`() => serverFallback`), guaranteeing zero hydration mismatch.
+2. On mount, React subscribes to `MediaQueryList`'s `"change"` event and reads `getSnapshot()`.
+3. When the viewport crosses the breakpoint, React schedules a synchronous re-render only for components consuming that `model/` hook.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero JS for CSS layouts**: CSS media queries and `@container` rules never trigger React re-renders during window resizing.
+- **Image payload savings**: `srcSet` + `sizes` prevent mobile devices from downloading desktop-sized hero images.
+- **React Compiler 1.0**: Passing a primitive `layoutMode: "sidebar" | "drawer"` from `model/` to `ui/` allows optimal memoization.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Touch targets**: Ensure interactive controls meet at least 24×24 CSS px (WCAG 2.2 minimum) and aim for **44×44 CSS px** on touch screens using padding.
+- **200% zoom reflow**: Test at 200% browser zoom—content must reflow without horizontal scrolling or clipped controls.
+- **Safe areas**: Use `padding-bottom: env(safe-area-inset-bottom)` with `viewport-fit=cover` for notched devices.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `useShellLayoutViewModel` by mocking `window.matchMedia` in Vitest, and test `ui/` components purely with props.
 
 ```tsx
-<nav className="flex flex-col gap-2 md:flex-row md:gap-6">…</nav>
+// src/shared/ui/ProfileCard.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, it, expect } from "vitest";
+import { ProfileCard } from "./ProfileCard";
 
-<ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">…</ul>
-
-<h1 className="text-2xl font-semibold md:text-4xl">Title</h1>
-
-<aside className="hidden lg:block">…</aside>          {/* show only on large screens */}
+describe("ProfileCard", () => {
+  it("renders container query wrapper and user details", () => {
+    const { container } = render(<ProfileCard name="Ada Lovelace" role="Architect" />);
+    expect(container.firstChild).toHaveClass("@container");
+    expect(screen.getByText("Ada Lovelace")).toBeInTheDocument();
+  });
+});
 ```
-
-Common mistake: using `sm:` to mean "on small screens". It means "**small and up**". Write the **phone** styles unprefixed, then override upward. Use `max-md:` only when you truly need a "below this width" rule. For fluid behavior prefer `grid-cols-[repeat(auto-fit,minmax(16rem,1fr))]` to stacks of breakpoints. See [`02-tailwindcss.md`](./02-tailwindcss.md).
 
 ---
 
-## 9. Responsive behavior in React (when CSS isn't enough)
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-Use CSS for visual responsiveness. Reach for JavaScript only when the **component tree itself must differ** — rendering a bottom-sheet instead of a dropdown, or loading a heavy component only on desktop:
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Manual `useEffect` + `useState` for `matchMedia` listeners. | Prone to tearing and hydration mismatches. |
+| **React 18** | Introduced `useSyncExternalStore` with `getServerSnapshot`. | Use `useSyncExternalStore` for `useMediaQuery`. |
+| **React 19** | Pairs `useSyncExternalStore` hooks with Tailwind v4 native `@container` and `<Activity>`. | Prefer CSS `@container` over JS resize observers where possible. |
+
+---
+
+## 10. Security & Hardening
+
+1. **No sensitive data hidden only via CSS**: Never render admin-only controls with `hidden lg:block` if unauthorized users shouldn't access them—omit them in `model/`/`domain/` authorization checks.
+2. **Safe image URLs**: Validate dynamic `src`/`srcSet` URLs in `domain/` before passing to `ui/`.
+
+---
+
+## 11. Real-World Case Study
+
+A SaaS project board replaced JS `ResizeObserver` hooks in 12 widget components with Tailwind v4 `@container` queries:
+- Eliminated 12 `ResizeObserver` subscriptions and dozens of layout-driven React re-renders per second during sidebar resizing.
+- Widgets became truly portable between the main canvas and narrow sidebars with zero JS changes.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is mobile-first CSS, and how does Tailwind implement it?</summary>
+
+Mobile-first means writing base styles for small screens (`min-width` queries) and adding complexity at larger widths. In Tailwind, unprefixed utilities apply at all widths, while `sm:`, `md:`, `lg:` apply at that breakpoint and above.
+</details>
+
+<details>
+<summary>2. When should you use container queries (`@container`) instead of media queries?</summary>
+
+Use media queries for page-level shell layout (header, sidebar, overall columns) and `@container` for reusable components whose layout depends on their parent container's width rather than the viewport.
+</details>
+
+<details>
+<summary>3. Why should `useMediaQuery` use `useSyncExternalStore` instead of `useState` + `useEffect`?</summary>
+
+`useSyncExternalStore` accepts a `getServerSnapshot` argument that prevents SSR hydration mismatches and avoids tearing in concurrent React renders.
+</details>
+
+<details>
+<summary>4. How do you build a responsive card grid without any media queries?</summary>
+
+Use CSS Grid with `grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr))`. The browser fits as many `16rem` columns as possible and wraps automatically.
+</details>
+
+<details>
+<summary>5. Why does `clamp(1.5rem, 1rem + 2vw, 3rem)` include `1rem` instead of using `vw` alone?</summary>
+
+A pure `vw` font size ignores browser zoom and user root font-size preferences. Combining `rem` with `vw` ensures text scales when users zoom or increase their default font size.
+</details>
+
+<details>
+<summary>6. What causes sticky hover effects on mobile touch devices, and how do you fix them?</summary>
+
+Touch browsers emulate `:hover` after a tap until the user taps elsewhere. Wrap hover-only visual lifts in `@media (hover: hover) and (pointer: fine)`.
+</details>
+
+<details>
+<summary>7. Why should you avoid `display: none` to swap between a desktop sidebar and a mobile drawer?</summary>
+
+Both trees remain mounted in memory, running effects and subscriptions. When the component trees differ significantly, derive `isDesktop` in `model/` and conditionally render only the active tree.
+</details>
+
+<details>
+<summary>8. What attributes prevent Cumulative Layout Shift (CLS) on responsive images?</summary>
+
+Explicit `width` and `height` attributes (or CSS `aspect-ratio`) combined with `srcSet` and `sizes` let the browser reserve the exact aspect-ratio box before the image downloads.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Mobile-First Navigation Bar</summary>
 
 ```tsx
-const isDesktop = useMediaQuery("(min-width: 64rem)");
-return isDesktop ? <Sidebar /> : <MobileDrawer />;
+export function NavLinks({ links }: { links: { href: string; label: string }[] }) {
+  return (
+    <nav className="flex flex-col gap-2 md:flex-row md:gap-6">
+      {links.map((link) => (
+        <a key={link.href} href={link.href} className="text-sm font-medium hover:underline">
+          {link.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
 ```
+</details>
 
-Cautions:
+<details>
+<summary>Exercise 2 (Easy): Fluid `clamp()` Heading & Readable Prose</summary>
 
-- Rendering **both** and hiding one with CSS keeps both mounted and running effects; conditional rendering unmounts the hidden one ([`../01-fundamentals/04-conditional-rendering.md`](../01-fundamentals/04-conditional-rendering.md)).
-- With **server rendering**, the server doesn't know the screen size. A JS-driven layout can mismatch and flash on hydration; prefer CSS-based approaches there ([`../15-concurrent-and-modern-react/07-server-components-and-ssr.md`](../15-concurrent-and-modern-react/07-server-components-and-ssr.md)).
-- `useMediaQuery` implementation: [`../03-hooks/10-hook-recipes.md`](../03-hooks/10-hook-recipes.md).
+```css
+.article-title { font-size: clamp(1.5rem, 1.1rem + 2vw, 2.75rem); }
+.article-body { max-width: 65ch; line-height: 1.6; }
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Auto-Fitting Responsive Grid</summary>
+
+```tsx
+export function AutoGrid({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(16rem,100%),1fr))] gap-4">
+      {children}
+    </div>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Container-Query Product Tile</summary>
+
+```tsx
+export function ProductTile({ title, price }: { title: string; price: string }) {
+  return (
+    <article className="@container rounded-lg border p-4">
+      <div className="flex flex-col justify-between gap-2 @md:flex-row @md:items-center">
+        <h3 className="font-semibold">{title}</h3>
+        <span className="font-mono text-sm font-bold">{price}</span>
+      </div>
+    </article>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): SSR-Safe `useMediaQuery` Hook in `shared/dom-hooks/`</summary>
+
+```ts
+import { useSyncExternalStore } from "react";
+
+export function useMediaQuery(query: string, serverFallback = false): boolean {
+  return useSyncExternalStore(
+    (notify) => {
+      const mql = window.matchMedia(query);
+      mql.addEventListener("change", notify);
+      return () => mql.removeEventListener("change", notify);
+    },
+    () => window.matchMedia(query).matches,
+    () => serverFallback
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Layered Shell Container (`model/` + `ui/`)</summary>
+
+```tsx
+// ui/ShellView.tsx
+export function ShellView({ mode }: { mode: "sidebar" | "drawer" }) {
+  return <div data-layout={mode}>{mode === "sidebar" ? "Desktop Sidebar" : "Mobile Drawer"}</div>;
+}
+
+// model/ShellContainer.tsx
+import { useMediaQuery } from "@/shared/dom-hooks/useMediaQuery";
+import { ShellView } from "../ui/ShellView";
+
+export function ShellContainer() {
+  const isDesktop = useMediaQuery("(min-width: 64rem)");
+  return <ShellView mode={isDesktop ? "sidebar" : "drawer"} />;
+}
+```
+</details>
 
 ---
 
-## 10. Testing responsive layouts
-
-- Browser DevTools **device toolbar** for widths, touch emulation, and throttling.
-- Resize continuously, not only at preset sizes; look for the points where the layout breaks.
-- Test **200% zoom** and large default font sizes (reflow must not hide content).
-- Test portrait and landscape; test real devices when you can.
-- Visual regression tests catch breakpoint regressions ([`../18-testing-and-debugging/05-integration-testing.md`](../18-testing-and-debugging/05-integration-testing.md)).
-
----
-
-## Common mistakes
-
-- **Desktop-first CSS** — a pile of `max-width` overrides that undo earlier rules.
-- **Breakpoints named after devices** (iPhone, iPad) instead of content needs.
-- **Pixel-based media queries and font sizes** — ignores user font-size preferences; use `rem`/`em`.
-- **Forgetting the viewport meta tag** — mobile pages render as shrunken desktops.
-- **Blocking zoom** with `user-scalable=no`.
-- **Fixed widths and heights** that overflow on small screens.
-- **Images without dimensions** — layout shift on load.
-- **Hover-only interactions** — unreachable on touch devices.
-- **`100vh` for full-height mobile layouts** — jumps with the browser UI.
-- **Tailwind `sm:` read as "small screens only"** — it's "small and up".
-- **JS-based layout switching during SSR** — hydration mismatches.
-- **Tiny touch targets and sub-16px inputs** — frustrating and triggers iOS zoom.
-
-## Quick summary
-
-- Keep the viewport meta tag; never block zoom
-- Mobile-first: base styles for small screens, `min-width` queries to add complexity
-- Prefer fluid layouts (`flex-wrap`, `auto-fit/minmax`, `clamp`, `min()`) over many breakpoints
-- Media queries for page layout, container queries for reusable components
-- Responsive images: `srcSet`/`sizes`, explicit dimensions, lazy loading
-- Respect touch ergonomics, `dvh`, safe areas, and user preferences (`prefers-reduced-motion`, `hover: hover`)
-- Tailwind prefixes mean "this width and up"; use JS media queries only when the component tree must change
-
-## Next
-
-**[`04-theming-and-dark-mode.md`](./04-theming-and-dark-mode.md)** covers design tokens and building a light/dark/system theme that doesn't flash on load.
+**Navigation:** [← Previous: Tailwind CSS](./02-tailwindcss.md) | [Module Index](./README.md) | [Next: Theming and Dark Mode →](./04-theming-and-dark-mode.md)

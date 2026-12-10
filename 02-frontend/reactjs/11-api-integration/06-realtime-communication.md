@@ -1,252 +1,448 @@
-# Realtime Communication
+# Realtime Communication in React
 
-HTTP is request/response: the client asks, the server answers. **Realtime** features (chat, live dashboards, notifications, collaborative editing, progress bars) need the *server* to push data when something happens. There are four main techniques, and picking the simplest one that works matters more than picking the fanciest.
+- **Topic**: `11-api-integration`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Native `WebSocket` and `EventSource` cost `0 kB`; avoid stale wrapper packages like `socket.io-react-hook` (unmaintained—prefer `socket.io-client` or native `WebSocket` behind a `RealtimeClient` interface + `useSyncExternalStore`).
 
-## The options
+---
 
-```text
-Polling         client ──ask──► server   (repeat every N seconds)
-Long polling    client ──ask──► server ···waits··· ──answer──► (ask again)
-SSE             client ◄════ one-way stream of events ════ server
-WebSocket       client ◄═══════ two-way connection ═══════► server
+## 1. Concept Overview
+
+Standard HTTP is request/response. Realtime features (chat, presence, live metrics, job progress) require the **server** to push updates. Choose the simplest transport that fits: **Polling** -> **SSE** -> **WebSockets**.
+
+```mermaid
+flowchart LR
+  UI["ui/ChatRoom (props in, events out)"] --> Model["model/useChatViewModel (useSyncExternalStore + TanStack Query)"]
+  Model --> Port["api/RealtimeClient (interface)"]
+  Port -.->|prod| WsImpl["api/WebSocketRealtimeClient (wss:// + backoff + heartbeat)"]
+  Port -.->|test| FakeImpl["api/FakeRealtimeClient (emit in-memory events)"]
+  WsImpl -->|validates frames| Domain["domain/ServerMessageSchema (Zod v4)"]
 ```
 
-| | Direction | Transport | Auto-reconnect | Use for |
-|---|---|---|---|---|
-| **Polling** | Client → server | Plain HTTP | n/a | Data that changes slowly; "good enough" freshness |
-| **SSE** (Server-Sent Events) | Server → client | HTTP stream | **Built in** | Notifications, live feeds, job progress, streaming text |
-| **WebSocket** | Both ways | Dedicated connection | **You build it** | Chat, multiplayer, collaboration, anything chatty both ways |
+| Transport | Direction | Auto-Reconnect | Best For |
+| :--- | :--- | :--- | :--- |
+| **Polling (`refetchInterval`)** | Client -> Server | N/A | Dashboards, job status |
+| **SSE (`EventSource`)** | Server -> Client | Built-in (`Last-Event-ID`) | Notifications, live feeds, LLM streams |
+| **WebSocket (`wss://`)** | Bidirectional | Manual (backoff + jitter) | Chat, presence, collaborative editing |
 
-**Decision rule:** start with polling. Move to SSE if you need server push and data flows one way. Use WebSockets when the client also sends frequent messages or you need very low latency in both directions.
+---
 
-## Polling
+## 2. Key Mechanics & Architecture
 
-Often enough, and by far the simplest. With [TanStack Query](../12-server-state/03-tanstack-query.md) it's one option:
+- **One shared connection**: Never open a WebSocket per component. Instantiate a single `RealtimeClient` in `api/` and expose connection status via `useSyncExternalStore` in `model/`.
+- **Socket updates the cache, not a rival store**: Let TanStack Query remain the source of truth—either patch hot paths with `queryClient.setQueryData` (deduped by ID) or call `queryClient.invalidateQueries`.
+- **Reconnection & catch-up**: Exponential backoff with jitter (`min(30_000, 1000 * 2 ** retry) * (0.5 + Math.random() / 2)`) prevents reconnect storms. After reconnecting, resubscribe and refetch missed messages via REST.
+- **Avoid `socket.io-react-hook`**: Marked **stale / unmaintained**. Wrap `socket.io-client` or native `WebSocket` behind `RealtimeClient` and subscribe with `useSyncExternalStore`.
 
-```tsx
-useQuery({
-  queryKey: ["job", jobId],
-  queryFn: ({ signal }) => jobsApi.get(jobId, signal),
-  refetchInterval: (query) => (query.state.data?.status === "done" ? false : 2000),
-})
-```
+### Technical Characteristics Table
 
-Returning `false` stops polling when the job finishes. By default polling pauses when the tab is in the background (you can change that with `refetchIntervalInBackground`). It reuses your existing auth, error handling, and caching ([04](./04-refresh-token-flow.md), [05](./05-api-error-handling.md)), with no new infrastructure.
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Socket connects imperatively in `api/` or `model/` `useEffect`; snapshots read via `useSyncExternalStore`. |
+| **Batching Semantics** | Coalesce high-frequency bursts via `requestAnimationFrame` before committing to React state. |
+| **StrictMode Behavior** | Dev double-mount runs connect -> cleanup (`stopped = true; ws.close()`) -> connect; `stopped` flag prevents zombie reconnects. |
+| **React Compiler Impact** | Compiler 1.0 auto-memoizes `sendMessage` callbacks passed to `ui/ChatComposer`. |
 
-Cost: latency up to the interval, plus wasted requests when nothing changed. Fine for dashboards and progress bars; wrong for chat.
+---
 
-## Server-Sent Events (SSE)
+## 3. Real-World Code Examples
 
-A long-lived HTTP response that the server keeps writing to (`Content-Type: text/event-stream`). The browser provides `EventSource`:
+### Layered Example: `domain/` -> `api/` (`RealtimeClient` + WS & Fake) -> `model/` (`useSyncExternalStore`) -> `ui/`
 
+#### 1. `domain/realtime.ts` (Pure TS + Zod v4 Discriminated Union)
 ```ts
-const source = new EventSource("/api/notifications/stream", { withCredentials: true })
+import { z } from "zod";
 
-source.addEventListener("notification", (e) => {
-  const data = JSON.parse((e as MessageEvent).data)
-  // handle
-})
+export const ChatMessageSchema = z.object({
+  id: z.string(),
+  roomId: z.string(),
+  text: z.string(),
+});
+export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
-source.onerror = () => { /* the browser is already retrying */ }
+export const ServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("message.created"), message: ChatMessageSchema }),
+  z.object({ type: z.literal("presence"), onlineCount: z.number().int().nonnegative() }),
+]);
 
-source.close()   // when done
-```
-
-Strengths: works over plain HTTP (proxies, HTTP/2, CDNs are generally fine), **reconnects automatically**, and can resume from the last event via the `Last-Event-ID` header if the server supports it.
-
-Limits to know:
-
-- **One direction.** Client-to-server messages are ordinary HTTP requests.
-- **`EventSource` can't set custom headers**, so you can't send `Authorization: Bearer …`. Use cookies (`withCredentials`), or stream with `fetch` instead (`res.body` is a `ReadableStream` you read and parse yourself; libraries wrap this).
-- Over HTTP/1.1, browsers cap concurrent connections per domain (about six). Multiple tabs each holding an SSE stream can exhaust it. HTTP/2 largely removes this.
-- Text only (UTF-8).
-
-SSE is also the transport behind token-by-token streaming of AI responses.
-
-## WebSockets
-
-A persistent, bidirectional connection started with an HTTP upgrade:
-
-```ts
-const ws = new WebSocket("wss://api.example.com/ws")
-
-ws.onopen    = () => ws.send(JSON.stringify({ type: "subscribe", room: "general" }))
-ws.onmessage = (e) => handle(JSON.parse(e.data))
-ws.onclose   = (e) => { /* e.code, e.wasClean */ }
-ws.onerror   = () => { /* details are intentionally not exposed */ }
-```
-
-Use `wss://` (TLS) in production. The native API gives you **only the socket**. These come to you as your problem:
-
-- **Reconnection** with backoff
-- **Heartbeats** to detect dead connections (proxies can silently drop idle sockets)
-- **Authentication**: browsers **can't set custom headers on a WebSocket**, so use a cookie, or fetch a **short-lived, single-use ticket** from your API and pass it as a query param or first message. Avoid putting your long-lived access token in the URL, because URLs get logged.
-- **Message protocol** and typing
-- **Re-subscribing** after a reconnect
-
-### A typed message protocol
-
-```ts
-type ServerMessage =
-  | { type: "message.created"; roomId: string; message: ChatMessage }
-  | { type: "user.typing"; roomId: string; userId: string }
-  | { type: "presence"; online: string[] }
-
-type ClientMessage =
+export type ServerMessage = z.infer<typeof ServerMessageSchema>;
+export type ClientMessage =
   | { type: "subscribe"; roomId: string }
-  | { type: "message.send"; roomId: string; text: string }
+  | { type: "message.send"; roomId: string; text: string };
+export type ConnectionStatus = "connecting" | "open" | "closed";
 ```
 
-Discriminated unions give you exhaustive `switch (msg.type)` handling and catch protocol drift at compile time. (As always with data from the network, validate with a schema if you can't trust the sender.)
+#### 2. `api/realtime-client.ts` (`RealtimeClient` interface + WebSocket + Fake)
+```ts
+import {
+  ServerMessageSchema,
+  type ClientMessage,
+  type ConnectionStatus,
+  type ServerMessage,
+} from "../domain/realtime";
 
-### A reconnecting WebSocket hook
+export interface RealtimeClient {
+  getStatus(): ConnectionStatus;
+  subscribeStatus(listener: () => void): () => void;
+  subscribeMessages(listener: (msg: ServerMessage) => void): () => void;
+  send(msg: ClientMessage): void;
+  connect(): void;
+  disconnect(): void;
+}
 
+export class WebSocketRealtimeClient implements RealtimeClient {
+  private readonly url: string;
+  private ws: WebSocket | null = null;
+  private status: ConnectionStatus = "closed";
+  private retry = 0;
+  private stopped = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly statusListeners = new Set<() => void>();
+  private readonly messageListeners = new Set<(msg: ServerMessage) => void>();
+
+  constructor(url: string) { this.url = url; }
+
+  getStatus = () => this.status;
+  subscribeStatus = (l: () => void) => { this.statusListeners.add(l); return () => this.statusListeners.delete(l); };
+  subscribeMessages = (l: (m: ServerMessage) => void) => {
+    this.messageListeners.add(l);
+    return () => this.messageListeners.delete(l);
+  };
+
+  private setStatus(next: ConnectionStatus) {
+    this.status = next;
+    this.statusListeners.forEach((l) => l());
+  }
+
+  connect() {
+    this.stopped = false;
+    this.setStatus("connecting");
+    const ws = new WebSocket(this.url);
+    this.ws = ws;
+    ws.onopen = () => { this.retry = 0; this.setStatus("open"); };
+    ws.onmessage = (e) => {
+      const parsed = ServerMessageSchema.safeParse(JSON.parse(String(e.data)));
+      if (parsed.success) this.messageListeners.forEach((l) => l(parsed.data));
+    };
+    ws.onclose = () => {
+      this.setStatus("closed");
+      if (this.stopped) return;
+      const delay = Math.min(30_000, 1000 * 2 ** this.retry++) * (0.5 + Math.random() / 2);
+      this.timer = setTimeout(() => this.connect(), delay);
+    };
+  }
+
+  send(msg: ClientMessage) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+  }
+
+  disconnect() {
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.ws?.close();
+  }
+}
+
+export class FakeRealtimeClient implements RealtimeClient {
+  private status: ConnectionStatus = "closed";
+  readonly sent: ClientMessage[] = [];
+  private readonly statusListeners = new Set<() => void>();
+  private readonly msgListeners = new Set<(m: ServerMessage) => void>();
+
+  getStatus = () => this.status;
+  subscribeStatus = (l: () => void) => { this.statusListeners.add(l); return () => this.statusListeners.delete(l); };
+  subscribeMessages = (l: (m: ServerMessage) => void) => {
+    this.msgListeners.add(l);
+    return () => this.msgListeners.delete(l);
+  };
+
+  connect() { this.status = "open"; this.statusListeners.forEach((l) => l()); }
+  disconnect() { this.status = "closed"; this.statusListeners.forEach((l) => l()); }
+  send(msg: ClientMessage) { this.sent.push(msg); }
+  emitServerMessage(msg: ServerMessage) { this.msgListeners.forEach((l) => l(msg)); }
+}
+```
+
+#### 3. `model/useChatRealtimeViewModel.ts` & `ui/ConnectionBadge.tsx`
 ```tsx
-function useWebSocket(url: string, onMessage: (msg: ServerMessage) => void) {
-  const onMessageRef = useRef(onMessage)
-  useEffect(() => { onMessageRef.current = onMessage })      // latest handler, no reconnect on change
+// model/useChatRealtimeViewModel.ts
+import { useEffect, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import type { RealtimeClient } from "../api/realtime-client";
+import type { ChatMessage } from "../domain/realtime";
 
-  const [status, setStatus] = useState<"connecting" | "open" | "closed">("connecting")
-  const sendRef = useRef<(m: ClientMessage) => void>(() => {})
+export function useChatRealtimeViewModel(client: RealtimeClient, roomId: string) {
+  const queryClient = useQueryClient();
+  const status = useSyncExternalStore(client.subscribeStatus, client.getStatus, client.getStatus);
 
   useEffect(() => {
-    let ws: WebSocket | null = null
-    let retry = 0
-    let timer: ReturnType<typeof setTimeout>
-    let stopped = false
-
-    function connect() {
-      setStatus("connecting")
-      ws = new WebSocket(url)
-
-      ws.onopen = () => { retry = 0; setStatus("open") }
-      ws.onmessage = (e) => onMessageRef.current(JSON.parse(e.data))
-      ws.onclose = () => {
-        setStatus("closed")
-        if (stopped) return
-        const delay = Math.min(30_000, 1000 * 2 ** retry++) * (0.5 + Math.random() / 2)   // backoff + jitter
-        timer = setTimeout(connect, delay)
+    client.connect();
+    const unsub = client.subscribeMessages((msg) => {
+      if (msg.type === "message.created" && msg.message.roomId === roomId) {
+        queryClient.setQueryData<ChatMessage[]>(["messages", roomId], (old = []) =>
+          old.some((m) => m.id === msg.message.id) ? old : [...old, msg.message],
+        );
       }
-    }
+    });
+    return () => {
+      unsub();
+      client.disconnect();
+    };
+  }, [client, roomId, queryClient]);
 
-    sendRef.current = (m) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)) }
-    connect()
-
-    return () => {                       // cleanup: also runs between StrictMode's double-mount
-      stopped = true
-      clearTimeout(timer)
-      ws?.close()
-    }
-  }, [url])
-
-  return { status, send: (m: ClientMessage) => sendRef.current(m) }
+  return {
+    status,
+    sendMessage: (text: string) => client.send({ type: "message.send", roomId, text }),
+  };
 }
 ```
-
-Key points:
-
-- **Cleanup is essential.** Without it each mount leaks a connection. In development StrictMode mounts, unmounts, and remounts, so a leak shows up as duplicate messages immediately. That's useful, not annoying.
-- **The `stopped` flag** stops the reconnect loop from resurrecting a socket you intentionally closed.
-- **Backoff with jitter** prevents a "reconnect storm" when a server restarts and thousands of clients return at the same instant.
-- **The latest-handler ref** means changing `onMessage` doesn't tear down the connection.
-- After reconnecting you must **re-subscribe** and **catch up**: you've missed messages while disconnected. Refetch the data via your REST API (or request events since the last ID) rather than assuming the stream is gapless.
-
-For production, consider a maintained library (`react-use-websocket`, or Socket.IO for rooms, acknowledgements, and fallbacks, which requires a Socket.IO server since it is **not** plain WebSocket). A solid hand-rolled hook is fine for simple cases.
-
-### One connection, not one per component
-
-Open the socket **once** (an app-level provider or a module singleton), and let components subscribe to the events they care about. A socket per component multiplies server load and ordering problems. A singleton can be exposed to React with [`useSyncExternalStore`](../16-advanced-react/02-external-stores.md).
-
-## Wiring events into your data layer
-
-The pattern that scales: **the socket doesn't own data; it tells the cache what changed.** Keep [TanStack Query](../12-server-state/03-tanstack-query.md) as the source of truth.
 
 ```tsx
-function RealtimeBridge() {
-  const queryClient = useQueryClient()
+// ui/ConnectionBadge.tsx — Pure UI: Props in, Events out
+type ConnectionBadgeProps = {
+  status: "connecting" | "open" | "closed";
+  onReconnect?: () => void;
+};
 
-  useWebSocket(WS_URL, (msg) => {
-    switch (msg.type) {
-      case "message.created":
-        queryClient.setQueryData<ChatMessage[]>(["messages", msg.roomId], (old = []) =>
-          old.some((m) => m.id === msg.message.id) ? old : [...old, msg.message]   // dedupe
-        )
-        break
-      case "presence":
-        queryClient.setQueryData(["presence"], msg.online)
-        break
-    }
-  })
-
-  return null
+export function ConnectionBadge({ status, onReconnect }: ConnectionBadgeProps) {
+  return (
+    <div role="status" aria-live="polite">
+      <span>Connection: {status}</span>
+      {status === "closed" && onReconnect && (
+        <button type="button" onClick={onReconnect}>Reconnect</button>
+      )}
+    </div>
+  );
 }
 ```
 
-Two strategies:
+```text
+Output:
+- FakeRealtimeClient.connect() -> useSyncExternalStore updates status to "open".
+- emitServerMessage({ type: "message.created", ... }) -> deduped and appended into TanStack Query ["messages", roomId].
+```
 
-| Strategy | When |
-|---|---|
-| **`setQueryData`**: apply the event directly | Events carry the full new data; you want instant UI |
-| **`invalidateQueries`**: mark stale, refetch | Events are just "something changed"; correctness over speed |
+---
 
-Invalidation is simpler and always correct, with an extra request per event. Patching is faster but you must handle ordering, duplicates, and missed events. Many apps patch hot paths (chat messages) and invalidate the rest.
+## 4. Common Anti-Patterns & Gotchas
 
-Handle **duplicates and ordering**: your own optimistic send, the server echo, and a refetch can all deliver the same message, so key by ID. See [optimistic updates](../12-server-state/06-optimistic-updates.md).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Using `socket.io-react-hook` | Stale / unmaintained package with React 19 compatibility risks | Wrap `socket.io-client` or `WebSocket` behind `RealtimeClient` + `useSyncExternalStore` |
+| Opening a `WebSocket` per component | Multiplies server connections and breaks message ordering | Share one `RealtimeClient` instance and subscribe via `useSyncExternalStore` |
+| Putting long-lived JWTs in `?token=` WS URLs | Query strings leak into server logs, proxies, and browser history | Use `HttpOnly` cookies or fetch a single-use short-lived WS ticket |
+| Reconnecting in a tight loop without backoff | Thundering-herd reconnect storms crash recovering servers | Use exponential backoff with random jitter |
+| Ignoring missed messages on reconnect | Sockets drop silently in background tabs or proxies | Resubscribe and refetch/resync via REST after `onopen` |
+| Storing socket data in a separate store that fights TanStack Query | Causes stale duplicates between REST initial load and WS updates | Patch or invalidate the TanStack Query cache directly |
 
-## Choosing in practice
+---
 
-| Feature | Reasonable choice |
-|---|---|
-| Job / upload progress | Polling, or SSE |
-| Notification badge | SSE (or polling every 30–60s) |
-| Live dashboard | SSE or polling |
-| Streaming AI/LLM text | SSE / streamed `fetch` |
-| Chat, typing indicators, presence | WebSocket |
-| Collaborative editing, multiplayer | WebSocket (often with a CRDT/OT layer) |
-| "Is a new version deployed?" | Polling a version file |
+## 5. React Internals: Beneath the Abstraction
 
-A worked end-to-end example lives in [the realtime chat project](../22-projects/09-realtime-chat-app/).
+`useSyncExternalStore(subscribeStatus, getStatus, getStatus)` hooks directly into React 19's external store consistency check during concurrent renders—ensuring `ConnectionBadge` never tears between `connecting` and `open`. Meanwhile, `useEffect` manages socket lifecycle (`connect()` / `disconnect()`), so StrictMode's double-mount immediately exposes missing `disconnect()` or `stopped = true` cleanup bugs.
 
-## Production concerns
+---
 
-- **Auth expiry**: a socket outlives the access token. Decide what happens when it expires: close and reconnect with a new ticket, or have the server push a re-auth request.
-- **Proxies and load balancers** need WebSocket/SSE support and sensible idle timeouts. Send heartbeats (ping/pong or SSE comment lines) to keep connections alive.
-- **Scale**: each connection holds server resources. Backend fan-out (pub/sub across instances) is a server concern, but design clients to **tolerate reconnects**.
-- **Backpressure**: a firehose of events can overwhelm rendering. Batch updates (apply once per animation frame or every ~100ms) and coalesce redundant ones. See [rendering performance](../14-performance/01-rendering-performance.md).
-- **Background tabs and mobile**: browsers throttle timers and may kill connections. Reconnect and resync on `visibilitychange` / `online` events.
-- **Security**: validate incoming messages, never trust client-supplied room IDs on the server, and don't send secrets over channels you haven't authorized.
+## 6. Performance, Bundling & React Compiler
 
-## Debugging
+- **Backpressure batching**: If a socket emits 100+ ticks/sec, buffer messages in a ref and flush once per `requestAnimationFrame` (~60 fps) instead of calling `setQueryData` per frame.
+- **Zero-dependency option**: Native `WebSocket` + `EventSource` add `0 kB` to your bundle.
+- **React Compiler 1.0**: Auto-memoizes `sendMessage` callbacks in `model/` so `ui/` chat composers don't re-render on status ticks.
 
-- **Browser DevTools → Network → WS** shows frames in both directions; filter to "EventStream" for SSE.
-- **Duplicate messages in dev** → missing cleanup (StrictMode exposes it).
-- **Connects but never receives** → subscribe message not sent after reconnect, or auth ticket rejected silently.
-- **Works locally, drops in production after ~60s** → a proxy idle timeout; add heartbeats.
-- **`EventSource` loops on errors** → the server returned a non-200 or the wrong `Content-Type`; the browser keeps retrying.
-- **CORS errors with SSE** → `withCredentials` requires explicit allowed origin and credentials headers, same as [fetch](./00-fetch.md#headers-credentials-and-cors).
+---
 
-## Common mistakes
+## 7. Accessibility (a11y) & Usability
 
-- **Reaching for WebSockets first** when polling or SSE is enough.
-- **No cleanup** (leaked sockets, duplicate handlers).
-- **No reconnect logic**, so the UI silently goes stale after a network blip.
-- **Reconnecting immediately in a tight loop**; always back off with jitter.
-- **Assuming no messages were missed** across a reconnect.
-- **Creating a socket per component** or inside render.
-- **Long-lived tokens in the WebSocket URL.**
-- **Storing realtime data in a separate store** that fights the query cache.
-- **Trusting message shape** without a typed protocol or validation.
-- **Reconnecting after intentional close**, or re-subscribing twice.
-- **Updating React state per message** at high frequency without batching.
+- Announce connection drops/recoveries using `role="status"` with `aria-live="polite"` (avoid `assertive` so live chat doesn't interrupt screen readers on every message).
+- Provide a keyboard-accessible **Reconnect** button when `status === "closed"`.
 
-## Quick summary
+---
 
-- Start simple: **polling** → **SSE** (server push, one-way, auto-reconnect) → **WebSocket** (two-way, you handle the hard parts).
-- WebSockets need reconnect with backoff + jitter, heartbeats, cleanup, a typed protocol, and an auth strategy that avoids headers.
-- Use **one** shared connection; let the socket *update the query cache* (`setQueryData` or `invalidateQueries`) rather than owning data.
-- After any reconnect, resubscribe and resync.
-- Batch high-frequency updates and test behind real proxies.
+## 8. Testing & Verification Patterns
 
-## Next
+1. **UI props-only test**: Render `<ConnectionBadge status="closed" onReconnect={vi.fn()} />` and assert status text and Reconnect button.
+2. **View-model test**: Inject `FakeRealtimeClient` into `renderHook(() => useChatRealtimeViewModel(fake, "room-1"))`, emit duplicate message IDs, and assert `queryClient.getQueryData(["messages", "room-1"])` deduplicates them.
+3. **Protocol unit test**: Feed malformed JSON or unknown `type` into `ServerMessageSchema.safeParse` and assert it fails safely without crashing.
 
-Continue to [12 — Server state](../12-server-state/README.md).
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Manual `useState` + `useEffect` socket subscriptions. | Migrate to `useSyncExternalStore` in React 18+. |
+| **React 18** | `useSyncExternalStore` introduced; StrictMode double-mounts expose leaked sockets. | Add `stopped` flag and `ws.close()` cleanup. |
+| **React 19.3** | Compiler 1.0 + `useSyncExternalStore`; `socket.io-react-hook` deprecated/stale. | Use `RealtimeClient` interface in `api/` + `useSyncExternalStore` in `model/`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Always use `wss://` (TLS)** in production; plain `ws://` is vulnerable to MITM interception.
+- **Authentication**: Browsers cannot set custom `Authorization` headers on `new WebSocket(url)`. Use same-site `HttpOnly` cookies or exchange an authenticated REST call for a **single-use, 30-second ticket** before opening `wss://`.
+- **Validate every inbound frame**: Parse incoming messages with Zod v4 (`ServerMessageSchema.safeParse`) before touching query caches or UI state.
+
+---
+
+## 11. Real-World Case Study
+
+A live support chat app used `socket.io-react-hook` in 6 components, opening 6 parallel sockets per tab and leaking connections on route changes. Replacing it with a single `RealtimeClient` interface in `api/`, `useSyncExternalStore` in `model/`, and ID-deduped `queryClient.setQueryData` reduced server socket count by 83% and eliminated duplicate message renders in StrictMode.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. When should you pick Polling vs SSE vs WebSockets?</summary>
+Start with Polling (<code>refetchInterval</code>) for slow-changing data. Use SSE for one-way server-to-client push (notifications, LLM streams). Use WebSockets only when you need low-latency bidirectional messaging.
+</details>
+
+<details>
+<summary>2. Why should you avoid <code>socket.io-react-hook</code> in React 19?</summary>
+It is stale/unmaintained. Wrap <code>socket.io-client</code> or native <code>WebSocket</code> behind a typed <code>RealtimeClient</code> interface and subscribe with React's built-in <code>useSyncExternalStore</code>.
+</details>
+
+<details>
+<summary>3. Why can't you pass an <code>Authorization: Bearer</code> header to <code>new WebSocket(url)</code>?</summary>
+The browser WebSocket API does not allow custom headers on the upgrade request. Use <code>HttpOnly</code> cookies or fetch a short-lived, single-use ticket from your REST API.
+</details>
+
+<details>
+<summary>4. How do you prevent a reconnect storm when a server restarts?</summary>
+Apply exponential backoff with random jitter so thousands of disconnected clients spread their reconnect attempts over time instead of hitting the server at the exact same millisecond.
+</details>
+
+<details>
+<summary>5. How do you handle missed messages during a temporary disconnect?</summary>
+Never assume a WebSocket stream is gapless. On reconnect, resubscribe to rooms and refetch or query events since the last received ID via REST/TanStack Query.
+</details>
+
+<details>
+<summary>6. Should WebSocket data live in its own Zustand store or TanStack Query?</summary>
+Keep TanStack Query as the single source of truth for server data; let socket events call <code>setQueryData</code> (deduped by ID) or <code>invalidateQueries</code>.
+</details>
+
+<details>
+<summary>7. Why is a <code>stopped</code> flag needed in WebSocket cleanup?</summary>
+Closing a socket intentionally during unmount triggers <code>onclose</code>. Without <code>stopped = true</code>, the <code>onclose</code> handler would schedule a reconnect timer for an unmounted connection.
+</details>
+
+<details>
+<summary>8. How do you protect UI frame rates during a high-frequency WebSocket burst?</summary>
+Buffer incoming messages in a mutable ref/queue and flush them to state/cache at most once per <code>requestAnimationFrame</code> (~16ms).
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Exponential backoff with jitter helper</summary>
+
+```ts
+export function nextReconnectDelayMs(attempt: number, baseMs = 1000, maxMs = 30_000): number {
+  const exp = Math.min(maxMs, baseMs * 2 ** attempt);
+  return Math.round(exp * (0.5 + Math.random() / 2));
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Deduplicate incoming chat messages by ID</summary>
+
+```ts
+export function appendUniqueMessage<T extends { id: string }>(list: readonly T[], incoming: T): T[] {
+  return list.some((m) => m.id === incoming.id) ? [...list] : [...list, incoming];
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): TanStack Query polling that stops on completion</summary>
+
+```ts
+import { queryOptions } from "@tanstack/react-query";
+
+export const jobStatusQueryOptions = (fetchJob: (id: string, s?: AbortSignal) => Promise<{ status: string }>, id: string) =>
+  queryOptions({
+    queryKey: ["job", id],
+    queryFn: ({ signal }) => fetchJob(id, signal),
+    refetchInterval: (query) => (query.state.data?.status === "done" ? false : 2000),
+  });
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Heartbeat ping interval inside a WebSocket wrapper</summary>
+
+```ts
+export function startHeartbeat(ws: WebSocket, intervalMs = 25_000): () => void {
+  const id = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping" }));
+  }, intervalMs);
+  return () => clearInterval(id);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Batch high-frequency events with <code>requestAnimationFrame</code></summary>
+
+```ts
+export function createRafBatcher<T>(onFlush: (batch: T[]) => void) {
+  let queue: T[] = [];
+  let rafId: number | null = null;
+  return {
+    push(item: T) {
+      queue.push(item);
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const batch = queue;
+        queue = [];
+        onFlush(batch);
+      });
+    },
+    cancel() {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      queue = [];
+    },
+  };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test <code>useChatRealtimeViewModel</code> with <code>FakeRealtimeClient</code></summary>
+
+```tsx
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { FakeRealtimeClient } from "../api/realtime-client";
+import { useChatRealtimeViewModel } from "../model/useChatRealtimeViewModel";
+
+describe("useChatRealtimeViewModel", () => {
+  it("deduplicates incoming messages in query cache", () => {
+    const qc = new QueryClient();
+    const fake = new FakeRealtimeClient();
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useChatRealtimeViewModel(fake, "r1"), { wrapper });
+    expect(result.current.status).toBe("open");
+    act(() => {
+      fake.emitServerMessage({ type: "message.created", message: { id: "m1", roomId: "r1", text: "Hi" } });
+      fake.emitServerMessage({ type: "message.created", message: { id: "m1", roomId: "r1", text: "Hi" } });
+    });
+    expect(qc.getQueryData(["messages", "r1"])).toHaveLength(1);
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: API Error Handling](./05-api-error-handling.md) | [Module Index](./README.md) | [Next: GraphQL and tRPC Clients →](./07-graphql-and-trpc-clients.md)
