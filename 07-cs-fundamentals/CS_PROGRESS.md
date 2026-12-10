@@ -1,14 +1,14 @@
 # CS Fundamentals Progress (`CS_PROGRESS.md`)
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Phase 3b (`operating-systems/`)
+**Current Phase:** Phase 3c (`computer-networks/`)
 
 ## Checklist
 
 - [x] **Phase 1:** `CS_CONVENTIONS.md`, `CS_FACTS.md`, `CS_DECISIONS.md`, `CS_SCORES.md`, `CS_BLOCKERS.md`, `_templates/`, `E:\Learning\cs-scratch\`
 - [x] **Phase 2:** `CS_PLAN.md`, `CS_PROGRESS.md`, root placeholders
 - [x] **Subject 1 (`dbms/`):** `00`–`08` topic modules + `09-interview-bank` (160 Qs) + `10-cheatsheets`
-- [ ] **Subject 2 (`operating-systems/`):** `00`–`10` topic modules + `11-interview-bank` (150+ Qs) + `12-cheatsheets`
+- [x] **Subject 2 (`operating-systems/`):** `00`–`10` topic modules + `11-interview-bank` (156 Qs) + `12-cheatsheets`
 - [ ] **Subject 3 (`computer-networks/`):** `00`–`07` topic modules + `08-interview-bank` (150+ Qs) + `09-cheatsheets`
 - [ ] **Subject 4 (`cyber-security/`):** `00`–`09` topic modules + `10-interview-bank` (150+ Qs) + `11-cheatsheets`
 - [ ] **Subject 5 (`oop/`):** Core OOP + `interview-bank` (100+ Qs) + `cheatsheets`
