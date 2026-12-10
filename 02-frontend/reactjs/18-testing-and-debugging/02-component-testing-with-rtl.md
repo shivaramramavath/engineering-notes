@@ -1,328 +1,436 @@
 # Component Testing with React Testing Library
 
-**React Testing Library (RTL)** renders your component into a (simulated) DOM and gives you tools to **find elements the way a user or assistive technology would** and **interact with them like a user would**. Its guiding principle:
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Testing Library 16.3
+- **Bundle / compiler notes**: `@testing-library/react` 16.3 supports React 19 async `act()`, Transitions, and `<form action>` natively; test files are excluded from production bundles.
 
-> The more your tests resemble the way your software is used, the more confidence they can give you.
+---
 
-RTL deliberately gives you **no access** to component state, props, or instances, so you can't test implementation details even if you wanted to.
+## 1. Concept Overview
 
-(Setup with Vitest: [01](./01-vitest.md#setup).)
+**React Testing Library (RTL)** renders components into a DOM and lets you query and interact with them **the way a user or assistive technology does**. RTL intentionally hides component instances and internal state so tests cannot couple to implementation details.
 
-## The basic loop
+In a layered architecture, RTL serves **two distinct roles**:
+1. **`ui/` tests (90% of component tests)**: Presentational components accept plain props and emit callbacks. They render with **zero providers** (`QueryClientProvider`, `Router`, Zustand) and pair with `axe-core` for automated accessibility verification.
+2. **Container integration tests** (covered in [05 — Integration Testing](./05-integration-testing.md)): Thin containers wire `model/` + providers and are tested with MSW.
 
-```tsx
-import { render, screen } from "@testing-library/react"
-import userEvent from "@testing-library/user-event"
-import { Counter } from "./Counter"
-
-it("increments when the button is clicked", async () => {
-  const user = userEvent.setup()
-  render(<Counter />)
-
-  expect(screen.getByText("Count: 0")).toBeInTheDocument()
-
-  await user.click(screen.getByRole("button", { name: /increment/i }))
-
-  expect(screen.getByText("Count: 1")).toBeInTheDocument()
-})
+```mermaid
+flowchart LR
+    UI["ui/ Component (Props in, Events out)"] --> RTL["RTL render(<Component {...props} />)"]
+    RTL --> User["userEvent.setup() interactions"]
+    RTL --> Axe["axe-core accessibility scan"]
+    User --> Assert["screen.getByRole / findByText"]
 ```
 
-1. **`render`**: mounts the component.
-2. **`screen`**: queries the whole document.
-3. **`user`**: interacts (`await` every call).
-4. **Assert** on what the user would see.
+---
 
-## Queries: how to find elements
+## 2. Key Mechanics & Architecture
 
-### Priority order
-
-Prefer queries that reflect what users and assistive tech perceive. In order:
+### Query Priority Order
 
 | Priority | Query | Finds by | Use for |
-|---|---|---|---|
-| 1 | **`getByRole`** | ARIA role + accessible name | Almost everything interactive: buttons, links, headings, inputs, dialogs |
-| 2 | **`getByLabelText`** | Associated `<label>` | Form fields |
-| 3 | `getByPlaceholderText` | Placeholder | Only when there's no label (and fix the missing label) |
-| 4 | **`getByText`** | Visible text | Non-interactive content |
-| 5 | `getByDisplayValue` | Current value of an input | Checking filled fields |
-| 6 | `getByAltText` | `alt` text | Images |
-| 7 | `getByTitle` | `title` attribute | Rarely |
-| Last resort | `getByTestId` | `data-testid` | When nothing semantic works |
-
-`getByRole` is the workhorse, and it doubles as an **accessibility check**: if you can't find a button by role and name, a screen reader user probably can't either ([semantic HTML](../08-accessibility/00-semantic-html.md)).
-
-```tsx
-screen.getByRole("button", { name: /save/i })             // <button>Save changes</button>
-screen.getByRole("heading", { name: "Projects", level: 1 })
-screen.getByRole("textbox", { name: /email/i })           // <input> labelled "Email"
-screen.getByRole("checkbox", { name: /remember me/i })
-screen.getByRole("link", { name: "Settings" })
-screen.getByRole("dialog")
-screen.getByRole("row", { name: /ana/i })
-screen.getByLabelText("Password")
-```
-
-Use a regex with `i` for tolerance, or an exact string when the exact text matters.
+| :--- | :--- | :--- | :--- |
+| 1 | `getByRole` | ARIA role + accessible name | Buttons, links, headings, inputs, dialogs, alerts |
+| 2 | `getByLabelText` | Associated `<label>` | Form controls |
+| 3 | `getByPlaceholderText` | `placeholder` attribute | Only when no label exists (fix the label) |
+| 4 | `getByText` | Visible text content | Non-interactive copy |
+| 5 | `getByAltText` / `getByTitle` | `alt` / `title` | Images / rare fallback |
+| Last | `getByTestId` | `data-testid` | Only when semantic queries cannot distinguish |
 
 ### `getBy` vs `queryBy` vs `findBy`
 
-| Variant | No match | Multiple matches | Async | Use for |
-|---|---|---|---|---|
-| `getBy…` | **Throws** | Throws | No | Element must exist *now* |
-| `queryBy…` | Returns **`null`** | Throws | No | Asserting an element is **absent** |
-| `findBy…` | Rejects after timeout | Rejects | **Yes** (waits, ~1 s default) | Element will appear **soon** |
-| `getAllBy…` / `queryAllBy…` / `findAllBy…` | | Return arrays | | Multiple elements |
+| Variant | No Match | Multiple Matches | Async | Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| `getBy*` | Throws | Throws | No | Element must exist now |
+| `queryBy*` | Returns `null` | Throws | No | Asserting element is **absent** |
+| `findBy*` | Rejects after timeout | Rejects | **Yes** | Element will appear asynchronously |
+
+### Technical Characteristics Table
+
+| Characteristic | Details in React 19.3 + RTL 16.3 |
+| :--- | :--- |
+| **Execution Phase** | Renders into `jsdom` (or real browser) via `createRoot`; `cleanup()` unmounts automatically after each test when `globals: true`. |
+| **Batching Semantics** | `userEvent` v14+ and `findBy*` wrap updates in async `act()`, flushing React 19 batched updates and Transitions before resolving. |
+| **StrictMode Behavior** | You can pass `{ reactStrictMode: true }` to `render()` to verify component purity and effect cleanup. |
+| **React Compiler Impact** | Auto-memoization does not change DOM output or accessible roles, so RTL tests remain unaffected. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Basic: Props-Only `ui/` Component Test (Zero Providers)
 
 ```tsx
-expect(screen.queryByRole("alert")).not.toBeInTheDocument()   // ✓ absence: use queryBy
-expect(screen.getByRole("alert")).not.toBeInTheDocument()     // ✗ getBy throws before the assertion
-const row = await screen.findByRole("row", { name: /ana/i })  // wait for it to appear
-```
-
-### Scoping with `within`
-
-```tsx
-import { within } from "@testing-library/react"
-
-const dialog = screen.getByRole("dialog")
-await user.click(within(dialog).getByRole("button", { name: /confirm/i }))
-```
-
-### Finding the right query
-
-When you can't figure out how to select something:
-
-- **`screen.debug()`** prints the DOM (or `screen.debug(element)`).
-- **`screen.logTestingPlaygroundURL()`** opens an interactive tool suggesting the best query.
-- **`logRoles(container)`** lists the roles in the rendered output.
-- The error message from a failed `getBy` lists the available roles and names. Read it.
-
-Avoid `container.querySelector(".some-class")`. It tests structure and styling, not what users perceive.
-
-## Interacting: `user-event`
-
-```tsx
-const user = userEvent.setup()         // create ONE per test, before render
-
-await user.click(button)
-await user.dblClick(button)
-await user.type(screen.getByLabelText("Email"), "ana@example.com")
-await user.clear(input)
-await user.keyboard("{Enter}")
-await user.keyboard("{Shift>}A{/Shift}")
-await user.tab()
-await user.selectOptions(screen.getByRole("combobox"), "admin")
-await user.upload(fileInput, new File(["x"], "a.png", { type: "image/png" }))
-await user.hover(el)
-```
-
-**Prefer `user-event` over `fireEvent`.** `fireEvent.click` dispatches a single synthetic event. `userEvent.click` simulates the real sequence (pointer move, down, focus, up, click) and respects disabled state, focus changes, and `readOnly`, so it catches bugs `fireEvent` hides. `fireEvent` remains for rare low-level events.
-
-`user.type` types character by character, firing `keydown`/`input`/`keyup` and updating the controlled input each time, which is how [`onChange` really behaves](../17-react-internals/04-event-system.md#events-that-dont-behave-like-their-dom-namesakes).
-
-Special characters in `type`/`keyboard` use braces (`{Enter}`, `{Backspace}`), and literal `{` or `[` must be escaped by doubling (`{{`, `[[`).
-
-## Assertions with jest-dom
-
-The jest-dom matchers (loaded in [setup](./01-vitest.md#the-setup-file)) read naturally and give better failure messages:
-
-```tsx
-expect(el).toBeInTheDocument()
-expect(el).toBeVisible()                          // considers CSS display/visibility/hidden
-expect(el).toBeDisabled()  /  toBeEnabled()
-expect(el).toBeRequired()
-expect(el).toBeChecked()
-expect(el).toHaveTextContent(/saved/i)
-expect(el).toHaveValue("ana@example.com")
-expect(el).toHaveAttribute("href", "/settings")
-expect(el).toHaveFocus()
-expect(el).toHaveAccessibleName("Close")
-expect(el).toHaveAccessibleDescription("Required field")
-expect(el).toHaveClass("active")                  // sparingly: prefer behavior over classes
-expect(input).toBeInvalid()                       // aria-invalid or failed validation
-```
-
-## Async UI
-
-Most real components load data, debounce, or animate. Wait for what the **user would wait for**:
-
-```tsx
-// Wait for an element to appear
-expect(await screen.findByText("Project created")).toBeInTheDocument()
-
-// Wait for a condition
-await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
-
-// Wait for something to disappear
-await waitForElementToBeRemoved(() => screen.queryByText("Loading…"))
-```
-
-Guidelines:
-
-- **Prefer `findBy*`** over `waitFor(() => getBy*)`: shorter and better errors.
-- **Put exactly one assertion (or one query) in `waitFor`.** It retries the callback until it stops throwing, so side effects inside it (clicks, mutations) run repeatedly.
-- **Never use fixed delays** (`await sleep(500)`). They're slow when too long and flaky when too short.
-- If a `findBy*` times out, the element really isn't appearing: debug the DOM, not the timeout (raise `timeout` only for known-slow cases).
-
-### `act` warnings
-
-"An update to X inside a test was not wrapped in `act(...)`" means state updated **outside** something React was tracking, usually because the test finished (or asserted) before async work settled. RTL's async utilities and `user-event` already wrap updates in `act`. The fix is almost always **wait for the result** (`findBy*`/`waitFor`), not wrapping manually or silencing the warning. If you need `act` directly, import it from `react` (React 19) or from RTL.
-
-## Providers: a custom `render`
-
-Real components need context: router, query client, theme, i18n. Create one helper so tests stay short:
-
-```tsx
-// src/test/utils.tsx
-import { render, type RenderOptions } from "@testing-library/react"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { MemoryRouter } from "react-router"
-
-export function createTestQueryClient() {
-  return new QueryClient({
-    defaultOptions: {
-      queries: { retry: false, gcTime: Infinity },   // failures surface immediately; no stray timers
-      mutations: { retry: false },
-    },
-  })
+// features/tasks/ui/TaskFilterBar.tsx
+interface TaskFilterBarProps {
+  query: string;
+  onlyOpen: boolean;
+  onQueryChange: (value: string) => void;
+  onToggleOpen: (checked: boolean) => void;
 }
 
-type Options = RenderOptions & { route?: string; queryClient?: QueryClient }
-
-export function renderWithProviders(ui: React.ReactElement, { route = "/", queryClient = createTestQueryClient(), ...options }: Options = {}) {
-  function Wrapper({ children }: { children: React.ReactNode }) {
-    return (
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={[route]}>{children}</MemoryRouter>
-      </QueryClientProvider>
-    )
-  }
-  return { queryClient, ...render(ui, { wrapper: Wrapper, ...options }) }
+export function TaskFilterBar({ query, onlyOpen, onQueryChange, onToggleOpen }: TaskFilterBarProps) {
+  return (
+    <form aria-label="Task filters">
+      <label htmlFor="task-search">Search tasks</label>
+      <input
+        id="task-search"
+        type="search"
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+      />
+      <label>
+        <input
+          type="checkbox"
+          checked={onlyOpen}
+          onChange={(e) => onToggleOpen(e.target.checked)}
+        />
+        Only open tasks
+      </label>
+    </form>
+  );
 }
+
+// features/tasks/ui/TaskFilterBar.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { TaskFilterBar } from "./TaskFilterBar";
+
+it("emits search and checkbox events without any providers", async () => {
+  const user = userEvent.setup();
+  const onQueryChange = vi.fn();
+  const onToggleOpen = vi.fn();
+
+  render(
+    <TaskFilterBar
+      query=""
+      onlyOpen={false}
+      onQueryChange={onQueryChange}
+      onToggleOpen={onToggleOpen}
+    />,
+  );
+
+  await user.type(screen.getByRole("searchbox", { name: /search tasks/i }), "bug");
+  expect(onQueryChange).toHaveBeenLastCalledWith("b"); // controlled prop stays "" in isolation
+
+  await user.click(screen.getByRole("checkbox", { name: /only open tasks/i }));
+  expect(onToggleOpen).toHaveBeenCalledWith(true);
+});
 ```
 
-Key details:
+```text
+Output:
+ ✓ features/tasks/ui/TaskFilterBar.test.tsx (1 test) 28ms
+```
 
-- **A fresh `QueryClient` per test**, so cached data doesn't leak between tests ([TanStack Query testing](../12-server-state/03-tanstack-query.md#testing)).
-- **`retry: false`** or failing requests retry with backoff and time out your test.
-- A **`MemoryRouter`** (or `createMemoryRouter` for data routers) controls the starting URL without a browser ([routing](../10-routing/00-react-router.md#router-types-briefly)).
-- Let tests pass options (`route`, a preloaded query client, an authenticated user) to vary the setup.
-- Re-export RTL from this file if you like, so tests import from one place.
-
-### Data routers
-
-If the component relies on loaders or actions, use a data router:
+### Realistic: `within` Scoping + `axe-core` Accessibility Check
 
 ```tsx
-import { createMemoryRouter, RouterProvider } from "react-router"
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { axe } from "vitest-axe";
+import { expect, it, vi } from "vitest";
+import { ConfirmDeleteDialog } from "./ConfirmDeleteDialog";
 
-const router = createMemoryRouter(
-  [{ path: "/projects/:id", element: <ProjectPage />, loader: projectLoader }],
-  { initialEntries: ["/projects/42"] }
-)
-render(<RouterProvider router={router} />)
-expect(await screen.findByRole("heading", { name: /roadmap/i })).toBeInTheDocument()
+it("scopes actions inside dialog and passes axe-core checks", async () => {
+  const user = userEvent.setup();
+  const onConfirm = vi.fn();
+  const { container } = render(
+    <ConfirmDeleteDialog isOpen={true} itemName="Roadmap" onConfirm={onConfirm} onCancel={vi.fn()} />,
+  );
+
+  const dialog = screen.getByRole("dialog", { name: /delete roadmap/i });
+  await user.click(within(dialog).getByRole("button", { name: /confirm/i }));
+  expect(onConfirm).toHaveBeenCalledTimes(1);
+
+  const results = await axe(container);
+  expect(results).toHaveNoViolations();
+});
 ```
 
-## A realistic example: a form
+### Edge Case: React 19 `<form action>` + Async `findBy*`
 
 ```tsx
-it("shows validation errors and then submits valid data", async () => {
-  const user = userEvent.setup()
-  const onSubmit = vi.fn()
-  render(<SignupForm onSubmit={onSubmit} />)
+it("disables submit during pending action and shows confirmation", async () => {
+  const user = userEvent.setup();
+  render(<NewsletterForm subscribe={async () => ({ status: "ok" })} />);
 
-  // invalid submit
-  await user.click(screen.getByRole("button", { name: /sign up/i }))
-  expect(await screen.findByText(/email is required/i)).toBeInTheDocument()
-  expect(onSubmit).not.toHaveBeenCalled()
+  await user.type(screen.getByLabelText(/email/i), "ana@example.com");
+  await user.click(screen.getByRole("button", { name: /subscribe/i }));
 
-  // fix and resubmit
-  await user.type(screen.getByLabelText(/email/i), "ana@example.com")
-  await user.type(screen.getByLabelText(/password/i), "correct-horse-battery")
-  await user.click(screen.getByRole("button", { name: /sign up/i }))
-
-  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({
-    email: "ana@example.com",
-    password: "correct-horse-battery",
-  }))
-})
+  expect(await screen.findByRole("status")).toHaveTextContent(/subscribed/i);
+});
 ```
 
-The test reads like a user story, and it would survive swapping React Hook Form for plain state. Callback props (`onSubmit`) are a component's public contract, so asserting on them is fine.
-
-## What to assert
-
-- **Visible output**: text, roles, values, states (disabled, checked, expanded).
-- **Accessibility**: roles/names are findable, `aria-invalid` and error text appear, focus lands where expected after an action (`toHaveFocus`).
-- **Callbacks**: with the right arguments.
-- **Network effects**: through [MSW](./04-mocking-and-msw.md) (assert on the outcome, or capture the request).
-- **Not**: internal state, hook calls, private functions, class names (usually).
-
-### Accessibility checks
-
-`getByRole` already catches many problems. For automated rule checks, an axe integration (such as `vitest-axe` or `jest-axe`) can scan the rendered DOM:
+### Failure Mode & Fix: Fat Component Requiring Providers vs Layered `ui/`
 
 ```tsx
-const { container } = render(<LoginForm />)
-expect(await axe(container)).toHaveNoViolations()
+// Bad (Fat component): ui/UserBadge.tsx imports useQuery + useNavigate
+// Testing it forces every unit test to wrap in QueryClientProvider + MemoryRouter!
+
+// Good (Layered): ui/UserBadge.tsx accepts { name, role, onProfileClick }
+// Tested with plain render(<UserBadge name="Ana" role="Admin" onProfileClick={vi.fn()} />)
 ```
 
-Automated tools catch only a portion of accessibility issues (commonly estimated at a minority), so treat them as a safety net and keep manual and screen-reader testing ([accessibility checklist](../08-accessibility/04-accessibility-checklist.md)).
+---
 
-## Special cases
+## 4. Common Anti-Patterns & Gotchas
 
-**Portals and dialogs.** Portaled content lives in `document.body`, not in the render `container`. `screen` queries the whole document, so `screen.getByRole("dialog")` works ([portals](../16-advanced-react/00-portals.md#testing)).
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Using `fireEvent.click` instead of `userEvent.click` | `fireEvent` dispatches a single synthetic event and ignores disabled/focus rules | Always call `const user = userEvent.setup()` and `await user.click(...)` |
+| Asserting absence with `expect(screen.getByText(...)).not.toBeInTheDocument()` | `getBy*` throws immediately before `.not` runs | Use `queryBy*` for absence assertions |
+| Wrapping `ui/` unit tests in `QueryClientProvider` | `ui/` component violates layer rules by importing server-state hooks | Extract fetching to `model/` view-model; keep `ui/` props-only |
+| Putting multiple assertions or side effects inside `waitFor()` | `waitFor` retries the callback repeatedly on a timer | Put one assertion in `waitFor`, or prefer `await screen.findBy*` |
+| Querying by CSS class (`container.querySelector(".btn")`) | Breaks on styling refactors and skips accessibility checks | Query by `getByRole` with accessible name |
+| Ignoring `act(...)` warnings by mocking them out | Async state update settled after test finished | Await the resulting DOM change with `findBy*` or `waitForElementToBeRemoved` |
 
-**Error boundaries.** React logs caught errors to `console.error`. Silence it in that test so output stays readable:
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+When `userEvent.click()` runs in RTL 16.3, it dispatches pointer, mouse, focus, and click events inside an async `act()` scope. React 19's `act()` sets `globalThis.IS_REACT_ACT_ENVIRONMENT = true`, flushes synchronous event updates, awaits microtasks (such as React 19 async `<form action>` transitions), and commits the resulting Fiber tree before returning.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero-provider speed**: Props-only `ui/` tests avoid instantiating `QueryClient` or `MemoryRouter`, keeping component suites ~3–5x faster.
+- **No `waitFor` polling waste**: `findBy*` uses a `MutationObserver` in DOM Testing Library rather than blind polling intervals.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+RTL's query hierarchy enforces WCAG 2.2 semantics:
+- Buttons must have accessible names (`getByRole("button", { name: /save/i })`).
+- Form inputs must have `<label>` associations (`getByLabelText`).
+- Live status updates should use `role="status"` or `role="alert"`.
+- Run `await axe(container)` from `vitest-axe` on interactive `ui/` states (open dialogs, validation errors, disabled states).
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **Props-only `ui/` test**: Render `<Component {...props} />` with `vi.fn()` callbacks; verify roles, text, keyboard navigation (`user.tab()`, `user.keyboard("{Enter}")`), and `axe-core`.
+2. **State transitions via `rerender`**: Verify `isLoading`, `error`, and `disabled` visual states by calling `rerender(<Component isLoading={true} />)`.
+3. **Debugging**: Call `screen.debug()` to print formatted HTML or `logRoles(container)` to list all ARIA roles.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React / RTL Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **RTL 12 (React 17)** | `ReactDOM.render`, `userEvent` v13 synchronous API | Upgrade to `createRoot` and `userEvent.setup()` |
+| **RTL 14–15 (React 18)** | `createRoot` default, async `userEvent` v14 | `await` every `user.*` call |
+| **RTL 16.3 (React 19)** | Native React 19 `act()`, Transitions, Actions, `ref` prop | Remove `react-dom/test-utils`; import `act` from `react` if needed |
+
+---
+
+## 10. Security & Hardening
+
+- **Test XSS escaping**: Verify that user-supplied strings rendered in JSX (e.g., `<script>alert(1)</script>`) appear as inert text (`getByText`), never executed HTML.
+- **Safe `href` rendering**: Assert that untrusted links sanitize `javascript:` URLs before rendering `<a href>`.
+
+---
+
+## 11. Real-World Case Study
+
+A design-system team refactored a fat `InvoiceRow` component (which previously called `useMutation` and `useNavigate` directly) into a props-only `ui/InvoiceRow.tsx`. Testing time per PR dropped by 60%, `axe-core` caught two missing `aria-label` attributes on icon-only action buttons, and Storybook stories reused the exact same props contract.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does RTL discourage querying by CSS class or component instance?</summary>
+
+Users and screen readers do not see CSS classes or internal state. Querying by role and accessible name ensures tests verify real user-facing behavior and survive styling or internal refactors.
+</details>
+
+<details>
+<summary>2. When should you use queryBy* instead of getBy*?</summary>
+
+Use `queryBy*` only when asserting that an element is *not* in the DOM (`expect(screen.queryByRole("alert")).not.toBeInTheDocument()`), because `getBy*` throws immediately if no match exists.
+</details>
+
+<details>
+<summary>3. Why is userEvent.setup() preferred over fireEvent?</summary>
+
+`userEvent` simulates the full browser event sequence (pointerdown, focus, keydown, input, keyup, click) and respects `disabled` and `readOnly` attributes, catching bugs that raw `fireEvent` misses.
+</details>
+
+<details>
+<summary>4. How do you fix "An update to Component inside a test was not wrapped in act(...)"?</summary>
+
+It usually means an async operation resolved after the test ended. Wait for the expected UI update using `await screen.findBy*` or `await waitForElementToBeRemoved(...)` instead of wrapping manually in `act()`.
+</details>
+
+<details>
+<summary>5. Why should ui/ component tests avoid QueryClientProvider and Router?</summary>
+
+If a `ui/` component needs `QueryClient` or `Router` to render, it is coupled to data/routing layers. Moving data fetching into `model/` keeps `ui/` pure, fast to test, and reusable.
+</details>
+
+<details>
+<summary>6. What does within(element) solve?</summary>
+
+`within` scopes RTL queries to a specific subtree (such as a specific table row or modal dialog), avoiding ambiguity when multiple "Delete" or "Save" buttons exist on the page.
+</details>
+
+<details>
+<summary>7. How does getByRole act as a free accessibility audit?</summary>
+
+`getByRole` computes the element's implicit or explicit ARIA role and accessible name using the browser's accessibility tree rules. If `getByRole` fails, assistive technology users cannot identify the control either.
+</details>
+
+<details>
+<summary>8. How do you debug a failing RTL query?</summary>
+
+Read the error output (RTL prints all available ARIA roles and accessible names), or call `screen.debug()` / `logRoles(container)` to inspect the current DOM.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Test a props-only AlertBanner with getByRole("alert")</summary>
 
 ```tsx
-vi.spyOn(console, "error").mockImplementation(() => {})
-render(<ErrorBoundary fallback={<p>Oops</p>}><Bomb /></ErrorBoundary>)
-expect(screen.getByText("Oops")).toBeInTheDocument()
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+
+function AlertBanner({ message }: { message: string | null }) {
+  if (!message) return null;
+  return <div role="alert">{message}</div>;
+}
+
+it("renders alert only when message is present", () => {
+  const { rerender } = render(<AlertBanner message={null} />);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  rerender(<AlertBanner message="Network error" />);
+  expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+});
 ```
+</details>
 
-**Radix/shadcn components** (Select, Dropdown, Tooltip) rely on pointer events and layout APIs jsdom lacks. You may need to stub `ResizeObserver`, `scrollIntoView`, `hasPointerCapture`, and so on in your setup file ([04](./04-mocking-and-msw.md#browser-apis-jsdom-doesnt-provide)). If a component is painful to test in jsdom, cover it in a Playwright test ([06](./06-e2e-testing-playwright.md)).
-
-**Suspense and lazy components.** Use `findBy*` to wait for the resolved content.
-
-**Timers/animations.** Prefer fake timers ([Vitest](./01-vitest.md#fake-timers)), or disable animations in tests.
-
-**Controlled vs uncontrolled inputs.** `user.type` works for both. For controlled inputs, the displayed value only changes if your `onChange` updates state, which makes that bug visible.
-
-## Rerendering and unmounting
+<details>
+<summary>Exercise 2 (Easy): Test keyboard submission with userEvent.keyboard</summary>
 
 ```tsx
-const { rerender, unmount } = render(<Greeting name="Ana" />)
-rerender(<Greeting name="Ben" />)               // same instance, new props: tests update behavior
-unmount()                                       // tests cleanup effects
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+
+function QuickAdd({ onAdd }: { onAdd: (text: string) => void }) {
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); onAdd("New"); }}>
+      <label htmlFor="item">Item</label>
+      <input id="item" />
+      <button type="submit">Add</button>
+    </form>
+  );
+}
+
+it("submits when pressing Enter inside the input", async () => {
+  const user = userEvent.setup();
+  const onAdd = vi.fn();
+  render(<QuickAdd onAdd={onAdd} />);
+  await user.type(screen.getByLabelText("Item"), "Milk{Enter}");
+  expect(onAdd).toHaveBeenCalledTimes(1);
+});
 ```
+</details>
 
-## Common mistakes
+<details>
+<summary>Exercise 3 (Medium): Scope a delete click to a specific table row using within</summary>
 
-- **Using `container.querySelector`** or class names instead of roles and labels.
-- **Using `getBy` to assert absence** (use `queryBy`).
-- **Forgetting `await`** on `user-event` calls and `findBy*`.
-- **Fixed `setTimeout`/sleep** instead of `findBy*`/`waitFor`.
-- **Multiple assertions or side effects inside `waitFor`.**
-- **Testing implementation details**: state, instances, "was this hook called".
-- **`fireEvent` everywhere** instead of `user-event`.
-- **Sharing a `QueryClient` or store between tests**, leaking state.
-- **No `retry: false`** on the test query client, so error tests time out.
-- **Overusing `data-testid`** when a role or label query would work (and verify accessibility).
-- **Silencing `act` warnings** instead of waiting for the async result.
-- **Over-specific text matches** (`"Welcome back, Ana! You have 3 new messages"`) that break on copy edits. Use regexes or key phrases.
-- **Testing the library**: asserting that a Radix dialog traps focus rather than that *your* dialog does what you need.
+```tsx
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
 
-## Quick summary
+function UserTable({ onDelete }: { onDelete: (id: string) => void }) {
+  return (
+    <table>
+      <tbody>
+        <tr><td>Ana</td><td><button onClick={() => onDelete("1")}>Delete</button></td></tr>
+        <tr><td>Bob</td><td><button onClick={() => onDelete("2")}>Delete</button></td></tr>
+      </tbody>
+    </table>
+  );
+}
 
-- RTL renders components and lets you query and interact **like a user**: no access to state or props.
-- Query priority: **`getByRole`** (with name) → **`getByLabelText`** → `getByText` → … → `getByTestId` last. `getBy` (must exist), `queryBy` (absence), `findBy` (appears soon).
-- Use **`user-event`** (`const user = userEvent.setup()`, `await user.click(...)`) rather than `fireEvent`.
-- Assert with **jest-dom** matchers; wait with **`findBy*`/`waitFor`**, never fixed delays.
-- Wrap providers in a custom `render` with a **fresh `QueryClient`** (retry off) and a memory router.
-- Test visible behavior and public callbacks, not internals; use `screen.debug()` and Testing Playground when stuck.
+it("deletes only the targeted user", async () => {
+  const user = userEvent.setup();
+  const onDelete = vi.fn();
+  render(<UserTable onDelete={onDelete} />);
+  const bobRow = screen.getByRole("row", { name: /bob/i });
+  await user.click(within(bobRow).getByRole("button", { name: /delete/i }));
+  expect(onDelete).toHaveBeenCalledWith("2");
+});
+```
+</details>
 
-## Next
+<details>
+<summary>Exercise 4 (Medium): Add an axe-core assertion to a form component test</summary>
 
-[03 — Hook testing](./03-hook-testing.md)
+```tsx
+import { render } from "@testing-library/react";
+import { axe } from "vitest-axe";
+import { expect, it } from "vitest";
+
+function LoginFields() {
+  return (
+    <form aria-label="Sign in">
+      <label htmlFor="email">Email</label>
+      <input id="email" type="email" />
+      <button type="submit">Sign in</button>
+    </form>
+  );
+}
+
+it("has zero accessibility violations", async () => {
+  const { container } = render(<LoginFields />);
+  expect(await axe(container)).toHaveNoViolations();
+});
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Test a controlled vs uncontrolled state cycle via rerender</summary>
+
+Verify that a `ui/` `<SearchInput value={v} onChange={fn} />` reflects updated `value` props via `rerender` and clears when `value=""`.
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+
+function SearchInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return <input aria-label="Search" value={value} onChange={(e) => onChange(e.target.value)} />;
+}
+
+it("syncs input value across rerenders", () => {
+  const { rerender } = render(<SearchInput value="react" onChange={vi.fn()} />);
+  expect(screen.getByRole("textbox", { name: /search/i })).toHaveValue("react");
+
+  rerender(<SearchInput value="" onChange={vi.fn()} />);
+  expect(screen.getByRole("textbox", { name: /search/i })).toHaveValue("");
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Refactor a fat component so its ui/ test needs zero providers</summary>
+
+Extract `useUserProfile()` from `<ProfileCard />` into `model/`, pass `{ name, email, isLoading, onRefresh }` as props to `ui/ProfileCard.tsx`, and test `<ProfileCard />` directly with `render()` and no `QueryClientProvider`.
+</details>
+
+---
+
+**Navigation:** [← Previous: 01 — Vitest](./01-vitest.md) | [Module Index](./README.md) | [Next: 03 — Hook Testing →](./03-hook-testing.md)

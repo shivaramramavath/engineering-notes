@@ -1,190 +1,483 @@
 # Event System
 
-When you write `<button onClick={handler}>`, React does **not** call `addEventListener("click", handler)` on that button. It has its own event system layered on top of the browser's, built on **event delegation**. Knowing how it works explains event order, `stopPropagation` quirks, why events bubble through portals, and why some handlers can't `preventDefault`.
+- **Topic**: `17-react-internals`
+- **React version**: React 17+ (React 19.3 baseline)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Event delegation plugins live in `react-dom`; event handlers are stored on `fiber.memoizedProps` rather than attached to individual DOM nodes, and React Compiler 1.0 auto-memoizes inline event handlers passed to `ui/` components.
 
-> Based on React 17+ behavior. Older versions attached listeners to `document` and pooled event objects; those differences are noted where they matter.
+---
 
-## Delegation: one listener at the root
+## 1. Concept Overview
 
-```tsx
-createRoot(document.getElementById("root")!).render(<App />)
+When you write `<button onClick={onSave}>`, React does **not** call `button.addEventListener('click', onSave)`. Instead, React attaches a single set of native listeners onto your **root container** (`#root` passed to `createRoot`) and simulates capture and bubble propagation by walking up the **Fiber tree**.
+
+```mermaid
+flowchart TB
+    Btn["User clicks &lt;button&gt;"] -->|1. Native DOM bubble| Root["#root container listener\n(React 17+ root delegation)"]
+    Root -->|2. Lookup target Fiber| FiberTarget["button Fiber"]
+    FiberTarget -->|3. Walk fiber.return up\ncollecting Capture + Bubble| Dispatch["Run onClickCapture (top-down)\nthen onClick (bottom-up)\nwith SyntheticEvent"]
+    Dispatch -->|4. Assign Lane| Sched["Discrete -> SyncLane\nContinuous -> InputContinuousLane"]
 ```
 
-When you create a root, React attaches native listeners for supported event types **once, on the root container** (`#root`), for both the capture and bubble phases. Your handlers live on **fibers** as props, not on DOM nodes.
+Why delegate at the root?
+- **Zero DOM listener churn**: Updating `onClick` only swaps a reference on `fiber.memoizedProps`, never calling `addEventListener`/`removeEventListener` per render.
+- **Cross-browser normalization**: Every handler receives a `SyntheticEvent` with consistent `target`, `currentTarget`, `preventDefault()`, and `stopPropagation()`.
+- **Priority tagging**: React knows whether an event is discrete (`click`, `keydown`) or continuous (`scroll`, `pointermove`) and assigns the matching [Priority Lane](./03-scheduler-and-lanes.md) before running your handler.
+
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **`ui/` attaches JSX event props**: `onClick`, `onChange`, `onKeyDown` live on semantic HTML elements (`<button>`, `<input>`) in `ui/`, forwarding clean domain actions up to `model/`.
+- **`shared/dom-hooks` handles native listeners**: Escape hatches like `document` click-outside or non-passive `wheel` listeners live in neutral `shared/dom-hooks/` hooks, never ad-hoc inside `ui/` business logic.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Root Delegation & Fiber Tree Propagation
+
+1. **Registration at `createRoot(container)`**: `listenToAllSupportedEvents(container)` attaches capture and bubble listeners on `#root` for all delegable DOM events (exceptions like `scroll`, `load`, `error`, and `toggle` do not bubble or are attached directly to the element).
+2. **Target lookup**: When a native event reaches `#root`, React reads the internal pointer on `nativeEvent.target` to locate the matching `HostComponent` Fiber.
+3. **Two-phase collection**: React walks `fiber.return` up to `HostRoot`, collecting `on*Capture` listeners (executed top-down) and `on*` bubble listeners (executed bottom-up).
+4. **Portal bubbling**: Because propagation walks `fiber.return` rather than `element.parentNode`, events inside a React `<Portal>` bubble up to their **React parent**, even though the DOM node lives under `document.body`.
+
+### Native vs. React Listener Order
 
 ```text
-user clicks <button>
-   │
-   ▼  native event bubbles up the DOM:  button → div → … → #root
-                                                        │
-                                                        ▼ React's single listener fires
-                                       React finds the target fiber from the DOM node,
-                                       walks UP the fiber tree collecting onClick handlers
-                                       and runs them in order, creating a SyntheticEvent
+1. Native listener on the target element itself       (runs FIRST)
+2. Native listener on an ancestor inside #root        (runs SECOND)
+3. React's #root capture & bubble handlers            (runs THIRD)
+4. Native listener on document / window               (runs LAST — blocked if React calls e.stopPropagation())
 ```
 
-Practical evidence: inspect a page in DevTools and the individual `<button>` has no click listener. The listener is on the root.
+### Technical Characteristics Table
 
-Why delegate: fewer listeners (cheap for large lists), handlers added and removed by updating a fiber prop rather than touching the DOM, and **React controls dispatch**, so it can set event priority for scheduling and keep behavior consistent across browsers.
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Runs **outside** Render and Commit phases (triggered by browser events). Safe for side effects, API calls, and ref mutations. |
+| **Batching Semantics** | All `setState` calls inside a React event handler (and across `await` continuations in React 18+) batch into one render. |
+| **StrictMode Behavior** | Event handlers are **not** double-invoked by StrictMode (unlike render functions and effects). |
+| **React Compiler Impact** | React Compiler 1.0 caches inline arrow handlers (`onClick={() => onSelect(id)}`) in `_c()`, preserving reference identity for child bailouts. |
 
-## SyntheticEvent
+---
 
-Handlers receive a **SyntheticEvent**, a cross-browser wrapper around the native event with the same interface (`target`, `currentTarget`, `preventDefault()`, `stopPropagation()`, `key`, `clientX`, …). The native event is available as `e.nativeEvent`.
+## 3. Real-World Code Examples
 
-```tsx
-function onClick(e: React.MouseEvent<HTMLButtonElement>) {
-  e.preventDefault()
-  console.log(e.currentTarget)     // the element the handler is attached to
-  console.log(e.nativeEvent)       // the underlying DOM event
+### Example 1: Layered `ui/` Button + `model/` Handler + `shared/dom-hooks` Click-Outside
+
+```ts
+// shared/dom-hooks/useClickOutside.ts — Neutral DOM hook (no business logic)
+import { useEffect, type RefObject } from 'react';
+
+export function useClickOutside(
+  ref: RefObject<HTMLElement | null>,
+  onOutside: () => void,
+  enabled: boolean,
+) {
+  useEffect(() => {
+    if (!enabled) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        onOutside();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [ref, onOutside, enabled]);
 }
 ```
 
-- **Event pooling is gone** (React 17+). In old code you needed `e.persist()` to use an event asynchronously. Now it's safe to read `e` after an `await`, and `persist()` is a no-op.
-- `e.target` is where the event **started**; `e.currentTarget` is where the handler **is attached**. Mixing these up is a classic bug.
-- TypeScript types the event and element: `React.ChangeEvent<HTMLInputElement>`, `React.FormEvent<HTMLFormElement>`, `React.KeyboardEvent` ([typing events](../04-typescript-with-react/01-typing-events.md)).
-
-## Propagation follows the React tree
-
-React simulates capture and bubble phases **over the fiber tree**, not the DOM tree:
-
 ```tsx
-<div onClickCapture={() => log("1 capture")} onClick={() => log("4 bubble")}>
-  <button onClickCapture={() => log("2 capture")} onClick={() => log("3 bubble")}>Go</button>
-</div>
-// click → 1 capture, 2 capture, 3 bubble, 4 bubble
+// ui/DropdownMenu.tsx — Strictly presentational (React 19 ref prop, semantic <button>)
+import type { Ref } from 'react';
+
+export interface DropdownMenuProps {
+  isOpen: boolean;
+  onToggle: () => void;
+  onSelectItem: (id: string) => void;
+  items: readonly { id: string; label: string }[];
+  menuRef?: Ref<HTMLDivElement>;
+}
+
+export function DropdownMenu({
+  isOpen,
+  onToggle,
+  onSelectItem,
+  items,
+  menuRef,
+}: DropdownMenuProps) {
+  return (
+    <div ref={menuRef} className="relative inline-block">
+      <button type="button" aria-expanded={isOpen} aria-haspopup="menu" onClick={onToggle}>
+        Actions
+      </button>
+      {isOpen && (
+        <ul role="menu">
+          {items.map((item) => (
+            <li key={item.id} role="none">
+              <button type="button" role="menuitem" onClick={() => onSelectItem(item.id)}>
+                {item.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
 ```
 
-- `onClick` runs in the **bubble** phase; `onClickCapture` in the **capture** phase.
-- `e.stopPropagation()` stops React from calling handlers on *ancestor fibers*.
-
-### Portals
-
-Because propagation walks fibers, an event inside a [portal](../16-advanced-react/00-portals.md) **bubbles to its React parent**, even though the DOM nodes are elsewhere:
+### Example 2: `target` vs. `currentTarget` and Portal Bubbling
 
 ```tsx
-<div onClick={() => log("parent")}>
-  <Modal>{/* portaled to <body> */}<button>OK</button></Modal>
-</div>
-// clicking OK logs "parent"
+// Demonstrates fiber-tree bubbling across a Portal and target vs currentTarget
+import { createPortal } from 'react-dom';
+
+export function PortalEventDemo({ onLog }: { onLog: (msg: string) => void }) {
+  return (
+    <div
+      onClickCapture={() => onLog('1. Parent Capture')}
+      onClick={(e) => {
+        onLog(`3. Parent Bubble (target=${(e.target as HTMLElement).tagName}, currentTarget=${e.currentTarget.tagName})`);
+      }}
+    >
+      {createPortal(
+        <button type="button" onClick={() => onLog('2. Portaled Button Bubble')}>
+          Click Portal
+        </button>,
+        document.body,
+      )}
+    </div>
+  );
+}
 ```
 
-Convenient for composition, but surprising for "click outside" logic. Stop propagation at the boundary when needed.
-
-## Mixing React and native listeners
-
-Since React handles events at the **root**, the ordering relative to your own native listeners follows from DOM bubbling:
-
+`Output:`
 ```text
-native listener on the button itself  → runs FIRST (event hasn't reached the root yet)
-native listener on an ancestor inside #root → runs next
-React's handlers (dispatched from the root listener) → run when the event reaches #root
-native listener on #root (added after React's) → same node, registration order
-native listener on document / window → runs LAST (after React)
+1. Parent Capture
+2. Portaled Button Bubble
+3. Parent Bubble (target=BUTTON, currentTarget=DIV)
 ```
 
-- A native `addEventListener` on a specific element runs **before** that element's React `onClick`.
-- **`e.stopPropagation()` in a React handler calls the native `stopPropagation`** on an event that is already at the root, so it prevents it from reaching `document` and `window` listeners (React 17+). It **cannot** stop native listeners that already ran lower in the tree, or other listeners on the root itself. For those, use `e.nativeEvent.stopImmediatePropagation()`.
-- In React 16 and earlier, React listened on `document`, so `stopPropagation` couldn't block other `document` listeners. This changed in 17 so multiple React versions (or React and non-React code) can coexist on one page.
+### Example 3: Failure Mode & Fix — Passive `onWheel` `preventDefault()` Warning
 
-### Click-outside, correctly
-
-Use a native listener and compare targets, rather than fighting React's propagation:
+Browsers treat `wheel`, `touchstart`, and `touchmove` listeners on root/document/window as **passive** by default, so calling `e.preventDefault()` inside React's `onWheel` fails silently with a console warning:
 
 ```tsx
-useEffect(() => {
-  function onPointerDown(e: PointerEvent) {
-    if (ref.current && !ref.current.contains(e.target as Node)) onClose()
-  }
-  document.addEventListener("pointerdown", onPointerDown)
-  return () => document.removeEventListener("pointerdown", onPointerDown)
-}, [onClose])
+// BAD: React registers onWheel passively at #root -> preventDefault() is ignored!
+export function BrokenZoomBox() {
+  return <div onWheel={(e) => e.preventDefault()}>Scrollable</div>;
+}
+
+// GOOD: Attach a non-passive native listener to the element via shared/dom-hooks
+import { useEffect, useRef } from 'react';
+
+export function FixedZoomBox() {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => e.preventDefault();
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  return <div ref={boxRef}>Zoomable Canvas</div>;
+}
 ```
 
-A native `document` listener runs after React's handlers. With portaled content, `ref.current.contains(e.target)` is **false** for nodes in the portal (DOM-wise they're elsewhere), so check each relevant container or use a library primitive ([dropdowns and menus](../09-ui-components/03-dropdowns-and-menus.md)).
+---
 
-## Events that don't behave like their DOM namesakes
+## 4. Common Anti-Patterns & Gotchas
 
-React normalizes or reimplements several events:
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Putting `onClick` on a `<div>` instead of `<button>`** | Loses keyboard (`Enter`/`Space`), focusability, and screen-reader button semantics. | Always use `<button type="button">` or `<a>` in `ui/` components. |
+| **Confusing `e.target` and `e.currentTarget`** | `target` is the deepest clicked child (e.g., `<svg>` icon); `currentTarget` is the element holding the handler. | Use `e.currentTarget` when reading `dataset` or element attributes from the handler's element. |
+| **Expecting `e.stopPropagation()` to block child native listeners** | React's listener sits at `#root`, so native listeners on child elements have *already* executed. | Only use `stopPropagation()` to stop React ancestor fibers or `document`/`window` listeners. |
+| **Calling `e.persist()` or worrying about pooled events** | Event pooling was removed in React 17; `SyntheticEvent` objects are safe across `await`. | Remove `e.persist()` calls—it is a legacy no-op. |
+| **Relying on Error Boundaries to catch thrown errors in `onClick`** | Error Boundaries only catch errors during Render, Lifecycle/Effects, and Constructors—never event handlers. | Wrap async/throwable handler logic in `try/catch` inside `model/` and update error state. |
+| **Calling `e.preventDefault()` inside `onWheel` / `onTouchMove`** | Root-delegated wheel/touch listeners are passive by default in modern browsers. | Use CSS (`touch-action: none`, `overscroll-behavior`) or attach `{ passive: false }` natively via `useEffect`. |
 
-| React event | Behavior |
-|---|---|
-| **`onChange`** (inputs, textareas, selects) | Fires on **every change as the user types** (like native `input`), not only on blur like native `change` |
-| **`onFocus` / `onBlur`** | **Bubble** (implemented via `focusin`/`focusout`), unlike native `focus`/`blur` |
-| **`onMouseEnter` / `onMouseLeave`** | Don't bubble; derived from `mouseover`/`mouseout` |
-| **`onScroll`** | **Doesn't bubble** (React 17+), matching browser behavior, so a child's scroll doesn't trigger a parent's `onScroll` |
-| **`onSelect`, `onBeforeInput`, `onCompositionEnd`** | Normalized across browsers via React's own handling |
-| **Non-delegable events** (`load`, `error` on media, `toggle`) | Attached directly to the elements rather than the root |
+---
 
-The `onChange` difference is why controlled inputs update per keystroke ([controlled and uncontrolled inputs](../06-forms/00-controlled-and-uncontrolled-inputs.md)).
+## 5. React Internals: Beneath the Abstraction
 
-## Passive listeners and `preventDefault`
+1. **No Event Pooling (React 17+)**: In React 16, `SyntheticEvent` instances were reused from a pool and nullified after the handler returned. React 17+ creates a fresh `SyntheticEvent` per dispatch, making async reads (`await api(); console.log(e.type);`) completely safe.
+2. **Normalized Events**:
+   - `onChange` on `<input>`/`<textarea>`/`<select>` listens to native `input` (plus `change`/`keydown` polyfills) so it fires on **every keystroke**, unlike native DOM `change` which fires on blur.
+   - `onFocus` and `onBlur` are implemented via native `focusin` and `focusout`, which **bubble** through the Fiber tree.
+   - `onScroll` does **not** bubble in React 17+ (matching native DOM behavior).
+3. **Priority Dispatch Wrapper (`dispatchEventForPluginEventSystem`)**: Before invoking collected handlers, React inspects the event name and wraps execution in `DiscreteEventPriority` (`SyncLane`) or `ContinuousEventPriority` (`InputContinuousLane`).
 
-Browsers treat `touchstart`, `touchmove`, and `wheel` listeners on the **root, `window`, and `document`** as **passive by default**, meaning the handler promises not to call `preventDefault()`, which lets scrolling stay smooth. React registers these events at the root, so:
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **React Compiler 1.0**: Inline handlers like `onClick={() => onSelect(item.id)}` inside `.map()` used to break `React.memo` on child rows. React Compiler 1.0 automatically caches closures in `_c()`, preserving callback identity whenever `onSelect` and `item.id` are unchanged.
+- **Delegation memory savings**: A 10,000-cell data grid with `onClick` on every cell registers **0** extra DOM listeners—only the single `#root` listener handles all cells.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Keyboard activation parity**: Native `<button>` fires `onClick` for mouse clicks, touch taps, `Enter`, and `Space` automatically. Never reimplement button clicks on `<span>` or `<div>`.
+- **Escape key dismissal**: Pair `useClickOutside` with a `keydown` (`Escape`) listener in `shared/dom-hooks` for accessible modals, popovers, and dropdown menus (WCAG 2.2).
+
+---
+
+## 8. Testing & Verification Patterns
+
+Prefer `@testing-library/user-event` over `fireEvent` so tests exercise real pointer, focus, and keyboard event sequences through `#root`:
 
 ```tsx
-<div onWheel={(e) => e.preventDefault()} />   // ✗ doesn't prevent scrolling; browser logs a passive-listener warning
+// ui/DropdownMenu.test.tsx — Props-only test with userEvent
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { DropdownMenu } from './DropdownMenu';
+
+describe('DropdownMenu', () => {
+  it('emits onToggle and onSelectItem via keyboard and pointer', async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    const onSelectItem = vi.fn();
+
+    render(
+      <DropdownMenu
+        isOpen
+        onToggle={onToggle}
+        onSelectItem={onSelectItem}
+        items={[{ id: 'edit', label: 'Edit' }]}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Actions' }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('menuitem', { name: 'Edit' }));
+    expect(onSelectItem).toHaveBeenCalledWith('edit');
+  });
+});
 ```
 
-To prevent default scrolling for these, attach a native non-passive listener to the element itself:
+---
 
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Moved delegation from `document` to `#root`; removed `SyntheticEvent` pooling; `onScroll` stopped bubbling. | Remove `e.persist()`; test micro-frontends / click-outside listeners against `#root`. |
+| **React 18** | Automatic batching across all events and async promises; discrete vs continuous event priorities mapped to Lanes. | No manual `unstable_batchedUpdates` needed in async handlers. |
+| **React 19 (19.3)** | Native `<form action={fn}>` & `<button formAction={fn}>` integrate with `useActionState`/`useFormStatus`; Compiler 1.0 caches inline handlers. | Prefer `<form action={...}>` over `onSubmit` + `e.preventDefault()` for async form mutations. |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate `e.target` in global listeners**: When writing `document` listeners in `shared/dom-hooks`, never assume `e.target` is an `HTMLElement` (it could be `SVGElement`, `Document`, or `Text` node); guard with `e.target instanceof Node`.
+- **Prevent reverse-tabnabbing / open redirects in `onClick`**: Validate external URLs against an allowlist (`https:`) in `domain/` before navigating programmatically (`window.open` with `noopener,noreferrer`).
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A SaaS app's `<Modal>` rendered via `createPortal(..., document.body)` closed unexpectedly whenever users clicked inside the modal's date picker.
+
+**Root Cause & Fix**:
+1. Clicking inside the portaled date picker bubbled up the **Fiber tree** to the parent `<Card onClick={closeModal}>`, AND a `document` click-outside listener checked `!modalRef.current.contains(e.target)`—which returned `true` because the date picker was portaled into a separate `document.body` container.
+2. Adding `onClick={(e) => e.stopPropagation()}` on the modal's React boundary stopped Fiber bubbling, while passing an array of container refs (`[modalRef, portalRef]`) to `useClickOutside` fixed the DOM containment check.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Where does React attach event listeners, and why?</summary>
+
+Since React 17, React attaches native listeners for delegable events once onto the **root container** (`#root` passed to `createRoot`). This avoids per-node `addEventListener` churn, reduces memory overhead in large trees, normalizes browser quirks via `SyntheticEvent`, and lets React tag events with scheduling priorities.
+</details>
+
+<details>
+<summary>2. Why did React 17 move event delegation from `document` to `#root`?</summary>
+
+Attaching to `document` caused conflicts when multiple React versions or non-React widgets lived on the same page: `e.stopPropagation()` in React 16 couldn't stop another `document` listener from firing. Moving delegation to `#root` isolates each React tree and lets `e.stopPropagation()` prevent events from reaching `document`.
+</details>
+
+<details>
+<summary>3. Why do events inside a React Portal bubble to their React parent?</summary>
+
+React's event system walks up `fiber.return` (the React Fiber tree), not `element.parentNode` (the DOM tree). Since a Portal's Fiber still has its React parent as `return`, `onClick` bubbles to the React parent even though the DOM node is mounted under `document.body`.
+</details>
+
+<details>
+<summary>4. What is the difference between `e.target` and `e.currentTarget`?</summary>
+
+`e.target` is the deepest DOM element where the event originated (e.g., an `<span>` or `<svg>` inside a `<button>`). `e.currentTarget` is the DOM element whose React fiber owns the currently executing event handler (the `<button>`).
+</details>
+
+<details>
+<summary>5. What happened to `SyntheticEvent` pooling and `e.persist()`?</summary>
+
+Event pooling was removed in React 17. `SyntheticEvent` objects are no longer recycled after a handler finishes, so reading `e.target` or `e.type` after an `await` works out of the box, and `e.persist()` is a no-op.
+</details>
+
+<details>
+<summary>6. Why does `e.preventDefault()` fail inside `onWheel` or `onTouchMove`?</summary>
+
+Modern browsers mark `wheel`, `touchstart`, and `touchmove` listeners on root/document containers as `passive: true` by default to keep scrolling smooth. Since React attaches listeners at `#root`, `e.preventDefault()` is ignored. Attach a native `{ passive: false }` listener directly to the element in `useEffect` if needed.
+</details>
+
+<details>
+<summary>7. How does React's `onChange` differ from the native DOM `change` event?</summary>
+
+Native DOM `change` on text inputs fires only when the element loses focus (blur). React's `onChange` is wired to native `input` (and normalized across browsers) so it fires on **every keystroke** or value change.
+</details>
+
+<details>
+<summary>8. Do Error Boundaries catch errors thrown inside `onClick` handlers?</summary>
+
+No. Error Boundaries only catch errors thrown during rendering, lifecycle methods, and effects. Errors in event handlers must be caught with `try/catch` inside the handler (or `model/` action) and stored in state.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Fix `e.target` Bug on a Button with an Icon</summary>
+
+Fix this handler so clicking the nested `<span>` still reads `data-action="delete"`:
 ```tsx
-useEffect(() => {
-  const el = ref.current!
-  const handler = (e: WheelEvent) => e.preventDefault()
-  el.addEventListener("wheel", handler, { passive: false })
-  return () => el.removeEventListener("wheel", handler)
-}, [])
+<button type="button" data-action="delete" onClick={(e) => log((e.target as HTMLElement).dataset.action)}>
+  <span>Trash</span>
+</button>
 ```
 
-(CSS often avoids the need: `overscroll-behavior` and `touch-action`.)
+**Solution:**
+Use `e.currentTarget` instead of `e.target`:
+```tsx
+<button type="button" data-action="delete" onClick={(e) => log(e.currentTarget.dataset.action)}>
+  <span>Trash</span>
+</button>
+```
+</details>
 
-## Event priority → scheduling
+<details>
+<summary>Exercise 2 (Easy): Remove Legacy `e.persist()`</summary>
 
-React classifies events by urgency, and that classification is the **lane** for any state updates inside the handler ([03](./03-scheduler-and-lanes.md#how-an-update-gets-its-lane)):
+Modernize this React 16 handler for React 19:
+```tsx
+function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
+  e.persist();
+  setTimeout(() => console.log(e.target.value), 100);
+}
+```
 
-- **Discrete** events (`click`, `keydown`, `input`, `submit`, `focusin`): Sync lane, flushed promptly at the end of the event.
-- **Continuous** events (`scroll`, `mousemove`, `pointermove`, `drag`): input-continuous priority.
-- Everything else (timers, network): default priority.
+**Solution:**
+```tsx
+function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
+  const value = e.target.value; // Or read e.target directly; pooling is gone in React 17+
+  setTimeout(() => console.log(value), 100);
+}
+```
+</details>
 
-Updates in a handler are **batched**: all `setState` calls run to the end of the handler before React renders. Handlers see the state of the render they were created in (a closure over that render's snapshot), not the latest queued state ([hooks](./02-how-hooks-work.md#closures-why-values-go-stale)).
+<details>
+<summary>Exercise 3 (Medium): Predict Capture & Bubble Execution Order</summary>
 
-## What event handlers are *not*
+What is logged when clicking `<button>`?
+```tsx
+<section onClickCapture={() => log('A')} onClick={() => log('B')}>
+  <div onClickCapture={(e) => { log('C'); e.stopPropagation(); }} onClick={() => log('D')}>
+    <button onClick={() => log('E')}>Tap</button>
+  </div>
+</section>
+```
 
-- **Not part of rendering.** Handlers run outside the render phase, so they may have side effects, call APIs, and mutate refs.
-- **Not covered by error boundaries.** An exception in a handler isn't a render error, so handle it with `try/catch` ([error boundaries](../15-concurrent-and-modern-react/04-error-boundaries.md#what-boundaries-catch-and-dont)).
-- **Not awaited.** An `async` handler's returned promise is ignored by React, so a rejection becomes an unhandled promise rejection unless you catch it.
-- **Not re-attached on each render.** Updating `onClick` replaces the handler stored on the fiber; no DOM listener churn.
+**Solution:**
+Only `A` and `C` are logged. Calling `e.stopPropagation()` during the capture phase on `<div>` stops propagation before reaching `<button>` or any bubble handlers.
+</details>
 
-## Testing
+<details>
+<summary>Exercise 4 (Medium): Multi-Container `useClickOutside` Hook</summary>
 
-- `fireEvent.click(el)` dispatches a single native event, which bubbles to the React root as a real one would.
-- `userEvent` (from Testing Library) simulates the *sequence* of real interactions (pointer down, focus, mouse up, click, key events), which exercises behaviors like focus and `onChange` per keystroke more faithfully ([component testing](../18-testing-and-debugging/02-component-testing-with-rtl.md)).
-- Events dispatched on **detached** DOM nodes never reach the root listener, so they won't trigger React handlers.
+Extend `useClickOutside` in `shared/dom-hooks/` to accept `refs: readonly RefObject<HTMLElement | null>[]` so portaled popovers don't falsely trigger outside clicks.
 
-## Common mistakes
+**Solution:**
+```ts
+import { useEffect, type RefObject } from 'react';
 
-- **Confusing `target` and `currentTarget`**, especially when children exist inside the element.
-- **Expecting `stopPropagation` to stop native listeners** that already ran lower in the tree, or those on the root.
-- **Click-outside handlers broken by portals**, because `contains` follows the DOM and React events follow the fiber tree.
-- **`preventDefault()` in `onWheel`/`onTouchMove`** with no effect (passive listeners).
-- **Expecting `onChange` to fire on blur** (it fires per keystroke) or `onFocus` not to bubble.
-- **Forgetting events bubble through portals** to React ancestors.
-- **Using `e.persist()` or worrying about pooled events** in modern React (no longer needed).
-- **Throwing in handlers expecting an error boundary to catch it.**
-- **Not catching rejections in `async` handlers.**
-- **Using `onClick` on non-interactive elements** (`div`), losing keyboard and screen reader support. Use `<button>` or `<a>` ([accessibility](../08-accessibility/00-semantic-html.md)).
-- **Stale state in handlers** from closures captured in an old render.
+export function useMultiClickOutside(
+  refs: readonly RefObject<HTMLElement | null>[],
+  onOutside: () => void,
+  enabled: boolean,
+) {
+  useEffect(() => {
+    if (!enabled) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      const isInsideAny = refs.some((r) => r.current?.contains(target));
+      if (!isInsideAny) onOutside();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [refs, onOutside, enabled]);
+}
+```
+</details>
 
-## Quick summary
+<details>
+<summary>Exercise 5 (Hard): Non-Passive Wheel Hook in `shared/dom-hooks`</summary>
 
-- React uses **event delegation**: listeners are attached once at the **root container**, and handlers live as props on fibers.
-- Handlers receive a **SyntheticEvent** (cross-browser wrapper; `nativeEvent` underneath), with no pooling in React 17+.
-- Capture/bubble is simulated over the **fiber tree**, so events bubble through portals to React parents.
-- Native listeners on elements below the root run **before** React handlers; `document`/`window` listeners run **after**, and `e.stopPropagation()` in React stops them from firing.
-- Some events differ from the DOM: `onChange` fires per keystroke, `onFocus`/`onBlur` bubble, `onScroll` doesn't, and `wheel`/`touch` handlers are passive.
-- Event type determines **update priority** ([lanes](./03-scheduler-and-lanes.md)); handler updates are batched.
-- Handlers aren't covered by error boundaries and aren't part of render.
+Write a reusable `useNonPassiveWheel(ref, onWheel)` hook and test with Vitest + `@testing-library/react` that `preventDefault()` succeeds without passive errors.
 
-## Next
+**Solution:**
+```ts
+// shared/dom-hooks/useNonPassiveWheel.ts
+import { useEffect, type RefObject } from 'react';
 
-Continue to [18 — Testing and debugging](../18-testing-and-debugging/README.md).
+export function useNonPassiveWheel(
+  ref: RefObject<HTMLElement | null>,
+  onWheel: (e: WheelEvent) => void,
+) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [ref, onWheel]);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify Portal Event Bubbling in Vitest</summary>
+
+Write a Vitest test rendering `PortalEventDemo` and asserting that clicking the portaled `<button>` triggers the parent `<div>`'s `onClick` handler.
+
+**Solution:**
+```tsx
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { PortalEventDemo } from './PortalEventDemo';
+
+describe('PortalEventDemo', () => {
+  it('bubbles React events through portal to React parent', async () => {
+    const user = userEvent.setup();
+    const onLog = vi.fn();
+    render(<PortalEventDemo onLog={onLog} />);
+
+    await user.click(screen.getByRole('button', { name: 'Click Portal' }));
+    expect(onLog).toHaveBeenNthCalledWith(1, '1. Parent Capture');
+    expect(onLog).toHaveBeenNthCalledWith(2, '2. Portaled Button Bubble');
+    expect(onLog.mock.calls[2][0]).toContain('3. Parent Bubble');
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 03 — Scheduler and Lanes](./03-scheduler-and-lanes.md) | [Module Index](./README.md) | [Next: 05 — React Compiler Transforms & HIR Internals →](./05-compiler-transforms-internals.md)

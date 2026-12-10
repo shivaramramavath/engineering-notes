@@ -1,208 +1,377 @@
 # Debugging
 
-Debugging is the skill of turning *"it's broken"* into *"here is the exact line and the reason"*. Tools help, but the method matters more: reproduce, isolate, form a hypothesis, test it, fix the **cause**, and add a test so it stays fixed.
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+ (`captureOwnerStack` in 19.1+, root error hooks in 19.0+, Performance Tracks in 19.2+)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, React Developer Tools
+- **Bundle / compiler notes**: `captureOwnerStack()` is stripped in production builds (`null` in prod); React Compiler 1.0 marks auto-memoized components with a **Memo ✨** badge in React DevTools.
 
-## A repeatable method
+---
 
-```text
-1. Reproduce      make it fail reliably (exact steps, data, browser)
-2. Observe        read the actual error, the actual values: don't guess
-3. Isolate        narrow where: which component, which request, which commit?
-4. Hypothesize    one specific, testable explanation
-5. Test it        change ONE thing or inspect ONE value to confirm or refute
-6. Fix the cause  not the symptom
-7. Regress        write a failing test first, then verify it passes
+## 1. Concept Overview
+
+Debugging is the disciplined process of turning *"it's broken"* into *"here is the exact line, state, and cause."* Tools accelerate observation, but the **scientific method** prevents thrashing:
+
+```mermaid
+flowchart LR
+    R["1. Reproduce"] --> O["2. Observe"]
+    O --> I["3. Isolate"]
+    I --> H["4. Hypothesize"]
+    H --> T["5. Test One Change"]
+    T --> F["6. Fix Cause"]
+    F --> G["7. Regression Test"]
 ```
 
-Habits that save hours:
+In a layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`), debugging becomes **backwards hop tracing**:
+1. **UI (`ui/`)**: Did the presentational component receive the wrong prop?
+2. **View-Model (`model/`)**: Did `use*ViewModel` compute or select the wrong value?
+3. **State / Server (`state/` / `api/`)**: Is the Zustand store or TanStack Query cache stale?
+4. **Domain (`domain/`)**: Did a pure rule or Zod parser reject or transform the data?
 
-- **Read the error message fully**, including the component stack and the first line of *your* code in the trace. Most errors state their cause.
-- **Don't change five things at once.** You won't know which one mattered.
-- **Bisect**: comment out half the code or tree and see if the bug persists, then repeat. `git bisect` does the same across commits ("when did this break?").
-- **Make the failing case smaller.** A minimal reproduction (a few components in a fresh sandbox) often reveals the cause by itself, and it's what you'll need if you report a bug.
-- **Explain it aloud** (rubber-duck). Stating your assumptions often exposes the wrong one.
-- **Question assumptions**: is this code actually running? Is it the version you think? Is it the data you think?
+---
 
-## Browser DevTools
+## 2. Key Mechanics & Architecture
 
-### Breakpoints beat `console.log`
+### Browser & React Debugging Surface
+- **Browser DevTools (Sources + Network + Elements)**: Conditional breakpoints, logpoints, pause-on-exception, blackboxing `node_modules`, and Network throttling/replay isolate timing and API bugs faster than `console.log`.
+- **React DevTools**: Live props/state/hooks inspection, *"Highlight updates when components render"*, Profiler *"Record why each component rendered"*, and the **Memo ✨** badge for React Compiler 1.0.
+- **React 19.1 `captureOwnerStack()`**: Returns the **Owner Stack** (which component rendered the current component) in development—invaluable inside custom error boundaries, telemetry, or design-system warnings where a normal JS call stack only shows React internals.
+- **React 19 Root Error Hooks**: `createRoot(el, { onCaughtError, onUncaughtError, onRecoverableError })` centralizes error reporting with `errorInfo.componentStack`.
 
-In **Sources**, click a line number to pause execution there and inspect everything: local variables, the call stack, closures, `this`.
+### Technical Characteristics Table
 
-- **`debugger;`** statement pauses when DevTools is open.
-- **Conditional breakpoints** (right-click → *Add conditional breakpoint*): pause only when `item.id === "42"`. Essential inside loops and renders.
-- **Logpoints**: print a value without editing code.
-- **Step controls**: over, into, out; **Call stack** shows how you got here, and async stack traces follow promises across `await`.
-- **Pause on exceptions** (the stop-sign icon): breaks at the throw site, even when it's caught.
-- **Blackbox** library code (right-click a file → *Ignore*), so stepping skips `node_modules` internals.
-- **Watch expressions** and the **Scope** panel show live values as you step.
+| Characteristic | Behavior in React 19.3 + Vite 8.4 |
+| :--- | :--- |
+| **Execution Phase** | `captureOwnerStack()` runs synchronously during render/error handling in development; returns `null` in production builds. |
+| **Batching Semantics** | Profiler groups batched React 19 state updates and Transitions into single commit bars. |
+| **StrictMode Behavior** | Double-invokes renders, effects, and initializers in dev to surface impure renders and missing cleanups immediately. |
+| **React Compiler Impact** | Compiled components display **Memo ✨** in React DevTools; compiler diagnostics surface in `eslint-plugin-react-hooks` v7. |
 
-### Console
+---
+
+## 3. Real-World Code Examples
+
+### 1. Basic: Structured Console & `useDebugValue` in `model/`
 
 ```ts
-console.log({ user, items })           // wrap in an object: labels each value
-console.table(rows)                    // arrays of objects as a table
-console.group("render"); …; console.groupEnd()
-console.trace("who called me?")        // prints the call stack
-console.time("filter"); …; console.timeEnd("filter")
-console.assert(count >= 0, "count went negative", count)
-console.dir(domNode)                   // object view of a DOM node
+// features/cart/model/useCartDebug.ts
+import { useDebugValue } from "react";
+
+export function useCartSummary(items: readonly { price: number; qty: number }[]) {
+  const total = items.reduce((sum, item) => sum + item.price * item.qty, 0);
+  useDebugValue({ count: items.length, total }, (v) => `${v.count} items ($${v.total})`);
+  return { count: items.length, total };
+}
 ```
 
-In the console, **`$0`** is the element currently selected in the Elements panel, and `copy(obj)` copies a value to your clipboard. Remove stray `console.log`s before committing (an ESLint `no-console` rule helps).
+### 2. Realistic: React 19.1 `captureOwnerStack` in a Dev Warning Helper
 
-### Network panel
+When a `ui/` primitive detects an invalid prop combination (e.g., an icon-only button missing `aria-label`), `captureOwnerStack()` tells you *which parent component* rendered it.
 
-For anything involving the API ([API integration](../11-api-integration/README.md)):
+```tsx
+// shared/ui/IconButton.tsx
+import { captureOwnerStack, type ButtonHTMLAttributes } from "react";
 
-- Is the request **sent** at all? To the **right URL**, with the right **method, headers, and payload**?
-- What's the **status** and the **response body**? (A 200 with an error body is a classic.)
-- **Preserve log** across navigations, and **disable cache** to rule out stale responses.
-- **Copy as fetch / cURL** to replay a request outside the app (or in a terminal) and isolate client from server.
-- **Throttling** (slow 4G, offline) reproduces race conditions and loading bugs.
-- **CORS errors** appear as a generic `TypeError: Failed to fetch`. The Network panel and console show the real reason, and the fix is on the server or a dev proxy ([fetch and CORS](../11-api-integration/00-fetch.md#headers-credentials-and-cors)).
+interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  icon: React.ReactNode;
+}
 
-### Elements and Sources
+export function IconButton({ icon, ...props }: IconButtonProps) {
+  if (import.meta.env.DEV && !props["aria-label"] && !props["aria-labelledby"]) {
+    const ownerStack = captureOwnerStack();
+    console.warn("IconButton requires aria-label for accessibility.", ownerStack);
+  }
 
-- **Elements**: inspect the *actual* DOM and computed styles. Is the element there? Which CSS rule wins? Toggle rules to test fixes.
-- **Source maps** map minified/bundled code back to your source. If breakpoints land in unreadable code, check that source maps are enabled in dev and uploaded to your monitoring tool for production.
+  return <button type="button" {...props}>{icon}</button>;
+}
+```
 
-## React DevTools
+Output (in development console):
+```text
+IconButton requires aria-label for accessibility.
+    at ToolbarActions (src/features/projects/ui/ToolbarActions.tsx:14:7)
+    at ProjectsPageView (src/features/projects/ui/ProjectsPageView.tsx:22:5)
+```
 
-Install the **React Developer Tools** extension. It adds two tabs:
+### 3. Edge Case: React 19 Root Error Hooks for Observability
 
-### Components
+```tsx
+// app/main.tsx
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
 
-- **Browse the component tree**, and select a component to see its **props, state, hooks, and context** with live values.
-- **Edit** props and state in the panel to test scenarios without changing code.
-- **Search** components by name; **inspect the owner** (who rendered it) and *"Rendered by"* chain.
-- **Jump to source** from a component, or log it to the console.
-- Settings: **highlight updates when components render** (flashing borders show what re-renders on each interaction), and **hide components** you don't care about.
-- With the [React Compiler](../15-concurrent-and-modern-react/06-react-compiler.md), compiled components show a **Memo ✨** badge.
+createRoot(document.getElementById("root")!, {
+  onCaughtError(error, errorInfo) {
+    reportError({ kind: "caught", error, componentStack: errorInfo.componentStack });
+  },
+  onUncaughtError(error, errorInfo) {
+    reportError({ kind: "uncaught", error, componentStack: errorInfo.componentStack });
+  },
+  onRecoverableError(error, errorInfo) {
+    reportError({ kind: "recoverable", error, componentStack: errorInfo.componentStack });
+  },
+}).render(
+  <StrictMode>
+    <App />
+  </StrictMode>
+);
+```
 
-### Profiler
+### 4. Failure Mode & Fix: Stale Closure in Interval / Async Handler
 
-Records commits so you can see **what rendered, why, and how long it took** ([profiling](../14-performance/00-profiling-and-measuring.md#react-devtools-profiler)). Enable *"Record why each component rendered"* to see whether a render came from changed props, state, hooks, a parent render, or context.
+```tsx
+// BAD: `count` is captured once at mount; logs 0 forever
+useEffect(() => {
+  const id = setInterval(() => console.log("count:", count), 1000);
+  return () => clearInterval(id);
+}, []);
 
-## Library-specific devtools
+// GOOD: Functional update or React 19.2 `useEffectEvent` reads latest state
+const onTick = useEffectEvent(() => {
+  console.log("count:", count);
+});
 
-| Tool | Shows |
-|---|---|
-| **TanStack Query Devtools** | Every query's key, status (fresh/stale/fetching), data, observers; trigger refetch/invalidate ([TanStack Query](../12-server-state/03-tanstack-query.md#setup)) |
-| **Redux DevTools** (also for Zustand with `devtools` middleware) | Action log, state diffs, time travel ([Redux Toolkit](../13-state-management/04-redux-toolkit.md#debugging-and-testing)) |
-| **React Router** | Route match, loader data, and errors via `useRouteError` / the error element |
-| **Playwright trace viewer** | A timeline of an E2E run ([06](./06-e2e-testing-playwright.md#debugging-e2e-failures)) |
+useEffect(() => {
+  const id = setInterval(() => onTick(), 1000);
+  return () => clearInterval(id);
+}, []);
+```
 
-For "why is the data wrong?" bugs, the Query devtools often answer immediately: wrong key, stale entry, or a request that never fired.
+### 5. Modern React 19: Debugging a Test Failure with `screen.debug` & Isolation
 
-## Common React errors and what they mean
+```bash
+npx vitest run -t "submits project form"
+```
 
-| Message | Usual cause | Fix |
-|---|---|---|
-| **Too many re-renders** / **Maximum update depth exceeded** | `setState` called during render, or in an effect whose dependencies it changes, creating a loop | Move the update into an event handler or effect with correct deps; for `onClick={fn()}` pass `onClick={fn}` or `() => fn()` |
-| **Cannot update a component while rendering a different component** | A child's render triggers a parent's `setState` | Move the update to an effect or event handler |
-| **Objects are not valid as a React child** | Rendering a plain object (or a Promise/Date) in JSX | Render a string/number or map over an array; `JSON.stringify` to inspect |
-| **Each child in a list should have a unique "key" prop** | Missing/duplicate keys | Stable unique keys ([reconciliation](../17-react-internals/01-reconciliation.md#what-makes-a-good-key)) |
-| **Invalid hook call** | Hook outside a component, a conditional hook, or two copies of React / mismatched `react` and `react-dom` | [How hooks work](../17-react-internals/02-how-hooks-work.md#invalid-hook-call) |
-| **Rendered more/fewer hooks than during the previous render** | Hook call order changed (an early `return` or condition above a hook) | Move hooks above any return/condition |
-| **Hydration failed / text content did not match** | Server and client first render differ (dates, randomness, `window`) | [Hydration mismatches](../15-concurrent-and-modern-react/07-server-components-and-ssr.md#hydration-mismatches) |
-| **Cannot read properties of undefined (reading 'x')** | Data not loaded yet, or an unexpected shape | Handle loading/empty states; optional chaining; validate the response |
-| **`x is not a function`** | Prop not passed, or passing the wrong thing | Check the parent, and typing |
-| **Failed to fetch dynamically imported module** | Stale deployment chunk | [Chunk load errors](../14-performance/03-code-splitting-and-lazy-loading.md#chunk-load-errors-and-deployments) |
-| **Missing/duplicate `act()` warning** (tests) | Async update after the test finished | Wait for it with `findBy*` ([02](./02-component-testing-with-rtl.md#act-warnings)) |
+Output:
+```text
+TestingLibraryElementError: Unable to find an accessible element with the role "button" and name "Create"
 
-When an error appears inside a component, the **component stack** in the console tells you which component threw. Start there.
+Here are the accessible roles:
+  button:
+  Name "Saving...":
+  <button disabled type="submit">Saving...</button>
+```
 
-## Common bug patterns
+---
 
-| Symptom | Likely cause |
-|---|---|
-| UI shows an old value after `setState` | Reading state in the same handler (it's a snapshot); use the next render, an effect, or the functional update |
-| Handler or interval uses outdated values | **Stale closure**: fix dependencies, use functional updates, or a ref ([hooks](../17-react-internals/02-how-hooks-work.md#closures-why-values-go-stale)) |
-| Effect runs on every render | An object/function dependency recreated each render |
-| Effect runs twice in development | StrictMode's deliberate mount-cleanup-mount; make cleanup correct |
-| Fetch fires in an endless loop | Unstable dependency or `setState` in the effect that retriggers it |
-| State resets unexpectedly | Component remounted: changed `key`, new component identity (defined inside another component), or changed wrapper type ([reconciliation](../17-react-internals/01-reconciliation.md)) |
-| Input value jumps to the wrong row after delete | Index used as `key` |
-| Whole page re-renders on every keystroke | State too high in the tree ([rendering performance](../14-performance/01-rendering-performance.md)) |
-| Data from the previous page flashes | Query key missing a variable, or no `placeholderData` strategy |
-| "Works locally, breaks in production" | Env vars, build minification, CORS, base path, cached old bundle, or SSR/hydration |
-| Click does nothing | Overlay covering it, `pointer-events: none`, disabled, or handler on the wrong element |
-| `onClick` fires immediately on render | `onClick={doThing()}` instead of `onClick={doThing}` |
-| Layout/position bugs only in some browsers | CSS support differences; test in the real browser |
+## 4. Common Anti-Patterns & Gotchas
 
-## Debugging state and data flow
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Guessing & editing five files at once | Cannot isolate which change affected the symptom. | Change one variable at a time; use `git bisect` for regressions. |
+| Only using `console.log` | Misses closures, async stacks, and exact throw sites. | Use conditional breakpoints, logpoints, and *Pause on exceptions*. |
+| Ignoring the first console error | Cascading errors mask the real root exception. | Always fix the earliest error in the console and read its component stack. |
+| Silencing `exhaustive-deps` or TypeScript with `any` | Hides stale closures and shape mismatches. | Fix the dependency (`useEffectEvent`, functional updater) or narrow the type. |
+| Debugging against cached/stale bundles | Service workers or browser cache serve old code. | Enable *Disable cache* in Network panel and test `vite build && vite preview`. |
+| Logging tokens, passwords, or PII | Leaks secrets into browser consoles and error trackers. | Redact sensitive fields before logging or reporting to Sentry. |
+| Fixing a bug without a regression test | The same bug silently returns in a future refactor. | Write a failing Vitest/Playwright test first, then apply the fix. |
 
-When the screen shows the wrong thing, trace **where the wrong value originated**:
+---
 
-1. **What does the component actually receive?** (React DevTools props/state.)
-2. **Where did that come from?** Parent props? Context? A store? The query cache?
-3. **Is the source wrong, or is the display logic wrong?** Check the Query devtools entry, the Redux/Zustand state, or the network response.
-4. **Is it the right *moment*?** Stale cache, race between requests, or an update that never fired.
+## 5. React Internals: Beneath the Abstraction
 
-Walk **backwards** from the symptom, one hop at a time, until you find the first place the value is wrong.
+- **JS Call Stack vs. React Owner Stack**: A JavaScript call stack shows *which function called which* inside `react-dom` during reconciliation. An **Owner Stack** (`captureOwnerStack()`) walks the Fiber `._debugOwner` pointers in development to show *which component's JSX created* the failing element—even across Suspense boundaries and async renders.
+- **Common Fiber Error Signals**:
+  - *Too many re-renders*: `setState` called unconditionally during render (`onClick={fn()}` instead of `onClick={fn}`).
+  - *Rendered fewer/more hooks*: Hook call order changed between renders due to an early `return` or `if` block.
+  - *Invalid hook call*: Hook invoked outside a component, conditionally, or with duplicate `react` copies in `node_modules`.
 
-### Race conditions
+---
 
-Symptoms: results for a *previous* input appear, flicker, or occasionally wrong. Check the Network panel's timing. Responses out of order mean a missing cancellation, or a cache entry not keyed to the input ([fetching data](../12-server-state/01-fetching-data.md#race-conditions)).
+## 6. Performance, Bundling & React Compiler
 
-## Debugging tests
+- **Dev-Only Overhead**: `captureOwnerStack()` and React DevTools `_debugOwner` metadata are automatically stripped in production builds.
+- **Profiler & Performance Tracks**: React 19.2+ exposes **Performance Tracks** in Chrome DevTools Performance recordings, showing Scheduler lanes, Transitions, and Suspense waits alongside browser frames.
+- **Library DevTools**: Use **TanStack Query Devtools** for cache keys/stale states and **Redux DevTools** (via Zustand's `devtools` middleware) for client-state diffs.
 
-- **`screen.debug()`** prints the DOM at that moment; `logRoles` lists roles; `logTestingPlaygroundURL()` suggests queries ([02](./02-component-testing-with-rtl.md#finding-the-right-query)).
-- Read the **failure message**: `getByRole` errors list the available roles and names.
-- **Isolate**: `it.only` or `vitest -t "name"`, then remove `.only`.
-- **A test passing alone but failing in the suite** means shared state: caches, stores, mocks, timers, storage ([integration isolation](./05-integration-testing.md#test-isolation)).
-- **Flaky async** usually means asserting before the work is done. Use `findBy*`/`waitFor`, never fixed sleeps.
-- **Debugger in tests**: run Vitest from a VS Code JavaScript Debug Terminal (or `node --inspect-brk`), add breakpoints or `debugger`, and run single-threaded if needed. [Vitest UI](./01-vitest.md#debugging-tests) helps too.
-- **E2E**: the Playwright trace viewer shows exactly what the browser saw ([06](./06-e2e-testing-playwright.md#debugging-e2e-failures)).
-- **When you fix a bug, write the failing test first.** It proves you understood the bug and prevents its return.
+---
 
-## Debugging production issues
+## 7. Accessibility (a11y) & Usability
 
-You can't open DevTools on a user's machine, so rely on **observability**:
+- **Role Inspection in Tests**: `logRoles(container)` from `@testing-library/react` prints every ARIA role and accessible name in the DOM, immediately revealing missing labels or broken `aria-labelledby` links.
+- **Focus Debugging**: In Chrome DevTools Console, run `document.activeElement` (or create a Live Expression for it) while tabbing to spot lost focus or broken focus traps.
 
-- **Error monitoring** (Sentry or similar) captures exceptions with stack traces, component stacks, breadcrumbs, release version, and browser info. Upload **source maps** so traces are readable ([error monitoring](../19-production/06-error-monitoring-and-logging.md)). Report from React 19's root error hooks ([error boundaries](../15-concurrent-and-modern-react/04-error-boundaries.md#react-19-root-level-error-hooks)).
-- **Include context**: user ID (not personal data), route, feature flags, release, request IDs.
-- **Reproduce with the same conditions**: browser, locale, viewport, data, network. Try the **production build** locally (`vite build && vite preview`).
-- **Check what changed**: a recent deploy, dependency bump, config or backend change. `git bisect` finds the commit.
-- **Never log secrets** (tokens, passwords, personal data) in console output or error reports.
+---
 
-## Useful techniques
+## 8. Testing & Verification Patterns
 
-- **`useDebugValue`**: labels a custom hook's value in React DevTools.
-- **A `useWhyDidYouRender`-style hook** (log which props changed between renders), but prefer the Profiler's "why did this render".
-- **StrictMode** surfaces impure renders and missing effect cleanup in development. Keep it on.
-- **ESLint** (`react-hooks/exhaustive-deps`, `rules-of-hooks`) catches a large share of hook bugs before you run anything.
-- **TypeScript errors** often point at the real mistake. Don't silence with `any` or `as` until you understand why it complains.
-- **Feature flags / environment toggles** to switch behavior and bisect quickly.
-- **Logging with structure**: `console.log("[checkout]", { step, cartId })` is searchable and clear.
+- **Passing Alone, Failing in Suite**: Indicates leaked global state—TanStack Query cache, Zustand store, MSW handlers, `localStorage`, or fake timers. Reset all of them in `afterEach` ([integration testing](./05-integration-testing.md)).
+- **Debugging Vitest**: Use `npx vitest --ui` or VS Code's *JavaScript Debug Terminal* with breakpoints directly in `.tsx` files.
+- **Debugging E2E**: Use Playwright's Trace Viewer (`npx playwright show-trace trace.zip`) to inspect DOM snapshots and network timing.
 
-## Common mistakes
+---
 
-- **Guessing and changing code** before reproducing and observing the failure.
-- **Changing multiple things at once.**
-- **Only using `console.log`**, never breakpoints, the Network panel, or React DevTools.
-- **Ignoring the first error** in the console (later ones are often consequences).
-- **Not reading the component stack or the full error message.**
-- **Treating the symptom** (suppressing the warning, adding a `setTimeout`, a `?.` everywhere) instead of the cause.
-- **Disabling `exhaustive-deps` or using `any`** to silence the tool that was right.
-- **Debugging against stale data**: cached responses, old service worker, old bundle. Hard reload and disable cache.
-- **Assuming "it works on my machine"** means it's fine, with no check of the production build.
-- **Fixing a bug without a regression test.**
-- **Leaving debug code behind** (`console.log`, `debugger`, `.only`).
-- **Skipping a minimal reproduction**, and fighting the whole app's complexity.
-- **Logging sensitive data.**
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-## Quick summary
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `console.error` patched during StrictMode double-render; basic component stacks. | Upgrade to React 18/19 for clearer hydration diffs and root error hooks. |
+| **React 18** | `onRecoverableError` added to `createRoot`; StrictMode double-mounts effects. | Fix missing effect cleanups surfaced by StrictMode instead of removing `<StrictMode>`. |
+| **React 19** | `onCaughtError` / `onUncaughtError` on `createRoot` (19.0); **`captureOwnerStack()`** (19.1); Performance Tracks (19.2). | Replace custom dev stack hacks with `captureOwnerStack()`; wire root error hooks to Sentry/logging. |
 
-- Use a **method**: reproduce → observe → isolate → hypothesize → test one thing → fix the cause → add a regression test.
-- **Breakpoints** (conditional, logpoints, pause-on-exception) and the **Network** panel beat guessing with `console.log`.
-- **React DevTools** shows props/state/hooks live and the Profiler explains re-renders; **Query/Redux devtools** reveal data-layer problems.
-- Learn the common error messages and bug patterns (stale closures, unstable deps, remounts, index keys, race conditions): most bugs are one of these.
-- For wrong-data bugs, **trace backwards** hop by hop to find where the value first goes wrong.
-- Debug tests with `screen.debug()`, isolation, and traces; in production, rely on **error monitoring with source maps**.
-- Write the **failing test first**, then fix.
+---
 
-## Next
+## 10. Security & Hardening
 
-Continue to [19 — Production](../19-production/README.md).
+- **Source Maps**: Upload `.map` files privately to your error-monitoring service (Sentry/Datadog) during CI rather than serving public source maps in production if proprietary source exposure is a concern.
+- **Sanitized Telemetry**: Strip `Authorization` headers, cookies, and form values from breadcrumbs and `onCaughtError` payloads.
+
+---
+
+## 11. Real-World Case Study
+
+Users reported intermittent *"wrong project details"* when switching tabs quickly. Tracing backwards through the layers:
+1. `ui/` rendered whatever `ProjectDetailView` received—no UI bug.
+2. `model/` passed `projectId` to a `useEffect` fetch without cancellation, so an older slow response overwrote the newer fast response.
+3. Reproducing with Chrome DevTools **Network Throttling (Slow 3G)** confirmed out-of-order responses.
+4. Fix: Migrated the fetch to `api/projectQueries.ts` (`queryOptions` keyed by `["projects", projectId]`) consumed via TanStack Query in `model/`, plus an MSW-delayed integration test to prevent regression.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is React 19.1's `captureOwnerStack()`, and how does it differ from a standard Error stack?</summary>
+
+A standard JavaScript `Error().stack` records the runtime call stack (which often points deep inside React's reconciler). `captureOwnerStack()` (dev-only, returns `null` in production) returns the React **Owner Stack**—the chain of components whose JSX rendered the current component—making library warnings and error logs immediately actionable.
+</details>
+
+<details>
+<summary>2. How do you debug a "works in isolation, fails in the full test suite" bug?</summary>
+
+That symptom almost always means shared mutable state leaking between tests: an unreset Zustand store, a shared `QueryClient` cache, uncleaned `localStorage`, leftover MSW handlers, or active `vi.useFakeTimers()`. Reset all stores, caches, and mocks in `afterEach`.
+</details>
+
+<details>
+<summary>3. What is a stale closure in React, and how do you diagnose and fix it?</summary>
+
+A stale closure occurs when a callback, interval, or effect captures state/props from an earlier render and never updates. Diagnose it by inspecting the closure scope in DevTools or checking `react-hooks/exhaustive-deps`. Fix it by adding missing dependencies, using a functional state updater (`setCount(c => c + 1)`), or using React 19.2's `useEffectEvent`.
+</details>
+
+<details>
+<summary>4. Why does `useEffect` run twice on mount in development, and what should you do?</summary>
+
+`<StrictMode>` intentionally mounts, runs cleanup, and remounts components in development to expose missing cleanups (unclosed WebSockets, uncancelled timers, non-idempotent subscriptions). Never remove `<StrictMode>` to hide it—fix the cleanup function.
+</details>
+
+<details>
+<summary>5. How do React 19's root error hooks improve production debugging?</summary>
+
+`createRoot` accepts `onCaughtError` (errors caught by an Error Boundary), `onUncaughtError` (errors that escaped boundaries), and `onRecoverableError` (hydration mismatches/recovered errors). Each receives `(error, errorInfo)` with `errorInfo.componentStack`, giving a single centralized place to report to Sentry.
+</details>
+
+<details>
+<summary>6. How do you debug a "Maximum update depth exceeded" error?</summary>
+
+It means `setState` is running unconditionally on every render—either directly in the component body, via an immediately invoked handler (`onClick={save()}`), or inside a `useEffect` that updates one of its own dependencies. Inspect the component stack on the error to locate the offending component.
+</details>
+
+<details>
+<summary>7. When should you use conditional breakpoints or logpoints instead of `console.log`?</summary>
+
+Inside loops, virtualized lists, or high-frequency render/drag handlers where `console.log` floods the console or requires editing and rebuilding code. Conditional breakpoints pause only when a predicate holds (e.g., `node.id === "n-42"`), and logpoints print without modifying source files.
+</details>
+
+<details>
+<summary>8. How do you trace a "wrong value on screen" bug in a layered React app?</summary>
+
+Trace backwards one layer at a time: inspect `ui/` props in React DevTools → check `model/` view-model derivation → inspect `state/` (Zustand DevTools) or `api/` cache (TanStack Query Devtools) → inspect the raw HTTP payload in the Network panel.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Add `useDebugValue` to a custom hook</summary>
+
+Add a formatted `useDebugValue` label to `usePagination(page, pageSize)` so React DevTools displays `"Page 2 (20/page)"`.
+
+```ts
+import { useDebugValue } from "react";
+
+export function usePagination(page: number, pageSize: number) {
+  useDebugValue({ page, pageSize }, (v) => `Page ${v.page} (${v.pageSize}/page)`);
+  return { offset: (page - 1) * pageSize, limit: pageSize };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Fix an infinite re-render caused by an inline call</summary>
+
+Fix `<button onClick={resetFilters()}>Reset</button>` so it only runs on click.
+
+```tsx
+<button type="button" onClick={resetFilters}>Reset</button>
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Use `captureOwnerStack()` in a dev-only invariant</summary>
+
+Write a `useDevPropWarning(condition, message)` helper that logs `message` plus `captureOwnerStack()` only in `import.meta.env.DEV`.
+
+```ts
+import { captureOwnerStack } from "react";
+
+export function warnInvalidPropInDev(isInvalid: boolean, message: string) {
+  if (import.meta.env.DEV && isInvalid) {
+    console.warn(message, captureOwnerStack() ?? "");
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Wire React 19 root error hooks</summary>
+
+Configure `createRoot` with `onCaughtError` and `onUncaughtError` forwarding `error.message` and `errorInfo.componentStack` to a `Notifier` / telemetry function.
+
+```tsx
+createRoot(rootEl, {
+  onCaughtError: (err, info) => telemetry.capture(err, info.componentStack),
+  onUncaughtError: (err, info) => telemetry.captureFatal(err, info.componentStack),
+}).render(<App />);
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Fix a race condition with `AbortController`</summary>
+
+Update a search effect so rapid typing cancels the previous in-flight `fetch` and never commits stale results.
+
+```tsx
+useEffect(() => {
+  const controller = new AbortController();
+  fetch(`/api/search?q=${encodeURIComponent(query)}`, { signal: controller.signal })
+    .then((r) => r.json())
+    .then(setResults)
+    .catch((err) => {
+      if (err.name !== "AbortError") setError(err);
+    });
+  return () => controller.abort();
+}, [query]);
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Write a regression test before fixing a stale-index key bug</summary>
+
+Write a Vitest + RTL test that renders two items, deletes the first, and asserts the second item's uncontrolled input keeps its value (failing with `key={index}`, passing with `key={item.id}`).
+
+```tsx
+test("preserves item input state when earlier row is deleted", async () => {
+  const user = userEvent.setup();
+  render(<EditableList initialItems={[{ id: "a", label: "First" }, { id: "b", label: "Second" }]} />);
+  await user.type(screen.getAllByRole("textbox")[1], " kept");
+  await user.click(screen.getAllByRole("button", { name: /delete/i })[0]);
+  expect(screen.getByRole("textbox")).toHaveValue(" kept");
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 06 — E2E Testing with Playwright](./06-e2e-testing-playwright.md) | [Module Index](./README.md) | [Next: 08 — Vitest Browser Mode →](./08-vitest-browser-mode.md)

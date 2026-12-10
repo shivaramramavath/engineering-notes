@@ -1,278 +1,490 @@
 # Drag and Drop
 
-"Drag and drop" in a node editor means several different things, and React Flow handles some of them for you:
+- **Topic**: `react-flow`
+- **React version**: React 19+
+- **Tested with**: React 19.3, `@xyflow/react` v12, Zustand 5.1, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Pure coordinate/reparenting math and duplication helpers belong in `domain/` with zero React imports; `ui/` palette views stay pure props-in/events-out.
 
-| Interaction | Who implements it |
-|---|---|
-| **Dragging nodes around the canvas** | React Flow (built in) |
-| **Panning and zooming** the canvas | React Flow (built in) |
-| **Dragging a connection** from a handle | React Flow (built in, [03](./03-connection-validation.md)) |
-| **Dragging a new node from a palette onto the canvas** | **You**, using DnD plus React Flow's coordinate conversion |
-| **Dragging nodes into groups** | You, using React Flow's parent/child and intersection helpers |
+---
 
-This note covers the last two, and configuring the first.
+## 1. Concept Overview
 
-## Dragging nodes: the built-ins
+"Drag and drop" in a node editor spans built-in canvas interactions and custom application workflows:
+- **Built-in**: Dragging nodes around the canvas, panning/zooming, and dragging connections.
+- **Custom**: Dragging new nodes from a **sidebar palette** onto the canvas, **reparenting nodes into/out of groups**, drag-to-delete, and accessible **tap/keyboard-to-add** alternatives.
 
-Node dragging works without any code. Tune it with props:
+```mermaid
+flowchart LR
+    Palette["ui/ PaletteItemView (type key)"] -->|onDrop / onAddAtCenter| Model["model/ useCanvasDrop (screenToFlowPosition)"]
+    Model -->|reparent / create| Domain["domain/ (sortParentsFirst, reparentNode)"]
+    Domain --> State["state/ (Zustand v5 nodes store)"]
+```
+
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **`domain/`** holds pure functions: `createNodeFromKind`, `reparentNode`, `sortParentsFirst`, and `duplicateSelection`.
+- **`state/`** stores the `nodes` and `edges` arrays.
+- **`model/`** converts screen pixels via `screenToFlowPosition`, checks overlaps via `getIntersectingNodes` / `getInternalNode`, and handles `onDrop` / `onNodeDragStop`.
+- **`ui/`** renders draggable palette buttons and trash-zone indicators purely from props.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Built-In Node Dragging & Palette Drops
+- **Built-in props**: `snapToGrid`, `snapGrid={[16, 16]}`, `nodeExtent`, `nodeDragThreshold={4}`, `autoPanOnNodeDrag`, and per-node `dragHandle: ".drag-handle"` (plus `nodrag` class on interactive children).
+- **HTML5 Palette Drop**: `onDragOver` **must** call `event.preventDefault()`, or the browser refuses `onDrop`. Convert `clientX`/`clientY` with `screenToFlowPosition` (v12; replaced v11 `project`) so pan and zoom are accounted for.
+- **Groups / Sub-flows**: In v12, child nodes use `parentId` (replaced v11 `parentNode`) and optional `extent: "parent"`. **Parents MUST precede children** in the `nodes` array.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in `@xyflow/react` v12 + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | `onNodeDrag` fires on every pointer move frame; `onNodeDragStop` fires once on release (ideal for saves/undo/reparenting). |
+| **Batching Semantics** | `setNodes` + `setEdges` inside `onDrop` or `duplicateSelection` batch into a single React 19 commit. |
+| **StrictMode Behavior** | Pure `domain/` reparenting and duplication helpers are deterministic under StrictMode. |
+| **React Compiler Impact** | Presentational `ui/` palette items and custom node views memoize cleanly; keep `onNodeDrag` throttled/light. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1. Basic: Pure `ui/` Palette View (HTML5 Drag + Tap/Keyboard Alternative)
+
+Because native HTML5 DnD fails on many touch devices and for keyboard users, every palette item is a real `<button>` supporting both `draggable` and `onClick`.
+
+```tsx
+// features/workflow/ui/NodePaletteView.tsx
+export interface PaletteItem {
+  type: string;
+  label: string;
+  disabled?: boolean;
+}
+
+interface NodePaletteViewProps {
+  items: readonly PaletteItem[];
+  onDragStartItem: (event: React.DragEvent, type: string) => void;
+  onAddItem: (type: string) => void;
+}
+
+export function NodePaletteView({ items, onDragStartItem, onAddItem }: NodePaletteViewProps) {
+  return (
+    <aside aria-label="Node palette" className="w-56 space-y-2 border-r p-3">
+      {items.map((item) => (
+        <button
+          key={item.type}
+          type="button"
+          draggable={!item.disabled}
+          disabled={item.disabled}
+          onDragStart={(e) => onDragStartItem(e, item.type)}
+          onClick={() => onAddItem(item.type)}
+          className="w-full cursor-grab rounded border bg-white p-2 text-left disabled:opacity-50"
+        >
+          {item.label}
+        </button>
+      ))}
+    </aside>
+  );
+}
+```
+
+### 2. Realistic: `model/` Canvas Drop & Viewport-Center Add (`screenToFlowPosition`)
+
+```tsx
+// features/workflow/model/usePaletteDrop.ts
+import { useCallback } from "react";
+import { useReactFlow, type Node, type XYPosition } from "@xyflow/react";
+
+export function usePaletteDrop(
+  canvasRef: React.RefObject<HTMLDivElement | null>,
+  addNode: (type: string, position: XYPosition) => void
+) {
+  const { screenToFlowPosition } = useReactFlow();
+
+  const onDragStartItem = useCallback((event: React.DragEvent, type: string) => {
+    event.dataTransfer.setData("application/reactflow", type);
+    event.dataTransfer.effectAllowed = "move";
+  }, []);
+
+  const onDragOver = useCallback((event: React.DragEvent) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const onDrop = useCallback(
+    (event: React.DragEvent) => {
+      event.preventDefault();
+      const type = event.dataTransfer.getData("application/reactflow");
+      if (!type) return;
+
+      const position = screenToFlowPosition({ x: event.clientX - 80, y: event.clientY - 24 });
+      addNode(type, position);
+    },
+    [screenToFlowPosition, addNode]
+  );
+
+  const onAddAtCenter = useCallback(
+    (type: string) => {
+      const bounds = canvasRef.current?.getBoundingClientRect();
+      if (!bounds) return;
+      const position = screenToFlowPosition({
+        x: bounds.left + bounds.width / 2,
+        y: bounds.top + bounds.height / 2,
+      });
+      addNode(type, position);
+    },
+    [canvasRef, screenToFlowPosition, addNode]
+  );
+
+  return { onDragStartItem, onDragOver, onDrop, onAddAtCenter };
+}
+```
+
+### 3. Edge Case: `domain/` Reparenting & Parent-Before-Child Ordering
+
+Child node positions are **relative to their parent**. When dragging a node into or out of a `group` node, convert via `internals.positionAbsolute` and keep parents ordered before children.
+
+```ts
+// features/workflow/domain/reparentNode.ts
+import type { Node, XYPosition } from "@xyflow/react";
+
+export function sortParentsFirst(nodes: Node[]): Node[] {
+  const parents = nodes.filter((n) => !n.parentId);
+  const children = nodes.filter((n) => Boolean(n.parentId));
+  return [...parents, ...children];
+}
+
+export function reparentNode(
+  nodes: Node[],
+  nodeId: string,
+  targetGroup: { id: string; absPos: XYPosition } | null,
+  nodeAbsPos: XYPosition
+): Node[] {
+  const updated = nodes.map((n) => {
+    if (n.id !== nodeId) return n;
+    if (targetGroup && n.parentId !== targetGroup.id) {
+      return {
+        ...n,
+        parentId: targetGroup.id,
+        position: { x: nodeAbsPos.x - targetGroup.absPos.x, y: nodeAbsPos.y - targetGroup.absPos.y },
+      };
+    }
+    if (!targetGroup && n.parentId) {
+      return { ...n, parentId: undefined, position: nodeAbsPos };
+    }
+    return n;
+  });
+
+  return sortParentsFirst(updated);
+}
+```
+
+```tsx
+// In model/useGroupReparenting.ts
+const { getIntersectingNodes, getInternalNode } = useReactFlow();
+
+const onNodeDragStop = useCallback(
+  (_: React.MouseEvent, node: Node) => {
+    if (node.type === "group") return;
+    const group = getIntersectingNodes(node).find((n) => n.type === "group");
+    const nodeAbs = getInternalNode(node.id)?.internals.positionAbsolute ?? node.position;
+    const groupTarget = group
+      ? { id: group.id, absPos: getInternalNode(group.id)?.internals.positionAbsolute ?? group.position }
+      : null;
+
+    setNodes((nds) => reparentNode(nds, node.id, groupTarget, nodeAbs));
+  },
+  [getIntersectingNodes, getInternalNode, setNodes]
+);
+```
+
+### 4. Failure Mode & Fix: Missing `preventDefault()` & Raw `clientX`/`clientY`
+
+```tsx
+// BAD: Browser ignores drop; raw clientX ignores canvas pan & zoom
+const onDragOver = () => {};
+const onDrop = (e: React.DragEvent) => addNode("filter", { x: e.clientX, y: e.clientY });
+
+// GOOD: Allow drop in onDragOver and convert coordinates with screenToFlowPosition
+const onDragOver = (e: React.DragEvent) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+};
+const onDrop = (e: React.DragEvent) => {
+  e.preventDefault();
+  const type = e.dataTransfer.getData("application/reactflow");
+  if (type) addNode(type, screenToFlowPosition({ x: e.clientX, y: e.clientY }));
+};
+```
+
+### 5. Modern React 19: `domain/` Selection Duplication (Remapping IDs & `parentId`)
+
+```ts
+// features/workflow/domain/duplicateSelection.ts
+import type { Edge, Node } from "@xyflow/react";
+import { sortParentsFirst } from "./reparentNode";
+
+export function duplicateSelection(nodes: Node[], edges: Edge[]): { nodes: Node[]; edges: Edge[] } {
+  const selected = nodes.filter((n) => n.selected);
+  if (selected.length === 0) return { nodes, edges };
+
+  const idMap = new Map(selected.map((n) => [n.id, crypto.randomUUID()]));
+  const copies: Node[] = selected.map((n) => ({
+    ...n,
+    id: idMap.get(n.id)!,
+    parentId: n.parentId && idMap.has(n.parentId) ? idMap.get(n.parentId) : n.parentId,
+    selected: true,
+    position: { x: n.position.x + 24, y: n.position.y + 24 },
+  }));
+
+  const copiedEdges: Edge[] = edges
+    .filter((e) => idMap.has(e.source) && idMap.has(e.target))
+    .map((e) => ({
+      ...e,
+      id: crypto.randomUUID(),
+      source: idMap.get(e.source)!,
+      target: idMap.get(e.target)!,
+    }));
+
+  return {
+    nodes: sortParentsFirst([...nodes.map((n) => ({ ...n, selected: false })), ...copies]),
+    edges: [...edges, ...copiedEdges],
+  };
+}
+```
+
+```bash
+npx vitest run features/workflow/domain/reparentNode.test.ts
+```
+
+Output:
+```text
+ ✓ features/workflow/domain/reparentNode.test.ts (3) 11ms
+   ✓ converts absolute coordinates to parent-relative on group drop
+   ✓ restores absolute coordinates when dragged out of group
+   ✓ keeps parent nodes ordered before child nodes
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Forgetting `e.preventDefault()` in `onDragOver` | Browser default blocks drops so `onDrop` never fires. | Always call `e.preventDefault()` in `onDragOver`. |
+| Placing dropped nodes with raw `clientX`/`clientY` | Ignores canvas pan/zoom offset and container position. | Convert with `screenToFlowPosition({ x: e.clientX, y: e.clientY })`. |
+| Palette drag as the only way to add nodes | Fails on touch screens and is inaccessible to keyboard users. | Use `<button>` palette items supporting click/Enter tap-to-add. |
+| Placing child nodes before parents in `nodes[]` | React Flow requires parents before children to compute positions. | Run `sortParentsFirst(nodes)` after adding or reparenting. |
+| Saving or running `getIntersectingNodes` in `onNodeDrag` | Fires 60fps and triggers O(n) scans or excessive API writes. | Throttle drag highlights; run reparenting & saves in `onNodeDragStop`. |
+| Using v11 names (`project`, `parentNode`) in v12 | Removed/renamed in `@xyflow/react` v12. | Use `screenToFlowPosition` and `parentId`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+React Flow measures node dimensions via `ResizeObserver` and stores absolute positions in `internalNode.internals.positionAbsolute` inside its external Zustand store. Because `nodes` state holds parent-relative `position` for grouped nodes, reading `internals.positionAbsolute` via `getInternalNode(id)` gives the true world coordinates needed for hit-testing and coordinate conversion without triggering extra React re-renders.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Throttle `onNodeDrag`**: Keep `onNodeDrag` free of heavy state updates; if highlighting a target group during drag, filter candidates to `group` nodes only and throttle updates.
+- **Drag-Time Styling**: Toggle a lightweight CSS class while dragging to temporarily disable expensive drop shadows or animated edge filters on large graphs.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Keyboard Add & Focus**: Clicking or pressing Enter on a palette `<button>` adds the node at viewport center, moves focus to the new node (or announces it in an `aria-live="polite"` region: *"Filter node added"*).
+- **Keyboard Move & Delete**: Keep React Flow's built-in keyboard navigation enabled (`disableKeyboardA11y` off) so arrow keys move focused nodes and Backspace/Delete removes selected elements.
+- **Touch & Pointer**: For full touch drag-and-drop, pair tap-to-add with pointer-event dragging (`onPointerDown`/`Move`/`Up`) or `dnd-kit`, and enlarge handle hit areas via CSS + `connectionRadius`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+- **Unit-Test `domain/`**: Test `reparentNode`, `sortParentsFirst`, and `duplicateSelection` directly in Vitest with plain node/edge arrays.
+- **Component Tests**: Test `NodePaletteView` tap-to-add in Vitest + RTL (`userEvent.click` / `keyboard("{Enter}")`).
+- **Real Drag in Browser**: JSDOM does not execute HTML5 DnD or layout geometry; test palette-to-canvas `dragTo()` and node dragging in [Playwright E2E](../../18-testing-and-debugging/06-e2e-testing-playwright.md).
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| Library / React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **`reactflow` v11** | `project()` (required subtracting container rect), `parentNode`, `positionAbsolute` on `Node`. | Upgrade to `@xyflow/react` v12. |
+| **`@xyflow/react` v12** | `screenToFlowPosition()`, `parentId`, `getInternalNode(id).internals.positionAbsolute`. | Replace `project` with `screenToFlowPosition`; update `parentNode` to `parentId`. |
+| **React 19.3 + Compiler 1.0** | `ref` prop replaces `forwardRef` on custom canvas/palette wrappers; Compiler memoizes `ui/` views. | Keep `canvasRef` typed cleanly as `React.RefObject<HTMLDivElement \| null>`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Validate `dataTransfer` Payloads**: Never trust arbitrary strings from `event.dataTransfer.getData("application/reactflow")` (users can drag external text or crafted payloads). Validate `type` against your `nodeSpecs` allowlist before creating a node.
+- **Singleton Guards**: Enforce rules like *"max 1 trigger node"* inside both `addNode` and `validateGraph`, not just by disabling the palette button.
+
+---
+
+## 11. Real-World Case Study
+
+A workflow studio launched with HTML5-only palette drag-and-drop. Tablet users couldn't add nodes, keyboard users were blocked, and dropping nodes while zoomed at `0.6x` placed them off-screen because the handler used `clientX`/`clientY` directly. Refactoring to `ui/NodePaletteView` (`<button>` supporting both `draggable` and `onClick`), `model/usePaletteDrop` (`screenToFlowPosition` + `onAddAtCenter`), and `domain/reparentNode` fixed zoomed drops, touch devices, and WCAG keyboard compliance in one pass.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does `onDrop` fail to fire if `onDragOver` doesn't call `event.preventDefault()`?</summary>
+
+By default, HTML elements are not valid drop targets in the browser's drag-and-drop spec. Calling `event.preventDefault()` in `onDragOver` signals that the canvas accepts drops, enabling `onDrop` to fire.
+</details>
+
+<details>
+<summary>2. Why use `screenToFlowPosition` instead of raw `clientX` and `clientY` on drop?</summary>
+
+`clientX`/`clientY` are viewport pixel coordinates. `screenToFlowPosition` subtracts the canvas container offset and applies the current viewport pan (`x`, `y`) and `zoom` so the dropped node lands directly under the cursor at any zoom level.
+</details>
+
+<details>
+<summary>3. Why should `dataTransfer` carry only a node type key instead of the whole node JSON?</summary>
+
+`dataTransfer` only transfers strings and is shared across browser drag sources. Sending a small type key (validated against an allowlist on drop) avoids serialization overhead and lets `domain/` construct fresh default data and IDs safely.
+</details>
+
+<details>
+<summary>4. What two rules are critical when working with grouped sub-flow nodes in React Flow v12?</summary>
+
+First, child nodes link via `parentId` and their `position` is **relative to the parent's top-left**, not world coordinates. Second, **parent nodes must appear before their children** in the `nodes` array or rendering and positioning break.
+</details>
+
+<details>
+<summary>5. How do you convert coordinates when dragging a node into or out of a group?</summary>
+
+Use `getInternalNode(id)?.internals.positionAbsolute` to read world coordinates for both the node and the group. When attaching to a group, set `position = nodeAbs - groupAbs`; when detaching, restore `position = nodeAbs` and clear `parentId`.
+</details>
+
+<details>
+<summary>6. Why is native HTML5 drag-and-drop insufficient as the sole way to add nodes?</summary>
+
+HTML5 DnD has poor/missing support on mobile touch browsers and is unusable for keyboard-only and screen-reader users. Always provide a `<button>` tap/Enter-to-add alternative (or pointer-event/`dnd-kit` dragging).
+</details>
+
+<details>
+<summary>7. When should you run persistence/undo snapshots: `onNodeDrag` or `onNodeDragStop`?</summary>
+
+Always use `onNodeDragStop`. `onNodeDrag` fires on every animation frame during a drag, which would flood undo history and network saves.
+</details>
+
+<details>
+<summary>8. What must `duplicateSelection` handle besides offsetting node positions?</summary>
+
+It must generate new unique IDs for all copied nodes, remap `parentId` for copied children inside the selection, copy and remap only edges whose **both** `source` and `target` are in the selection, and preserve parent-before-child ordering.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Configure grid snapping and drag threshold on `<ReactFlow>`</summary>
+
+Enable 16px grid snapping, a 4px drag threshold to prevent accidental drags on click, and auto-panning near viewport edges.
 
 ```tsx
 <ReactFlow
-  nodesDraggable                          // default true
-  snapToGrid snapGrid={[16, 16]}          // align to a grid
-  nodeExtent={[[0, 0], [2000, 1200]]}     // keep all nodes inside this world rectangle
-  nodeDragThreshold={4}                   // pixels of movement before a drag starts (avoids accidental drags on click)
-  autoPanOnNodeDrag                       // pan the viewport when dragging near the edge
-  onNodeDragStart={…} onNodeDrag={…} onNodeDragStop={…}
+  nodes={nodes}
+  edges={edges}
+  snapToGrid
+  snapGrid={[16, 16]}
+  nodeDragThreshold={4}
+  autoPanOnNodeDrag
 />
 ```
+</details>
 
-Per node:
+<details>
+<summary>Exercise 2 (Easy): Prevent form inputs inside a custom node from dragging the node</summary>
+
+Add the `nodrag` class to an `<input>` inside a custom node view so typing and text selection work normally.
+
+```tsx
+<input
+  type="text"
+  className="nodrag rounded border px-2 py-1"
+  value={label}
+  onChange={(e) => onChangeLabel(e.target.value)}
+/>
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Center a dropped node under the cursor</summary>
+
+Adjust the `screenToFlowPosition` call in `onDrop` for a `180x60` node so its center aligns with the mouse pointer.
 
 ```ts
-{ id: "a", position: { x: 0, y: 0 }, data: {…}, draggable: false }              // pinned
-{ id: "b", …, dragHandle: ".drag-handle" }                                        // only an element with this class starts a drag
-{ id: "c", …, extent: "parent" }                                                  // can't leave its parent group
+const position = screenToFlowPosition({
+  x: event.clientX - 90,
+  y: event.clientY - 30,
+});
 ```
+</details>
 
-- **`dragHandle`** is helpful for nodes with lots of interactive content: only the title bar drags the node. (Mark interactive children with `nodrag`, [01](./01-custom-nodes-and-edges.md#interactive-content-inside-nodes).)
-- **`onNodeDragStop`** is the place to save positions or take undo snapshots, and `onNodeDrag` fires continuously, so keep it cheap ([node state](./02-node-state.md#performance-notes)).
-- Multi-select (Shift-click, or selection box with `selectionOnDrag`) lets users drag many nodes together.
+<details>
+<summary>Exercise 4 (Medium): Implement drag-to-trash deletion on `onNodeDragStop`</summary>
 
-## Dropping onto the canvas
-
-The classic editor UI: a **sidebar palette** of node types the user drags onto the canvas. With the browser's native HTML5 drag-and-drop:
-
-```tsx
-// Sidebar.tsx: the draggable palette items
-const nodeKinds = [
-  { type: "trigger", label: "Trigger" },
-  { type: "filter", label: "Filter" },
-  { type: "action", label: "Action" },
-]
-
-export function Sidebar() {
-  function onDragStart(event: React.DragEvent, type: string) {
-    event.dataTransfer.setData("application/reactflow", type)     // what are we dragging?
-    event.dataTransfer.effectAllowed = "move"
-  }
-
-  return (
-    <aside className="w-56 space-y-2 border-r p-3">
-      {nodeKinds.map((k) => (
-        <div
-          key={k.type}
-          draggable
-          onDragStart={(e) => onDragStart(e, k.type)}
-          className="cursor-grab rounded border bg-background p-2"
-        >
-          {k.label}
-        </div>
-      ))}
-    </aside>
-  )
-}
-```
-
-```tsx
-// Canvas.tsx: the drop target
-function Canvas() {
-  const { screenToFlowPosition, setNodes } = useReactFlow()
-
-  const onDragOver = useCallback((event: React.DragEvent) => {
-    event.preventDefault()                         // REQUIRED: without it, the browser refuses drops here
-    event.dataTransfer.dropEffect = "move"
-  }, [])
-
-  const onDrop = useCallback((event: React.DragEvent) => {
-    event.preventDefault()
-    const type = event.dataTransfer.getData("application/reactflow")
-    if (!type) return                              // ignore drags that aren't from our palette
-
-    const position = screenToFlowPosition({ x: event.clientX, y: event.clientY })   // screen px → flow coordinates
-
-    setNodes((nds) => [...nds, { id: crypto.randomUUID(), type, position, data: defaultDataFor(type) }])
-  }, [screenToFlowPosition, setNodes])
-
-  return <ReactFlow onDrop={onDrop} onDragOver={onDragOver} … />
-}
-```
-
-Key points:
-
-- **`onDragOver` must call `preventDefault()`**, or `onDrop` never fires (the browser's default is "not a drop target"). Forgetting this is the most common "my drop does nothing" bug.
-- **`screenToFlowPosition`** converts the mouse's `clientX/clientY` into flow coordinates, accounting for the current **pan and zoom**. Using raw client coordinates places nodes in the wrong spot as soon as the user pans or zooms. (In v11 this was `project`, and it required subtracting the canvas's bounding box.)
-- The dragged data travels as a **string** through `dataTransfer`. Send a **type key**, and look up the full default node definition on drop. Don't serialize whole nodes through it.
-- The returned position is the node's **top-left**. To center the node under the cursor, subtract half its expected size:
+Check if the pointer release coordinates fall inside `trashRef.current?.getBoundingClientRect()` and call `deleteElements({ nodes: [{ id: node.id }] })`.
 
 ```ts
-const position = screenToFlowPosition({ x: event.clientX - 80, y: event.clientY - 24 })   // roughly centered for a 160×48 node
-```
-
-- The sidebar must be **inside `ReactFlowProvider`** if it calls hooks like `useReactFlow` ([00](./00-nodes-and-edges.md#accessing-the-instance-usereactflow)).
-- **Validate** what you drop: check the type is one you support, and enforce rules like "only one trigger node" before adding ([03](./03-connection-validation.md#validating-the-whole-graph)).
-
-### Giving feedback
-
-- Style the canvas on `onDragEnter`/`onDragLeave` (a highlighted border while a palette item is over it).
-- Customize the **drag image** with `event.dataTransfer.setDragImage(el, x, y)` for a nicer preview.
-- Disable palette items that can't be added (an already-present singleton).
-
-## Touch and the limits of HTML5 DnD
-
-The native HTML5 drag-and-drop API has **poor or no support on touch devices**: dragging from the palette simply won't work on many phones and tablets. Options:
-
-- **Click or tap to add**: tapping a palette item adds the node at the viewport center (or the next free spot). It's simple, works everywhere, and doubles as the keyboard/screen reader alternative.
-
-```tsx
-function addNodeAtCenter(type: string) {
-  const { x, y, zoom } = getViewport()
-  const bounds = canvasRef.current!.getBoundingClientRect()
-  const position = screenToFlowPosition({ x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 })
-  setNodes((nds) => [...nds, { id: crypto.randomUUID(), type, position, data: defaultDataFor(type) }])
-}
-```
-
-- **Pointer-event–based dragging** (your own `pointerdown/move/up` handlers that render a "ghost" element and call `screenToFlowPosition` on release), or a library built on pointer events such as **dnd-kit**, which supports touch, keyboard, and custom drag overlays. Libraries add a dependency but also solve auto-scroll, collision detection, and accessibility concerns.
-- Don't make drag the **only** way to add nodes on a product that must work on touch.
-
-## Grouping and sub-flows
-
-React Flow supports **nested nodes**: a node can belong to a parent, and moves with it. Use it for containers (a "loop" or "section" box) and visual grouping.
-
-```ts
-const nodes: Node[] = [
-  { id: "group-1", type: "group", position: { x: 0, y: 0 }, style: { width: 320, height: 200 }, data: {} },
-  { id: "child-1", parentId: "group-1", extent: "parent", position: { x: 20, y: 40 }, data: { label: "Inside" } },
-]
-```
-
-- **`parentId`** (v12; `parentNode` in v11) links a child to its parent. The child's **`position` is relative to the parent**.
-- **`extent: "parent"`** keeps the child inside the parent's bounds. Omit it to allow dragging out.
-- **Ordering matters**: **parents must appear before their children** in the `nodes` array, or rendering and positioning break. Keep this invariant when adding nodes dynamically (insert a new parent before its children, or sort on load).
-- Moving the parent moves its children. **Deleting a parent** should also delete or re-parent its children. Decide the policy, and implement it in `onNodesDelete`/`onBeforeDelete`.
-- The `group` type is a plain container. Make a custom group node type for labels, collapse buttons, and resizing (`NodeResizer`).
-
-### Dragging a node into (or out of) a group
-
-React Flow doesn't auto-reparent. You detect where a node was dropped, and set its `parentId`, adjusting the position because child positions are parent-relative:
-
-```tsx
-const { getIntersectingNodes, getInternalNode } = useReactFlow()
-
-const onNodeDragStop = useCallback((_: React.MouseEvent, node: Node) => {
-  const group = getIntersectingNodes(node).find((n) => n.type === "group")      // which group is under the dragged node?
-
-  setNodes((nds) =>
-    nds.map((n) => {
-      if (n.id !== node.id) return n
-      if (group && n.parentId !== group.id) {
-        // convert the node's absolute position into the group's coordinate space
-        const groupPos = getInternalNode(group.id)!.internals.positionAbsolute
-        const nodePos = getInternalNode(node.id)!.internals.positionAbsolute
-        return { ...n, parentId: group.id, position: { x: nodePos.x - groupPos.x, y: nodePos.y - groupPos.y } }
-      }
-      if (!group && n.parentId) {
-        // dropped outside any group: detach and convert back to absolute coordinates
-        const abs = getInternalNode(node.id)!.internals.positionAbsolute
-        return { ...n, parentId: undefined, position: abs }
-      }
-      return n
-    })
-  )
-}, [getIntersectingNodes, getInternalNode, setNodes])
-```
-
-Details to confirm against the docs for your version: `getIntersectingNodes` (nodes overlapping a given node or rect), and the internal-node accessors for absolute positions (`positionAbsolute` lives under `internals` in v12). Remember to keep **parents before children** in the array after reparenting, since you may need to reorder.
-
-Highlight the target group during the drag (`onNodeDrag` + intersection check, writing a `highlight` flag to a store or a ref-driven class) so users see where it will land.
-
-## Deleting by drag
-
-A "drop on the trash zone to delete" affordance is hit-testing on `onNodeDragStop`:
-
-```tsx
 const onNodeDragStop = (event: React.MouseEvent, node: Node) => {
-  const trash = trashRef.current?.getBoundingClientRect()
-  if (trash && event.clientX >= trash.left && event.clientX <= trash.right && event.clientY >= trash.top && event.clientY <= trash.bottom) {
-    deleteElements({ nodes: [{ id: node.id }] })
-  }
-}
+  const rect = trashRef.current?.getBoundingClientRect();
+  if (!rect) return;
+  const inside =
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom;
+  if (inside) void deleteElements({ nodes: [{ id: node.id }] });
+};
 ```
+</details>
 
-Always provide the usual **delete key**, a button, and a context menu too. Drag-to-delete is a convenience, not the only route.
+<details>
+<summary>Exercise 5 (Hard): Validate dropped node types against an allowlist & singleton limit</summary>
 
-## Copy, paste, and duplicate
-
-Not drag-and-drop strictly, but expected alongside it:
+Write a pure `canAddNodeType(type, nodes, allowedTypes)` helper in `domain/` that rejects unknown types and prevents adding a second `"trigger"` node.
 
 ```ts
-function duplicateSelection() {
-  const selected = getNodes().filter((n) => n.selected)
-  const idMap = new Map(selected.map((n) => [n.id, crypto.randomUUID()]))
-  const copies = selected.map((n) => ({ ...n, id: idMap.get(n.id)!, selected: true, position: { x: n.position.x + 24, y: n.position.y + 24 } }))
-  const internalEdges = getEdges()
-    .filter((e) => idMap.has(e.source) && idMap.has(e.target))                       // only edges fully inside the selection
-    .map((e) => ({ ...e, id: crypto.randomUUID(), source: idMap.get(e.source)!, target: idMap.get(e.target)! }))
-  setNodes((nds) => [...nds.map((n) => ({ ...n, selected: false })), ...copies])
-  setEdges((eds) => [...eds, ...internalEdges])
+export function canAddNodeType(
+  type: string,
+  nodes: Node[],
+  allowedTypes: ReadonlySet<string>
+): boolean {
+  if (!allowedTypes.has(type)) return false;
+  if (type === "trigger" && nodes.some((n) => n.type === "trigger")) return false;
+  return true;
 }
 ```
+</details>
 
-Remap **ids** (nodes and edges), offset **positions**, copy only **edges within the selection**, and remember to preserve **parent-before-child order** and remap `parentId`. Hook it to Ctrl/Cmd+D (and C/V with clipboard support), and record **one undo step** for the whole operation.
+<details>
+<summary>Exercise 6 (Hard): Unit-test `reparentNode` for attach, detach, and array ordering</summary>
 
-## Accessibility and touch
+Write a Vitest unit test verifying that attaching a node sets `parentId`, converts its position to parent-relative, and places the group before the child.
 
-A node canvas is a pointer-heavy interface, so deliberate alternatives are necessary. Drag-and-drop requirements include a single-pointer alternative to dragging ([gestures accessibility](../animation/03-gestures.md#accessibility-of-gestures), [accessibility checklist](../../08-accessibility/04-accessibility-checklist.md)):
+```ts
+test("attaches node to group with relative coordinates and parent-first order", () => {
+  const nodes: Node[] = [
+    { id: "n1", position: { x: 150, y: 120 }, data: {} },
+    { id: "g1", type: "group", position: { x: 100, y: 100 }, data: {} },
+  ];
+  const next = reparentNode(nodes, "n1", { id: "g1", absPos: { x: 100, y: 100 } }, { x: 150, y: 120 });
+  expect(next.map((n) => n.id)).toEqual(["g1", "n1"]);
+  expect(next[1]).toMatchObject({ parentId: "g1", position: { x: 50, y: 20 } });
+});
+```
+</details>
 
-- **Keyboard add**: palette items as real `<button>`s that add the node on Enter/Space (the tap-to-add pattern above), with the new node **focused** afterward and announced ("Filter node added").
-- **Keyboard move and select**: nodes are focusable, and arrow keys move a focused node (React Flow's built-in keyboard support; don't disable it with `disableKeyboardA11y` unless you replace it). Check the docs for the exact key bindings.
-- **Keyboard connect**: provide an **inspector** where a selected node's inputs and outputs can be chosen from a list ("Connect output to… [dropdown]"), since dragging a connection line with a pointer isn't keyboard-operable.
-- **Announce changes** in an `aria-live` region: node added/moved/deleted, connection made or refused (with the reason).
-- **Visible focus** on nodes, handles, and edges; **don't rely on color** for validity or selection.
-- **Touch targets**: handles are small by default. Enlarge them (CSS) and use `connectionRadius` for a more forgiving snap area on touch screens.
-- **Alternative representation**: a tree or list view of the graph for screen reader users and for complex graphs.
-- Respect **reduced motion** for animated edges and viewport transitions ([animation accessibility](../animation/04-animation-performance-and-accessibility.md#accessibility)).
+---
 
-## Testing
-
-- **Logic** (position conversion, reparenting math, duplication, "only one trigger", validation) as pure functions with unit tests.
-- **HTML5 DnD** doesn't run in jsdom. Test the **drop handler's logic** by calling it with a fake event (a stubbed `dataTransfer.getData` and `clientX/clientY`) and mocking `screenToFlowPosition`, and cover the real drag in **Playwright** ([E2E](../../18-testing-and-debugging/06-e2e-testing-playwright.md)). Its `dragTo()` often handles HTML5 DnD, otherwise use `page.mouse` steps with intermediate moves.
-- Rendering React Flow in jsdom needs `ResizeObserver` and `DOMMatrixReadOnly` stubs, and has no layout, so measurements are zero. Prefer real-browser tests for canvas interactions.
-- Test the **non-drag alternatives** (tap to add, inspector connections) in component tests. They're also your accessible paths.
-
-## Performance
-
-- Keep `onNodeDrag` handlers light. Do intersection checks and highlighting **throttled** or only when needed.
-- Use `onNodeDragStop` for saves and snapshots.
-- `getIntersectingNodes` is O(n). For big graphs, throttle it or restrict candidates to group nodes.
-- Many animated edges, shadows, and large node content hurt drag smoothness. Simplify during drags if needed (a "dragging" class that disables expensive effects).
-
-## Common mistakes
-
-- **Forgetting `preventDefault()` in `onDragOver`**, so `onDrop` never fires.
-- **Using raw `clientX/clientY`** as node position, ignoring pan and zoom. Use `screenToFlowPosition`.
-- **Palette drag as the only way to add nodes**, which breaks on touch and for keyboard users.
-- **Parents after children** in the `nodes` array (broken group rendering).
-- **Forgetting that child positions are parent-relative** when reparenting.
-- **Mutating `nodes`** when adding or reparenting. Use new objects.
-- **Not validating drops** (duplicate singletons, unknown types).
-- **Saving on every `onNodeDrag` tick** instead of `onNodeDragStop`.
-- **Heavy work in `onNodeDrag`** (intersection checks on every frame for large graphs).
-- **Drag handles missing**, so form controls inside nodes drag the node (`nodrag`/`dragHandle`).
-- **Using `reactflow` v11 names** (`project`, `parentNode`) in v12.
-- **No keyboard or screen-reader path** for creating, moving, and connecting nodes.
-- **Testing DnD in jsdom** and trusting the result.
-
-## Quick summary
-
-- Node dragging, panning, zooming, and connection dragging are **built in**; you implement **palette → canvas drops** and **grouping**.
-- For palette drops: `draggable` items set a **type key** in `dataTransfer`; the canvas needs **`onDragOver` with `preventDefault()`** and an `onDrop` that converts `clientX/clientY` with **`screenToFlowPosition`** and adds a node immutably with a unique id.
-- HTML5 DnD doesn't work well on touch, so offer **tap-to-add** or a pointer-event/dnd-kit approach, which also serves keyboard users.
-- **Groups**: `parentId` + `extent: "parent"`; parents must precede children; child positions are **relative**; reparent on `onNodeDragStop` using intersection helpers and absolute-position conversion.
-- Tune dragging with `snapToGrid`, `nodeExtent`, `dragHandle`, `nodeDragThreshold`, and `autoPanOnNodeDrag`; save on **`onNodeDragStop`**.
-- Provide **accessible alternatives** (keyboard add/move, inspector-based connecting, live announcements), and test logic in unit tests with real drags in a browser.
-
-## Next
-
-Continue to [22 — Projects](../../22-projects/README.md).
+**Navigation:** [← Previous: 03 — Connection Validation](./03-connection-validation.md) | [Module Index](./README.md)

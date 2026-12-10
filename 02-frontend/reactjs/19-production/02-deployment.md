@@ -1,205 +1,370 @@
-# Deployment
+# Deployment & CDN Caching
 
-A built Vite SPA is just **static files**: HTML, JavaScript, CSS, and assets. Deploying means putting those files somewhere that serves them over HTTPS, with the right routing and caching rules. That's simpler than deploying a server, and it's why SPAs are cheap and fast to host. The details that matter are the rules *around* the files.
+- **Topic**: `19-production`
+- **React version**: React 19.3+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Vite 8.4 emits content-hashed chunks (`assets/*-[hash].js`) and an unhashed `index.html`, requiring split `Cache-Control` policies at the CDN/edge layer.
 
-> Hosting platforms change their config formats often. The **requirements** below are stable. For exact syntax, check your host's current docs.
+---
 
-## What a static host must do
+## 1. Concept Overview
 
-Any host serving your SPA needs to:
+A built Vite React SPA is static files: HTML, JS, CSS, and assets. Deploying it means serving those files over HTTPS with the right **routing**, **caching**, **security headers**, and **rollback** guarantees.
 
-1. **Serve `index.html` for unknown paths** (the SPA fallback), so deep links and refreshes work.
-2. **Cache hashed assets for a long time** and **never cache `index.html`** for long.
-3. **Serve over HTTPS**, with compression (Brotli/gzip).
-4. **Send security headers** ([security](./05-security.md#security-headers)).
-5. **Route `/api`** to your backend, or allow cross-origin calls ([below](#routing-the-api)).
-6. Let you **roll back** to a previous version.
+```mermaid
+flowchart LR
+    Browser["Browser Request"] --> CDN["CDN / Edge Host"]
+    CDN -->|"GET /assets/*.js"| Assets["200 OK (max-age=31536000, immutable)"]
+    CDN -->|"GET /assets/missing.js"| NotFound["404 Not Found (no HTML fallback)"]
+    CDN -->|"GET /projects/42"| Fallback["200 OK -> index.html (no-cache)"]
+    CDN -->|"GET /api/*"| Backend["Proxy to Backend API (same-origin)"]
+```
 
-Everything else (CDN, previews, custom domains) is a bonus that most modern hosts provide.
+In a layered React app, deployment affects how `api/` talks to the backend (same-origin `/api` proxy vs. CORS) and how `model/` recovers from stale chunk errors after a release by delegating to a `TelemetryPort` and rendering a presentational `ErrorFallbackView`.
 
-## Hosting options
+---
 
-| Option | Examples | Good for |
-|---|---|---|
-| **Static hosting / JAMstack platforms** | Netlify, Vercel, Cloudflare Pages, Firebase Hosting | Most SPAs: Git integration, preview deploys, CDN, HTTPS by default |
-| **Object storage + CDN** | S3 + CloudFront, GCS + Cloud CDN, Azure Blob + CDN | Full control, cheap at scale, infrastructure-as-code |
-| **GitHub Pages** | | Free hosting for docs, demos, and small projects (limited routing and header control) |
-| **Your own server** | Nginx/Caddy on a VM | Total control; you maintain it |
-| **Containers** | Docker on ECS/Cloud Run/Kubernetes | When you already run containers, or need a custom server ([Docker](./03-docker.md)) |
+## 2. Key Mechanics & Architecture
 
-For a typical SPA, a static platform with Git integration is the lowest-effort, lowest-risk path.
+Every static host or CDN serving a React SPA must satisfy six requirements:
+1. **SPA Fallback**: Return `index.html` (HTTP 200) for unknown routes, while returning real `404`s for missing `/assets/*` files so browsers don't parse HTML as JavaScript (`Unexpected token '<'`).
+2. **Split Caching**: `index.html` and `config.js` must use `Cache-Control: no-cache`, while hashed `/assets/*` use `public, max-age=31536000, immutable`.
+3. **Atomic Deploys & Old Asset Retention**: Switch `index.html` atomically, and keep previous release chunks briefly so open tabs don't crash mid-navigation.
+4. **HTTPS + Compression**: Enforce HTTPS with Brotli/gzip compression.
+5. **Same-Origin `/api` Proxy (Recommended)**: Eliminates CORS preflights and simplifies `HttpOnly; SameSite=Lax` cookies.
+6. **Instant Rollback**: Promote the previous immutable deploy without rebuilding.
 
-## SPA fallback routing
+### Technical Characteristics Table
 
-Client-side routing means `/projects/42` isn't a file on disk. On a **refresh** or when someone opens a shared link, the server receives a request for `/projects/42`, finds nothing, and returns a 404, unless you tell it to serve `index.html` instead ([React Router hosting note](../10-routing/00-react-router.md#hosting-the-spa-fallback)).
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Edge/CDN HTTP request-response lifecycle before React boots |
+| **Batching Semantics** | N/A — static asset delivery and HTTP cache validation |
+| **StrictMode Behavior** | N/A — production builds strip StrictMode; deep-link refreshes test real routing |
+| **React Compiler Impact** | Content hashes change when compiled output changes, automatically busting CDN caches |
 
-The rule: **if no static file matches, return `index.html` with status 200.** Real files (`/assets/…`, `/favicon.ico`) must still be served normally.
+---
 
-Examples (verify against your host's current docs):
+## 3. Real-World Code Examples
+
+### Basic: SPA Fallback Configurations
 
 ```text
-# Netlify: public/_redirects
-/*    /index.html   200
+# Netlify: public/_redirects (exclude /assets/ before fallback if needed)
+/assets/*  /404.html  404
+/*         /index.html  200
 ```
 
 ```json
 // Vercel: vercel.json
-{ "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }] }
-```
-
-```nginx
-# Nginx
-location / {
-  try_files $uri /index.html;
+{
+  "rewrites": [
+    { "source": "/((?!assets/).*)", "destination": "/index.html" }
+  ]
 }
 ```
 
-- **Cloudflare Pages** treats a project with no `404.html` as an SPA and falls back to `index.html` automatically.
-- **S3 + CloudFront**: S3 website hosting can serve an error document, but with CloudFront the usual setup is custom error responses mapping `403`/`404` to `/index.html` with status `200`.
-- **GitHub Pages** has no rewrite rules. The usual workaround is a `404.html` that redirects, or using a hash router (`/#/projects`).
-
-**Test it**: open a deep link directly, and refresh on a nested route. Do it on the *deployed* site, not just locally.
-
-A subtle consequence: with a blanket fallback, a request for a **missing asset** (a stale chunk URL) returns `index.html` (HTML) with a 200, and the browser then fails parsing it as JavaScript. That's the origin of confusing "Unexpected token `<`" and chunk-load errors after deploys ([chunk errors](../14-performance/03-code-splitting-and-lazy-loading.md#chunk-load-errors-and-deployments)). Configure the fallback to **exclude `/assets/`** (returning a true 404 there) where your host allows it.
-
-## Caching headers
-
-The standard SPA split ([network performance](../14-performance/06-network-performance.md#http-caching)):
-
-| Files | `Cache-Control` | Why |
-|---|---|---|
-| `/assets/*` (hashed JS/CSS/images) | `public, max-age=31536000, immutable` | Content hash changes whenever the content changes, so cache forever |
-| `index.html` | `no-cache` (or `max-age=0, must-revalidate`) | It references the current hashed files; users must always get the latest |
-| `config.js` / `config.json` (runtime config) | `no-cache` | Must reflect current configuration |
-| Un-hashed files in `public/` (favicon, fonts, `robots.txt`) | Moderate (hours to a day) | Not content-addressed, so can't be immutable |
-
-Most static platforms apply this pattern **by default** for hashed assets. Verify with the Network panel (look at `cache-control` on `index.html` and a JS file). Wrong caching causes the most infamous deployment bug: **users stuck on the old version** (HTML cached too long) or **broken pages** (HTML new, assets missing).
-
-## Environments
-
-A typical setup:
-
-| Environment | Purpose | Deploys from |
-|---|---|---|
-| **Preview** (per pull request) | Review a change in isolation | Every PR branch |
-| **Staging** | Production-like testing, QA, demos | `main` (automatic) |
-| **Production** | Real users | A release tag, or `main` after approval/checks |
-
-- Each environment has its own **API URL, keys, and config** ([env vars](./00-environment-variables.md)) and its own backend data. Never point staging at the production database.
-- **Preview deployments** (one URL per PR) are one of the best features of modern hosts: designers and reviewers click a link instead of checking out a branch. Make sure previews can't write to production data and aren't indexed by search engines (`X-Robots-Tag: noindex`).
-- Keep environments **as similar as possible**. Differences are where "works on staging" bugs hide.
-
-## The deploy flow
+### Realistic: Split Caching & Security Headers (`_headers`)
 
 ```text
-merge to main
-     │
-     ▼
-CI: lint → typecheck → test → build  ──► artifact (dist/)
-     │
-     ▼
-deploy artifact to staging  ──► smoke tests / e2e
-     │
-     ▼  (manual approval or automatic)
-deploy the SAME artifact to production ──► post-deploy checks ──► monitor
-```
+# Cloudflare Pages / Netlify: public/_headers
+/index.html
+  Cache-Control: no-cache, no-store, must-revalidate
 
-Automate every step ([CI/CD](./04-ci-cd.md)). Manual file copying is how production incidents start.
+/config.js
+  Cache-Control: no-cache, no-store, must-revalidate
 
-### Atomic deploys and old assets
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
 
-A good host switches to the new version **atomically** (all files at once), so no visitor sees a half-updated site. Also, **keep the previous version's assets available** for a while. Users with an open tab still have the *old* `index.html` and will request old hashed chunks when they navigate. If those files vanish, they get chunk errors. Platforms with immutable deploys (Netlify, Vercel, Cloudflare) handle this; with S3 or your own server, **don't delete old assets immediately**. Sweep ones older than N days.
-
-### Rollbacks
-
-Plan for failure **before** you need it:
-
-- Static platforms keep every deploy and let you **promote a previous one with one click or command**. That's usually the fastest rollback.
-- With your own pipeline, **redeploy the last known-good artifact** (don't "revert and rebuild" under pressure).
-- Keep **database/API compatibility**: a frontend rollback only works if the backend still supports the old frontend (and vice versa). Make API changes **backwards-compatible** and deploy in order (backend first for additive changes).
-- Rehearse rollbacks. A procedure you've never run is a guess.
-
-## Routing the API
-
-Your SPA calls an API. Two ways to arrange it:
-
-**Same origin (recommended):** serve the API under the same domain, such as `https://app.example.com/api/*`, by rewriting/proxying `/api` to the backend at the host or CDN:
-
-```text
-# Netlify
-/api/*  https://api.internal.example.com/:splat  200
-```
-
-Same-origin means **no CORS**, simple cookies (`SameSite=Lax`), and one TLS certificate. The frontend uses relative URLs (`/api/projects`), identical across environments ([API client](../11-api-integration/02-api-client.md), [dev proxy](./00-environment-variables.md#dev-proxy-avoiding-env-juggling-and-cors)).
-
-**Cross-origin:** the SPA at `app.example.com`, the API at `api.example.com`. This works, but requires **CORS** configuration on the server (specific allowed origins, credentials headers) and `credentials: "include"` for cookies ([fetch and CORS](../11-api-integration/00-fetch.md#headers-credentials-and-cors)). Cookies across *sites* (not just subdomains) need `SameSite=None; Secure`.
-
-## HTTPS, domains, and DNS
-
-- **HTTPS is mandatory** (service workers, many browser APIs, and user trust require it). Modern hosts provision certificates automatically.
-- Redirect HTTP → HTTPS, and add **HSTS** once you're sure ([security headers](./05-security.md#security-headers)).
-- Pick a **canonical domain** (`www` or apex) and redirect the other.
-- **DNS TTL**: lower it before a migration so changes propagate quickly, and raise it afterwards.
-- Set up **custom domain** certificates and renewals (automatic on most platforms, but monitor expiry).
-
-## Headers beyond caching
-
-Static hosts let you attach response headers (config file such as `_headers`, or platform settings):
-
-```text
 /*
-  Content-Security-Policy: default-src 'self'; …
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
-  Strict-Transport-Security: max-age=31536000
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
 ```
 
-Details and rationale in [05 — Security](./05-security.md#security-headers). Check the *deployed* responses (`curl -I https://yoursite.com`, or the Network panel), because misconfigured header files silently do nothing.
+### Edge Case: Handling Stale Chunk Errors Across Deploys (`domain/` + `model/` + `ui/`)
 
-## SEO and previews of a client-rendered app
+When a user keeps an old tab open across a deploy and clicks a lazy route, the old chunk might 404. Detect it cleanly in `domain/`, log via `TelemetryPort`, and render `ErrorFallbackView`:
 
-A pure SPA sends an empty HTML shell. Search engines often execute JavaScript, but social link previews (Slack, X, Facebook) and some crawlers **don't**. If SEO or link previews matter for public pages, consider **prerendering/SSG** those routes or SSR ([SSR](../15-concurrent-and-modern-react/07-server-components-and-ssr.md)). For authenticated apps, it rarely matters. Set sensible `<title>` and meta tags in `index.html` regardless, and a `robots.txt` (and `noindex` on staging and previews).
+```ts
+// src/features/deployment/domain/chunkError.ts (pure TS)
+export function isChunkLoadError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "ChunkLoadError" ||
+    /Failed to fetch dynamically imported module|Importing a module script failed/i.test(error.message)
+  );
+}
+```
 
-## After deploying
+```tsx
+// src/features/deployment/ui/ChunkReloadFallbackView.tsx (strictly presentational)
+export interface ChunkReloadFallbackViewProps {
+  readonly title: string;
+  readonly message: string;
+  readonly onReload: () => void;
+}
 
-- **Smoke test**: a handful of automated checks against the live URL (the app loads, login page renders, a key API call succeeds), via a small Playwright suite ([E2E](../18-testing-and-debugging/06-e2e-testing-playwright.md)) run as the last pipeline step.
-- **Mark the release** in your monitoring tool (release/version tag) so errors and performance changes can be tied to it ([06](./06-error-monitoring-and-logging.md#context-that-makes-errors-actionable), [07](./07-performance-monitoring.md)).
-- **Watch dashboards** for error rate and vitals for the first minutes/hours.
-- **Announce** deploys where your team will see them.
+export function ChunkReloadFallbackView({ title, message, onReload }: ChunkReloadFallbackViewProps) {
+  return (
+    <section role="alert" className="mx-auto max-w-md rounded-lg border p-6 text-center">
+      <h1 className="text-lg font-semibold">{title}</h1>
+      <p className="mt-2 text-sm text-slate-600">{message}</p>
+      <button type="button" onClick={onReload} className="mt-4 rounded bg-slate-900 px-4 py-2 text-white">
+        Reload Application
+      </button>
+    </section>
+  );
+}
+```
 
-## Reducing deploy risk
+### Failure Mode & Fix: HTML Cached Forever
 
-- **Small, frequent releases** beat big-bang launches. Smaller changes are easier to diagnose and roll back.
-- **Feature flags**: ship code dark and enable it gradually or per user ([env vars](./00-environment-variables.md#feature-flags)).
-- **Canary or gradual rollouts** where the platform supports it (a percentage of traffic gets the new version).
-- **Deploy outside peak hours** if rollback isn't instant, and **not before a weekend** unless you like pages.
-- **Backwards-compatible API changes** so frontend and backend can deploy independently.
+```text
+# Failure: index.html served with max-age=31536000
+# Users stay on yesterday's index.html -> requests deleted chunk -> "Unexpected token '<'"
+# Fix: Verify deployed headers with curl:
+curl -I https://app.example.com/
+# Output:
+# HTTP/2 200
+# cache-control: no-cache, no-store, must-revalidate
+# content-type: text/html; charset=utf-8
+```
 
-## Common mistakes
+### Modern React 19: Declarative `<meta>` for Preview Environments
 
-- **No SPA fallback**, so refresh and deep links return 404.
-- **Caching `index.html` for long**, so users never see the new version (or the opposite: no caching on hashed assets, so everything re-downloads).
-- **Deleting old assets right after deploy**, breaking open tabs with chunk errors.
-- **A blanket fallback that also serves HTML for missing JS/CSS**, producing confusing "Unexpected token `<`" errors.
-- **Wrong `base`/`basename`** for subpath deploys.
-- **Pointing staging or previews at production data.**
-- **Manual deploys** (drag-and-drop, FTP, `scp`) with no record or rollback.
-- **Different artifacts per environment** with no way to know what you tested is what you shipped.
-- **No rollback plan**, or one that fails because the backend isn't backwards-compatible.
-- **Cross-origin APIs without proper CORS/cookie settings**, found only after launch.
-- **Forgetting to `noindex` staging and preview sites.**
-- **Not checking the deployed headers**, assuming the config file worked.
-- **No post-deploy verification or release tagging.**
+```tsx
+// React 19 native metadata hoists <meta> to <head> automatically
+export function StagingRobotsMeta({ isPreview }: { readonly isPreview: boolean }) {
+  return isPreview ? <meta name="robots" content="noindex, nofollow" /> : null;
+}
+```
 
-## Quick summary
+---
 
-- A Vite SPA is static files, so deploy to a static host (Netlify/Vercel/Cloudflare/S3+CDN) or your own server.
-- Requirements: **SPA fallback to `index.html`**, **immutable caching for hashed assets / `no-cache` for `index.html`**, HTTPS + compression, security headers, API routing, rollback ability.
-- Prefer **same-origin** `/api` (proxy/rewrite) to avoid CORS and cookie headaches.
-- Use **preview → staging → production** environments with separate config and data; automate the flow and promote the same artifact where possible.
-- Deploy **atomically** and **keep old assets** briefly; plan and rehearse **rollbacks** (promote a previous deploy).
-- Smoke-test after deploy, tag the release in monitoring, and reduce risk with small releases and feature flags.
+## 4. Common Anti-Patterns & Gotchas
 
-## Next
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Caching `index.html` for hours/days | Browsers keep referencing old hashed JS chunks | Set `Cache-Control: no-cache` on `index.html` and `config.js` |
+| Blanket `/* -> /index.html` for `/assets/` | Missing JS returns HTML 200 -> `Unexpected token '<'` | Exclude `/assets/*` from the SPA fallback so missing chunks 404 |
+| Deleting old assets immediately | Open tabs fail when lazy-loading previous chunks | Retain previous release's `/assets/*` for 24–72 hours |
+| Rebuilding to roll back | Under pressure, `npm ci` or deps may drift | Promote the previous immutable artifact/deploy directly |
+| Indexing staging/preview URLs | Search engines crawl PR preview environments | Send `X-Robots-Tag: noindex` header on previews |
+| Putting `window.location.reload()` in `ui/` | Couples UI component to browser globals & loops | Keep reload orchestration in `model/` with a loop guard |
 
-[03 — Docker](./03-docker.md)
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+React's `React.lazy()` wraps dynamic `import()` promises inside `<Suspense>`. When a chunk fails to fetch after a deployment, the promise rejects and bubbles to the nearest Error Boundary fiber (`onCaughtError` in React 19's `createRoot`). Separating `isChunkLoadError` in `domain/` lets `model/` distinguish a stale deployment from a logic crash and offer a one-click reload without polluting `ui/`.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Immutable asset caching**: `max-age=31536000, immutable` eliminates conditional `304 Not Modified` round-trips on repeat visits.
+- **Same-origin `/api` proxy**: Removes CORS `OPTIONS` preflight latency on every `POST`/`PUT` request.
+- **Brotli + HTTP/2+**: Reduces Vite 8.4 Rolldown JS chunk transfer sizes by ~70–80%.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- `ChunkReloadFallbackView` uses `role="alert"` and a native `<button type="button">` so keyboard and screen-reader users can trigger a reload effortlessly.
+- Ensure every deep link updates `document.title` (via React 19 native `<title>`) and manages focus cleanly on route transitions.
+
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+// src/features/deployment/domain/chunkError.test.ts
+import { describe, expect, it } from "vitest";
+import { isChunkLoadError } from "./chunkError";
+
+describe("isChunkLoadError", () => {
+  it("detects Vite dynamic import failure", () => {
+    expect(isChunkLoadError(new Error("Failed to fetch dynamically imported module: /assets/x.js"))).toBe(true);
+  });
+
+  it("ignores standard type errors", () => {
+    expect(isChunkLoadError(new TypeError("Cannot read properties of null"))).toBe(false);
+  });
+});
+```
+
+Verify deployed routing and headers in CI after every deploy:
+```bash
+curl -sI https://staging.example.com/projects/42 | grep -iE "http/|cache-control"
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `react-helmet` for `<title>`/`<meta>`; hash routing common | Switch to BrowserRouter + host SPA fallback rules |
+| **React 18** | `<Suspense>` + `React.lazy` streaming/code-splitting | Add chunk-error boundary handling for lazy routes |
+| **React 19** | Native `<title>`/`<meta>` hoisting + `onCaughtError` root hook | Replace `react-helmet` with native `<meta>` and root hooks |
+
+---
+
+## 10. Security & Hardening
+
+- **Enforce HTTPS + HSTS**: Redirect HTTP -> HTTPS and verify `Strict-Transport-Security` once subdomains are ready.
+- **Verify headers on the live URL**: Run `curl -I` against production; misnamed `_headers` files fail silently.
+- **Same-origin cookies**: Proxying `/api` under the SPA domain enables `HttpOnly; Secure; SameSite=Lax` cookies without `SameSite=None` exposure (see [Authentication](../11-api-integration/03-authentication.md)).
+
+---
+
+## 11. Real-World Case Study
+
+After a Friday deployment, support received dozens of `SyntaxError: Unexpected token '<'` reports. Investigation showed the CDN rewrote `/assets/reports-88aa11.js` to `/index.html` (HTTP 200) after the old chunk was purged. Retaining previous release assets for 48 hours, excluding `/assets/*` from the SPA rewrite, and adding `ChunkReloadFallbackView` eliminated the incident class.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why do deep links return 404 on a freshly deployed React SPA?</summary>
+
+Routes like `/projects/42` are handled client-side by React Router and don't exist as files on disk. The host must be configured with an SPA fallback to serve `index.html` with HTTP 200 for unknown non-asset paths.
+</details>
+
+<details>
+<summary>2. What is the correct `Cache-Control` split for a Vite SPA?</summary>
+
+Serve `index.html` and `config.js` with `no-cache, no-store, must-revalidate`, and serve content-hashed `/assets/*` files with `public, max-age=31536000, immutable`.
+</details>
+
+<details>
+<summary>3. What causes `Unexpected token '<'` after a new deployment?</summary>
+
+A stale tab requests an old hashed JS chunk that was deleted; the host's blanket SPA fallback returns `index.html` (HTML starting with `<`) with status 200, and the browser tries to parse HTML as JavaScript.
+</details>
+
+<details>
+<summary>4. Why prefer a same-origin `/api` proxy over cross-origin API calls?</summary>
+
+Same-origin requests eliminate CORS preflight overhead, simplify `HttpOnly; SameSite=Lax` cookie authentication, and keep frontend API URLs identical (`/api`) across environments.
+</details>
+
+<details>
+<summary>5. Why shouldn't you roll back by reverting in Git and rebuilding?</summary>
+
+Rebuilding takes minutes and can fail or pull different transitive packages. Promoting the previous immutable deployment artifact restores service in seconds.
+</details>
+
+<details>
+<summary>6. How do you prevent search engines from indexing PR preview deployments?</summary>
+
+Return `X-Robots-Tag: noindex` in the preview environment's HTTP response headers and/or render `<meta name="robots" content="noindex, nofollow" />`.
+</details>
+
+<details>
+<summary>7. Why should you keep old release assets briefly after deploying?</summary>
+
+Users who already loaded `index.html` before the deploy will request old lazy-loaded chunks when they navigate. Keeping old assets for 24–72 hours prevents chunk-load errors.
+</details>
+
+<details>
+<summary>8. How do you verify deployment headers and routing after a release?</summary>
+
+Run `curl -I` on `/` (check `no-cache` and security headers), `/assets/index-*.js` (check `immutable`), a deep link (check 200), and a missing `/assets/nope.js` (check 404), plus Playwright smoke tests.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Write a `vercel.json` rewrite excluding `/assets/` from SPA fallback</summary>
+
+```json
+{
+  "rewrites": [
+    { "source": "/((?!assets/).*)", "destination": "/index.html" }
+  ]
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Write a `_headers` file for `index.html` and `/assets/*`</summary>
+
+```text
+/index.html
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Implement a sessionStorage-guarded reload helper in `model/`</summary>
+
+```ts
+export function reloadOnceForChunkError(storage: Storage = sessionStorage): boolean {
+  const key = "chunk_reload_attempted";
+  if (storage.getItem(key)) return false;
+  storage.setItem(key, "1");
+  window.location.reload();
+  return true;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Write a Vitest test for `ChunkReloadFallbackView`</summary>
+
+```tsx
+import { fireEvent, render, screen } from "@testing-library/react";
+import { vi } from "vitest";
+import { ChunkReloadFallbackView } from "./ChunkReloadFallbackView";
+
+test("calls onReload when button is clicked", () => {
+  const onReload = vi.fn();
+  render(<ChunkReloadFallbackView title="Update Available" message="Please reload." onReload={onReload} />);
+  fireEvent.click(screen.getByRole("button", { name: /reload/i }));
+  expect(onReload).toHaveBeenCalledOnce();
+});
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Write a Node smoke-check script verifying `Cache-Control` headers</summary>
+
+```ts
+const res = await fetch("https://staging.example.com/");
+const cc = res.headers.get("cache-control") ?? "";
+if (!cc.includes("no-cache")) {
+  throw new Error(`Expected no-cache on index.html, got: ${cc}`);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Model a `NavigationPort` interface for test-friendly reloads in `model/`</summary>
+
+```ts
+export interface NavigationPort {
+  reload(): void;
+}
+
+export function handleChunkRecovery(nav: NavigationPort, error: unknown, isChunk: (e: unknown) => boolean) {
+  if (isChunk(error)) {
+    nav.reload();
+    return true;
+  }
+  return false;
+}
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 01 — Build](./01-build.md) | [Module Index](./README.md) | [Next: 03 — Docker →](./03-docker.md)

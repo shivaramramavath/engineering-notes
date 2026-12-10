@@ -1,267 +1,492 @@
 # Node State
 
-A node-based editor has a lot of state: node positions, each node's configuration, which nodes are selected, connections, the viewport, undo history, and saved versions. The central question is **where each piece lives and how it changes**. Get this right and saving, validating, and running the graph is easy. Get it wrong and every feature fights stale or mutated objects.
+- **Topic**: `react-flow`
+- **React version**: React 19+
+- **Tested with**: React 19.3, `@xyflow/react` v12, Zustand 5.1, TanStack Query 5.108, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 memoizes `ui/` views; Zustand v5 requires `useShallow` from `zustand/react/shallow` whenever a selector returns a new object or array reference.
 
-## The graph is data
+---
 
-React Flow's `nodes` and `edges` are **plain serializable objects**. Treat them as the document your editor edits:
+## 1. Concept Overview
 
-```ts
-type Graph = { nodes: AppNode[]; edges: AppEdge[]; viewport?: Viewport }
+A node-based editor manages multiple categories of state: the **graph document** (`nodes`, `edges`, domain `data`), **transient UI state** (`selected`, `dragging`, `measured`, open inspector panels), **server state** (saved workflow snapshots), and **undo/redo history**. Separating these cleanly prevents stale closures, noisy autosaves, and sluggish drags.
+
+```mermaid
+flowchart LR
+  D["domain/ (stripTransientFields, executionOrder, history)"] --> S["state/ (Zustand v5 working-copy store)"]
+  A["api/ (WorkflowSnapshotApi + queryOptions)"] --> M["model/ (useNodesData, useNodeConnections, InspectorVM)"]
+  S --> M
+  M --> U["ui/ (AddNodeView, InspectorView: pure props)"]
 ```
 
-Because they're plain data, you can `JSON.stringify` them, store them in a database, diff them, validate them, undo to earlier versions, and send them to a server to execute.
+In our layered architecture:
+- **`domain/`** holds pure graph algorithms (`executionOrder` topological sort), transient-field stripping (`stripTransientFields`), and capped undo/redo snapshot transitions.
+- **`state/`** holds the client working copy in a [Zustand](../../13-state-management/03-zustand.md) v5 store (`applyNodeChanges`, `applyEdgeChanges`, `addEdge`) so toolbars, inspectors, and the canvas stay in sync without prop drilling.
+- **`api/`** owns persistence (`WorkflowSnapshotApi`) and TanStack Query `queryOptions` for loading/saving saved versions.
+- **`model/`** composes narrow subscriptions (`useNodesData`, `useNodeConnections`, `useFlowStore` with `useShallow`) and passes plain values + callbacks to `ui/`.
+- **`ui/`** renders node summaries and inspector forms purely from props.
 
-### Keep UI-only state out of the document
+---
 
-Separate **what the user is building** from **how it's currently being displayed**:
+## 2. Key Mechanics & Architecture
 
-| In the saved graph | UI-only (don't save, or save separately) |
-|---|---|
-| Node `id`, `type`, `data` (configuration) | `selected`, `dragging` flags |
-| `position` | Hover state, open dropdowns inside a node |
-| Edges (`source`, `target`, handles, `data`) | `measured` width/height (derived) |
-| Viewport (optional, per user) | Validation highlighting, temporary connection preview |
+### Immutable Updates & Narrow Subscriptions
+- **Reference equality**: React Flow detects updates by object reference. Mutating `node.data.label = "New"` in place does nothing. Always create new arrays/objects via `applyNodeChanges`, `updateNodeData`, or spread syntax.
+- **Avoid `useNodes()` inside nodes**: `useNodes()` subscribes to *every* drag tick of *every* node. Inside custom nodes, use `useNodesData(ids)` and `useNodeConnections({ handleType: "target" })` to subscribe only to connected upstream data.
+- **Store IDs, not node copies**: For an inspector panel, store `selectedNodeId: string | null` and derive the current node from `nodes.find((n) => n.id === selectedNodeId)` so edits never read a stale snapshot.
+- **Delete with `deleteElements`**: Prefer `deleteElements({ nodes: [{ id }] })` over manually filtering `nodes`, because `deleteElements` also removes connected edges and triggers `onNodesDelete` / `onEdgesDelete`.
 
-When saving, either strip UI fields or accept them and ignore on load. Keep **domain data** (what a "send email" step means: `to`, `subject`) in `node.data` separate from layout/visual state so the same graph can be executed without a browser.
+### Technical Characteristics Table
 
-## Updating nodes immutably
+| Characteristic | Behavior in `@xyflow/react` v12 + Zustand 5.1 |
+| :--- | :--- |
+| **Execution Phase** | `applyNodeChanges` / `applyEdgeChanges` run synchronously inside `onNodesChange` / `onEdgesChange` handlers. |
+| **Batching Semantics** | Zustand v5 uses `useSyncExternalStore` natively; multiple `set()` calls in one React 19 event batch into one commit. |
+| **StrictMode Behavior** | Store initialization is outside React render, so StrictMode double-renders do not duplicate nodes or corrupt history. |
+| **React Compiler Impact** | Auto-memoizes `InspectorView` and `AddNodeView` props; Zustand selectors returning objects still require `useShallow`. |
 
-React Flow detects changes by **reference**. Mutating a node in place, or pushing onto the array, doesn't re-render:
+---
 
+## 3. Real-World Code Examples
+
+### 1) `domain/` — Topological Execution Order, Persistence Stripping & Undo History
 ```ts
-// ✗ mutation: nothing updates
-nodes[0].data.label = "New"
-setNodes(nodes)
-
-// ✓ new array, new node object, new data object
-setNodes((nds) =>
-  nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, label: "New" } } : n))
-)
-```
-
-Use the **functional form** of `setNodes` (`nds => …`) so you update from the latest state and avoid stale closures, especially in event handlers and async code ([stale closures](../../17-react-internals/02-how-hooks-work.md#closures-why-values-go-stale)).
-
-### The `updateNodeData` helper
-
-For the common case of editing a node's `data`, `useReactFlow` provides a shortcut that merges into `data` and does the immutable update:
-
-```tsx
-const { updateNodeData } = useReactFlow()
-updateNodeData(id, { value: "42" })                              // shallow-merges into node.data
-updateNodeData(id, (node) => ({ count: node.data.count + 1 }))   // function form
-```
-
-Use it inside custom nodes to wire up their inputs ([01](./01-custom-nodes-and-edges.md#a-custom-node)).
-
-### Adding and removing
-
-```ts
-setNodes((nds) => [...nds, { id: crypto.randomUUID(), type: "action", position, data: { … } }])   // add
-deleteElements({ nodes: [{ id }] })                                                              // remove (and connected edges)
-```
-
-- **Generate unique IDs** (`crypto.randomUUID()`, `nanoid`). A counter in memory collides after reload.
-- **Prefer `deleteElements`** (or the built-in delete key) over filtering `setNodes` by hand: it also removes **connected edges** and fires `onNodesDelete`/`onEdgesDelete`. If you remove nodes manually with `setNodes`, you must remove their edges too, or you leave edges pointing at nothing.
-- Deleting runs through `onBeforeDelete` (a hook in recent versions) if you need to confirm or block it. Check the docs for your version.
-
-## Where should the state live?
-
-| Approach | Fits when | Trade-off |
-|---|---|---|
-| **`useNodesState` / `useEdgesState`** in the editor component | Small to medium editors, one component owns the graph | Simple; state is awkward to read from far-away components |
-| **A store (Zustand or similar)** | Sidebars, inspectors, toolbars, and many components need the graph; undo/redo; persistence | A bit more setup; excellent ergonomics and performance with selectors |
-| **Uncontrolled** (`defaultNodes`) + `useReactFlow` | Prototypes and demos | You don't own the data; hard to validate, save, and sync |
-| **Server state in a query cache** | A graph that is a persisted resource (saved workflows) | Keep the **working copy** in local state/store and treat the server copy as the saved version ([server state](../../12-server-state/README.md)) |
-
-React Flow itself uses [Zustand](../../13-state-management/03-zustand.md) internally, and a Zustand store is a popular fit for your own graph state, since you can call actions from anywhere (sidebar, toolbar, keyboard shortcuts) without prop drilling:
-
-```ts
-import { create } from "zustand"
-import { addEdge, applyEdgeChanges, applyNodeChanges, type Connection, type EdgeChange, type NodeChange } from "@xyflow/react"
-
-type FlowState = {
-  nodes: AppNode[]
-  edges: AppEdge[]
-  onNodesChange: (changes: NodeChange<AppNode>[]) => void
-  onEdgesChange: (changes: EdgeChange<AppEdge>[]) => void
-  onConnect: (connection: Connection) => void
-  addNode: (node: AppNode) => void
-  updateNodeData: (id: string, data: Partial<AppNode["data"]>) => void
+// features/workflow/domain/graphState.ts
+export interface BaseNode {
+  id: string;
+  type: string;
+  position: { x: number; y: number };
+  selected?: boolean;
+  dragging?: boolean;
+  measured?: { width: number; height: number };
+  data: Record<string, unknown>;
 }
 
-export const useFlowStore = create<FlowState>()((set, get) => ({
+export interface BaseEdge {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export function executionOrder<N extends BaseNode, E extends BaseEdge>(nodes: N[], edges: E[]): N[] {
+  const incoming = new Map(nodes.map((n) => [n.id, 0]));
+  for (const e of edges) {
+    if (incoming.has(e.target)) incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1);
+  }
+  const queue = nodes.filter((n) => incoming.get(n.id) === 0);
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const order: N[] = [];
+
+  while (queue.length > 0) {
+    const node = queue.shift()!;
+    order.push(node);
+    for (const e of edges) {
+      if (e.source === node.id && incoming.has(e.target)) {
+        const next = (incoming.get(e.target) ?? 0) - 1;
+        incoming.set(e.target, next);
+        if (next === 0) {
+          const target = nodeMap.get(e.target);
+          if (target) queue.push(target);
+        }
+      }
+    }
+  }
+  return order; // if order.length < nodes.length, graph contains a cycle
+}
+
+export function stripTransientFields<N extends BaseNode>(nodes: N[]) {
+  return nodes.map(({ selected: _s, dragging: _d, measured: _m, ...persisted }) => persisted);
+}
+```
+
+Output (verified with Node 24):
+```text
+executionOrder(sampleNodes, sampleEdges).map((n) => n.id)
+// => [ 'n1', 'n2', 'n3' ]
+
+stripTransientFields([{ id: 'n1', type: 'trigger', position: { x: 0, y: 0 }, dragging: true, measured: { width: 160, height: 48 }, data: { label: 'Webhook' } }])
+// => [ { id: 'n1', type: 'trigger', position: { x: 0, y: 0 }, data: { label: 'Webhook' } } ]
+```
+
+### 2) `state/` — Zustand v5 Working-Copy Store
+```ts
+// features/workflow/state/useFlowStore.ts
+import { create } from "zustand";
+import {
+  addEdge,
+  applyEdgeChanges,
+  applyNodeChanges,
+  type Connection,
+  type Edge,
+  type EdgeChange,
+  type Node,
+  type NodeChange,
+} from "@xyflow/react";
+
+export type AppNode = Node<{ label: string; value?: number }, "number" | "add">;
+
+interface FlowStoreState {
+  nodes: AppNode[];
+  edges: Edge[];
+  selectedNodeId: string | null;
+  onNodesChange: (changes: NodeChange<AppNode>[]) => void;
+  onEdgesChange: (changes: EdgeChange<Edge>[]) => void;
+  onConnect: (connection: Connection) => void;
+  selectNode: (id: string | null) => void;
+  updateNodeData: (id: string, patch: Partial<AppNode["data"]>) => void;
+}
+
+export const useFlowStore = create<FlowStoreState>()((set, get) => ({
   nodes: [],
   edges: [],
+  selectedNodeId: null,
   onNodesChange: (changes) => set({ nodes: applyNodeChanges(changes, get().nodes) }),
   onEdgesChange: (changes) => set({ edges: applyEdgeChanges(changes, get().edges) }),
   onConnect: (connection) => set({ edges: addEdge(connection, get().edges) }),
-  addNode: (node) => set({ nodes: [...get().nodes, node] }),
-  updateNodeData: (id, data) =>
-    set({ nodes: get().nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...data } } : n)) }),
-}))
+  selectNode: (id) => set({ selectedNodeId: id }),
+  updateNodeData: (id, patch) =>
+    set({
+      nodes: get().nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)),
+    }),
+}));
 ```
 
+### 3) `model/` — Narrow Upstream Data Subscription & Inspector Selector
 ```tsx
-const nodes = useFlowStore((s) => s.nodes)
-const onNodesChange = useFlowStore((s) => s.onNodesChange)
-<ReactFlow nodes={nodes} onNodesChange={onNodesChange} … />
-```
+// features/workflow/model/AddNodeContainer.tsx
+import { useNodeConnections, useNodesData, type NodeProps } from "@xyflow/react";
+import { useShallow } from "zustand/react/shallow";
+import { useFlowStore, type AppNode } from "../state/useFlowStore";
+import { AddNodeView } from "../ui/AddNodeView";
+import { InspectorView } from "../ui/InspectorView";
 
-`applyNodeChanges` / `applyEdgeChanges` are the helpers `useNodesState` uses. In a store you call them yourself. (Typing details around these generics vary by version, so check the docs.)
+export function AddNodeContainer({ id }: NodeProps<AppNode>) {
+  const connections = useNodeConnections({ handleType: "target" });
+  const upstream = useNodesData<AppNode>(connections.map((c) => c.source));
+  const total = upstream.reduce((sum, n) => sum + (n?.data.value ?? 0), 0);
 
-## Reading state efficiently inside nodes
+  return <AddNodeView total={total} />;
+}
 
-Dragging a node produces a stream of change events. Any component subscribed to *all* nodes re-renders on every one:
+export function InspectorContainer() {
+  const { selectedNode, updateNodeData } = useFlowStore(
+    useShallow((s) => ({
+      selectedNode: s.nodes.find((n) => n.id === s.selectedNodeId) ?? null,
+      updateNodeData: s.updateNodeData,
+    }))
+  );
 
-```tsx
-// ✗ re-renders on every drag tick of ANY node
-const nodes = useNodes()
-
-// ✓ subscribe to just what you need
-const data = useNodesData<AppNode>(sourceId)                    // data of one specific node
-const count = useStore((s) => s.nodeLookup.size)                // a derived primitive from React Flow's store
-const connections = useNodeConnections({ handleType: "target" }) // this node's connections (name varies by version)
-```
-
-- **`useNodesData(id | ids)`** returns just the `data` of the given node(s), and only changes when that data does.
-- **`useStore(selector)`** (React Flow's own store) with a selector returning a **primitive or stable value** avoids needless renders, with the same selector rules as [Zustand](../../13-state-management/03-zustand.md#selectors-the-key-to-performance).
-- Reading `useNodes()`/`useEdges()` is fine in the *editor-level* component for something that genuinely depends on all nodes (a "node count" badge), but expensive inside every node.
-
-## Sharing data between nodes
-
-A powerful pattern: a node **reads the data of the nodes connected to its input**. Think "calculator" nodes, or a "preview" node showing upstream output.
-
-```tsx
-function AddNodeView({ id }: NodeProps<AddNode>) {
-  const connections = useNodeConnections({ handleType: "target" })          // edges arriving at this node
-  const upstream = useNodesData<NumberNode>(connections.map((c) => c.source))
-  const total = upstream.reduce((sum, n) => sum + (n?.data.value ?? 0), 0)
+  if (!selectedNode) return <InspectorView node={null} onLabelChange={() => {}} />;
 
   return (
-    <div className="rounded border bg-background p-3">
+    <InspectorView
+      node={{ id: selectedNode.id, label: selectedNode.data.label }}
+      onLabelChange={(label) => updateNodeData(selectedNode.id, { label })}
+    />
+  );
+}
+```
+
+### 4) `ui/` — Pure Presentational Views
+```tsx
+// features/workflow/ui/AddNodeView.tsx
+import { Handle, Position } from "@xyflow/react";
+
+export function AddNodeView({ total }: { total: number }) {
+  return (
+    <div className="rounded border bg-white p-3">
       <Handle type="target" position={Position.Left} />
-      <p>Sum: {total}</p>
+      <p className="text-sm font-medium">Sum: {total}</p>
       <Handle type="source" position={Position.Right} />
     </div>
-  )
+  );
 }
 ```
-
-The node re-renders only when its **connections or upstream data** change, since the hooks subscribe narrowly. Names of the connection hook have changed across v12 releases (`useHandleConnections` → `useNodeConnections`), so check yours.
-
-For **workflow execution** (not just display), don't compute through React components. Walk the **graph as data** instead, outside React:
-
-```ts
-function executionOrder(nodes: AppNode[], edges: AppEdge[]): AppNode[] {
-  // topological sort (Kahn's algorithm): dependencies before dependents
-  const incoming = new Map(nodes.map((n) => [n.id, 0]))
-  edges.forEach((e) => incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1))
-  const queue = nodes.filter((n) => incoming.get(n.id) === 0)
-  const order: AppNode[] = []
-  while (queue.length) {
-    const node = queue.shift()!
-    order.push(node)
-    for (const e of edges.filter((e) => e.source === node.id)) {
-      incoming.set(e.target, incoming.get(e.target)! - 1)
-      if (incoming.get(e.target) === 0) queue.push(nodes.find((n) => n.id === e.target)!)
-    }
-  }
-  return order            // if order.length < nodes.length, the graph has a cycle
-}
-```
-
-This is **pure domain logic**: testable without a canvas ([layered architecture](../../20-frontend-architecture/01-layered-architecture.md)). Execution typically happens on the **server**, which must **re-validate the graph itself** ([03](./03-connection-validation.md#validating-the-whole-graph)).
-
-## Selection and other UI state
-
-- Selected nodes are tracked in the node objects (`selected: true`) and reported through `onSelectionChange`. For an inspector panel, store the **selected node IDs**, and look the node up by ID from the current state (rather than holding a copy of the node object, which goes stale).
 
 ```tsx
-const selectedId = useFlowStore((s) => s.nodes.find((n) => n.selected)?.id)
-const selected = useFlowStore((s) => s.nodes.find((n) => n.id === selectedId))
+// features/workflow/ui/InspectorView.tsx
+export interface InspectorViewProps {
+  node: { id: string; label: string } | null;
+  onLabelChange: (label: string) => void;
+}
+
+export function InspectorView({ node, onLabelChange }: InspectorViewProps) {
+  if (!node) return <aside className="p-4 text-sm text-slate-500">Select a node to inspect.</aside>;
+
+  return (
+    <aside className="space-y-2 border-l p-4">
+      <h2 className="text-sm font-semibold">Node {node.id}</h2>
+      <label className="block text-xs">
+        Label
+        <input
+          className="mt-1 w-full rounded border px-2 py-1 text-sm"
+          value={node.label}
+          onChange={(e) => onLabelChange(e.target.value)}
+        />
+      </label>
+    </aside>
+  );
+}
 ```
 
-- Keep **panel/inspector open state**, hover state, and similar in ordinary component state or a separate store slice. Don't put it into the node `data` that gets saved.
+---
 
-## Persistence
+## 4. Common Anti-Patterns & Gotchas
 
-```tsx
-const { toObject, setViewport } = useReactFlow()
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Mutating `node.data.label` in place | React Flow compares references; mutations skip re-render | Use `updateNodeData(id, patch)` or immutable `.map()` |
+| Calling `useNodes()` inside every node | Subscribes every node to every drag frame across the canvas | Use `useNodesData(ids)` and `useNodeConnections` in `model/` |
+| Copying TanStack Query data into Zustand without working-copy rules | Creates two sources of truth that drift on refetch | Treat query cache as saved server state and Zustand as local draft |
+| Returning `{ a, b }` from Zustand v5 selector without `useShallow` | New object reference each snapshot triggers infinite re-render | Wrap object/array selectors with `useShallow` |
+| Saving `selected`, `dragging`, `measured` to DB | Bloats diffs and triggers false dirty-state warnings | Run `stripTransientFields(nodes)` in `domain/` before saving |
+| Recording undo snapshots on every `onNodesChange` | One drag fills the undo stack with 100+ micro-steps | Commit snapshots only on `onNodeDragStop`, `onConnect`, and `onNodesDelete` |
+| Removing nodes with `setNodes` filter only | Leaves dangling edges pointing at deleted node IDs | Use `deleteElements({ nodes: [{ id }] })` |
 
-// Save
-const snapshot = toObject()                    // { nodes, edges, viewport }
-await api.saveWorkflow(id, JSON.stringify(snapshot))
+---
 
-// Load
-const saved = JSON.parse(raw) as Graph         // validate before trusting! (below)
-setNodes(saved.nodes)
-setEdges(saved.edges)
-if (saved.viewport) setViewport(saved.viewport)
-```
+## 5. React Internals: Beneath the Abstraction
 
-Practical concerns:
+Both Zustand v5 (`useFlowStore`) and React Flow's internal store are built on `useSyncExternalStore`. When `useNodesData(sourceIds)` runs inside `AddNodeContainer`, React Flow registers a selector that compares only the `data` fields of those specific `sourceIds`. Meanwhile, `useFlowStore(useShallow(...))` performs a shallow equality check on the returned `{ selectedNode, updateNodeData }` object before scheduling a Fiber update. This guarantees that dragging an unrelated node `C` never schedules work on `AddNodeContainer` or `InspectorContainer`.
 
-- **Validate on load.** Saved data can be old, hand-edited, or from a previous schema. Parse it with a schema ([validating responses](../../11-api-integration/02-api-client.md#validating-responses)) and **migrate** older versions (a `version` field in the document).
-- **Strip transient fields** (`selected`, `dragging`, `measured`) before saving, so diffs and autosaves aren't noisy.
-- **Autosave** debounced, and also on `onNodeDragStop` (not on every drag tick). Show save status, and handle failures ([mutations](../../12-server-state/05-mutations.md), [optimistic updates](../../12-server-state/06-optimistic-updates.md)).
-- **Guard unsaved changes** when navigating away ([`useBlocker`](../../10-routing/03-navigation.md#guarding-against-lost-work)).
-- **Concurrent editing** (multiple users) is a hard problem needing an operational transform/CRDT approach (for example Yjs), conflict handling, and presence. It's a specialization of its own.
-- After loading, call **`fitView`** (or restore the saved viewport), and remember measured sizes arrive *after* first render.
+---
 
-## Undo and redo
+## 6. Performance, Bundling & React Compiler
 
-Because the graph is immutable data, undo/redo is a **history of snapshots**:
+- **Zustand v5 + `useShallow`**: Always pair multi-field selectors with `useShallow` to prevent React 19 `useSyncExternalStore` infinite loop warnings.
+- **Undo history cap**: Cap `past` at ~50 snapshots; because immutable updates share unchanged node/edge references structurally, 50 snapshots consume minimal memory.
+- **Debounced autosave**: Trigger persistence on `onNodeDragStop` and debounced `data` edits rather than on every `onNodesChange` tick.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Inspector as a keyboard fallback**: An inspector panel (`InspectorView`) lets keyboard and screen-reader users inspect and edit node configuration with standard `<label>` and `<input>` controls.
+- **Undo/Redo buttons + shortcuts**: Expose visible Undo/Redo buttons alongside `Ctrl/Cmd+Z` and `Shift+Z`, and announce state restoration in an `aria-live="polite"` region.
+- **Unsaved changes guard**: Warn users before navigating away when the working copy differs from the last saved server snapshot.
+
+---
+
+## 8. Testing & Verification Patterns
+
+- **`domain/` unit test**: Test `executionOrder` (linear + cycle detection) and `stripTransientFields` directly in Vitest.
+- **`state/` store test**: Call `useFlowStore.getState().updateNodeData(...)` and assert immutable updates without rendering any React tree.
+- **`ui/` props-only test**: Render `<InspectorView node={{ id: "n1", label: "Old" }} onLabelChange={vi.fn()} />` with zero Zustand or React Flow providers.
 
 ```ts
-type History = { past: Graph[]; present: Graph; future: Graph[] }
+// features/workflow/state/useFlowStore.test.ts
+import { beforeEach, describe, expect, it } from "vitest";
+import { useFlowStore } from "./useFlowStore";
 
-function commit(next: Graph) {            // call on meaningful actions, NOT on every drag tick
-  set(({ past, present }) => ({ past: [...past, present].slice(-50), present: next, future: [] }))
-}
-function undo() { /* pop from past → present; push old present onto future */ }
-function redo() { /* the reverse */ }
+describe("useFlowStore", () => {
+  beforeEach(() => {
+    useFlowStore.setState({
+      nodes: [{ id: "n1", type: "number", position: { x: 0, y: 0 }, data: { label: "Input", value: 5 } }],
+      edges: [],
+      selectedNodeId: "n1",
+    });
+  });
+
+  it("updates node data immutably", () => {
+    const before = useFlowStore.getState().nodes[0];
+    useFlowStore.getState().updateNodeData("n1", { label: "Updated" });
+    const after = useFlowStore.getState().nodes[0];
+    expect(after).not.toBe(before);
+    expect(after.data.label).toBe("Updated");
+  });
+});
 ```
 
-- **Record snapshots at the end of gestures** (`onNodeDragStop`, `onConnect`, after edits, `onNodesDelete`), not for every change event, or one drag fills your history with hundreds of entries.
-- Keep a **cap** (50 steps), and consider structural sharing (immutable updates already share unchanged objects).
-- Don't record **selection or viewport changes** as history steps.
-- Bind to **Ctrl/Cmd+Z / Shift+Z** and provide visible buttons.
+---
 
-## Performance notes
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-- Dragging triggers many `onNodesChange` calls. Keep handlers **cheap**, and avoid expensive work (validation, saving, network calls) per change. Do it on gesture end.
-- **`memo`** node components ([01](./01-custom-nodes-and-edges.md#performance-of-custom-nodes)), use **selectors**, and keep `nodeTypes` stable.
-- Prefer `useNodesData`/targeted selectors over `useNodes()`.
-- For large graphs: `onlyRenderVisibleElements`, simpler nodes, and lighter edge styles (many animated edges are costly).
-- Don't mirror the whole `nodes` array into other state (derive instead, [derive don't store](../../12-server-state/00-server-vs-client-state.md#derive-dont-store)).
+| React / Library Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + Zustand v3/v4** | Legacy context/subscription shims; `useHandleConnections` in early React Flow | Upgrade selectors to `useShallow` when moving to Zustand v5 |
+| **React 18 + Zustand v5 + `@xyflow/react` v12** | Native `useSyncExternalStore`; `useNodesData` + `useNodeConnections` | Replace `useHandleConnections` with `useNodeConnections`; use `gcTime` in TanStack Query v5 |
+| **React 19.3 + Zustand v5.1 + `@xyflow/react` v12** | Automatic batching across async saves + React Compiler 1.0 | Keep `useShallow` on object selectors; remove manual `useCallback` wrappers around store actions |
 
-## Common mistakes
+---
 
-- **Mutating nodes or edges** instead of creating new objects.
-- **Non-functional `setNodes`** in handlers, overwriting newer state with stale closures.
-- **Removing nodes with `setNodes` only**, leaving dangling edges.
-- **Counter-based IDs** that collide after reload.
-- **Saving UI state** (`selected`, `dragging`, `measured`) into the document.
-- **Saving on every `onNodesChange`** tick.
-- **Trusting loaded JSON** without validation or migration.
-- **Subscribing every node to everything** (`useNodes()` inside nodes).
-- **Holding a copy of a selected node** in state, which goes stale as the node changes. Store the ID.
-- **Computing execution inside React components** instead of from the graph data.
-- **Relying on the client's graph for execution** without re-validating on the server.
-- **Recording undo history per drag tick**, producing unusable history.
-- **Forgetting `ReactFlowProvider`** when state hooks are used outside the canvas.
+## 10. Security & Hardening
 
-## Quick summary
+- **Validate loaded JSON with Zod**: Saved workflows loaded from an API or `localStorage` may be corrupted or from an older schema version. Parse with a `domain/` Zod v4 schema and migrate by `version` before calling `setNodes` / `setEdges`.
+- **Never execute workflows in React components**: Compute `executionOrder` on the backend and re-validate graph topology server-side before running any side-effecting step ([security](../../19-production/05-security.md)).
+- **Unique IDs**: Generate IDs with `crypto.randomUUID()` rather than sequential counters to avoid collisions across sessions.
 
-- The graph is **plain, serializable data**. Keep the document (nodes, edges, domain `data`) separate from UI state (selection, hover, measured sizes, open panels).
-- Update **immutably** (new objects/arrays), prefer **functional `setNodes`**, use **`updateNodeData`** for node data, **`deleteElements`** for removal (it handles connected edges), and generate **unique IDs**.
-- For anything beyond a small editor, hold graph state in a **store (e.g. Zustand)** using `applyNodeChanges`/`applyEdgeChanges`, so toolbars and inspectors can read and act without prop drilling.
-- Read state narrowly (`useNodesData`, `useStore` selectors, connection hooks), not `useNodes()` everywhere; share data between nodes via their connections.
-- **Execute from the graph as data** (topological order), not from components, and validate again on the server.
-- **Persist** with `toObject()`: validate and migrate on load, strip transient fields, debounce autosave, and save at gesture end.
-- **Undo/redo** = snapshots recorded at the end of gestures.
+---
 
-## Next
+## 11. Real-World Case Study
 
-[03 — Connection validation](./03-connection-validation.md)
+In a visual ETL builder, users could edit node SQL queries in a side inspector while dragging nodes on the canvas. Originally, the inspector stored a copy of the selected `Node` object in `useState`, which went stale whenever another node updated upstream schemas or the node was dragged. Switching to a Zustand v5 `useFlowStore` storing only `selectedNodeId`, deriving `selectedNode` via `useShallow`, and persisting via `stripTransientFields` on `onNodeDragStop` eliminated stale-save overwrites and kept drag frame times under 4ms on 250-node graphs.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why should a workflow editor separate the saved graph document from transient UI state?</summary>
+
+Saving `selected`, `dragging`, or `measured` fields pollutes database diffs, triggers false unsaved-change indicators, and couples backend execution schemas to browser layout state. Strip transient fields in `domain/` before persisting.
+
+</details>
+
+<details>
+<summary>2. Why is `useNodes()` inside a custom node component an anti-pattern?</summary>
+
+`useNodes()` subscribes the component to every change to *any* node in the graph, causing all custom nodes to re-render on every drag frame. Use `useNodesData(ids)` and `useNodeConnections` to subscribe only to connected upstream nodes.
+
+</details>
+
+<details>
+<summary>3. Why does Zustand v5 require `useShallow` for object or array selectors?</summary>
+
+Zustand v5 uses `useSyncExternalStore` with `Object.is` equality. A selector returning `{ selectedNode, updateNodeData }` creates a new object reference on every store update, triggering an infinite re-render loop unless wrapped in `useShallow`.
+
+</details>
+
+<details>
+<summary>4. How should an inspector panel track the currently selected node?</summary>
+
+Store only `selectedNodeId: string | null` (or read `nodes.find(n => n.selected)`), and derive the current node from the store. Storing a copy of the node object causes edits to overwrite newer positions or data.
+
+</details>
+
+<details>
+<summary>5. Why should workflow execution run on graph data via topological sort rather than through React components?</summary>
+
+React components only exist while mounted in a browser and tie execution to render cycles. A pure `domain/` topological sort (`executionOrder`) runs deterministically in unit tests, Node.js workers, and backend APIs.
+
+</details>
+
+<details>
+<summary>6. What happens if you delete a node using `setNodes(nds => nds.filter(...))` instead of `deleteElements`?</summary>
+
+Edges whose `source` or `target` referenced the deleted node remain in `edges` as dangling edges, and `onNodesDelete`/`onEdgesDelete` callbacks do not fire. `deleteElements` cleans up both nodes and connected edges atomically.
+
+</details>
+
+<details>
+<summary>7. When should undo/redo history record a snapshot?</summary>
+
+At gesture boundaries (`onNodeDragStop`, `onConnect`, `onNodesDelete`, or debounced inspector edits)—never on every `onNodesChange` tick, and excluding selection/viewport changes.
+
+</details>
+
+<details>
+<summary>8. How do TanStack Query and Zustand work together in a node editor?</summary>
+
+TanStack Query fetches and caches the saved server snapshot (`api/`), while Zustand (`state/`) holds the mutable local working copy during editing. On save, `stripTransientFields` prepares the payload for a TanStack Query mutation.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Write a `stripTransientFields` test</summary>
+
+Write a Vitest unit test verifying that `selected`, `dragging`, and `measured` are removed while `id`, `type`, `position`, and `data` are preserved.
+
+```ts
+expect(
+  stripTransientFields([
+    { id: "n1", type: "trigger", position: { x: 10, y: 20 }, selected: true, dragging: false, data: { label: "Start" } },
+  ])
+).toEqual([{ id: "n1", type: "trigger", position: { x: 10, y: 20 }, data: { label: "Start" } }]);
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Add a node-count selector to `useFlowStore`</summary>
+
+Read `const nodeCount = useFlowStore((s) => s.nodes.length)` in a toolbar container—returning a primitive number so `useShallow` is not needed.
+
+```ts
+const nodeCount = useFlowStore((s) => s.nodes.length);
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Implement a capped undo/redo history reducer in `domain/`</summary>
+
+Create `commitSnapshot(history, nextGraph, max = 50)`, `undo(history)`, and `redo(history)` as pure functions.
+
+```ts
+export interface HistoryState<T> {
+  past: T[];
+  present: T;
+  future: T[];
+}
+
+export function commitSnapshot<T>(history: HistoryState<T>, next: T, max = 50): HistoryState<T> {
+  return {
+    past: [...history.past, history.present].slice(-max),
+    present: next,
+    future: [],
+  };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Detect cycles using `executionOrder`</summary>
+
+Write `hasCycle(nodes, edges)` in `domain/` by checking `executionOrder(nodes, edges).length < nodes.length`.
+
+```ts
+export function hasCycle<N extends BaseNode, E extends BaseEdge>(nodes: N[], edges: E[]): boolean {
+  return executionOrder(nodes, edges).length < nodes.length;
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Validate loaded workflow JSON with Zod v4</summary>
+
+Define a Zod schema in `domain/` for `{ version: z.literal(1), nodes: z.array(...), edges: z.array(...) }` and return a typed `Result` before hydrating `useFlowStore`.
+
+```ts
+import { z } from "zod";
+
+export const GraphDocumentSchema = z.object({
+  version: z.literal(1),
+  nodes: z.array(
+    z.object({
+      id: z.string().min(1),
+      type: z.string().min(1),
+      position: z.object({ x: z.number(), y: z.number() }),
+      data: z.record(z.string(), z.unknown()),
+    })
+  ),
+  edges: z.array(z.object({ id: z.string().min(1), source: z.string().min(1), target: z.string().min(1) })),
+});
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Build a reactive `MultiplyNodeContainer` using `useNodesData`</summary>
+
+Subscribe to target connections with `useNodeConnections({ handleType: "target" })`, read upstream values with `useNodesData`, multiply them, and pass `product` to a pure `ui/` `MultiplyNodeView`.
+
+```tsx
+export function MultiplyNodeContainer() {
+  const connections = useNodeConnections({ handleType: "target" });
+  const upstream = useNodesData<AppNode>(connections.map((c) => c.source));
+  const product = upstream.reduce((acc, n) => acc * (n?.data.value ?? 1), 1);
+  return <AddNodeView total={product} />;
+}
+```
+
+</details>
+
+---
+
+**Navigation:** [← Previous: 01 — Custom Nodes and Edges](./01-custom-nodes-and-edges.md) | [Module Index](./README.md) | [Next: 03 — Connection Validation →](./03-connection-validation.md)

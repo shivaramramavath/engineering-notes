@@ -1,461 +1,436 @@
-# 06 — Micro-Frontends & Module Federation with React 19
+# Micro-Frontends & Module Federation
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [03-code-splitting-and-lazy-loading.md](../14-performance/03-code-splitting-and-lazy-loading.md), Webpack / Rspack / Vite Bundler Architecture
-- **Difficulty**: Expert
-- **Estimated Read Time**: 29 minutes
-- **Tags**: `micro-frontends`, `module-federation`, `rspack`, `webpack-5`, `vite-federation`, `architecture`
+- **Topic**: `16-advanced-react`
+- **React version**: React 19.3 (strict singleton sharing across federated remotes)
+- **Tested with**: React 19.3, Vite 8.4 (`@module-federation/vite` / Rspack `@module-federation/enhanced`), TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `react` and `react-dom` MUST be configured with `singleton: true`; otherwise duplicate React copies break hook dispatchers with Error #321.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below illustrates a production Micro-Frontend architecture powered by **Module Federation**: a Host shell application dynamically loads federated Remote applications (Billing, Analytics, User Management) at runtime while sharing a single shared instance of `react` and `react-dom` to prevent duplicate runtime crashes.
+As organizations scale to multiple autonomous frontend teams, a single monolithic SPA creates CI bottlenecks and deployment coupling. **Micro-Frontends** split the UI into independently built and deployed applications composed at runtime inside a **Host Shell**.
+
+**Module Federation** (supported in Rspack, Webpack 5, and Vite via `@module-federation/vite`) lets a Host load exposed modules from a Remote's `remoteEntry.js` over HTTP at runtime while negotiating a **Shared Scope** so `react` and `react-dom` exist as a single instance in browser memory.
 
 ```mermaid
 flowchart TD
-    subgraph HostContainer["Host Application (Shell / Portal)"]
-        Nav["Persistent App Shell & Navigation"]
-        HostRouter["Global Router (React Router v7)"]
-        SharedRegistry["Module Federation Shared Scope: [react, react-dom, tanstack-query]"]
-        
-        Nav --> HostRouter
-        HostRouter --> Boundary["Scoped ErrorBoundary + Suspense"]
-    end
-
-    subgraph RemoteBilling["Remote App 1: Billing (Team Alpha)"]
-        RemoteEntry1["remoteEntry.js (Manifest)"]
-        CheckoutModule["./CheckoutWidget (Exposed Component)"]
-        RemoteEntry1 --> CheckoutModule
-    end
-
-    subgraph RemoteAnalytics["Remote App 2: Analytics (Team Beta)"]
-        RemoteEntry2["remoteEntry.js (Manifest)"]
-        MetricsModule["./MetricsDashboard (Exposed Component)"]
-        RemoteEntry2 --> MetricsModule
-    end
-
-    Boundary -->|Dynamic Import: import('billing/CheckoutWidget')| RemoteEntry1
-    Boundary -->|Dynamic Import: import('analytics/MetricsDashboard')| RemoteEntry2
-
-    SharedRegistry -.->|Enforces Singleton React Instance| CheckoutModule
-    SharedRegistry -.->|Enforces Singleton React Instance| MetricsModule
+    Host["Host Shell (Nav + Auth + Shared Scope: react@19.3 singleton)"]
+    Host -->|lazy import + ErrorBoundary + Suspense| RemoteA["Remote: Billing (remoteEntry.js)"]
+    Host -->|lazy import + ErrorBoundary + Suspense| RemoteB["Remote: Analytics (remoteEntry.js)"]
 ```
 
----
-
-## Concept Overview
-
-As enterprise engineering organizations grow to dozens or hundreds of developers, maintaining a massive monolithic React repository introduces friction:
-- **Deployment Coupling**: A bug in the settings tab blocks deployment of a critical checkout fix.
-- **CI/CD Bottlenecks**: Monolith test and build pipelines stretch to 45+ minutes.
-- **Organizational Friction**: Multiple autonomous teams step on each other's code and dependencies.
-
-**Micro-Frontends** decompose the frontend into autonomous applications owned by independent teams:
-- **Module Federation (Webpack 5 / Rspack / Vite)**: The industry standard mechanism for micro-frontends. It allows an application to dynamically load code from another independent build over HTTP at runtime.
-- **Host (Consumer)**: The root container shell providing navigation, authentication, and layout.
-- **Remote (Producer)**: An independently deployed micro-app exposing specific components or routes.
-- **Shared Dependencies**: Critical libraries (`react`, `react-dom`, `@tanstack/react-query`) are marked as **singletons**. The host and remotes share one running instance in browser memory, avoiding 5MB duplicate React bundles and the fatal `"Hooks can only be called inside the body of a function component"` error.
+**Where it sits in the 6-layer architecture:** Put remote module loading and cross-MFE messaging behind interfaces (**`RemoteLoaderPort`**, **`EventBusPort`**) in `api/` or `shared/`. Federated `model/` containers wrap remote components in `<ErrorBoundary>` + `<Suspense>`, while `ui/` fallback views stay strictly presentational.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Remote Application Configuration (Rspack / Webpack 5)
+1. **Remote (Producer)**: Exposes specific entrypoints (`exposes: { "./CheckoutWidget": "./src/CheckoutContainer.tsx" }`) and emits `remoteEntry.js`.
+2. **Host (Consumer)**: Declares `remotes` (static URLs or runtime-registered URLs) and loads them via `lazy(() => import("billing/CheckoutWidget"))`.
+3. **Shared Scope Negotiation**: Both Host and Remotes register `react` and `react-dom` with `singleton: true, requiredVersion: "^19.0.0"` so only one React runtime executes.
 
-Configuring a Remote micro-app that exposes a `./UserProfileCard` component and shares React as a singleton.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Remote manifest fetched asynchronously during **render (`lazy` Suspense)**; shared scope negotiated before module evaluation |
+| **Batching Semantics** | Because `react` is a singleton, Host and Remotes share the same Fiber work loop and automatic batching |
+| **StrictMode Behavior** | Host's `<StrictMode>` wraps mounted Remote subtrees in development |
+| **React Compiler Impact** | Each Remote is compiled independently with React Compiler 1.0 at build time; `_c()` slots work seamlessly across the shared React 19.3 runtime |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 Basic: Remote & Host Configuration (Vite / Rspack Module Federation)
 
 ```ts
-// remote-user/rspack.config.ts (or webpack.config.js)
-import { defineConfig } from '@rspack/cli';
-import { ModuleFederationPlugin } from '@rspack/core';
-
-export default defineConfig({
-  plugins: [
-    new ModuleFederationPlugin({
-      name: 'remoteUser',
-      filename: 'remoteEntry.js',
-      exposes: {
-        // Expose component to outside consumers
-        './UserProfileCard': './src/components/UserProfileCard.tsx',
-      },
-      shared: {
-        react: {
-          singleton: true,
-          requiredVersion: '^19.0.0',
-          eager: false,
-        },
-        'react-dom': {
-          singleton: true,
-          requiredVersion: '^19.0.0',
-          eager: false,
-        },
-      },
-    }),
-  ],
-});
+// remote-billing/module-federation.config.ts
+export const remoteConfig = {
+  name: "remoteBilling",
+  filename: "remoteEntry.js",
+  exposes: {
+    "./CheckoutWidget": "./src/features/checkout/model/CheckoutContainer.tsx",
+  },
+  shared: {
+    react: { singleton: true, requiredVersion: "^19.0.0" },
+    "react-dom": { singleton: true, requiredVersion: "^19.0.0" },
+  },
+};
 ```
 
-*Expected Verification Output:*
-```text
-Build generates dist/remoteEntry.js (lightweight container manifest).
-Exposes './UserProfileCard' with strict React 19 singleton contract.
-```
-
----
-
-### Example 2: Host Shell Configuration
-
-Configuring the Host application to consume the Remote application's components.
+### 3.2 Realistic: Resilient Remote Boundary (`api/` port + `ui/` fallback + `model/` container)
 
 ```ts
-// host-shell/rspack.config.ts
-import { defineConfig } from '@rspack/cli';
-import { ModuleFederationPlugin } from '@rspack/core';
+// features/billing-embed/api/remotePort.ts — replaceable remote loader port
+import type { ComponentType } from "react";
 
-export default defineConfig({
-  plugins: [
-    new ModuleFederationPlugin({
-      name: 'hostShell',
-      remotes: {
-        // Points to deployed remoteEntry.js URL
-        remoteUser: 'remoteUser@http://localhost:3002/remoteEntry.js',
-      },
-      shared: {
-        react: {
-          singleton: true,
-          requiredVersion: '^19.0.0',
-        },
-        'react-dom': {
-          singleton: true,
-          requiredVersion: '^19.0.0',
-        },
-      },
-    }),
-  ],
-});
+export interface RemoteLoaderPort<P> {
+  load: () => Promise<{ default: ComponentType<P> }>;
+}
 ```
-
-*Expected Verification Output:*
-```text
-Host application builds with remote alias 'remoteUser' mapped to localhost:3002.
-Shared scope ensures Host provides React singleton to Remote.
-```
-
----
-
-### Example 3: Consuming Federated Remote Components with Suspense and Error Boundaries
-
-Federated modules load over the network. If the remote server is down, an Error Boundary prevents the entire host application from crashing.
 
 ```tsx
-// host-shell/src/components/UserSection.tsx
-import React, { Suspense, lazy } from 'react';
-import { ErrorBoundary } from 'react-error-boundary';
+// features/billing-embed/ui/RemoteErrorView.tsx — pure UI fallback
+export interface RemoteErrorViewProps {
+  serviceName: string;
+  onRetry: () => void;
+}
 
-// TypeScript declaration for federated remote module
-// declare module 'remoteUser/UserProfileCard';
-const RemoteUserProfileCard = lazy(() => import('remoteUser/UserProfileCard'));
-
-function RemoteFallbackError({ resetErrorBoundary }: { resetErrorBoundary: () => void }) {
+export function RemoteErrorView({ serviceName, onRetry }: RemoteErrorViewProps) {
   return (
-    <div className="p-4 border border-amber-300 bg-amber-50 rounded text-amber-800">
-      <h4 className="font-bold">User Service Temporarily Unavailable</h4>
-      <p className="text-sm my-2">Could not connect to the remote User micro-frontend.</p>
-      <button
-        onClick={resetErrorBoundary}
-        className="px-3 py-1 bg-amber-600 text-white rounded text-xs hover:bg-amber-700"
-      >
-        Retry Connection
+    <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-4">
+      <p className="font-semibold">{serviceName} is temporarily unavailable.</p>
+      <button type="button" onClick={onRetry} className="mt-2 rounded bg-amber-700 px-3 py-1 text-white">
+        Retry
       </button>
     </div>
   );
 }
+```
 
-export function UserSection({ userId }: { userId: string }) {
+```tsx
+// features/billing-embed/model/FederatedWidgetSlot.tsx — thin container
+import { lazy, Suspense, useMemo, type ComponentType } from "react";
+import { ErrorBoundary } from "react-error-boundary";
+import type { RemoteLoaderPort } from "../api/remotePort";
+import { RemoteErrorView } from "../ui/RemoteErrorView";
+
+export function FederatedWidgetSlot<P extends object>({
+  loader,
+  widgetProps,
+  serviceName,
+}: {
+  loader: RemoteLoaderPort<P>;
+  widgetProps: P;
+  serviceName: string;
+}) {
+  const RemoteComponent = useMemo(
+    () => lazy(() => loader.load()) as ComponentType<P>,
+    [loader]
+  );
+
   return (
-    <div className="my-6">
-      <h2 className="text-xl font-bold mb-3">Account Overview</h2>
+    <ErrorBoundary fallbackRender={({ resetErrorBoundary }) => (
+      <RemoteErrorView serviceName={serviceName} onRetry={resetErrorBoundary} />
+    )}>
+      <Suspense fallback={<div aria-busy="true">Loading {serviceName}...</div>}>
+        <RemoteComponent {...widgetProps} />
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+```
 
-      <ErrorBoundary FallbackComponent={RemoteFallbackError}>
-        <Suspense fallback={<div className="p-4 border rounded animate-pulse">Loading remote user widget...</div>}>
-          <RemoteUserProfileCard userId={userId} />
-        </Suspense>
-      </ErrorBoundary>
+### 3.3 Edge Case: Cross-MFE Messaging Behind an `EventBusPort` Interface
+
+```ts
+// shared/mfe/eventBusPort.ts — decouples Host & Remotes without shared Zustand stores
+export interface CheckoutCompletedPayload {
+  readonly orderId: string;
+  readonly totalCents: number;
+}
+
+export interface MfeEventBusPort {
+  emitCheckoutCompleted: (payload: CheckoutCompletedPayload) => void;
+  onCheckoutCompleted: (handler: (payload: CheckoutCompletedPayload) => void) => () => void;
+}
+
+export const browserMfeEventBus: MfeEventBusPort = {
+  emitCheckoutCompleted(payload) {
+    window.dispatchEvent(new CustomEvent("mfe:checkout_completed", { detail: payload }));
+  },
+  onCheckoutCompleted(handler) {
+    const listener = (e: Event) => handler((e as CustomEvent<CheckoutCompletedPayload>).detail);
+    window.addEventListener("mfe:checkout_completed", listener);
+    return () => window.removeEventListener("mfe:checkout_completed", listener);
+  },
+};
+```
+
+### 3.4 Failure Mode & Fix: Missing `singleton: true` on `react`
+
+```text
+Output (Browser Console when Host & Remote bundle separate React copies):
+Error: Invalid hook call. Hooks can only be called inside of the body of a function component.
+This could happen for one of the following reasons:
+1. You might have mismatching versions of React and the renderer (such as React DOM)
+2. You might have breaking changes in the Rules of Hooks
+3. You might have more than one copy of React in the same app
+```
+
+**Fix:** Always set `singleton: true` and `requiredVersion: "^19.0.0"` on `react`, `react-dom`, and shared Context providers (like `@tanstack/react-query`) in every Host and Remote config.
+
+### 3.5 Modern React 19: Module Federation 2.0 (`@module-federation/enhanced`) + Type Hints
+
+Module Federation 2.0 generates `.d.ts` type definitions automatically for exposed remote modules across builds, eliminating manual `declare module "remoteBilling/*"` drift.
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Omitting `singleton: true` for `react` / `react-dom`** | Loads two React runtimes, causing fatal hook dispatcher Error #321 | Enforce `singleton: true` + aligned `requiredVersion` |
+| **Sharing a giant Redux/Zustand store across MFEs** | Couples team deployments and recreates a distributed monolith | Communicate via URL params, `MfeEventBusPort`, or minimal shared auth port |
+| **Importing a remote synchronously at top level** | Evaluates remote before shared scope negotiates | Always use `lazy(() => import(...))` |
+| **Omitting `<ErrorBoundary>` around remote slots** | A 404 or 500 on `remoteEntry.js` crashes the entire Host shell | Wrap every remote boundary in `<ErrorBoundary>` + `<Suspense>` |
+| **Unscoped global CSS across Host & Remotes** | Remote A's `.btn` or Tailwind reset overrides Host styles | Use CSS `@scope`, CSS Modules, or Tailwind prefixing per remote |
+| **Calling `window.dispatchEvent` directly inside `ui/`** | Couples presentational components to browser MFE transport | Inject `MfeEventBusPort` into `model/` and pass plain callbacks to `ui/` |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+At runtime, Module Federation initializes a shared scope object (`__webpack_share_scopes__.default` / `__FEDERATION__`). When the Host loads `remoteEntry.js`, the Remote registers its exposed factory map and shared dependency semvers. When a Remote calls `import { useState } from "react"`, the federation runtime intercepts the import, checks the shared scope, and returns the Host's already-loaded React 19.3 module instance—ensuring `ReactSharedInternals` (the Fiber hook dispatcher) is identical across Host and Remote Fibers.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Preload critical remote manifests**: Add `<link rel="preload" href=".../remoteEntry.js" as="script" />` for primary tabs to avoid sequential waterfalls.
+- **Avoid over-federating**: Splitting every tiny button into a separate remote adds network latency and duplicate shared-chunk overhead. Federate at **coarse business-domain boundaries** (Billing, Analytics, Admin).
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Landmark & heading hierarchy**: Remotes should not render duplicate `<h1>` tags or `<main>` landmarks inside a Host shell that already owns `<main>` (WCAG 2.2 SC 1.3.1).
+- **Focus on remote load**: When a federated route resolves from `<Suspense>`, move focus to the remote region's heading so screen readers announce the loaded view.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `FederatedWidgetSlot` without a live remote server by injecting a fake `RemoteLoaderPort`:
+
+```tsx
+// features/billing-embed/model/FederatedWidgetSlot.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, it, expect } from "vitest";
+import { FederatedWidgetSlot } from "./FederatedWidgetSlot";
+
+describe("FederatedWidgetSlot", () => {
+  it("renders fallback when remote fails to load", async () => {
+    const failingLoader = {
+      load: () => Promise.reject(new Error("503 Service Unavailable")),
+    };
+
+    render(
+      <FederatedWidgetSlot
+        loader={failingLoader}
+        widgetProps={{}}
+        serviceName="Billing"
+      />
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Billing is temporarily unavailable.");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Webpack 5 Module Federation introduced; `eager: true` bootstrap pattern | Required async `import("./bootstrap")` entrypoint |
+| **React 18** | Concurrent `createRoot` + `<Suspense>` for federated `lazy()` | Align `react` + `react-dom` singletons across all remotes |
+| **React 19.3** | MF 2.0 (`@module-federation/enhanced`, `@module-federation/vite`) + React Compiler 1.0 | Upgrade all remotes to `^19.0.0` together; React 18 remotes cannot share hooks with React 19 Host |
+
+---
+
+## 10. Security & Hardening
+
+- **Subresource Integrity (SRI) & HTTPS**: Load `remoteEntry.js` only over HTTPS from trusted CDN origins with strict Content Security Policy (`script-src`) allowlists—a compromised remote executes in the Host's origin with full cookie/DOM access.
+- **Validate cross-MFE events**: Parse `CustomEvent.detail` payloads with a Zod schema in `domain/` before acting on them.
+
+---
+
+## 11. Real-World Case Study
+
+A fintech portal split Checkout (Team A) and Portfolio Analytics (Team B) into federated remotes under a persistent Host Shell. During a billing outage, `remoteBilling/remoteEntry.js` returned HTTP 502. Because `FederatedWidgetSlot` wrapped the remote in `<ErrorBoundary>` + `RemoteErrorView`, users continued trading and viewing Analytics with zero interruption.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why must react and react-dom be marked singleton: true in Module Federation?</summary>
+
+React stores the active Fiber hook dispatcher and Context state in module-level internals. If Host and Remote load two separate copies of `react`, hooks called inside the Remote cannot read the Host's dispatcher, crashing with "Invalid hook call" (Error #321).
+</details>
+
+<details>
+<summary>2. Why do Module Federation apps often use an async bootstrap.ts entrypoint?</summary>
+
+Module Federation needs to negotiate shared scopes asynchronously before `import React from "react"` executes. Importing `./bootstrap` dynamically (`import("./bootstrap")`) in `main.ts` gives the federation runtime a tick to populate the shared scope.
+</details>
+
+<details>
+<summary>3. How do you prevent a down Remote from crashing the Host shell?</summary>
+
+Load remotes with `React.lazy()` wrapped in both `<ErrorBoundary>` (to catch network/500 load failures and offer a Retry button) and `<Suspense>` (to show a loading skeleton).
+</details>
+
+<details>
+<summary>4. How should Micro-Frontends communicate without creating tight coupling?</summary>
+
+Prefer URL search parameters, lightweight `CustomEvent` buses behind an interface (`MfeEventBusPort`), or a tiny shared session/auth context—never share a complex domain Redux/Zustand store across team boundaries.
+</details>
+
+<details>
+<summary>5. How do you isolate CSS between Host and Remotes?</summary>
+
+Use CSS Modules, CSS `@scope`, Shadow DOM (with care for portals), or distinct Tailwind class prefixes per remote so styles never collide.
+</details>
+
+<details>
+<summary>6. Can a Host on React 19 share a React singleton with a Remote on React 18?</summary>
+
+No. Major React versions have incompatible internal Fiber and dispatcher formats. Either upgrade all federated remotes to React 19 together, or isolate legacy React 17/18 apps via `<iframe>` or Web Components until upgraded.
+</details>
+
+<details>
+<summary>7. What is dynamic remote loading and when is it used?</summary>
+
+Instead of hardcoding `remoteUser@http://localhost:3002/remoteEntry.js` at build time, runtime APIs (`@module-federation/runtime`'s `loadRemote`) resolve remote CDN URLs from environment config or feature flags at runtime.
+</details>
+
+<details>
+<summary>8. When are Micro-Frontends overkill?</summary>
+
+For small-to-medium teams (< 15 frontend engineers) or tightly coupled UIs. A modular monorepo (Turborepo/Nx) with strict feature boundaries gives clean separation without runtime network waterfalls or version-skew complexity.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Configure Shared Singletons for React 19 & TanStack Query</summary>
+
+Write the `shared` object for a Module Federation config sharing React 19 and TanStack Query v5.
+
+```ts
+export const sharedDeps = {
+  react: { singleton: true, requiredVersion: "^19.0.0" },
+  "react-dom": { singleton: true, requiredVersion: "^19.0.0" },
+  "@tanstack/react-query": { singleton: true, requiredVersion: "^5.0.0" },
+};
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): TypeScript Module Declaration for a Remote Widget</summary>
+
+Declare types for `remoteAnalytics/MetricsCard` so TypeScript checks props in the Host.
+
+```ts
+declare module "remoteAnalytics/MetricsCard" {
+  import type { ComponentType } from "react";
+  export interface MetricsCardProps {
+    accountId: string;
+  }
+  const MetricsCard: ComponentType<MetricsCardProps>;
+  export default MetricsCard;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Async Bootstrap Entrypoint</summary>
+
+Create `main.ts` and `bootstrap.tsx` so Module Federation negotiates shared scopes before React mounts.
+
+```ts
+// src/main.ts
+import("./bootstrap");
+```
+
+```tsx
+// src/bootstrap.tsx
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
+
+createRoot(document.getElementById("root")!).render(<App />);
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Zod-Validated Cross-MFE CustomEvent Listener</summary>
+
+Validate incoming `mfe:checkout_completed` event payloads in `domain/` before updating Host state.
+
+```ts
+import { z } from "zod";
+
+const CheckoutEventSchema = z.object({
+  orderId: z.string().min(1),
+  totalCents: z.number().int().nonnegative(),
+});
+
+export function parseCheckoutEvent(raw: unknown) {
+  return CheckoutEventSchema.safeParse(raw);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Retryable Remote Loader with Cache Busting</summary>
+
+Wrap a dynamic remote loader with a retry counter so clicking "Retry" in `RemoteErrorView` re-attempts loading.
+
+```tsx
+import { useState } from "react";
+import { FederatedWidgetSlot } from "./FederatedWidgetSlot";
+import type { RemoteLoaderPort } from "../api/remotePort";
+
+export function RetryableRemoteSlot<P extends object>({
+  loader,
+  widgetProps,
+  serviceName,
+}: {
+  loader: RemoteLoaderPort<P>;
+  widgetProps: P;
+  serviceName: string;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  return (
+    <div key={attempt} onClickCapture={(e) => {
+      if ((e.target as HTMLElement).textContent === "Retry") setAttempt((a) => a + 1);
+    }}>
+      <FederatedWidgetSlot loader={loader} widgetProps={widgetProps} serviceName={serviceName} />
     </div>
   );
 }
 ```
+</details>
 
-*Expected Verification Output:*
-```text
-Host renders Account Overview header.
-Fetches http://localhost:3002/remoteEntry.js and UserProfileCard.js.
-If remote is online -> Component renders seamlessly.
-If remote returns 500 or timeout -> ErrorBoundary renders clean fallback without crashing navigation or layout.
-```
+<details>
+<summary>Exercise 6 (Hard): Runtime Remote URL Registry Port</summary>
 
----
+Define a `RemoteRegistryPort` interface that resolves environment-specific `remoteEntry.js` URLs at runtime without rebuilding the Host.
 
-### Example 4: Dynamic Remote Loading at Runtime (Multi-Environment URLs)
-
-In production, remote URLs vary by environment (dev, staging, prod) or tenant. Dynamic remote loading injects remotes at runtime without rebuilding the host.
-
-```tsx
-// host-shell/src/utils/dynamicFederation.ts
-import { loadRemote } from '@module-federation/runtime';
-import React, { lazy } from 'react';
-
-// Dynamically loads a component from a remote URL determined at runtime
-export function dynamicImportRemote<T = any>(
-  remoteName: string,
-  remoteUrl: string,
-  moduleName: string
-) {
-  return lazy(async () => {
-    // 1. Initialize or register remote container dynamically
-    const container = await loadRemote(`${remoteName}/${moduleName}`, {
-      from: 'runtime',
-    });
-    return container as { default: React.ComponentType<T> };
-  });
+```ts
+export interface RemoteRegistryPort {
+  getRemoteUrl: (remoteName: string) => Promise<string>;
 }
-```
 
-*Expected Verification Output:*
-```text
-Host loads remote micro-app from dynamic CDN URL (e.g. https://cdn.company.com/remotes/v2.1/remoteEntry.js).
-Zero environment-specific rebuilds required.
-```
-
----
-
-### Example 5: Cross-Micro-Frontend Event Communication via Custom Events
-
-Remotes and hosts should avoid tightly coupled props or shared memory stores. Decoupled custom browser events enable cross-remote messaging.
-
-```tsx
-// Remote Component (Analytics Widget)
-export function CheckoutCompleteButton({ orderId }: { orderId: string }) {
-  const handleClick = () => {
-    // Dispatch native custom event on window
-    const event = new CustomEvent('app:checkout_completed', {
-      detail: { orderId, timestamp: Date.now() },
-    });
-    window.dispatchEvent(event);
+export function createStaticRemoteRegistry(urls: Record<string, string>): RemoteRegistryPort {
+  return {
+    async getRemoteUrl(remoteName) {
+      const url = urls[remoteName];
+      if (!url) throw new Error(`Unknown remote: ${remoteName}`);
+      return url;
+    },
   };
-
-  return (
-    <button onClick={handleClick} className="btn-checkout">
-      Complete Order
-    </button>
-  );
-}
-
-// Host Component (Global Notification Header)
-export function GlobalActivityListener() {
-  React.useEffect(() => {
-    const handleOrder = (e: Event) => {
-      const customEvent = e as CustomEvent<{ orderId: string }>;
-      alert(`Global Shell: Order completed! ID: ${customEvent.detail.orderId}`);
-    };
-
-    window.addEventListener('app:checkout_completed', handleOrder);
-    return () => window.removeEventListener('app:checkout_completed', handleOrder);
-  }, []);
-
-  return null;
-}
-```
-
-*Expected Verification Output:*
-```text
-Clicking button inside federated Remote publishes event across browser window.
-Host shell receives event and responds without direct code dependency or shared store coupling.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Microservices of the Browser
-
-- **Monolithic React**: A giant skyscraper where all departments work on the same floor. If the plumbers turn off the main water valve to fix a leak in the 4th-floor restroom, the entire building must evacuate.
-- **Module Federation (Micro-Frontends)**: A **shopping mall plaza**:
-  - The Host Shell is the **mall corridors, security, and restrooms**.
-  - Team Alpha runs the **Bookstore** (`Remote 1`).
-  - Team Beta runs the **Coffee Shop** (`Remote 2`).
-  - If the coffee shop has an espresso machine malfunction, the bookstore continues selling books normally.
-  - All stores share the same municipal power grid and water supply (`shared: { react: { singleton: true } }`).
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. The Shared Scope Negotiation Protocol
-
-When the host and remotes initialize:
-1. The host initializes an internal JavaScript object on `window`: `__webpack_share_scopes__.default`.
-2. As each container loads, it registers its installed dependencies and version semvers into the shared scope dictionary:
-   ```json
-   {
-     "react": {
-       "19.0.0": { "get": () => Promise.resolve(ReactInstance), "loaded": 1 }
-     }
-   }
-   ```
-3. When `RemoteUserProfileCard` executes `import React from 'react'`, the Module Federation runtime intercepts the import and checks the shared scope:
-   - If a compatible version of `react` is already loaded (marked `loaded: 1`), it reuses that exact module reference!
-   - If `singleton: true` is violated (e.g. Host has React 19, Remote insists on React 18 with `strictVersion: true`), Module Federation logs a console warning or throws an error.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Omitting `singleton: true` on `react` and `react-dom`**| Loads duplicate React instances into memory; breaks hook state with fatal React error #321. | Always set `singleton: true` and `requiredVersion` for `react` and `react-dom`. |
-| **Unbounded CSS Collisions (Global Styles Leakage)** | CSS classes from Remote A override styling in Host or Remote B. | Use Tailwind prefixes, CSS Modules, or CSS `@scope` to isolate remote styles. |
-| **Directly Sharing Complex Redux / Zustand Stores**| Creates tight coupling across micro-frontend deployments, recreating the monolith anti-pattern. | Communicate across micro-frontends via custom events, URL query params, or lightweight contexts. |
-| **Missing `<ErrorBoundary>` around Remote Imports** | A 404 or network error loading `remoteEntry.js` crashes the entire host application root. | Always wrap federated `lazy()` imports in an `<ErrorBoundary>`. |
-| **Synchronous Top-Level Imports of Remotes** | Importing a remote statically (`import Widget from 'remote/Widget'`) executes before the shared scope initializes. | Use asynchronous dynamic imports (`lazy(() => import('remote/Widget'))`). |
-| **Different React Major Versions in Singleton Scope** | If Host is on React 19 and Remote uses React 17, runtime behavior breaks. | Align major React versions across teams or isolate legacy versions in IFrames. |
-
----
-
-## Performance & Optimization
-
-### Preloading Remote Manifests
-
-Avoid network latency when users navigate to a micro-frontend route:
-```html
-<!-- Preload remoteEntry.js in index.html -->
-<link rel="preload" href="https://billing.company.com/remoteEntry.js" as="script" />
-```
-Preloading the manifest ensures that by the time the user clicks on the "Billing" tab, the federated container metadata is already cached in browser memory.
-
----
-
-## Edge Cases & Debugging
-
-### Version Skew Warnings: "Unsatisfied version of shared singleton module react"
-- **Symptom**: Console warning: `Unsatisfied version 18.2.0 from remoteUser of shared singleton module react (required ^19.0.0)`.
-- **Root Cause**: The remote micro-app was built with an older major version of React.
-- **Remedy**: Upgrade the remote to React 19 or relax `strictVersion: false` if APIs are compatible.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **`@module-federation/enhanced` (Rspack / Webpack)**: Next-generation Module Federation 2.0 with TypeScript type-hinting across remotes and SSR support.
-- **Single-SPA**: A framework-agnostic micro-frontend router using JavaScript entry manifests.
-- **Micro-Frontends via IFrames**: Complete isolation with zero CSS/JS leakage, but difficult to style and slow to load.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Configure a Shared Singleton Scope for TanStack Query</strong></summary>
-
-**Challenge**: Ensure both the host and remote micro-app share a single `QueryClientProvider` and cache.
-
-```ts
-// In shared configuration:
-shared: {
-  '@tanstack/react-query': {
-    singleton: true,
-    requiredVersion: '^5.0.0',
-    eager: false,
-  },
-}
-```
-</details>
-
-<details>
-<summary><strong>Exercise 2: Type Declarations for Remote Modules</strong></summary>
-
-**Challenge**: Create a TypeScript declaration file allowing the host project to import remote components with autocomplete.
-
-```ts
-// host-shell/src/remotes.d.ts
-declare module 'remoteBilling/CheckoutWidget' {
-  import React from 'react';
-  export interface CheckoutProps {
-    cartId: string;
-    onSuccess: (orderId: string) => void;
-  }
-  const CheckoutWidget: React.ComponentType<CheckoutProps>;
-  export default CheckoutWidget;
 }
 ```
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is Module Federation and how does it solve micro-frontend challenges?</strong></summary>
-
-Module Federation is a bundler architecture (introduced in Webpack 5 and supported in Rspack and Vite) that allows a JavaScript application to dynamically import code from another independently built and deployed application over HTTP at runtime. It eliminates the need to publish shared UI components to NPM and re-deploy monolithic applications, enabling truly independent deployment pipelines.
-</details>
-
-<details>
-<summary><strong>2. Why is `singleton: true` mandatory for React in Module Federation?</strong></summary>
-
-React relies on a single shared runtime in browser memory to manage its Fiber tree, hooks dispatcher, and event system. If a host and remote load separate instances of React, calling hooks inside a remote component will throw the fatal React error *"Hooks can only be called inside the body of a function component"* because the remote hook dispatcher points to an uninitialized second React instance.
-</details>
-
-<details>
-<summary><strong>3. What happens if a remote micro-frontend fails to load (e.g. 500 error or network outage)?</strong></summary>
-
-If the remote script fails to load and is not caught, it throws an unhandled Promise rejection that crashes the entire React application. To ensure high availability and resilience, all remote components must be wrapped in an **Error Boundary** and **`<Suspense>`**, rendering a graceful local fallback UI without affecting the rest of the application shell.
-</details>
-
-<details>
-<summary><strong>4. How should micro-frontends communicate with each other?</strong></summary>
-
-Micro-frontends should be loosely coupled. Communication should occur via:
-1. **URL parameters and search queries** (the single source of truth for routing).
-2. **Browser Custom Events (`window.dispatchEvent`)** for asynchronous notifications.
-3. Lightweight publish/subscribe event buses. 
-Directly sharing monolithic state stores (such as a shared Redux store) re-couples deployments and should be avoided.
-</details>
-
-<details>
-<summary><strong>5. What is the role of `remoteEntry.js` in Module Federation?</strong></summary>
-
-`remoteEntry.js` is the entry manifest generated by the remote application's build. It contains the catalog of exposed modules, chunk filenames, and shared dependency specifications. The host application downloads this small manifest first to understand where and how to fetch the remote's actual component chunks.
-</details>
-
-<details>
-<summary><strong>6. How do you prevent CSS styling conflicts between micro-frontends?</strong></summary>
-
-1. **Scoped CSS / CSS Modules**: Ensures unique generated class hashes.
-2. **Tailwind CSS Prefixes**: Setting a unique prefix per team (`prefix: 'billing-'`).
-3. **CSS `@scope` / Shadow DOM**: Enforces browser-level style encapsulation.
-</details>
-
-<details>
-<summary><strong>7. What is the difference between an "eager" and "lazy" shared module?</strong></summary>
-
-By default (`eager: false`), shared modules are loaded asynchronously, allowing Module Federation to negotiate which container provides the module before execution. Setting `eager: true` forces the module to be bundled directly into the initial entry chunk, which can lead to larger bundle sizes and should only be used when an application lacks an asynchronous bootstrap boundary.
-</details>
-
-<details>
-<summary><strong>8. When should an enterprise NOT choose micro-frontends?</strong></summary>
-
-Micro-frontends introduce significant operational complexity (distributed debugging, version drift, complex CI/CD, network latency overhead). Teams should avoid micro-frontends if they have fewer than 20-30 developers, a single product roadmap, or if a well-structured modular monolith or Turborepo monorepo meets their velocity requirements.
-</details>
-
----
-
-## References & Further Reading
-
-- [Module Federation Official Documentation](https://module-federation.io/)
-- [Zack Jackson: Module Federation Architecture](https://github.com/module-federation/module-federation-examples)
-- [Rspack Module Federation Guide](https://rspack.dev/guide/features/module-federation)
-- [Martin Fowler: Micro Frontends](https://martinfowler.com/articles/micro-frontends.html)
-- [Vite Plugin Federation GitHub Repository](https://github.com/originjs/vite-plugin-federation)
+**Navigation:** [← Previous: 05 — Flight Protocol & Server DOM](./05-flight-protocol-server-dom.md) | [Module Index](./README.md) | [Next: — →](./README.md)

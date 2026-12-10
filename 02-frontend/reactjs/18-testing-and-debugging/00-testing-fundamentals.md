@@ -1,246 +1,405 @@
 # Testing Fundamentals
 
-A test is code that checks that other code does what you think it does, **automatically and repeatably**. The value isn't in the first run. It's in the thousandth, after a refactor, a dependency upgrade, or a teammate's change, when the test tells you something broke before your users do.
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Testing Library 16.3
+- **Bundle / compiler notes**: Test files (`*.test.ts(x)`, `*.spec.ts(x)`) are excluded from production Vite/Rolldown bundles; React Compiler 1.0 memoizes components identically in test and production builds.
 
-## What tests are for
+---
 
-- **Confidence to change code.** Refactor, upgrade React, or restructure folders, and a green suite says behavior is intact.
-- **Catching regressions.** Once a bug is fixed, a test keeps it fixed.
-- **Documentation.** A good test shows how a component or function is supposed to be used.
-- **Design feedback.** Code that's painful to test is usually painfully coupled.
+## 1. Concept Overview
 
-What tests are **not**: proof of correctness, or a replacement for thinking. They check the cases you thought of.
+A test is executable specification that verifies behavior automatically and repeatably. Its real value appears on the thousandth run—during a React upgrade, a state refactor, or a dependency bump—when it catches regressions before users do.
 
-## Types of tests
+In layered React architectures, testing is **not** one monolithic strategy. Each architectural layer (`domain/`, `api/`, `state/`, `model/`, `ui/`, and thin containers) has a distinct responsibility and therefore a cheapest, highest-confidence test tool:
 
-| Type | Checks | Example | Speed | Confidence per test |
-|---|---|---|---|---|
-| **Static** | Types and lint rules, no execution | TypeScript error, ESLint `exhaustive-deps` | Instant | Catches a whole class of bugs |
-| **Unit** | One function or hook in isolation | `formatCurrency(1234.5, "EUR")`, a reducer | Very fast | Low (narrow) |
-| **Integration** | Several units working together | A form + validation + API call + success message | Fast | **High** |
-| **End-to-end (E2E)** | The real app in a real browser | Log in → create project → see it in the list | Slow | Highest (but costly, and flakier) |
+```mermaid
+flowchart TB
+    E2E["E2E (Playwright) — Critical journeys in a real browser"]
+    Container["Container Integration (RTL + MSW) — Feature seams & providers"]
+    UI["ui/ (RTL + axe-core) — Props-only, ZERO providers"]
+    Model["model/ (renderHook + Fake ApiClient) — View-model orchestration"]
+    Domain["domain/ & state/ (Pure Vitest) — Zero React, zero DOM"]
+    Static["Static (TypeScript 7 + ESLint 10) — Always-on type & boundary checks"]
 
-### The testing trophy (not the pyramid)
-
-The classic **pyramid** says: many unit tests, fewer integration, fewest E2E. For UI code, the **trophy** is a better guide:
-
-```text
-        ╔════════╗
-        ║  E2E   ║      a few: critical journeys
-       ╔╩════════╩╗
-       ║Integration║    the bulk: features through the UI
-      ╔╩══════════╩╗
-      ║    Unit     ║   pure logic that deserves its own tests
-     ╔╩════════════╩╗
-     ║    Static      ║  TypeScript + ESLint: the base
-     ╚════════════════╝
+    Static --> Domain --> Model --> UI --> Container --> E2E
 ```
 
-Why integration gets the most weight in React apps: a bug usually lives in the **seams** (a component passes the wrong prop, a hook and the cache disagree, a route isn't wired up). A test that renders the feature and clicks through it covers those seams. A pile of tiny unit tests for components in isolation often passes while the app is broken.
+Why the **Testing Trophy** beats the classic unit-heavy pyramid for UI: bugs in React apps rarely live inside a single `formatCurrency` helper—they live in the **seams** (a container passing the wrong callback, a view-model failing to invalidate a query, or a `ui/` component missing an accessible label).
 
-## What to test
+---
 
-Ask: **"If this broke, would a user notice or care?"**
+## 2. Key Mechanics & Architecture
 
-**Test:**
+Testing layers map directly to the dependency direction (`ui -> shared`, `model -> state + api + domain`, `domain -> nothing`). Because `ui/` components accept plain props and emit callbacks, they never need a `QueryClientProvider` or router in unit tests.
 
-- **User-visible behavior**: "typing a query filters the list", "submitting an invalid email shows an error", "a deleted item disappears".
-- **Business logic**: price calculation, permission rules, validation, reducers ([reducer tests](../13-state-management/02-reducer-and-context-pattern.md#testing-is-the-payoff)).
-- **Edge cases**: empty, loading, error, very long input, boundary values, permissions.
-- **Bugs you fixed**: write the failing test first, then the fix.
-- **Critical flows end to end**: sign up, checkout, anything that makes or loses money.
+### Technical Characteristics Table
 
-**Don't test:**
+| Characteristic | Details in React 19 + Vitest 5.1 |
+| :--- | :--- |
+| **Execution Phase** | `domain/` runs in Node (`vitest` `node` env); `ui/`, `model/`, and containers run in `jsdom` or Vitest Browser Mode; E2E runs in real Chromium/WebKit. |
+| **Batching Semantics** | React 19 automatically batches state updates inside promises, `setTimeout`, and native events; RTL `userEvent` and `act()` flush batches before assertions. |
+| **StrictMode Behavior** | Double-invokes render functions and effects in dev/test when wrapped in `<StrictMode>`, exposing impure renders and missing cleanup early. |
+| **React Compiler Impact** | Compiler 1.0 preserves observable behavior while auto-memoizing JSX and callbacks; behavior-focused tests remain 100% valid across compiler adoption. |
 
-- **Implementation details**: internal state values, which hook was called, a component's private function names, CSS class names.
-- **Third-party libraries**: React Router works; test *your* use of it.
-- **Trivial code**: a component that only renders a prop in a `<div>`.
-- **Everything at 100% coverage for its own sake.**
-- **Styling** (use visual regression tooling only if it genuinely matters).
+### Test Doubles: Stub, Spy, Mock, Fake
 
-### Implementation details vs behavior
+| Double | Definition | Layered Example |
+| :--- | :--- | :--- |
+| **Stub** | Returns canned values with no verification | `() => ({ id: "1", total: 100 })` |
+| **Spy** | Wraps a real method and records calls | `vi.spyOn(console, "error")` |
+| **Mock** | Replaces a dependency and asserts call args | `const onSave = vi.fn()` passed to `ui/` |
+| **Fake** | Working simplified implementation of an interface | `InMemoryProjectApi implements ProjectApiClient` or MSW |
 
-```tsx
-// ✗ Brittle: tied to how it's built
-expect(wrapper.state("count")).toBe(1)
-expect(component.find(".counter-value").text()).toBe("1")
+---
 
-// ✓ Resilient: tied to what the user sees and does
-await user.click(screen.getByRole("button", { name: /increment/i }))
-expect(screen.getByText("Count: 1")).toBeInTheDocument()
-```
+## 3. Real-World Code Examples
 
-The second test survives rewriting the component from `useState` to `useReducer`, renaming classes, or splitting it into three components. The first breaks on any of them even though nothing a user cares about changed. **A good test fails only when behavior breaks.**
-
-## Anatomy of a test: Arrange, Act, Assert
+### Basic: Pure `domain/` Unit Test (Zero React, Zero DOM)
 
 ```ts
-test("applies a percentage discount", () => {
-  // Arrange: set up the inputs
-  const cart = { items: [{ price: 100, qty: 2 }], coupon: { type: "percent", value: 10 } }
-
-  // Act: do the thing
-  const total = calculateTotal(cart)
-
-  // Assert: check the result
-  expect(total).toBe(180)
-})
-```
-
-Keep each test focused on **one behavior**. When it fails, the name should tell you what broke.
-
-### Naming
-
-Describe behavior, not functions:
-
-```ts
-describe("LoginForm", () => {
-  it("shows an error when the password is too short", …)
-  it("disables the submit button while the request is pending", …)
-  it("redirects to the dashboard after a successful login", …)
-})
-```
-
-Reading the test names top to bottom should read like a spec.
-
-## Properties of good tests
-
-- **Deterministic**: same result every run. No dependence on the current time, random values, network, test order, or machine speed.
-- **Independent**: each test sets up its own state and doesn't rely on another test having run.
-- **Fast**: slow suites don't get run.
-- **Readable**: someone else can tell what's being verified without reading the implementation.
-- **Meaningful failure**: the message points to what's wrong.
-- **Resilient to refactors**: they test behavior (above).
-
-### Flaky tests
-
-A test that sometimes passes and sometimes fails is **worse than no test**, because people stop trusting the suite. Common causes:
-
-- **Timing**: asserting before async work finishes, or using fixed `sleep`s instead of waiting for a condition.
-- **Shared state**: tests leaking data (a cache, a store, `localStorage`, a mock) into each other.
-- **Real clocks, randomness, and network.**
-- **Order dependence.**
-- **Animations and transitions** in E2E tests.
-
-Fix the root cause (wait for the right thing, isolate state, control time). Don't just add retries and hope.
-
-## Test doubles: mock, stub, spy, fake
-
-Terms get used loosely, but the distinctions help:
-
-| Term | What it is | Example |
-|---|---|---|
-| **Stub** | Returns canned answers | A function that always returns `{ id: 1 }` |
-| **Spy** | Wraps the real thing and records calls | `vi.spyOn(console, "error")` |
-| **Mock** | Replaces something *and* has expectations on how it was called | `vi.fn()` asserted with `toHaveBeenCalledWith(...)` |
-| **Fake** | A simplified working implementation | An in-memory database, a fake server (MSW) |
-
-Rules of thumb ([details](./04-mocking-and-msw.md)):
-
-- **Mock at the boundaries** (network, time, randomness, browser APIs), not your own internal modules.
-- The more you mock, the less your test proves. Over-mocked tests pass while the app is broken.
-- Prefer fakes that behave like the real thing (a mock server) over hand-written call assertions.
-
-## Coverage
-
-Coverage reports which lines or branches your tests executed.
-
-- **It tells you what's *not* tested.** Uncovered code is untested for sure.
-- **It does not tell you what's *well* tested.** A test that runs a line without asserting anything still counts as covered.
-- **Chasing 100%** produces low-value tests of trivial code and brittle tests of implementation. A healthy range depends on the project, and the trend and the *critical-path* coverage matter more than the number.
-
-Use coverage as a **flashlight for gaps**, not a target or a quality metric.
-
-## Snapshot tests: use sparingly
-
-A snapshot test serializes output (a component's HTML, an object) and compares it to a stored copy.
-
-- Good for small, stable outputs (a serialized config, an error message shape).
-- Bad for large component trees: they fail on every harmless change, people press "update snapshot" without reading the diff, and they assert nothing specific. If you can't say what a snapshot *means*, prefer an explicit assertion.
-
-## Test-driven development (TDD)
-
-Write a failing test, make it pass, refactor. It isn't mandatory, but two parts are widely useful:
-
-- **For bug fixes**: reproduce the bug in a failing test first. You prove you understood it, and you get a regression test for free.
-- **For pure logic** with clear rules (parsers, calculations, reducers), tests-first clarifies the requirements.
-
-For exploratory UI work, writing tests after the shape settles is perfectly reasonable.
-
-## Testing pure logic
-
-The easiest, highest-value tests: functions with inputs and outputs, no DOM, no mocks.
-
-```ts
-// utils/format.ts
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  const units = ["KB", "MB", "GB"]
-  let value = bytes / 1024, i = 0
-  while (value >= 1024 && i < units.length - 1) { value /= 1024; i++ }
-  return `${value.toFixed(1)} ${units[i]}`
+// features/cart/domain/pricing.ts
+export interface CartItem {
+  readonly priceCents: number;
+  readonly qty: number;
 }
 
-// utils/format.test.ts
-test.each([
-  [0, "0 B"],
-  [1023, "1023 B"],
-  [1024, "1.0 KB"],
-  [1536, "1.5 KB"],
-  [5 * 1024 * 1024, "5.0 MB"],
-])("formatBytes(%i) → %s", (input, expected) => {
-  expect(formatBytes(input)).toBe(expected)
-})
+export function calculateDiscountedTotal(items: readonly CartItem[], percentOff: number): number {
+  if (percentOff < 0 || percentOff > 100) {
+    throw new RangeError("Discount must be between 0 and 100");
+  }
+  const subtotal = items.reduce((sum, item) => sum + item.priceCents * item.qty, 0);
+  return Math.round(subtotal * (1 - percentOff / 100));
+}
+
+// features/cart/domain/pricing.test.ts
+import { describe, expect, it } from "vitest";
+import { calculateDiscountedTotal } from "./pricing";
+
+describe("calculateDiscountedTotal", () => {
+  it.each([
+    { items: [{ priceCents: 1000, qty: 2 }], percentOff: 10, expected: 1800 },
+    { items: [], percentOff: 50, expected: 0 },
+  ])("computes $expected cents for $percentOff% off", ({ items, percentOff, expected }) => {
+    expect(calculateDiscountedTotal(items, percentOff)).toBe(expected);
+  });
+
+  it("rejects out-of-range discounts", () => {
+    expect(() => calculateDiscountedTotal([], 120)).toThrow(RangeError);
+  });
+});
 ```
-
-Table-driven tests (`test.each`) make the edge cases visible at a glance. A tip for architecture: **move logic out of components into pure functions and reducers**, and it becomes trivially testable ([component design](../05-component-design/README.md)).
-
-## Where to put tests
-
-Two common conventions, both fine:
 
 ```text
-src/features/cart/
-  CartPage.tsx
-  CartPage.test.tsx          ← colocated: easy to find, moves with the code
-  cart-reducer.ts
-  cart-reducer.test.ts
+Output:
+ ✓ features/cart/domain/pricing.test.ts (3 tests) 4ms
 ```
 
-or a parallel `__tests__/` folder. **Colocate** by default; keep shared test utilities (render helpers, MSW handlers, factories) in `src/test/`.
+### Realistic: Props-Only `ui/` Component Test (Zero Providers)
 
-## Tests in your workflow
+```tsx
+// features/cart/ui/CartSummary.tsx
+interface CartSummaryProps {
+  totalFormatted: string;
+  isSubmitting: boolean;
+  onCheckout: () => void;
+}
 
-- **Run them locally in watch mode** while developing.
-- **Run them in CI on every pull request** and block merges on failure ([CI/CD](../19-production/04-ci-cd.md)).
-- **Static checks first** (TypeScript, ESLint): fastest feedback.
-- Keep the fast tests fast, and run slow E2E tests on a smaller critical set.
-- Treat a failing test as a signal to investigate, not to delete.
+export function CartSummary({ totalFormatted, isSubmitting, onCheckout }: CartSummaryProps) {
+  return (
+    <section aria-label="Order summary">
+      <p>Total: {totalFormatted}</p>
+      <button type="button" disabled={isSubmitting} onClick={onCheckout}>
+        {isSubmitting ? "Processing..." : "Checkout"}
+      </button>
+    </section>
+  );
+}
 
-## Common mistakes
+// features/cart/ui/CartSummary.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { CartSummary } from "./CartSummary";
 
-- **Testing implementation details**: state values, internal functions, class names.
-- **Over-mocking**, so tests pass while the real integration is broken.
-- **Chasing a coverage number** instead of valuable behavior.
-- **Large snapshot tests** nobody reads.
-- **Flaky tests** tolerated with retries instead of fixed.
-- **Tests that depend on each other** or on execution order.
-- **Real time, randomness, or network** in unit and integration tests.
-- **Vague test names** (`it("works")`) that explain nothing when they fail.
-- **Testing everything at the same level**: only E2E (slow and fragile) or only unit (misses the seams).
-- **Skipping the "fail first" check**, so you never see the test fail and can't be sure it tests anything.
-- **Deleting or `.skip`ping a failing test** to get CI green.
+it("disables checkout while submitting and emits onCheckout when clicked", async () => {
+  const user = userEvent.setup();
+  const onCheckout = vi.fn();
 
-## Quick summary
+  const { rerender } = render(
+    <CartSummary totalFormatted="$18.00" isSubmitting={false} onCheckout={onCheckout} />,
+  );
 
-- Tests exist to make change safe: regression protection, documentation, design feedback.
-- Four layers: **static**, **unit**, **integration**, **E2E**. For UI, favor **integration** tests (the trophy).
-- Test **behavior users observe**, not implementation details; a good test fails only when behavior breaks.
-- Structure tests as **Arrange / Act / Assert**, one behavior each, with descriptive names.
-- Keep tests **deterministic, independent, and fast**; fix flakiness at the root.
-- **Mock at the boundaries**; prefer fakes (like MSW) over call assertions.
-- Coverage shows gaps, not quality; snapshots sparingly; pure logic is the easiest win.
+  await user.click(screen.getByRole("button", { name: /checkout/i }));
+  expect(onCheckout).toHaveBeenCalledTimes(1);
 
-## Next
+  rerender(<CartSummary totalFormatted="$18.00" isSubmitting={true} onCheckout={onCheckout} />);
+  expect(screen.getByRole("button", { name: /processing/i })).toBeDisabled();
+});
+```
 
-[01 — Vitest](./01-vitest.md)
+### Edge Case & Failure Mode: Testing Implementation Details vs Behavior
+
+```tsx
+// Bad: coupled to internal CSS class and state variable name
+// expect(container.querySelector(".cart-total")?.textContent).toBe("$18.00");
+
+// Good: coupled only to user-visible accessible text and roles
+expect(screen.getByRole("region", { name: /order summary/i })).toHaveTextContent("$18.00");
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Testing internal state or private hook calls | Couples tests to implementation; breaks on harmless refactors | Assert on rendered DOM roles/text (`ui/`) or public return values (`model/`) |
+| Wrapping every `ui/` test in `QueryClientProvider` + `Router` | `ui/` component violates layer boundaries by importing server/router hooks | Keep `ui/` props-only; test providers only in container integration tests |
+| Mocking `domain/` helpers inside `model/` tests | Over-mocking hides real integration bugs between layers | Mock only I/O boundaries (`ApiClient`, clock, network via MSW) |
+| Chasing 100% line coverage with trivial assertions | Inflates suite size without verifying behavior | Use coverage as a flashlight for untested branches and critical paths |
+| Using fixed `sleep(500)` in async tests | Slow when too long, flaky on busy CI machines when too short | Use `findBy*`, `waitFor`, or Playwright web-first assertions |
+| Sharing mutable test data across `it()` blocks | Causes order-dependent failures when running with `it.only` | Create fresh factories, `QueryClient`, and fake stores per test |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+When RTL renders a component, React 19 constructs a **Fiber tree** inside the test environment's host container (`jsdom` `div` or real browser DOM). State updates scheduled inside event handlers or async callbacks enter React's **lane-based scheduler**.
+
+Vitest + RTL wrap interactions in `act()`, which sets React's internal `IS_REACT_ACT_ENVIRONMENT` flag, flushes pending microtasks, commits the work-in-progress Fiber tree synchronously, and executes `useEffect` cleanups and setups before returning control to your `expect(...)` line. If an async promise resolves *after* the test exits, React logs an `act(...)` warning because work occurred outside a tracked commit boundary.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Fastest feedback loop**: `domain/` tests run in pure Node without `jsdom` startup overhead (~2–5 ms per file).
+- **Zero production bundle cost**: Vite excludes `*.test.*` and `src/test/` from `vite build` output.
+- **React Compiler 1.0**: Automatically memoizes JSX elements and callbacks. Because your tests assert on user-visible DOM and emitted callbacks rather than render counts or `useCallback` identities, enabling React Compiler requires zero test rewrites.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+Querying by `getByRole` and `getByLabelText` turns every component test into a baseline accessibility check: if Testing Library cannot find a button by its accessible role and name, a screen reader cannot announce it either. Pair `ui/` props-only tests with `vitest-axe` (`axe-core`) to catch missing labels, invalid ARIA attributes, and heading hierarchy violations early.
+
+---
+
+## 8. Testing & Verification Patterns
+
+| Layer | Target | Tooling |
+| :--- | :--- | :--- |
+| `domain/` | Business rules, Zod schemas, mappers | Vitest (`node` environment) |
+| `api/` | `ApiClient` contract & error mapping | Vitest + MSW v2 |
+| `state/` | Zustand store actions & selectors | Vitest (`store.getState()`) |
+| `model/` | `use*ViewModel` hooks | `renderHook` + fake `ApiClient` |
+| `ui/` | Presentational components | RTL (props-only, zero providers) + `axe-core` |
+| Container | Full feature wiring | RTL + `MemoryRouter` + `QueryClientProvider` + MSW |
+| E2E | Critical user journeys | Playwright in real Chromium/WebKit |
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Enzyme shallow rendering common; manual `ReactDOM.render` | Migrate away from Enzyme (no React 18/19 support) to RTL |
+| **React 18** | `createRoot`, automatic batching, `globalThis.IS_REACT_ACT_ENVIRONMENT` | Upgrade to `@testing-library/react` 13+ and `react-dom/client` |
+| **React 19** | `act` exported from `react`; async Transitions & Actions (`useActionState`) | Use `@testing-library/react` 16.3+, `vitest` 5.1+, remove `react-dom/test-utils` |
+
+---
+
+## 10. Security & Hardening
+
+- **Never commit secrets in test fixtures**: Use synthetic tokens (`"test-token-not-real"`) and environment variables in CI.
+- **Sanitize snapshot outputs**: Avoid snapshotting objects containing auth headers or PII.
+- **Strict unhandled requests**: Configure MSW with `onUnhandledRequest: "error"` so tests never accidentally hit real external endpoints.
+
+---
+
+## 11. Real-World Case Study
+
+A checkout team suffered from 12-minute flaky CI runs because every component test mounted the entire Redux/Query/Router tree and mocked `global.fetch` inline. By adopting layered testing:
+1. Pricing & coupon math moved to `domain/pricing.ts` (40+ pure Vitest tests running in 15 ms).
+2. `useCheckoutViewModel` in `model/` was tested with `renderHook` + an in-memory `FakeCheckoutApi`.
+3. `CheckoutForm` in `ui/` was tested props-only with zero providers and `axe-core`.
+4. Two container integration tests with MSW verified the full seam, and one Playwright test verified real Stripe redirect flow. Suite runtime dropped from 12 minutes to 18 seconds with zero flaky failures.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does the Testing Trophy favor integration tests over unit tests for React UIs?</summary>
+
+Most UI bugs occur at the seams between components, hooks, state, and network layers. Isolated unit tests with heavy mocking often pass while the real feature is broken. Integration tests exercise those seams together.
+</details>
+
+<details>
+<summary>2. How does layered architecture make React testing faster and simpler?</summary>
+
+By isolating pure rules in `domain/`, orchestration in `model/`, and rendering in `ui/`, you test math without a DOM, test view-models with an in-memory fake `ApiClient`, and test `ui/` with plain props and zero providers.
+</details>
+
+<details>
+<summary>3. What is the difference between a mock and a fake?</summary>
+
+A mock replaces a dependency and asserts on *how* it was called (e.g., `expect(fn).toHaveBeenCalledWith(...)`). A fake is a working simplified implementation of an interface (e.g., an in-memory repository or MSW server) that behaves like the real dependency.
+</details>
+
+<details>
+<summary>4. Why is 100% code coverage often a harmful goal?</summary>
+
+Coverage measures execution, not assertion quality. Chasing 100% leads to testing trivial getters and implementation details, which slows down refactoring without increasing confidence.
+</details>
+
+<details>
+<summary>5. What causes flaky tests in frontend suites, and how do you fix them?</summary>
+
+Common causes are race conditions (missing `await findBy*`), fixed `sleep` delays, shared mutable state (`QueryClient`, Zustand stores, `localStorage`), and unreset timers. Fix them by awaiting observable UI states and resetting all state per test.
+</details>
+
+<details>
+<summary>6. When are snapshot tests actually appropriate?</summary>
+
+Only for small, deterministic outputs like serialized error shapes, AST transforms, or configuration objects—never for large JSX trees where diffs are blindly updated.
+</details>
+
+<details>
+<summary>7. Why should you test behavior instead of component state?</summary>
+
+Users interact with accessible roles, text, and outcomes—not `useState` variables. Testing behavior ensures your test survives internal refactors like migrating `useState` to `useReducer` or enabling React Compiler.
+</details>
+
+<details>
+<summary>8. Where does static analysis (TypeScript + ESLint) fit in the testing strategy?</summary>
+
+Static analysis is the base of the Testing Trophy. TypeScript 7 and ESLint 10 catch type mismatches, hook rule violations, and architectural layer boundary violations before a single test runs.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Write a table-driven domain unit test for shipping fee rules</summary>
+
+Create `calculateShippingCents(subtotalCents: number, isVip: boolean): number` where VIPs always pay `0`, orders `>= 5000` cents pay `0`, and others pay `599`. Test all cases with `it.each`.
+
+```ts
+// shipping.ts
+export function calculateShippingCents(subtotalCents: number, isVip: boolean): number {
+  if (isVip || subtotalCents >= 5000) return 0;
+  return 599;
+}
+
+// shipping.test.ts
+import { expect, it } from "vitest";
+import { calculateShippingCents } from "./shipping";
+
+it.each([
+  [2000, false, 599],
+  [5000, false, 0],
+  [1000, true, 0],
+])("calculateShippingCents(%i, %s) -> %i", (subtotal, vip, expected) => {
+  expect(calculateShippingCents(subtotal, vip)).toBe(expected);
+});
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Refactor an implementation-coupled test to query by role</summary>
+
+Replace `container.querySelector(".submit-btn")` and `.click()` with `userEvent` and `getByRole`.
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { SaveBar } from "./SaveBar";
+
+it("calls onSave when clicked", async () => {
+  const user = userEvent.setup();
+  const onSave = vi.fn();
+  render(<SaveBar onSave={onSave} />);
+  await user.click(screen.getByRole("button", { name: /save/i }));
+  expect(onSave).toHaveBeenCalledTimes(1);
+});
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Design an in-memory fake for a TodoApiClient interface</summary>
+
+Implement `TodoApiClient` in memory so `model/` tests can add and list todos without MSW or `fetch`.
+
+```ts
+export interface Todo { id: string; title: string; done: boolean }
+export interface TodoApiClient {
+  list(): Promise<Todo[]>;
+  create(title: string): Promise<Todo>;
+}
+
+export class FakeTodoApiClient implements TodoApiClient {
+  private items: Todo[] = [];
+  async list(): Promise<Todo[]> { return [...this.items]; }
+  async create(title: string): Promise<Todo> {
+    const todo = { id: String(this.items.length + 1), title, done: false };
+    this.items.push(todo);
+    return todo;
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Write a props-only ui/ test covering loading, empty, and populated states</summary>
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+import { ProjectListView } from "./ProjectListView";
+
+it("renders loading, empty, and item states from props", () => {
+  const { rerender } = render(<ProjectListView isLoading={true} items={[]} />);
+  expect(screen.getByRole("status")).toHaveTextContent(/loading/i);
+
+  rerender(<ProjectListView isLoading={false} items={[]} />);
+  expect(screen.getByText(/no projects/i)).toBeInTheDocument();
+
+  rerender(<ProjectListView isLoading={false} items={[{ id: "1", name: "Alpha" }]} />);
+  expect(screen.getByRole("listitem")).toHaveTextContent("Alpha");
+});
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Reproduce a bug with a failing regression test first</summary>
+
+Given `applyCoupon(total, percent)` that accidentally adds `percent` instead of subtracting it, write a failing test first, verify it fails, then fix `applyCoupon`.
+
+```ts
+import { expect, it } from "vitest";
+
+function applyCoupon(total: number, percent: number) {
+  return total - (total * percent) / 100;
+}
+
+it("reduces total by coupon percentage", () => {
+  expect(applyCoupon(200, 25)).toBe(150);
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Classify 4 tests into the correct architectural layer</summary>
+
+1. Validating a Zod `InvoiceSchema` -> `domain/` (pure Vitest, `node` env).
+2. Verifying `InvoiceTable` keyboard focus and ARIA roles -> `ui/` (RTL props-only + `axe-core`).
+3. Testing `useInvoiceViewModel` error banner state on `FakeInvoiceApi` failure -> `model/` (`renderHook`).
+4. Verifying `/invoices/new` redirects to `/invoices/:id` after submit -> Container integration (RTL + `MemoryRouter` + MSW) or Playwright E2E.
+</details>
+
+---
+
+**Navigation:** ← Previous: — | [Module Index](./README.md) | [Next: 01 — Vitest →](./01-vitest.md)

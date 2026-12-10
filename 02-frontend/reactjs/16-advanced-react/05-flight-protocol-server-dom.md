@@ -1,454 +1,444 @@
-# 05 — The React Flight Protocol & React Server DOM
+# The React Flight Protocol & Server DOM
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [07-server-components-and-ssr.md](../15-concurrent-and-modern-react/07-server-components-and-ssr.md), React Fiber Internals, HTTP Streaming
-- **Difficulty**: Expert
-- **Estimated Read Time**: 30 minutes
-- **Tags**: `flight-protocol`, `rsc-wire-format`, `react-server-dom`, `server-components`, `streaming`, `internals`
+- **Topic**: `16-advanced-react`
+- **React version**: React 19.3 (`react-server-dom-webpack` / `react-server-dom-vite` / `react-server-dom-esm`)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Server Components are never shipped to the client bundle; React Compiler 1.0 optimizes both Server Components (per-request) and `"use client"` components.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below details the end-to-end architecture of the **React Flight Protocol**: how the server executes Server Components, serializes the virtual tree into the Flight stream format (`react-server-dom`), streams text chunks over HTTP, and how the client parses chunks and resolves Client References (`$L`) into an interactive DOM tree.
+Traditional SSR sends **HTML strings**, requiring the browser to download and re-execute the entire JavaScript tree (hydration) and losing client state on full-document navigation.
+
+The **React Flight Protocol** (`react-server-dom-*`) is the streaming wire format powering **React Server Components (RSC)**. Instead of HTML, the server streams a compact, newline-delimited **representation of the React element tree**, substituting `"use client"` components with module manifest pointers (`$L`) and pending async boundaries with Promise chunks (`$@`).
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor Browser as Client Browser
-    participant ClientRuntime as react-server-dom-webpack/client<br/>(createFromReadableStream)
-    participant ServerRuntime as react-server-dom-webpack/server<br/>(renderToPipeableStream)
-    participant DB as Database / Backend
+    participant Client as Client (createFromReadableStream)
+    participant Server as Server (renderToPipeableStream)
+    participant DB as Database / API
 
-    Browser->>ServerRuntime: GET /posts (Accept: text/x-component)
-    Note over ServerRuntime: Server Component Execution:<br/>Reads DB directly without leaking credentials
-    ServerRuntime->>DB: SELECT * FROM posts WHERE id = 42
-    DB-->>ServerRuntime: Return SQL Row
-
-    rect rgb(240, 248, 255)
-        Note over ServerRuntime: Flight Serialization Pipeline:<br/>- Server Components -> Serialized into JSON-like AST<br/>- Client Components ("use client") -> Serialized as Module Manifest Pointers ($L)<br/>- Suspended Promises -> Serialized as Promise Chunks ($@)
-        ServerRuntime-->>ClientRuntime: 1:I["./src/Button.tsx", ["Button"], ""]
-        ServerRuntime-->>ClientRuntime: 0:{"post":{"title":"React 19 Flight"},"action":["$","$L1",null,{}]}
-    end
-
-    loop Stream Continues
-        Note over ClientRuntime: Incrementally parses stream chunks.<br/>Resolves module dependencies ($L1 -> fetches Button.js bundle).<br/>Mounts React Fiber tree without re-rendering shell!
-    end
-
-    ClientRuntime-->>Browser: Fully interactive React UI painted
+    Client->>Server: GET /posts/42 (Accept: text/x-component)
+    Server->>DB: Query Post + Comments
+    DB-->>Server: Data rows
+    Server-->>Client: 1:I["/assets/LikeButton.js",["LikeButton"],""]
+    Server-->>Client: 0:["$","article",null,{"children":[["$","h1",null,{"children":"Flight"}],["$","$L1",null,{"id":"42"}]]}]
+    Note over Client: Parses stream, loads LikeButton.js,<br/>reconciles Fiber tree without destroying shell state!
 ```
+
+**Where it sits in the 6-layer architecture:** Put Flight stream fetching behind a **`FlightStreamPort`** interface in `api/`. Server Components act as the server-side composition layer (`model/` + `api/`), passing serialized DTOs as props to strictly presentational `"use client"` `ui/` leaf components.
 
 ---
 
-## Concept Overview
+## 2. Key Mechanics & Architecture
 
-Traditional Server-Side Rendering (SSR) produces raw **HTML strings**. While HTML is great for initial page loads and SEO, it has severe limitations for dynamic Single Page Applications:
-1. **Hydration Cost**: The browser must download the full JavaScript bundle for every component rendered in the HTML, re-executing them on the client to attach event listeners.
-2. **State Loss on Navigation**: Navigating to a new route via traditional SSR replaces the entire HTML document, destroying client-side state (such as an audio player, scroll position, or uncommitted form drafts).
-
-The **React Flight Protocol** (implemented in packages named `react-server-dom-*`) is the foundational wire protocol powering React Server Components (RSC):
-- **Not HTML**: Flight does not transmit HTML; it transmits a **compact, streaming representation of the Virtual DOM tree**.
-- **Zero Client JS for Server Components**: Code inside Server Components (heavy markdown parsers, database clients, secrets) is **never bundled or sent to the browser**.
-- **Seamless Streaming**: Chunks arrive as newline-delimited stream lines, allowing the client to render completed components while slow async children are still resolving.
-- **Client State Preservation**: When navigating between routes, Flight streams the updated subtrees, allowing the client reconciler to diff and merge changes without blowing away existing client state!
-
----
-
-## Practical Implementation
-
-### Example 1: Understanding the Flight Wire Format Anatomy
-
-When a server executes a Server Component tree, it emits lines of text formatted according to the Flight specification:
-
-```text
-1:I["/build/static/js/LikeButton.js",["LikeButton"],""]
-0:{"name":"PostDetail","children":[["$","h1",null,{"children":"Deep Dive into Flight"}],["$","$L1",null,{"initialLikes":42}]]}
-```
-
-### Breakdown of the Flight Wire Syntax:
-
-| Token / Prefix | Meaning | Description |
+| Token / Prefix | Name | Meaning |
 | :--- | :--- | :--- |
-| `0:`, `1:`, `2:` | **Chunk ID** | Identifies the chunk identifier across the stream. |
-| `I` | **Client Reference** | Manifest reference pointing to a client component bundle URL and export name. |
-| `$` | **React Element** | Represents a `React.createElement` tuple: `["$", type, key, props]`. |
-| `$L1` | **Lazy Client Ref** | Pointers to Client Reference chunk `1`. Tells the client: *"Load module 1 and render it here"*. |
-| `$@2` | **Promise Chunk** | Represents an unresolved asynchronous Promise that will resolve later in the stream. |
-| `$Sreact.suspense` | **Suspense Symbol** | Identifies a React Suspense boundary element. |
+| `0:`, `1:`, `2:` | **Chunk ID** | Identifies each line-delimited payload chunk in the stream |
+| `I` | **Client Reference** | Module manifest entry (`[chunkUrl, [exportName], ""]`) for `"use client"` |
+| `$` | **React Element** | Tuple `["$", type, key, props]` representing a JSX element |
+| `$L1` | **Lazy Client Ref** | Points to Client Reference chunk `1` so the client loads & mounts it |
+| `$@2` | **Promise Chunk** | Placeholder for an unresolved async Promise resolved later in the stream |
+| `$F3` | **Server Reference** | Action ID pointer for a `"use server"` Server Function |
+| `$Sreact.suspense` | **Suspense Symbol** | Marks a `<Suspense>` boundary for out-of-order streaming |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Server Components execute on the **server** during request handling; Client parses chunks via `createFromReadableStream` and reconciles during **render** |
+| **Batching Semantics** | Out-of-order Promise chunks (`$@`) resolve Suspense boundaries independently as chunks arrive |
+| **StrictMode Behavior** | Client-side reconciled Flight trees follow standard React 19 StrictMode checks on `"use client"` subtrees |
+| **React Compiler Impact** | Server Components execute once per request; Compiler 1.0 primarily eliminates redundant allocations in Client Components |
 
 ---
 
-### Example 2: Minimal Server Component Rendering Flight Stream with Node.js
+## 3. Real-World Code Examples
 
-Creating a standalone Node.js server that streams Flight payloads using `react-server-dom-webpack/server`.
+### 3.1 Basic: Inspecting a Flight Wire Payload
+
+```text
+1:I["/assets/LikeButton.js",["LikeButton"],""]
+0:["$","div",null,{"children":[["$","h1",null,{"children":"Deep Dive"}],["$","$L1",null,{"initialLikes":42}]]}]
+```
+
+### 3.2 Realistic: Server Composition + Client Leaf (`api/` + `ui/`)
+
+```ts
+// features/posts/api/postFlightPort.ts — Flight stream consumer port
+import type { ReactNode } from "react";
+
+export interface FlightStreamPort {
+  fetchTree: (url: string, signal?: AbortSignal) => Promise<ReactNode>;
+}
+```
 
 ```tsx
-// server/flightHandler.ts
-import http from 'http';
-// @ts-ignore - low-level react internal package
-import { renderToPipeableStream } from 'react-server-dom-webpack/server';
-import React from 'react';
+// features/posts/ui/LikeButtonView.tsx — "use client" pure UI component
+"use client";
 
-// A Server Component that reads directly from memory/DB
-async function ServerProductCatalog() {
-  // Direct async operation on server
-  const products = [
-    { id: '101', name: 'High-Performance Keyboard', price: 140 },
-    { id: '102', name: 'Ultra-wide Monitor', price: 450 },
-  ];
+export interface LikeButtonViewProps {
+  likes: number;
+  isPending: boolean;
+  onLike: () => void;
+}
 
+export function LikeButtonView({ likes, isPending, onLike }: LikeButtonViewProps) {
   return (
-    <div className="product-list">
-      <h1>Enterprise Hardware Store</h1>
-      <ul>
-        {products.map((p) => (
-          <li key={p.id}>
-            <strong>{p.name}</strong> — ${p.price}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-const server = http.createServer((req, res) => {
-  if (req.url === '/rsc') {
-    res.setHeader('Content-Type', 'text/x-component');
-
-    // Bundler client manifest mapping Client Component imports
-    const clientManifest = {};
-
-    // Stream React Server Component tree directly as Flight Protocol chunks!
-    const { pipe } = renderToPipeableStream(
-      React.createElement(ServerProductCatalog),
-      clientManifest
-    );
-
-    pipe(res);
-  } else {
-    res.statusCode = 404;
-    res.end();
-  }
-});
-
-server.listen(3001, () => {
-  console.log('Flight RSC server listening on http://localhost:3001/rsc');
-});
-```
-
-*Expected Verification Output:*
-```text
-GET http://localhost:3001/rsc
-Response Headers: Content-Type: text/x-component, Transfer-Encoding: chunked
-Payload Stream:
-0:["$","div",null,{"className":"product-list","children":[["$","h1",null,{"children":"Enterprise Hardware Store"}],["$","ul",null,{"children":[...]}] ]}]
-```
-
----
-
-### Example 3: Client-Side Flight Stream Consumption with `createFromReadableStream`
-
-On the browser, React consumes the Flight stream and converts it directly into a live, interactive Fiber tree.
-
-```tsx
-// src/client/flightConsumer.ts
-import { createFromReadableStream } from 'react-server-dom-webpack/client';
-import React, { use } from 'react';
-
-// Fetches Flight stream and passes readable stream to parser
-export function fetchRSCPayload(url: string): Promise<React.ReactNode> {
-  const responsePromise = fetch(url).then((res) => {
-    if (!res.body) throw new Error('Response body missing');
-    // Deserializes Flight chunks directly from the network stream!
-    return createFromReadableStream(res.body);
-  });
-
-  return responsePromise;
-}
-
-// React 19 Component consuming the stream promise via use()
-export function RemoteServerView({ rscPromise }: { rscPromise: Promise<React.ReactNode> }) {
-  // use() unwraps the Flight tree and triggers Suspense while streaming
-  const content = use(rscPromise);
-
-  return <div className="rsc-container border p-4 rounded">{content}</div>;
-}
-```
-
-*Expected Verification Output:*
-```text
-Browser receives streaming text/x-component chunks.
-createFromReadableStream yields React elements progressively.
-use(rscPromise) unwraps components into DOM without reloading or unmounting shell.
-```
-
----
-
-### Example 4: Streaming Out-of-Order Promises over Flight
-
-Flight supports streaming asynchronous promises. Notice how the server sends a placeholder chunk `$@` and streams the resolved data lines later when the promise settles!
-
-```text
-// 1. Initial shell sent immediately (Header and Suspense boundary)
-0:["$","div",null,{"children":[["$","h2",null,{"children":"Dashboard"}],["$","$Sreact.suspense",null,{"fallback":"Loading stats...","children":"$@1"}]]}]
-
-// 2. Slow database query finishes 800ms later -> Server streams chunk 1!
-1:{"activeUsers":1420,"revenue":"$84,000"}
-```
-
-```tsx
-// Server Component representation
-import React, { Suspense } from 'react';
-
-async function SlowStats() {
-  // Simulates slow analytics query
-  await new Promise((r) => setTimeout(r, 800));
-  return <div>Active Users: 1,420 | Revenue: $84,000</div>;
-}
-
-export function Dashboard() {
-  return (
-    <div>
-      <h2>Dashboard</h2>
-      <Suspense fallback={<p>Loading stats...</p>}>
-        <SlowStats />
-      </Suspense>
-    </div>
+    <button type="button" disabled={isPending} onClick={onLike} className="rounded border px-3 py-1">
+      ♥ {likes}
+    </button>
   );
 }
 ```
 
-*Expected Verification Output:*
-```text
-Browser renders Dashboard title + "Loading stats..." immediately.
-When chunk 1 arrives over HTTP, Suspense fallback is replaced with SlowStats content automatically.
-```
-
----
-
-### Example 5: Client References (`$L`) vs Server References (`$F`)
-
-Distinguishing how Flight coordinates transitions between the client and server.
-
 ```tsx
-// src/components/FlightInteractionDemo.tsx
-// 1. Server Component (Never bundled to client)
-import { LikeButton } from './LikeButton'; // Client Component ('use client')
-import { updatePostTitle } from '../actions/postActions'; // Server Action ('use server')
+// features/posts/model/PostServerView.tsx — Server Component (never bundled to client)
+import { Suspense } from "react";
+import { LikeButtonContainer } from "./LikeButtonContainer"; // "use client" wrapper
 
-export async function PostView({ postId }: { postId: string }) {
-  const post = { id: postId, title: 'Understanding React Flight' };
-
+export async function PostServerView({ postId, loadPost }: { postId: string; loadPost: (id: string) => Promise<{ title: string; likes: number }> }) {
+  const post = await loadPost(postId); // Runs on server; DB client never reaches browser
   return (
-    <article className="p-6 border rounded">
-      {/* HTML primitive */}
+    <article className="rounded border p-6">
       <h1 className="text-2xl font-bold">{post.title}</h1>
-
-      {/* Client Reference: Serialized as $L pointer */}
-      <LikeButton postId={post.id} />
-
-      {/* Server Action Reference: Serialized as $F pointer */}
-      <form action={updatePostTitle}>
-        <input type="hidden" name="postId" value={post.id} />
-        <input name="title" placeholder="New Title" className="border p-1" />
-        <button type="submit">Update</button>
-      </form>
+      <Suspense fallback={<span>Loading actions...</span>}>
+        <LikeButtonContainer postId={postId} initialLikes={post.likes} />
+      </Suspense>
     </article>
   );
 }
 ```
 
-*Expected Verification Output:*
+### 3.3 Edge Case: Out-of-Order Promise Streaming (`$@`)
+
 ```text
-Flight wire payload:
-  - LikeButton becomes $L1 with client bundle path.
-  - updatePostTitle action becomes $F2 with action ID reference.
-  - Zero server-side database code or action logic is leaked to the client bundle.
+// Immediate shell:
+0:["$","section",null,{"children":[["$","h2",null,{"children":"Dashboard"}],["$","$Sreact.suspense",null,{"fallback":"Loading...","children":"$@1"}]]}]
+
+// Streamed 800ms later when DB resolves:
+1:["$","p",null,{"children":"Revenue: $84,000"}]
 ```
 
----
-
-## Mental Model & Analogies
-
-### The Blueprint Wire Transmission
-
-- **Traditional SSR (HTML)** is like shipping a **fully assembled plastic model**:
-  - It arrives assembled, but all the joints are glued stiff (no interactivity).
-  - You must spray liquid glue over the entire model (`hydration`) to make the joints moveable.
-- **The Flight Protocol** is like sending **digital 3D printer blueprints**:
-  - The server transmits clean coordinate blueprints line-by-line (`["$", "div", ...]`).
-  - When the blueprint specifies an interactive motor, it provides a part reference number (`$L1`).
-  - The client's 3D printer reads the stream, prints the structure immediately, snaps in the motor from local storage, and the model is fully interactive from the moment it is printed.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. How Flight Handles Circular References and Deduplication
-
-In standard `JSON.stringify()`, circular object graphs throw `TypeError: Converting circular structure to JSON`, and repeated objects are serialized multiple times, bloating payload sizes.
-Flight solves this using an internal **Reference Map**:
-- Every object, element, or promise serialized by Flight is assigned an ID.
-- If an object is referenced multiple times in the component tree, Flight serializes it once and emits reference pointers (`$0`, `$1`) for subsequent appearances, achieving maximum compression over the wire.
-
-### 2. Client Reference Bundling Manifest
-
-When the server encounters a component marked with `'use client'`, it does not serialize its JSX. Instead, the bundler (Webpack, Vite, Rspack) generates a **Client Manifest**:
-```json
-{
-  "src/components/LikeButton.tsx": {
-    "id": "./src/components/LikeButton.tsx",
-    "name": "LikeButton",
-    "chunks": ["static/js/LikeButton.chunk.js"]
-  }
-}
-```
-Flight emits:
-```text
-1:I["static/js/LikeButton.chunk.js", ["LikeButton"], ""]
-```
-When the client receives this line, it instructs the browser's module loader (e.g. `import()`) to fetch `LikeButton.chunk.js` asynchronously in parallel with the rest of the stream.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Passing Non-Serializable Props to Client Components**| Flight cannot serialize JavaScript functions, symbols, or class instances across the wire. | Pass plain JSON-serializable primitives, objects, or Server Actions (`'use server'`). |
-| **Assuming Flight is Human-Readable JSON** | Trying to parse Flight streams with `JSON.parse()` crashes due to line-delimited chunk IDs and prefixes. | Always use `react-server-dom` client parsers (`createFromReadableStream`). |
-| **Leaking Server Secrets into Props** | Any prop passed from a Server Component to a Client Component is serialized in plain text into the Flight stream! | Never pass secret API keys, database hashes, or internal tokens as props to Client Components. |
-| **Buffering Flight Streams in Reverse Proxies** | Nginx or Cloudflare buffering converts progressive streaming into delayed batch bursts. | Set response header `X-Accel-Buffering: no` and `Content-Type: text/x-component`. |
-| **Executing Side-Effects in Server Component Render**| Server Components can re-render during Flight streaming; mutations cause unexpected behavior. | Keep Server Components pure; execute mutations inside Server Actions or route handlers. |
-| **Importing Client-Only APIs in Server Components** | Calling `window`, `localStorage`, or `document` in Server Components causes immediate Node.js crashes. | Move browser-specific logic into Client Components marked with `'use client'`. |
-
----
-
-## Performance & Optimization
-
-### Parallelizing Module Preloads with Flight
-
-Modern RSC frameworks (Next.js, Waku) scan the Flight stream on the server and emit `<link rel="modulepreload">` tags in the HTML `<head>` for all referenced Client Components (`$L`). This ensures that client JavaScript bundles download concurrently with the Flight stream, eliminating script-loading waterfalls.
-
----
-
-## Edge Cases & Debugging
-
-### Inspecting Flight Payloads in Browser DevTools
-- Open Chrome DevTools -> **Network** tab.
-- Filter by `Fetch/XHR`.
-- Click on an RSC navigation request (e.g. `?_rsc=123`).
-- Select the **Response** tab: you can view the raw Flight stream lines (`0:`, `1:I`, `2:`) and inspect exactly what data and client references are crossing the network boundary.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **Next.js App Router**: The primary commercial implementation of the Flight Protocol.
-- **Waku**: A minimalist, lightweight React Server Components framework created by Daishi Kato.
-- **React Router v7 / Remix**: Uses standard JSON loaders and server actions; evaluating Flight adoption.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Identify Non-Serializable Prop Violations</strong></summary>
-
-**Challenge**: Which of the following props can be safely passed from a Server Component to a Client Component over the Flight Protocol?
+### 3.4 Failure Mode & Fix: Passing Non-Serializable Props Across the Flight Boundary
 
 ```tsx
-// Server Component
-<ClientWidget
-  count={42}                                // 1. Valid (number)
-  title="Analytics"                         // 2. Valid (string)
-  onClick={() => console.log('clicked')}    // 3. INVALID (closures cannot cross wire)
-  createdAt={new Date()}                    // 4. Valid (built-in Date serialization)
-  eventEmitter={new EventEmitter()}         // 5. INVALID (custom class instance)
+// ✗ Failure: functions/closures and class instances cannot cross the Flight wire!
+<LikeButtonContainer onSave={() => console.log("saved")} emitter={new EventTarget()} />
+
+// ✓ Fix: pass JSON-serializable primitives/plain objects or "use server" Server Action references ($F)
+<LikeButtonContainer postId="42" initialLikes={10} saveAction={updateLikesAction} />
+```
+
+```text
+Output (React Server DOM Serialization Error):
+Error: Functions cannot be passed directly to Client Components unless you explicitly expose it by marking it with "use server".
+```
+
+### 3.5 Modern React 19: Unwrapping Flight Streams with `use(rscPromise)`
+
+```tsx
+// features/posts/model/RemoteFlightPanel.tsx
+"use client";
+import { Suspense, use, type ReactNode } from "react";
+
+function FlightContent({ treePromise }: { treePromise: Promise<ReactNode> }) {
+  const tree = use(treePromise); // Suspends until Flight stream shell resolves
+  return <>{tree}</>;
+}
+
+export function RemoteFlightPanel({ treePromise }: { treePromise: Promise<ReactNode> }) {
+  return (
+    <Suspense fallback={<p>Streaming view...</p>}>
+      <FlightContent treePromise={treePromise} />
+    </Suspense>
+  );
+}
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Passing callbacks/closures from Server to Client Components** | Functions are not serializable over the Flight wire | Pass plain DTOs or `"use server"` Server Actions |
+| **Parsing Flight responses with `JSON.parse()`** | Flight uses newline-delimited chunk prefixes (`0:`, `1:I`, `$@`) | Use `createFromReadableStream` from `react-server-dom-*` |
+| **Passing secrets/tokens as props to `"use client"`** | All props crossing the `$L` boundary are serialized in plain text in the Flight payload | Filter DTOs in `domain/` before passing to Client Components |
+| **Buffering responses in Nginx/Cloudflare** | Reverse-proxy buffering defeats progressive chunked streaming | Disable proxy buffering (`X-Accel-Buffering: no`) |
+| **Using `window` or hooks inside Server Components** | Server Components have no DOM or interactive lifecycle | Move browser hooks/events to `"use client"` components |
+| **Putting `"use client"` on top-level page shells** | Forces the entire subtree into the client JS bundle | Push `"use client"` down to interactive leaves (`ui/` + thin `model/`) |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+- **Deduplication & Reference Map**: Unlike `JSON.stringify`, Flight tracks an internal Reference Map of serialized objects/elements, emitting back-references (`$0`, `$1`) for shared references to avoid payload bloat.
+- **Bundler Manifests**: Bundlers (Vite RSC plugins, Webpack, Rspack) generate a Client Manifest mapping `"use client"` module IDs to chunk URLs so the server emits `1:I[...]` and the client triggers `<link rel="modulepreload">` + dynamic `import()` in parallel with the stream.
+- **Reconciling updates**: On soft navigation, React merges the new Flight element tree into the existing Fiber tree—preserving Client Component state (scroll position, input drafts, audio playback).
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero-bundle Server Components**: Heavy libraries (markdown parsers, syntax highlighters, Zod validation on server) stay 100% out of the client JS bundle.
+- **Parallel module preloading**: Frameworks scan `$L` chunks during streaming to emit `modulepreload` hints, eliminating network waterfalls.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Streaming Suspense fallbacks**: Ensure Suspense fallbacks use `aria-busy="true"` or `role="status"` announcements sparingly so screen readers aren't flooded with live-region updates as out-of-order chunks stream in.
+- **Focus preservation**: Because Flight soft navigations update Fibers in place without reloading the document, manage focus explicitly on route headings (`mainRef.current?.focus()`).
+
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+// features/posts/api/flightParser.test.ts — unit test Flight line framing
+import { describe, it, expect } from "vitest";
+
+function parseFlightChunks(payload: string) {
+  return payload
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const idx = line.indexOf(":");
+      return { id: line.slice(0, idx), body: line.slice(idx + 1) };
+    });
+}
+
+describe("Flight chunk parser", () => {
+  it("splits chunk IDs and payloads", () => {
+    const raw = '1:I["/LikeButton.js",["LikeButton"],""]\n0:["$","h1",null,{"children":"Hi"}]';
+    const chunks = parseFlightChunks(raw);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].id).toBe("1");
+    expect(chunks[0].body.startsWith("I[")).toBe(true);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | No RSC / Flight protocol | Traditional SSR (`renderToString`) only |
+| **React 18** | Experimental Flight protocol & `renderToPipeableStream` | Early Next.js App Router adoption |
+| **React 19.3** | Stable RSC, Server Actions (`$F`), `use(Promise)` stream unwrapping | Use `use()` + `<Suspense>` for Flight promises; enforce serializable props |
+
+---
+
+## 10. Security & Hardening
+
+- **Never leak secrets in Client Component props**: Everything in a `$L` prop object is visible in the browser's Network tab (`?_rsc=...`). Use Data Transfer Objects (DTOs) that strip internal fields (`passwordHash`, `internalNotes`).
+- **Server Action authorization**: Always re-verify authentication and ownership inside `"use server"` functions—never trust hidden form fields (`postId`) without server-side session checks.
+- **Taint APIs**: Use React's `experimental_taintObjectReference` / `taintUniqueValue` where supported to prevent accidental secret serialization.
+
+---
+
+## 11. Real-World Case Study
+
+A documentation platform shipped a 420KB client bundle due to `marked`, `shiki` syntax highlighting, and `zod` schema docs. Moving article rendering to Server Components streamed via Flight:
+- **Client JS**: Dropped from 420KB to 38KB (only interactive copy-code buttons and search modal remained `"use client"`).
+- **Navigation**: Soft-navigating between docs pages streamed Flight chunks and preserved sidebar scroll state via Fiber reconciliation.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How does the React Flight Protocol differ from traditional SSR HTML?</summary>
+
+Traditional SSR sends raw HTML strings, requiring full JS hydration and replacing the document on navigation. Flight streams a serialized React element tree (`["$", type, key, props]`) with Client Reference pointers (`$L`), allowing zero-JS Server Components and state-preserving Fiber updates on navigation.
+</details>
+
+<details>
+<summary>2. What do $L, $@, and $F mean in a Flight stream?</summary>
+
+`$L` is a Lazy Client Reference pointing to a `"use client"` module chunk (`I[...]`). `$@` is a placeholder for an unresolved async Promise that resolves in a later chunk. `$F` is a Server Reference pointing to a `"use server"` Server Action.
+</details>
+
+<details>
+<summary>3. Why can't you pass a regular function prop from a Server Component to a Client Component?</summary>
+
+JavaScript closures capture server-side scope and cannot be serialized over HTTP. Only JSON-serializable data, React elements, built-ins supported by Flight (like `Date`, `Map`, `Set`, `Promise`), and `"use server"` Server Actions can cross the boundary.
+</details>
+
+<details>
+<summary>4. How does Flight stream out-of-order Suspense content?</summary>
+
+The server immediately streams the outer shell with `$Sreact.suspense` and a `$@1` promise placeholder. When the slow async Server Component resolves, the server streams chunk `1:` on the same open HTTP connection, and the client swaps the fallback seamlessly.
+</details>
+
+<details>
+<summary>5. Why is passing a full database record as a prop to a Client Component a security risk?</summary>
+
+Flight serializes every prop passed to a `"use client"` component into the plain-text HTTP stream. Sensitive fields (API keys, PII, internal flags) would be exposed in the browser's Network inspector.
+</details>
+
+<details>
+<summary>6. What happens if a reverse proxy buffers the Flight response?</summary>
+
+Progressive streaming breaks: the browser receives nothing until the slowest async Server Component finishes, defeating Suspense streaming. Configure `X-Accel-Buffering: no` and chunked transfer encoding.
+</details>
+
+<details>
+<summary>7. Can a Client Component import a Server Component directly?</summary>
+
+No—importing a Server Component inside a `"use client"` file pulls it into the client bundle (and fails if it uses server-only APIs). Instead, pass a Server Component as `children` or a JSX prop from a parent Server Component.
+</details>
+
+<details>
+<summary>8. How does React 19's use() hook work with Flight streams?</summary>
+
+`createFromReadableStream` returns a Promise (thenable) representing the Flight tree. Calling `use(rscPromise)` inside a Client Component suspends until the stream shell is ready and renders the streamed elements inside `<Suspense>`.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Classify Serializable vs. Non-Serializable Flight Props</summary>
+
+Identify which props are valid across a Server -> Client boundary:
+
+```tsx
+<ClientCard
+  id="post-1"                         // Valid (string)
+  tags={["react", "rsc"]}             // Valid (array of strings)
+  createdAt={new Date()}              // Valid (Date supported by Flight)
+  onFormat={(s) => s.trim()}          // INVALID (plain closure)
+  dbClient={prisma}                   // INVALID (server-only class instance)
 />
 ```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Mock Flight Stream Parser</strong></summary>
+<summary>Exercise 2 (Easy): Parse Client Reference Chunks from Flight Text</summary>
 
-**Challenge**: Write a simple parser that splits a chunked Flight payload on newline boundaries and separates chunk IDs from JSON payloads.
+Extract all `I[...]` Client Reference lines from a Flight payload string.
 
 ```ts
-export function parseFlightLines(streamChunk: string) {
-  return streamChunk
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const colonIdx = line.indexOf(':');
-      const id = line.slice(0, colonIdx);
-      const payload = line.slice(colonIdx + 1);
-      return { id, payload };
-    });
+export function extractClientRefs(flightText: string): string[] {
+  return flightText
+    .split("\n")
+    .filter((line) => /^\d+:I\[/.test(line));
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Safe DTO Mapper Before Crossing the $L Boundary</summary>
+
+Write a `domain/` mapper that strips private server fields before passing props to a Client Component.
+
+```ts
+export interface DbUser {
+  id: string;
+  displayName: string;
+  email: string;
+  passwordHash: string;
+}
+
+export interface PublicUserDto {
+  id: string;
+  displayName: string;
+}
+
+export function toPublicUserDto(user: DbUser): PublicUserDto {
+  return { id: user.id, displayName: user.displayName };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Composition Pattern — Server Child Inside Client Wrapper</summary>
+
+Wrap a Server Component inside a Client interactive shell without bundling the Server Component on the client.
+
+```tsx
+// ClientAccordion.tsx ("use client")
+"use client";
+import { useState, type ReactNode } from "react";
+
+export function ClientAccordion({ title, children }: { title: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen((o) => !o)}>{title}</button>
+      {open && <div>{children}</div>}
+    </div>
+  );
+}
+
+// Page.tsx (Server Component): <ClientAccordion title="Details"><ServerDetails /></ClientAccordion>
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): FlightStreamPort Adapter with AbortSignal</summary>
+
+Implement a `FlightStreamPort` fetch wrapper that forwards `AbortSignal` and validates `res.body`.
+
+```ts
+import type { ReactNode } from "react";
+
+export interface FlightStreamPort {
+  fetchTree: (url: string, signal?: AbortSignal) => Promise<ReactNode>;
+}
+
+export function createFetchFlightPort(
+  decodeStream: (body: ReadableStream<Uint8Array>) => Promise<ReactNode>
+): FlightStreamPort {
+  return {
+    async fetchTree(url, signal) {
+      const res = await fetch(url, { headers: { Accept: "text/x-component" }, signal });
+      if (!res.ok || !res.body) throw new Error(`Flight request failed: ${res.status}`);
+      return decodeStream(res.body);
+    },
+  };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Suspense Streaming Boundary with Error Fallback</summary>
+
+Wrap `RemoteFlightPanel` in an `ErrorBoundary` + `Suspense` so a dropped chunk stream recovers gracefully.
+
+```tsx
+import { Suspense, type ReactNode } from "react";
+import { ErrorBoundary } from "react-error-boundary";
+
+export function SafeFlightRegion({
+  children,
+  onRetry,
+}: {
+  children: ReactNode;
+  onRetry: () => void;
+}) {
+  return (
+    <ErrorBoundary
+      fallbackRender={({ resetErrorBoundary }) => (
+        <div role="alert">
+          <p>Stream interrupted.</p>
+          <button type="button" onClick={() => { onRetry(); resetErrorBoundary(); }}>Retry</button>
+        </div>
+      )}
+    >
+      <Suspense fallback={<div aria-busy="true">Loading stream...</div>}>{children}</Suspense>
+    </ErrorBoundary>
+  );
 }
 ```
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is the React Flight Protocol and what is its purpose?</strong></summary>
-
-The React Flight Protocol (implemented in `react-server-dom`) is the internal streaming wire protocol for React Server Components (RSC). It serializes a Virtual DOM tree of elements, props, client component references (`$L`), and asynchronous promises into a compact, newline-delimited stream. It allows the server to send rendered UI to the client without sending the JavaScript source code of Server Components.
-</details>
-
-<details>
-<summary><strong>2. How does the Flight Protocol differ from standard HTML SSR?</strong></summary>
-
-Standard SSR generates static HTML strings. Hydrating HTML requires downloading the JavaScript for every rendered component, and navigating between pages replaces the HTML document, losing client-side state. 
-Flight transmits a structured representation of the Virtual DOM. When navigating, the client reconciler diffs the incoming Flight stream against the existing Fiber tree, updating only changed DOM nodes while preserving client state (e.g., input focus, scroll position, audio playback).
-</details>
-
-<details>
-<summary><strong>3. What is a "Client Reference" (`$L`) in the Flight wire format?</strong></summary>
-
-When a Server Component imports a Client Component (marked with `'use client'`), the server does not execute or bundle its code. Instead, it serializes a Client Reference token (e.g. `1:I["bundle.js", ["MyButton"]]` and `["$","$L1",null,{}]`). This instructs the client-side Flight runtime to load the specified JavaScript bundle and mount the client component at that exact position in the tree.
-</details>
-
-<details>
-<summary><strong>4. Why can't standard JavaScript functions be passed as props from Server to Client Components?</strong></summary>
-
-JavaScript functions close over local lexical scope in Node.js server memory. A closure cannot be serialized into JSON or transmitted over an HTTP network socket. The only functions that can cross the wire are **Server Actions** (`'use server'`), which are serialized as cryptographic endpoint identifiers (`$F`) that trigger RPC calls back to the server when invoked.
-</details>
-
-<details>
-<summary><strong>5. How does Flight handle streaming asynchronous data and Suspense?</strong></summary>
-
-When a Server Component suspends on a Promise, Flight serializes the Suspense boundary element with a promise reference token (`$@`). The initial shell HTML/Flight stream is sent to the client immediately. When the server promise resolves, Flight streams a new chunk containing the resolved data indexed by that promise ID, instructing the client to unwrap the Suspense boundary and display the content.
-</details>
-
-<details>
-<summary><strong>6. What security risk is unique to props passed across the Flight boundary?</strong></summary>
-
-Any prop passed from a Server Component to a Client Component is serialized in plain text into the public Flight stream. If an engineer accidentally passes an entire user object containing password hashes or secret tokens (`<UserProfile user={userWithSecrets} />`), those secrets are visible in plain text in the browser's Network tab.
-</details>
-
-<details>
-<summary><strong>7. How does Flight prevent circular references during serialization?</strong></summary>
-
-Flight maintains an internal map of object identities during serialization. When an object or element is encountered more than once, Flight outputs a reference pointer (`$0`, `$1`) instead of re-serializing the object, safely handling circular or repeated references while keeping the network payload minimal.
-</details>
-
-<details>
-<summary><strong>8. What packages implement the Flight protocol in the React ecosystem?</strong></summary>
-
-The protocol is implemented in the official `react-server-dom-*` family of packages, specialized by bundler: `react-server-dom-webpack`, `react-server-dom-turbopack`, `react-server-dom-esm`, and `react-server-dom-vite`.
-</details>
-
----
-
-## References & Further Reading
-
-- [React GitHub: react-server-dom Specification & Source](https://github.com/facebook/react/tree/main/packages/react-server-dom-webpack)
-- [RFC: React Server Components](https://github.com/reactjs/rfcs/blob/main/text/0188-server-components.md)
-- [Plasmic: How React Server Components Work - An In-Depth Guide](https://www.plasmic.app/blog/how-react-server-components-work)
-- [Dan Abramov: React Server Components from Scratch](https://github.com/reactwg/server-components/discussions)
-- [Waku: Minimalist RSC Framework](https://waku.gg/)
+**Navigation:** [← Previous: 04 — Custom Renderers (`react-reconciler`)](./04-custom-renderers-reconciler.md) | [Module Index](./README.md) | [Next: 06 — Micro-Frontends & Module Federation →](./06-micro-frontends-module-federation.md)

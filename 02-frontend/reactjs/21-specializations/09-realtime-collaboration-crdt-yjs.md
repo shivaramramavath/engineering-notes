@@ -1,559 +1,492 @@
-# 09 — Real-Time Collaboration with CRDTs & Yjs in React
+# Real-Time Collaboration with CRDTs & Yjs in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [11-api-integration/06-realtime-communication.md](../11-api-integration/06-realtime-communication.md), Distributed Systems Basics, WebSockets
-- **Difficulty**: Expert
-- **Estimated Read Time**: 30 minutes
-- **Tags**: `collaboration`, `crdt`, `yjs`, `websockets`, `realtime`, `multi-cursor`, `local-first`
+- **Topic**: `21-specializations`
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `yjs` (~25 KB gzipped) + `y-websocket` run outside React Fiber; React Compiler 1.0 memoizes mapped board arrays and cursor overlays so `ui/` only re-renders changed items.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below illustrates how multiple concurrent users edit a shared document without merge conflicts using **Yjs (Conflict-free Replicated Data Types)**, synchronizing updates via `y-websocket` while broadcasting live cursor awareness states.
+Multi-user collaborative apps (Figma, Notion, Miro) must resolve concurrent edits without losing work:
+
+- **Operational Transformation (OT)**: Requires a central server to transform operation offsets sequentially. Breaks down offline.
+- **CRDTs (Conflict-free Replicated Data Types / Yjs)**: Replicated data structures (`Y.Map`, `Y.Array`, `Y.Text`) that merge binary updates in any order—even after hours offline—and **mathematically converge** to identical state across all peers.
 
 ```mermaid
-flowchart TD
-    subgraph ClientA["Client A (Alice)"]
-        ReactA["React UI (MultiCursorCanvas)"]
-        YDocA["Local Y.Doc (CRDT State Engine)"]
-        AwarenessA["Awareness: { cursor: { x: 120, y: 80 }, user: 'Alice' }"]
-        ReactA <--> YDocA
-        YDocA <--> AwarenessA
-    end
-
-    subgraph Transport["Realtime Sync Layer (WebSocket Server)"]
-        WSServer["y-websocket Server (Relay & Optional Persistence)"]
-    end
-
-    subgraph ClientB["Client B (Bob)"]
-        ReactB["React UI (MultiCursorCanvas)"]
-        YDocB["Local Y.Doc (CRDT State Engine)"]
-        AwarenessB["Awareness: { cursor: { x: 340, y: 220 }, user: 'Bob' }"]
-        ReactB <--> YDocB
-        YDocB <--> AwarenessB
-    end
-
-    YDocA -->|Binary Update Delta (14 bytes)| WSServer
-    AwarenessA -->|Presence Delta| WSServer
-    WSServer -->|Relay to peers| YDocB
-    WSServer -->|Relay to peers| AwarenessB
-
-    YDocB -->|Binary Update Delta| WSServer
-    WSServer -->|Relay to peers| YDocA
+flowchart LR
+    PeerA["Peer A: Y.Doc + Awareness"] <-->|Binary CRDT Delta| Relay["api/: CollaborationPort (y-websocket / Fake)"]
+    Relay <-->|Binary CRDT Delta| PeerB["Peer B: Y.Doc + Awareness"]
+    PeerA --> Model["model/: useCollabBoardViewModel"]
+    Domain["domain/: NoteSchema & CRDT mappers"] --> Model
+    Model -->|notes + peers + callbacks| UI["ui/: CollabBoardView (Props Only)"]
 ```
 
----
-
-## Concept Overview
-
-Building multi-user real-time collaborative applications (such as Figma, Miro, Notion, or Google Docs) requires resolving **concurrent edit conflicts**:
-- What happens if Alice and Bob type at character position 10 simultaneously?
-- What happens if Alice deletes a Kanban card while Bob is editing its description?
-
-Historically, collaborative software utilized **Operational Transformation (OT)**. OT was pioneered by Google Docs:
-- **Centralized Master**: All client operations must travel to a single central authority server.
-- **Transformation Complexity**: The central server mathematically transforms coordinates based on incoming timestamps. If the server loses connection, clients cannot edit offline safely.
-
-The modern paradigm is **Conflict-free Replicated Data Types (CRDTs)**:
-- **Mathematical Convergence**: A CRDT is a distributed data structure that can be updated concurrently across multiple machines without coordination.
-- **Order-Independent**: Replicas can receive updates in any order or via high-latency networks. Once all updates arrive, all clients are **mathematically guaranteed to converge to the exact same state**.
-- **Local-First & Offline Capable**: Users can make 1,000 edits on an airplane, reconnect hours later, and merge seamlessly with peers.
-
-**Yjs** is the fastest and most widely adopted CRDT implementation in the JavaScript and React ecosystem.
+In our layered architecture, **entity schemas and snapshot mappers live in `domain/`**, `Y.Doc` / `WebsocketProvider` / `IndexeddbPersistence` live behind `api/` + `model/`, and `ui/` components only receive `notes`, `peers`, and emit `onAddNote` / `onPointerMove`.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Initializing a Shared `Y.Doc` and WebSocket Provider
+| Yjs Primitive | Purpose | React Sync Pattern |
+| :--- | :--- | :--- |
+| **`Y.Doc`** | Root CRDT container holding shared types | Instantiated in `api/` / `model/`, destroyed on unmount |
+| **`Y.Map<T>` / `Y.Array<T>`** | Shared key-value maps & ordered lists | Observed via `observe()` -> snapshot in `model/` |
+| **`Awareness`** | Ephemeral presence (cursors, user name, selection) | Throttled pointer updates (~30–50 ms); never persisted |
+| **`Y.UndoManager`** | Per-user undo/redo scoped to local origin | Prevents `Ctrl+Z` from undoing a teammate's edits |
 
-Connecting a React application to a collaborative room using `yjs` and `y-websocket`.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Yjs binary merges execute synchronously in `Y.applyUpdate`; `observe` callbacks fire after `doc.transact(...)` completes. |
+| **Batching Semantics** | Wrap multi-key updates in `doc.transact(() => { ... })` so Yjs emits a single binary delta and triggers a single React state update. |
+| **StrictMode Behavior** | Double-mount in React 19 dev creates/destroys `WebsocketProvider` twice; always call `provider.destroy()` and `doc.destroy()` in cleanup. |
+| **React Compiler Impact** | Auto-memoizes `notes.map(...)` props and cursor overlays so high-frequency `Awareness` cursor moves don't re-render static note cards. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 `domain/` — Collaborative Note & Peer Presence Types (No React)
 
 ```ts
-// src/lib/yjsClient.ts
-import * as Y from 'yjs';
-import { WebsocketProvider } from 'y-websocket';
+// src/features/collab/domain/boardTypes.ts
+import { z } from 'zod';
 
-export interface CollaborativeSession {
+export const StickyNoteSchema = z.object({
+  id: z.string().min(1),
+  text: z.string().min(1).max(280),
+  x: z.number(),
+  y: z.number(),
+  author: z.string().min(1),
+});
+
+export type StickyNote = z.infer<typeof StickyNoteSchema>;
+
+export interface PeerPresence {
+  readonly clientId: number;
+  readonly name: string;
+  readonly color: string;
+  readonly cursor: { readonly x: number; readonly y: number } | null;
+}
+
+export function sortNotesById(notes: readonly StickyNote[]): StickyNote[] {
+  return [...notes].sort((a, b) => a.id.localeCompare(b.id));
+}
+```
+
+### 3.2 `api/` — `Y.Doc` Session Factory & Two-Peer Sync Helper
+
+```ts
+// src/features/collab/api/yjsBoardSession.ts
+import * as Y from 'yjs';
+import { StickyNoteSchema, type StickyNote } from '../domain/boardTypes';
+
+export interface BoardCrdtSession {
   doc: Y.Doc;
-  provider: WebsocketProvider;
+  notesMap: Y.Map<StickyNote>;
+  addNote: (note: StickyNote) => void;
+  destroy: () => void;
 }
 
-export function createCollaborativeSession(roomName: string, username: string, color: string): CollaborativeSession {
-  // 1. Create a Yjs CRDT document
+export function createBoardCrdtSession(): BoardCrdtSession {
   const doc = new Y.Doc();
+  const notesMap = doc.getMap<StickyNote>('notes');
 
-  // 2. Connect to a WebSocket sync server
-  const provider = new WebsocketProvider(
-    'wss://demos.yjs.dev', // Public demo server or your private ws://localhost:1234
-    roomName,
-    doc
-  );
-
-  // 3. Set local presence / awareness information
-  provider.awareness.setLocalStateField('user', {
-    name: username,
-    color: color,
-  });
-
-  return { doc, provider };
-}
-```
-
-*Expected Verification Output:*
-```text
-[Yjs WebSocket] Connected to room "project-canvas-alpha".
-CRDT state initialized; local presence registered.
-```
-
----
-
-### Example 2: Reusable Hook for Shared Collaborative State (`Y.Map`)
-
-A custom React hook that binds a `Y.Map` directly to React state, re-rendering automatically when any peer makes a modification.
-
-```tsx
-// src/hooks/useYMap.ts
-import { useState, useEffect } from 'react';
-import type * as Y from 'yjs';
-
-export function useYMap<T extends Record<string, any>>(yMap: Y.Map<any>): [T, (key: string, value: any) => void] {
-  const [state, setState] = useState<T>(() => yMap.toJSON() as T);
-
-  useEffect(() => {
-    // Observer triggered whenever local or remote peer changes the map
-    const observer = () => {
-      setState(yMap.toJSON() as T);
-    };
-
-    yMap.observe(observer);
-    return () => yMap.unobserve(observer);
-  }, [yMap]);
-
-  const setItem = (key: string, value: any) => {
-    yMap.set(key, value);
-  };
-
-  return [state, setItem];
-}
-```
-
-*Expected Verification Output:*
-```text
-Calling setItem("theme", "dark") updates Y.Map.
-Observer triggers in all connected peer browsers within 15ms.
-```
-
----
-
-### Example 3: Multi-User Collaborative Whiteboard with Live Cursors
-
-Broadcasting mouse coordinates across all connected peers and rendering remote cursors with user name tags.
-
-```tsx
-// src/components/MultiCursorCanvas.tsx
-import React, { useState, useEffect, useRef } from 'react';
-import { createCollaborativeSession } from '../lib/yjsClient';
-
-interface RemoteUser {
-  clientId: number;
-  user: { name: string; color: string };
-  cursor?: { x: number; y: number };
-}
-
-export function MultiCursorCanvas({ roomName, username }: { roomName: string; username: string }) {
-  const [remoteUsers, setRemoteUsers] = useState<RemoteUser[]>([]);
-  const sessionRef = useRef<ReturnType<typeof createCollaborativeSession> | null>(null);
-
-  useEffect(() => {
-    const userColor = '#' + Math.floor(Math.random() * 16777215).toString(16);
-    const session = createCollaborativeSession(roomName, username, userColor);
-    sessionRef.current = session;
-
-    const { provider } = session;
-    const { awareness } = provider;
-
-    const handleAwarenessChange = () => {
-      const states = awareness.getStates();
-      const users: RemoteUser[] = [];
-
-      states.forEach((state, clientId) => {
-        // Exclude our own cursor from remote display
-        if (clientId !== doc.clientID && state.user && state.cursor) {
-          users.push({
-            clientId,
-            user: state.user,
-            cursor: state.cursor,
-          });
-        }
+  return {
+    doc,
+    notesMap,
+    addNote(note) {
+      const valid = StickyNoteSchema.parse(note);
+      doc.transact(() => {
+        notesMap.set(valid.id, valid);
       });
-
-      setRemoteUsers(users);
-    };
-
-    const { doc } = session;
-    awareness.on('change', handleAwarenessChange);
-
-    return () => {
-      awareness.off('change', handleAwarenessChange);
-      provider.destroy();
+    },
+    destroy() {
       doc.destroy();
-    };
-  }, [roomName, username]);
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-
-    // Broadcast our mouse position to awareness
-    sessionRef.current?.provider.awareness.setLocalStateField('cursor', { x, y });
+    },
   };
-
-  return (
-    <div
-      onMouseMove={handleMouseMove}
-      className="relative w-full h-96 border-2 border-dashed border-gray-300 rounded-xl bg-gray-50 overflow-hidden cursor-crosshair"
-    >
-      <div className="absolute top-3 left-3 text-xs font-semibold text-gray-500 pointer-events-none">
-        Collaborative Room: <strong>{roomName}</strong> | Connected Peers: {remoteUsers.length}
-      </div>
-
-      {/* Render Remote User Cursors */}
-      {remoteUsers.map((peer) => (
-        <div
-          key={peer.clientId}
-          style={{
-            transform: `translate3d(${peer.cursor?.x}px, ${peer.cursor?.y}px, 0)`,
-            transition: 'transform 80ms ease-out',
-          }}
-          className="absolute top-0 left-0 pointer-events-none z-50 flex items-start"
-        >
-          {/* Custom SVG Cursor Arrow */}
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M5.65376 12.3673H5.46026L5.31717 12.4976L0.500002 16.8829L0.500002 1.19841L11.7841 12.3673H5.65376Z"
-              fill={peer.user.color}
-              stroke="white"
-              strokeWidth="1.5"
-            />
-          </svg>
-          <span
-            style={{ backgroundColor: peer.user.color }}
-            className="ml-1 px-1.5 py-0.5 rounded text-[10px] text-white font-bold whitespace-nowrap shadow"
-          >
-            {peer.user.name}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
 }
 ```
 
-*Expected Verification Output:*
-```text
-Open page in two separate browser tabs:
-Tab A moves mouse across canvas -> Cursor in Tab B tracks smoothly in real time with colored name badge.
-Closing Tab A removes cursor instantly from Tab B.
-```
+### 3.3 `model/` — View-Model Hook Observing `Y.Map`
 
----
+```ts
+// src/features/collab/model/useCollabBoardViewModel.ts
+import { useEffect, useState } from 'react';
+import { createBoardCrdtSession } from '../api/yjsBoardSession';
+import { sortNotesById, type PeerPresence, type StickyNote } from '../domain/boardTypes';
 
-### Example 4: Collaborative Shared Todo List with `Y.Array`
-
-Concurrent additions and deletions handled deterministically with zero merge conflicts.
-
-```tsx
-// src/components/CollaborativeTodoList.tsx
-import React, { useState, useEffect } from 'react';
-import * as Y from 'yjs';
-
-export function CollaborativeTodoList({ doc }: { doc: Y.Doc }) {
-  const [items, setItems] = useState<string[]>([]);
-  const [input, setInput] = useState('');
-  const yListRef = React.useRef<Y.Array<string>>(doc.getArray('todos'));
+export function useCollabBoardViewModel(authorName: string) {
+  const [session] = useState(() => createBoardCrdtSession());
+  const [notes, setNotes] = useState<StickyNote[]>([]);
+  const [peers] = useState<PeerPresence[]>([]);
 
   useEffect(() => {
-    const yList = yListRef.current;
-    setItems(yList.toArray());
-
-    const observer = () => {
-      setItems(yList.toArray());
+    const sync = () => setNotes(sortNotesById(Array.from(session.notesMap.values())));
+    sync();
+    session.notesMap.observe(sync);
+    return () => {
+      session.notesMap.unobserve(sync);
+      session.destroy();
     };
+  }, [session]);
 
-    yList.observe(observer);
-    return () => yList.unobserve(observer);
-  }, []);
-
-  const handleAdd = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim()) return;
-    // Push into shared CRDT array
-    yListRef.current.push([input.trim()]);
-    setInput('');
+  const onAddNote = (text: string, x = 40, y = 40) => {
+    session.addNote({
+      id: crypto.randomUUID(),
+      text,
+      x,
+      y,
+      author: authorName,
+    });
   };
 
-  const handleDelete = (index: number) => {
-    // Delete item by index in CRDT array
-    yListRef.current.delete(index, 1);
-  };
+  return { notes, peers, onAddNote };
+}
+```
+
+### 3.4 `ui/` — Presentational Board & Peer Cursors (Props Only)
+
+```tsx
+// src/features/collab/ui/CollabBoardView.tsx
+import { useState } from 'react';
+
+export interface NoteCardProps {
+  readonly id: string;
+  readonly text: string;
+  readonly author: string;
+}
+
+export interface PeerCursorProps {
+  readonly clientId: number;
+  readonly name: string;
+  readonly color: string;
+  readonly cursor: { readonly x: number; readonly y: number } | null;
+}
+
+interface CollabBoardViewProps {
+  notes: readonly NoteCardProps[];
+  peers: readonly PeerCursorProps[];
+  onAddNote: (text: string) => void;
+}
+
+export function CollabBoardView({ notes, peers, onAddNote }: CollabBoardViewProps) {
+  const [draft, setDraft] = useState('');
 
   return (
-    <div className="p-4 border rounded max-w-sm bg-white">
-      <h4 className="font-bold mb-3">CRDT Shared Todo List</h4>
-      <form onSubmit={handleAdd} className="flex gap-2 mb-3">
+    <section aria-label="Collaborative board" className="relative rounded-xl border p-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!draft.trim()) return;
+          onAddNote(draft.trim());
+          setDraft('');
+        }}
+        className="mb-4 flex gap-2"
+      >
         <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="New shared item..."
-          className="border p-1.5 text-sm rounded flex-1"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="Add sticky note…"
+          aria-label="Sticky note text"
+          className="flex-1 rounded border px-2 py-1 text-sm"
         />
-        <button type="submit" className="px-3 py-1 bg-blue-600 text-white rounded text-sm font-semibold">
-          Add
+        <button type="submit" className="rounded bg-blue-600 px-3 py-1 text-sm text-white">
+          Post
         </button>
       </form>
-      <ul className="divide-y border rounded">
-        {items.map((item, idx) => (
-          <li key={idx} className="p-2 flex justify-between items-center text-sm">
-            <span>{item}</span>
-            <button
-              onClick={() => handleDelete(idx)}
-              className="text-xs text-red-500 hover:text-red-700 font-bold"
-            >
-              ✕
-            </button>
+
+      <ul className="grid gap-2 sm:grid-cols-2">
+        {notes.map((note) => (
+          <li key={note.id} className="rounded border bg-amber-50 p-3 text-sm">
+            <p>{note.text}</p>
+            <span className="text-xs text-slate-500">— {note.author}</span>
           </li>
         ))}
       </ul>
-    </div>
+
+      <div aria-hidden="true">
+        {peers.map((peer) =>
+          peer.cursor ? (
+            <span
+              key={peer.clientId}
+              style={{ transform: `translate(${peer.cursor.x}px, ${peer.cursor.y}px)`, color: peer.color }}
+              className="pointer-events-none absolute left-0 top-0 text-xs font-semibold"
+            >
+              ▲ {peer.name}
+            </span>
+          ) : null,
+        )}
+      </div>
+    </section>
   );
 }
 ```
 
-*Expected Verification Output:*
 ```text
-User A adds "Item 1". User B adds "Item 2" at the exact same millisecond.
-CRDT resolves deterministically -> Both users see identical ordered lists ["Item 1", "Item 2"].
+Output:
+Peer A adds note "Ship v2" -> Y.encodeStateAsUpdate(docA) (binary Uint8Array)
+-> Y.applyUpdate(docB, update) -> Peer B's notesMap converges immediately with identical StickyNote.
 ```
 
 ---
 
-### Example 5: Collaborative Undo / Redo with `Y.UndoManager`
+## 4. Common Anti-Patterns & Gotchas
 
-In collaborative applications, pressing `Ctrl+Z` must undo **only your own changes**, never undoing your teammate's edits!
-
-```tsx
-// src/components/ScopedUndoRedo.tsx
-import React, { useEffect, useRef } from 'react';
-import * as Y from 'yjs';
-
-export function ScopedUndoRedo({ doc }: { doc: Y.Doc }) {
-  const yText = doc.getText('document_text');
-  const undoManagerRef = useRef<Y.UndoManager | null>(null);
-
-  useEffect(() => {
-    // Scoped Undo Manager tracks only edits made in this client session!
-    const undoManager = new Y.UndoManager(yText, {
-      trackedOrigins: new Set([doc.clientID]),
-    });
-    undoManagerRef.current = undoManager;
-
-    return () => undoManager.destroy();
-  }, [doc, yText]);
-
-  return (
-    <div className="flex gap-2 my-2">
-      <button
-        onClick={() => undoManagerRef.current?.undo()}
-        className="px-3 py-1 bg-gray-100 hover:bg-gray-200 border rounded text-xs font-semibold"
-      >
-        ↺ Undo My Edit
-      </button>
-      <button
-        onClick={() => undoManagerRef.current?.redo()}
-        className="px-3 py-1 bg-gray-100 hover:bg-gray-200 border rounded text-xs font-semibold"
-      >
-        ↻ Redo My Edit
-      </button>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Alice types "Hello". Bob types "World".
-Alice clicks "Undo My Edit":
-"Hello" is reverted, while Bob's "World" remains intact!
-```
-
----
-
-## Mental Model & Analogies
-
-### Git vs CRDTs
-
-- **Git** is **asynchronous, manual conflict resolution**:
-  - You edit on a branch, Bob edits on a branch.
-  - When merging, if you edited the same lines, Git stops and screams: `<<<<<<< HEAD ======= >>>>>>>`. A human engineer must manually resolve the merge conflict.
-- **Yjs (CRDT)** is **automatic mathematical convergence**:
-  - Every character, node, and element has a unique, globally immutable identifier composed of `[clientID, clock]`.
-  - Operations follow commutative mathematical rules ($A + B = B + A$).
-  - No matter when or in what order operations arrive across the network, the mathematical formula guarantees that Alice and Bob's screens will calculate the exact same layout.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. How Yjs Achieves Extreme Performance
-
-While older CRDT libraries (like original Automerge) were slow and memory-heavy due to maintaining deep tree structures for every character, Yjs invented the **Item Linked List Structure**:
-- Consecutive typed characters are merged into single memory blocks ("Items").
-- Typing 10,000 words produces a few hundred Items rather than 50,000 separate objects.
-- Updates are serialized into ultra-compact **binary delta buffers** (`Uint8Array`) using variable-length integer encoding. An update typically weighs between **10 to 30 bytes**.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Using Array Indexes as Permanent IDs** | When peer inserts an item at index 0, all subsequent indexes shift, corrupting edits. | Rely on Yjs CRDT item IDs or use `Y.Map` indexed by UUIDs. |
-| **Using Standard `useState` for Collaborative Documents**| React state does not know how to merge concurrent remote JSON payloads, causing last-write-wins overwrites. | Store collaborative data inside a `Y.Doc` and subscribe via observers. |
-| **Forgetting to Call `provider.destroy()`** | Leaves zombie WebSocket connections and awareness listeners active in background memory. | Always destroy providers and documents in `useEffect` cleanup. |
-| **Global Undo without Scoped Origins** | Pressing undo reverts another user's edits, enraging teammates. | Restrict `Y.UndoManager` using `trackedOrigins: new Set([doc.clientID])`. |
-| **Transmitting Cursors Through the Main CRDT Document**| Every mouse movement (60 updates/sec) writes to the persistent document history, bloating memory. | Send high-frequency cursors through the **Awareness protocol**, which does not persist history. |
-| **Mutating `Y.Doc` Inside Render** | Violates React purity; triggers infinite observer loops. | Mutate Yjs structures in event handlers or effects. |
+| Storing `Y.Doc` or `Y.Map` directly in `ui/` components | Leaks CRDT lifecycle & WebSocket wiring into JSX | Isolate `Y.Doc` in `api/` + `model/` and pass plain `StickyNote[]` to `ui/` |
+| Mutating `Y.Map` keys in a loop without `doc.transact()` | Fires N network frames and N React re-renders | Batch mutations in `doc.transact(() => { ... })` |
+| Writing cursor coordinates into `Y.Map` instead of `Awareness` | Pollutes permanent document history with millions of mouse moves | Use ephemeral `provider.awareness.setLocalStateField('cursor', ...)` |
+| Using global `Ctrl+Z` on `Y.Doc` without `Y.UndoManager` | Undoes other teammates' recent edits | Scope `new Y.UndoManager(notesMap)` to local client origin |
+| Broadcasting `Awareness` on every raw `pointermove` without throttling | Floods WebSocket with 120 msgs/sec per user | Throttle cursor updates to 30–50 ms in `model/` |
+| Skipping `provider.destroy()` in `useEffect` cleanup | Duplicate WebSocket connections & ghost cursors in React StrictMode | Always call `provider.destroy()` and `doc.destroy()` on unmount |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Local Document Compaction
-
-Over weeks of continuous editing, a `Y.Doc` accumulates deleted tombstones. Periodically compact the document by encoding state into a fresh document snapshot:
-```ts
-const snapshot = Y.encodeStateAsUpdate(doc);
-const cleanDoc = new Y.Doc();
-Y.applyUpdate(cleanDoc, snapshot);
-```
+Yjs stores document state in a compact **double-linked list of CRDT items** (`Item` structs with Lamport timestamps `[clientId, clock]`) outside React's heap. React does not diff the CRDT graph; instead, `model/` subscribes to `notesMap.observe(...)` (or `observeDeep`) and projects an immutable snapshot (`StickyNote[]`) into React state. Separating **ephemeral `Awareness`** (cursor positions) into its own sibling overlay component prevents 30 Hz cursor updates from re-reconciling the entire note-card grid.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Inspecting Yjs Binary Updates
-Yjs includes an inspection utility to decode binary byte updates into human-readable logs:
+- **Binary wire format**: Yjs deltas are `Uint8Array`s (often 10–30 bytes per edit), orders of magnitude smaller than JSON diffs.
+- **Local-first persistence**: Pair `y-websocket` with `y-indexeddb` in `api/` so documents open instantaneously offline and merge seamlessly on reconnect.
+- **React Compiler 1.0**: Auto-memoizes note card elements and `onAddNote` callbacks, keeping re-renders localized when a single peer moves their cursor.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Hide decorative cursors from screen readers**: Mark `PeerCursorsOverlay` with `aria-hidden="true"` so screen readers aren't flooded with constant cursor coordinate announcements.
+- **Polite remote-edit announcements**: Use a debounced `aria-live="polite"` status region (e.g., `"Alice added a note"`) rather than interrupting the user's current typing focus.
+
+---
+
+## 8. Testing & Verification Patterns
+
 ```ts
-import { logUpdate } from 'yjs';
-provider.on('sync', (isSynced) => {
-  console.log('[Yjs Sync Status]:', isSynced);
+// src/features/collab/api/yjsBoardSession.test.ts
+import * as Y from 'yjs';
+import { describe, it, expect } from 'vitest';
+import { createBoardCrdtSession } from './yjsBoardSession';
+
+describe('Yjs two-peer convergence', () => {
+  it('converges concurrent notes across two offline docs', () => {
+    const a = createBoardCrdtSession();
+    const b = createBoardCrdtSession();
+
+    a.addNote({ id: '1', text: 'From A', x: 10, y: 10, author: 'Alice' });
+    b.addNote({ id: '2', text: 'From B', x: 20, y: 20, author: 'Bob' });
+
+    Y.applyUpdate(a.doc, Y.encodeStateAsUpdate(b.doc));
+    Y.applyUpdate(b.doc, Y.encodeStateAsUpdate(a.doc));
+
+    expect(a.notesMap.size).toBe(2);
+    expect(b.notesMap.get('1')?.text).toBe('From A');
+    a.destroy();
+    b.destroy();
+  });
 });
 ```
 
----
-
-## Ecosystem & Alternative Approaches
-
-- **Automerge**: Outstanding CRDT library by Martin Kleppmann and Ink & Switch. Implemented in Rust with WebAssembly bindings.
-- **Liveblocks (`@liveblocks/react`)**: Commercial backend-as-a-service providing turnkey presence, multiplayer storage, and comments.
-- **PartyKit**: Cloudflare Workers platform designed specifically for hosting WebSocket multiplayer rooms.
+```text
+Output:
+ ✓ src/features/collab/api/yjsBoardSession.test.ts (1)
+Test Files  1 passed (1)
+```
 
 ---
 
-## Exercises & Challenges
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Manual `useEffect` + `useState` observers for `Y.Map` / `Y.Array`. | Worked, but prone to torn reads under async updates. |
+| **React 18** | StrictMode double-effect exposed uncleaned `WebsocketProvider` sockets. | Ensure `provider.destroy()` runs in cleanup; `useSyncExternalStore` available. |
+| **React 19.3** | React Compiler 1.0 stabilizes projected CRDT arrays passed to `ui/`. | Pair `yjs` v13.6+ with `model/` hooks and `useTransition` for heavy document loads. |
+
+---
+
+## 10. Security & Hardening
+
+- **Room authorization**: Never trust client-supplied `roomName` alone; authenticate WebSocket upgrades with short-lived JWT tokens in `y-websocket` `params` and validate permissions server-side.
+- **Schema validation on remote updates**: Validate decoded `Y.Map` entries with `StickyNoteSchema.safeParse()` in `domain/` before rendering, guarding against malformed payloads from compromised peers.
+
+---
+
+## 11. Real-World Case Study
+
+A collaborative whiteboard app suffered WebSocket saturation and 40 fps drops with 12 concurrent users because cursor coordinates were written into a shared `Y.Map` on every `pointermove`. Moving cursors to throttled `Awareness` state (`40 ms`), wrapping multi-field note edits in `doc.transact()`, and isolating `ui/CollabBoardView` as a props-only component cut WebSocket traffic by 85% and restored 60 fps canvas interaction.
+
+---
+
+## 12. Interview Q&A
 
 <details>
-<summary><strong>Exercise 1: Peer Disconnect Timeout in Awareness</strong></summary>
+<summary>1. Why are CRDTs preferred over Operational Transformation (OT) for local-first React apps?</summary>
 
-**Challenge**: What happens to remote cursors if a peer loses internet connection abruptly without sending a disconnect packet?
+OT requires a central server to transform operation indices sequentially, making long offline edits fragile. CRDTs like Yjs encode causal metadata per item so any two replicas can merge binary updates in any order and mathematically converge without a central coordinator.
 
-**Answer**:
-The Awareness protocol automatically includes a heartbeat timestamp with each presence packet. If the WebSocket server or peers do not receive a heartbeat update from a client within **30 seconds**, the client is considered timed out, and the Awareness state automatically purges the client and triggers an awareness `change` event.
 </details>
 
 <details>
-<summary><strong>Exercise 2: Shared Sticky Notes Canvas State</strong></summary>
+<summary>2. What is the difference between `Y.Map` and `Awareness` in Yjs?</summary>
 
-**Challenge**: Create a typed helper function to move a sticky note's position in a shared `Y.Map`.
+`Y.Map` is durable, conflict-free document state persisted and merged across all peers. `Awareness` is ephemeral, unpersisted presence state (live cursors, online users, active selections) that expires automatically when a peer disconnects.
+
+</details>
+
+<details>
+<summary>3. Why should multiple Yjs mutations be wrapped in `doc.transact()`?</summary>
+
+Without `doc.transact()`, each `.set()` emits a separate binary update over WebSocket and triggers a separate `.observe()` callback in React. Wrapping them in one transaction emits a single merged update and one React re-render.
+
+</details>
+
+<details>
+<summary>4. How does `Y.UndoManager` avoid undoing another user's work?</summary>
+
+`Y.UndoManager` tracks only transactions originating from the local client's `origin` token, so pressing `Ctrl+Z` reverts your own edits while preserving teammates' concurrent changes.
+
+</details>
+
+<details>
+<summary>5. How do you test Yjs collaboration deterministically in Vitest without a WebSocket server?</summary>
+
+Create two `Y.Doc` instances in memory and exchange `Y.encodeStateAsUpdate` / `Y.applyUpdate` buffers directly in Vitest to verify convergence, conflict resolution, and `model/` hook behavior.
+
+</details>
+
+<details>
+<summary>6. Why must `WebsocketProvider` be destroyed in `useEffect` cleanup under React 19 StrictMode?</summary>
+
+StrictMode mounts, unmounts, and remounts components in development. Without `provider.destroy()`, two live WebSocket connections stay open for the same tab, duplicating updates and leaving ghost peer cursors.
+
+</details>
+
+<details>
+<summary>7. How do you keep `ui/` components clean in a Yjs-powered feature?</summary>
+
+Keep `Y.Doc`, `WebsocketProvider`, and `.observe()` inside `api/` and `model/`. Pass plain `StickyNote[]` and `PeerPresence[]` arrays plus `onAddNote` callbacks into `ui/`.
+
+</details>
+
+<details>
+<summary>8. How do you prevent malicious peers from crashing your UI via malformed `Y.Map` data?</summary>
+
+Run `StickyNoteSchema.safeParse(entry)` in `domain/` when mapping `Y.Map` values to UI snapshots, discarding or quarantining invalid records.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Safe CRDT Snapshot Mapper</summary>
+
+Write a pure `domain/` function `extractValidNotes(rawValues: Iterable<unknown>): StickyNote[]` using `StickyNoteSchema.safeParse` to skip malformed entries.
 
 ```ts
-export function moveStickyNote(notesMap: Y.Map<any>, noteId: string, x: number, y: number) {
-  const current = notesMap.get(noteId);
-  if (current) {
-    notesMap.set(noteId, { ...current, x, y, updatedAt: Date.now() });
+import { StickyNoteSchema, type StickyNote } from './boardTypes';
+
+export function extractValidNotes(rawValues: Iterable<unknown>): StickyNote[] {
+  const out: StickyNote[] = [];
+  for (const item of rawValues) {
+    const res = StickyNoteSchema.safeParse(item);
+    if (res.success) out.push(res.data);
   }
+  return out;
 }
 ```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Accessible Peer Presence Pill List</summary>
+
+Build a `ui/` `ActivePeersView` that renders peer badges with `aria-label="Active collaborators"`.
+
+```tsx
+export function ActivePeersView({ peers }: { peers: readonly { clientId: number; name: string; color: string }[] }) {
+  return (
+    <ul aria-label="Active collaborators" className="flex gap-2">
+      {peers.map((p) => (
+        <li key={p.clientId} style={{ borderColor: p.color }} className="rounded-full border px-2 py-0.5 text-xs">
+          {p.name}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Throttled Cursor Broadcaster</summary>
+
+Write a helper `throttleCursor(fn: (x: number, y: number) => void, ms = 40)` for `model/` so `Awareness` updates fire at most once per 40 ms.
+
+```ts
+export function throttleCursor(fn: (x: number, y: number) => void, ms = 40) {
+  let last = 0;
+  return (x: number, y: number) => {
+    const now = Date.now();
+    if (now - last >= ms) {
+      last = now;
+      fn(x, y);
+    }
+  };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Scoped `Y.UndoManager` in `api/`</summary>
+
+Add `undo()` and `redo()` methods to `createBoardCrdtSession()` using `new Y.UndoManager(notesMap)`.
+
+```ts
+import * as Y from 'yjs';
+// Inside createBoardCrdtSession:
+// const undoManager = new Y.UndoManager(notesMap);
+// expose undo: () => undoManager.undo(), redo: () => undoManager.redo(), and undoManager.destroy() in destroy().
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Two-Peer Offline Partition Merge Test</summary>
+
+Write a Vitest test where Peer A and Peer B both edit note `'shared-1'` while disconnected, then sync updates and verify both converge to the exact same value.
+
+```ts
+// Apply updates in both orders: A->B then B->A, and assert a.notesMap.get('shared-1') equals b.notesMap.get('shared-1').
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): `y-indexeddb` Offline Persistence Adapter</summary>
+
+Extend `api/` so `createBoardCrdtSession` attaches `IndexeddbPersistence(roomName, doc)` and resolves a `whenSynced` promise before marking the board ready.
+
+```ts
+// import { IndexeddbPersistence } from 'y-indexeddb';
+// const idb = new IndexeddbPersistence(roomName, doc);
+// await new Promise<void>((resolve) => idb.once('synced', () => resolve()));
+```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is a Conflict-free Replicated Data Type (CRDT), and why is it preferred over Operational Transformation (OT)?</strong></summary>
-
-A CRDT is a distributed data structure that can be edited independently across multiple clients and merged automatically without a central server deciding the conflict resolution. 
-Operational Transformation (OT) requires a centralized server to serialize and transform operation offsets. CRDTs use mathematical properties (commutativity, associativity, idempotency) guaranteeing that any two peers that have received the same set of updates will arrive at the exact same state, enabling true offline-first and peer-to-peer collaboration.
-</details>
-
-<details>
-<summary><strong>2. How does Yjs represent deleted text or items?</strong></summary>
-
-CRDTs cannot simply erase deleted data from memory immediately because a concurrent peer might insert a character relative to that deleted item. Yjs uses **tombstones**: an Item is marked as deleted (`deleted: true`), preserving its unique ID and coordinate position so incoming remote updates can resolve their positions. Tombstones can be compacted into a clean state snapshot during document saves.
-</details>
-
-<details>
-<summary><strong>3. What is the difference between the Yjs Document and the Awareness Protocol?</strong></summary>
-
-**The Yjs Document (`Y.Doc`)** stores persistent, conflict-free application state (text, shapes, tasks). All transactions are recorded in history and persisted to databases. 
-**The Awareness Protocol** handles ephemeral, high-frequency presence information (user mouse coordinates, active selection highlights, typing status). Awareness updates are not persisted to document history and time out automatically when a client disconnects.
-</details>
-
-<details>
-<summary><strong>4. Why should mouse cursor positions never be stored inside a `Y.Doc` directly?</strong></summary>
-
-Mouse coordinates update at 60Hz. If stored in a `Y.Doc`, every pixel coordinate change is treated as an immutable CRDT transaction, creating thousands of historical items and bloating the document size by megabytes in minutes. Cursor coordinates must always be transmitted via the transient Awareness protocol.
-</details>
-
-<details>
-<summary><strong>5. How does `Y.UndoManager` distinguish between local and remote user edits?</strong></summary>
-
-`Y.UndoManager` tracks transaction origins. By configuring `trackedOrigins: new Set([doc.clientID])`, the UndoManager only records changes made by the local client. When the user triggers undo, only operations created by their specific client ID are inverted, leaving edits from remote collaborators completely untouched.
-</details>
-
-<details>
-<summary><strong>6. Can Yjs be used with relational databases on the server?</strong></summary>
-
-Yes. The server can listen to incoming binary updates from `y-websocket` and store them in PostgreSQL, Redis, or S3 using `y-leveldb` or custom database adapters. Documents can be loaded from database snapshots when the first user enters a room and saved back when idle.
-</details>
-
-<details>
-<summary><strong>7. What transport protocols can Yjs use?</strong></summary>
-
-Yjs is completely transport-agnostic. Official providers include:
-- `y-websocket`: Standard client-server WebSockets.
-- `y-webrtc`: Peer-to-peer WebRTC data channels with minimal server signaling.
-- `y-indexeddb`: Local browser persistence without any network connection.
-</details>
-
-<details>
-<summary><strong>8. How does Yjs prevent "Interleaving" when two users insert text at the same point?</strong></summary>
-
-Yjs uses the **YATA** (Yet Another Transformation Approach) algorithm. When two characters are inserted at the same location, Yjs compares the unique client identifiers and logical clock numbers of the conflicting items to enforce a deterministic sorting order that preserves word continuity and prevents characters from alternating or interleaving.
-</details>
-
----
-
-## References & Further Reading
-
-- [Yjs Official Documentation](https://docs.yjs.dev/)
-- [Martin Kleppmann: Conflict-free Replicated Data Types (CRDTs)](https://martin.kleppmann.com/)
-- [Kevin Jahns: High-Performance CRDT Architecture (Yjs internals)](https://github.com/yjs/yjs)
-- [Local-First Software: You Own Your Data, in spite of the Cloud (Ink & Switch)](https://www.inkandswitch.com/local-first/)
-- [Figma: How Figma's Multiplayer Technology Works](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/)
+**Navigation:** [← Previous: 08 — Progressive Web Apps & Offline-First](./08-pwa-and-offline-first.md) | [Module Index](./README.md) | [Next: 10 — Generative AI Chat UIs & Streaming →](./10-ai-chat-uis-streaming.md)

@@ -1,282 +1,538 @@
 # How Hooks Work
 
-Hooks look like magic: a plain function call, `useState(0)`, somehow remembers a value between renders, and `useEffect` somehow knows when to re-run. There's no magic, just a data structure on the [fiber](./00-fiber-architecture.md) and one strict rule that makes it work.
+- **Topic**: `17-react-internals`
+- **React version**: React 16.8+ (React 19.3 baseline)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Hooks live in `react` + `react-dom` dispatchers; React Compiler 1.0 automates `useMemo`/`useCallback` via `_c()` slots, while `eslint-plugin-react-hooks` v7 enforces hook rules and Compiler diagnostics.
 
-> Simplified mental model. React's real implementation has more moving parts (priorities, queues, dev checks), but the core idea below is accurate and explains every Rules-of-Hooks error you'll see.
+---
 
-## The core idea: hooks are a list, matched by call order
+## 1. Concept Overview
 
-Each function component's fiber holds a **linked list of hook objects**, in the order the hooks were called during render, stored in `fiber.memoizedState`.
+Hooks allow function components to hold persistent state and side-effect lifecycles without classes. Internally, there is no magic: each function component's [Fiber](./00-fiber-architecture.md) stores a **singly-linked list of Hook objects** on `fiber.memoizedState`, matched strictly by **call order** on every render.
 
-```tsx
-function Profile() {
-  const [name, setName] = useState("Ana")      // hook #1
-  const [age, setAge] = useState(30)           // hook #2
-  const ref = useRef(null)                     // hook #3
-  useEffect(() => { /* … */ }, [name])         // hook #4
+```mermaid
+flowchart LR
+    Fiber["Component Fiber\n(memoizedState)"] --> H1["Hook #1 (useState)\nmemoizedState: 'Ana'\nqueue: pending -> ..."]
+    H1 -->|next| H2["Hook #2 (useState)\nmemoizedState: 30\nqueue: null"]
+    H2 -->|next| H3["Hook #3 (useRef)\nmemoizedState: { current: null }"]
+    H3 -->|next| H4["Hook #4 (useEffect)\nmemoizedState: { tag, create, deps }"]
+```
+
+Because React identifies hooks by their **position in the linked list** rather than variable names, calling a hook conditionally or inside a loop shifts every subsequent hook's slot and corrupts state.
+
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **Hooks belong in `model/` (and neutral `shared/dom-hooks`)**: View-model hooks (`use*ViewModel`) attach their state, effects, and queries to the calling container's Fiber.
+- **`ui/` stays hook-free (or only ephemeral visual state)**: Presentational components receive plain props and callbacks, keeping them trivially testable without mocking dispatchers.
+- **`domain/` never imports React**: Zero hooks, zero Fiber coupling.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### The Current Dispatcher & Mount vs. Update
+
+React maintains a global `ReactSharedInternals.H` pointer (the **Hook Dispatcher**). Outside of rendering, it points to `ContextOnlyDispatcher` (which throws `"Invalid hook call"`). Inside `renderWithHooks(current, workInProgress, Component)`:
+- **On Mount (`current === null`)**: Dispatcher is set to `HooksDispatcherOnMount`. Each hook allocates a new `Hook` node and appends it to `workInProgress.memoizedState`.
+- **On Update (`current !== null`)**: Dispatcher is set to `HooksDispatcherOnUpdate`. Each hook advances `workInProgressHook = currentHook.next`, clones the node, and processes its update queue.
+
+### Hook Node & Circular Update Queue
+
+```ts
+// Conceptual internal Hook shape
+type Hook = {
+  memoizedState: unknown;          // Current state, { current } ref, [val, deps], or Effect
+  baseState: unknown;              // Base state before skipped lower-priority updates
+  baseQueue: Update | null;        // Skipped updates to rebase later
+  queue: UpdateQueue | null;       // Circular linked list of pending updates
+  next: Hook | null;               // Pointer to next hook in the fiber's list
+};
+```
+
+When `setState(action)` is called, React does **not** mutate `memoizedState` immediately. It appends an `Update` node to `hook.queue.pending` (a circular linked list) and schedules a render lane on the Fiber. During the next render, `updateReducer` walks the queue in order, computes the new state, and checks `Object.is(newState, prevState)` for an eager bailout.
+
+### `useContext` and `use()` Are Exceptions
+
+Unlike `useState` or `useEffect`, **`useContext` and React 19's `use(Context | Promise)` do not allocate a Hook node** in `fiber.memoizedState`. Instead, `readContext` reads the context value directly and appends a dependency link to `fiber.dependencies`. Because it occupies no slot, `use(Context)` and `use(promise)` can be called conditionally inside `if` statements or loops.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Hook bodies (`useState`, `useMemo`) run during the **Render phase**; `useLayoutEffect` runs synchronously in Commit (Layout); `useEffect` runs asynchronously after paint (Passive). |
+| **Batching Semantics** | Multiple `setState` calls queue into `hook.queue.pending` and flush together in a single render pass. |
+| **StrictMode Behavior** | In dev, React runs `renderWithHooks` twice (using a special `HooksDispatcherOnRerender` check) and runs `useState(init)` initializers and `useEffect` mount/cleanup twice to catch impure logic. |
+| **React Compiler Impact** | Compiler 1.0 replaces most manual `useMemo`/`useCallback` slots with a flat `fiber.memoCache` array (`_c()`), reducing linked-list traversal overhead. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Toy Hook Dispatcher (Mental Model Verification)
+
+```ts
+// domain/toyHooks.ts — Standalone mental-model simulator (not React itself)
+export function createHookRuntime() {
+  const slots: unknown[] = [];
+  let cursor = 0;
+
+  function useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void] {
+    const idx = cursor++;
+    if (!(idx in slots)) slots[idx] = initial;
+
+    const setState = (next: T | ((prev: T) => T)) => {
+      const prev = slots[idx] as T;
+      slots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+    };
+
+    return [slots[idx] as T, setState];
+  }
+
+  function render<P>(fn: (props: P) => string, props: P): string {
+    cursor = 0;
+    return fn(props);
+  }
+
+  return { useState, render };
 }
 ```
 
+`Output:`
 ```text
-Profile fiber
-  memoizedState ──► [useState: "Ana"] ──► [useState: 30] ──► [useRef: {current}] ──► [useEffect: {deps:[name], …}]
-                       hook #1               hook #2             hook #3                    hook #4
+Render 1: cursor resets to 0 -> slot[0] initialized to 0 -> returns "Count: 0"
+setCount(c => c + 1) -> updates slot[0] to 1
+Render 2: cursor resets to 0 -> reads slot[0] = 1 -> returns "Count: 1"
 ```
 
-On the **first render** (mount), each hook call creates its hook object and appends it. On **every later render** (update), React walks the list **in the same order**, and the *n*-th hook call gets the *n*-th stored hook.
+### Example 2: Layered `model/` View-Model with Functional Updates & `useEffect`
 
-**There are no names.** React doesn't know that `name` is "the name state". It only knows "this is the first `useState` call, so give me hook #1's value". That's the entire reason for the Rules of Hooks.
-
-## Why the rules exist
-
-```tsx
-function Bad({ loggedIn }: { loggedIn: boolean }) {
-  if (loggedIn) {
-    const [name, setName] = useState("Ana")    // ✗ sometimes hook #1, sometimes absent
-  }
-  const [count, setCount] = useState(0)        // hook #1 or hook #2, depending on `loggedIn`
-}
-```
-
-Render 1 (`loggedIn = true`): list is `[name, count]`. Render 2 (`loggedIn = false`): the `if` is skipped, so `useState(0)` is now the **first** call and receives `name`'s stored value (`"Ana"`). The state is silently mismatched with its hook. React detects the changed number of hooks in development and throws.
-
-| Rule | Reason |
-|---|---|
-| **Call hooks at the top level** (no `if`, loops, early returns before them, nested functions) | The call **order must be identical every render** |
-| **Only call hooks from function components or custom hooks** | Hooks need the "currently rendering fiber" to attach to |
-
-See [hook rules](../03-hooks/00-hook-rules.md) and the ESLint `react-hooks` plugin, which enforces both.
-
-### "Invalid hook call"
-
-The error "Invalid hook call. Hooks can only be called inside the body of a function component" has three usual causes:
-
-- Calling a hook outside a component (in an event handler, a plain function, a class).
-- **Two copies of React** in the bundle (mismatched versions or duplicated packages), so the library's `useState` talks to a different React than your renderer.
-- Version mismatch between `react` and `react-dom`.
-
-Mechanically: hooks call into a "current dispatcher" that React sets only while rendering a component. Outside rendering, there's no dispatcher, so the call fails.
-
-## A toy implementation
-
-To make the idea concrete, here's a minimal version using an **array and an index** (real React uses a linked list on the fiber, but the principle is identical):
-
-```js
-let hooks = []        // this component's hook slots
-let cursor = 0        // which slot the next hook call uses
-
-function useState(initial) {
-  const slot = cursor
-  if (!(slot in hooks)) hooks[slot] = initial          // mount: initialize once
-
-  const setState = (next) => {
-    hooks[slot] = typeof next === "function" ? next(hooks[slot]) : next
-    rerender()                                         // schedule a new render
-  }
-
-  cursor++
-  return [hooks[slot], setState]
+```ts
+// domain/poll.ts — Pure TS
+export interface PollState {
+  readonly ticks: number;
+  readonly active: boolean;
 }
 
-function useRef(initial) {
-  const slot = cursor
-  if (!(slot in hooks)) hooks[slot] = { current: initial }
-  cursor++
-  return hooks[slot]                                   // same object every render
-}
-
-function renderComponent(Component, props) {
-  cursor = 0                                           // reset before every render
-  const output = Component(props)
-  return output
-}
+export const nextTick = (state: PollState): PollState => ({
+  ...state,
+  ticks: state.ticks + 1,
+});
 ```
 
-Everything follows from this:
+```ts
+// model/usePollViewModel.ts — Hooks live in model/, never in ui/
+import { useEffect, useState } from 'react';
+import { nextTick, type PollState } from '../domain/poll';
 
-- **State persists** because it lives in `hooks`, outside the function.
-- **Order matters** because slots are found by `cursor`.
-- **A hook call in a loop or condition shifts the cursor** and corrupts every slot after it.
-- **Each component instance has its own `hooks`** (in real React: its own fiber), so ten `<Counter />`s have ten independent states.
-
-## `useState`: state plus an update queue
-
-Calling `setState(next)` doesn't change a variable immediately. It:
-
-1. Adds an **update** to the hook's queue, tagged with a [priority lane](./03-scheduler-and-lanes.md).
-2. **Schedules a re-render** of the fiber (marking it and its ancestors as having pending work).
-3. During the next render, `useState` **processes the queue**: applies each update to the previous state in order to compute the new state.
-
-That's why:
-
-```tsx
-function handleClick() {
-  setCount(count + 1)
-  setCount(count + 1)
-  setCount(count + 1)
-  console.log(count)      // still the OLD value
-}                         // result: count is +1, not +3
-```
-
-`count` is a **constant captured in this render's closure**. All three calls enqueue "set to `count + 1`" using the *same* old `count`. Use the functional form to chain from the latest queued value:
-
-```tsx
-setCount((c) => c + 1)    // update function: receives the result of the previous update
-setCount((c) => c + 1)
-setCount((c) => c + 1)    // → +3
-```
-
-Other consequences:
-
-- **Batching**: several `setState` calls in one event produce one render, since they're all queued before React processes them ([state updates and batching](../02-state-and-rendering/01-state-updates-and-batching.md)).
-- **Bailout**: if the computed new state is `Object.is`-equal to the old, React skips re-rendering children (and may skip the component's own render). Mutating an object and calling `setState(sameObject)` therefore does nothing.
-- **`useReducer`** is the same mechanism with a custom reducer. `useState` is essentially `useReducer` with a built-in "replace or apply function" reducer.
-- **Initializer**: `useState(() => expensive())` runs the function **only on mount** (and twice in StrictMode development).
-
-## Closures: why values go stale
-
-Every render calls your component anew, creating new variables and new functions. A function created during render **closes over that render's values**:
-
-```tsx
-function Timer() {
-  const [count, setCount] = useState(0)
+export function usePollViewModel(intervalMs = 1000) {
+  const [poll, setPoll] = useState<PollState>({ ticks: 0, active: false });
 
   useEffect(() => {
+    if (!poll.active) return;
     const id = setInterval(() => {
-      console.log(count)          // always 0: captured from the render where this effect was created
-      setCount(count + 1)         // always sets 1
-    }, 1000)
-    return () => clearInterval(id)
-  }, [])                          // effect created once, on the first render
+      // Functional updater avoids stale closure over `poll`
+      setPoll((prev) => nextTick(prev));
+    }, intervalMs);
+    return () => clearInterval(id);
+  }, [poll.active, intervalMs]);
 
-  return <p>{count}</p>
+  return {
+    ticks: poll.ticks,
+    active: poll.active,
+    onToggle: () => setPoll((prev) => ({ ...prev, active: !prev.active })),
+  };
 }
 ```
-
-The interval callback belongs to **render #1**, where `count` is `0`, forever. Fixes follow directly:
-
-- `setCount((c) => c + 1)`: doesn't need the captured value.
-- List the dependency (`[count]`) so the effect is recreated with fresh closures.
-- Keep the latest value in a ref when you need a stable function that sees current data.
-
-"Stale closure" isn't a React bug; it's JavaScript closures plus React rendering your function repeatedly. Each render is a snapshot ([state snapshots](../02-state-and-rendering/00-state-and-snapshots.md)).
-
-## `useEffect` and `useLayoutEffect`
-
-An effect hook stores an **effect object** on the fiber: the function, its cleanup, and the **dependency array** from the last render.
-
-On each render, React compares the new deps to the stored ones **element by element with `Object.is`**:
-
-- **No deps array**: runs after **every** render.
-- **`[]`**: runs once after mount (and cleans up on unmount).
-- **`[a, b]`**: re-runs only if `a` or `b` changed (by reference for objects and functions).
-
-The effect function doesn't run during render. Render only **records** that this effect needs to run (a flag on the fiber), and the commit phase executes it:
-
-```text
-render:  detect deps changed → mark effect "needs to run"
-commit:  ─ layout effects run synchronously (useLayoutEffect), before paint
-         ─ browser paints
-         ─ passive effects run (useEffect): previous effect's cleanup first, then the new effect
-```
-
-Key implications:
-
-- **Cleanup runs before the next effect** (with the old closure) and on unmount, so subscriptions don't pile up.
-- **Unstable dependencies** (objects/functions recreated every render) make the effect run every time, because `Object.is` sees a "change". That's the real reason for `useMemo`/`useCallback` around effect deps ([memoization](../14-performance/02-memoization.md#usememo-cache-a-value)).
-- **Effects only run for committed renders**, so an interrupted render never runs them.
-- **StrictMode** in development runs mount → cleanup → mount again to surface missing cleanup.
-- A `setState` inside an effect triggers **another render** after the commit, which is why effect-driven derived state costs an extra pass ([you might not need an effect](../03-hooks/03-you-might-not-need-an-effect.md)).
-
-## `useRef`
-
-A ref hook stores **one object `{ current }`**, created on mount and returned identically on every render. Mutating `ref.current` just changes a property on that object. Nothing tells React, so **no re-render**. That's why refs are the right place for values that must persist but shouldn't affect the UI, and why reading/writing them during render breaks purity ([refs](../16-advanced-react/01-refs-and-imperative-handles.md)).
-
-## `useMemo` and `useCallback`
-
-Both store a pair `[value, deps]` in the hook:
-
-```js
-function useMemo(compute, deps) {
-  const slot = /* this hook's stored [value, deps] */
-  if (slot exists && depsEqual(slot.deps, deps)) return slot.value   // reuse
-  const value = compute()
-  store([value, deps])
-  return value
-}
-// useCallback(fn, deps) ≡ useMemo(() => fn, deps)
-```
-
-That's all they are: a cache of one entry, keyed by the dependency array. React treats the cache as a **hint** and may discard it, so your code can't depend on it for correctness ([memoization](../14-performance/02-memoization.md#usememo-is-a-hint-not-a-guarantee)).
-
-## `useContext` and `use`
-
-`useContext` is the exception to the "hooks list" model: it doesn't store a value in a slot. It **reads the context's current value** and registers the fiber as a **dependent** of that context. When the provider's value changes, React finds dependent fibers and schedules them to re-render, regardless of any `memo` between them ([context performance](../13-state-management/01-context-patterns-and-performance.md#the-performance-rule)).
-
-Because it doesn't occupy a hook slot, React 19's **`use(Context)`** can be called conditionally. `use(promise)` works similarly: it doesn't claim a slot, and instead throws a special "suspend" signal if the promise isn't resolved ([Suspense](../15-concurrent-and-modern-react/03-suspense.md#the-use-hook)).
-
-## Custom hooks are just functions
-
-A custom hook is an ordinary function that calls other hooks. There's no extra machinery:
 
 ```tsx
-function useOnlineStatus() {
-  const [online, setOnline] = useState(true)     // these are slots on the CALLING component's fiber
-  useEffect(() => { /* subscribe */ }, [])
-  return online
+// ui/PollWidget.tsx — Strictly presentational (zero hooks)
+export interface PollWidgetProps {
+  ticks: number;
+  active: boolean;
+  onToggle: () => void;
+}
+
+export function PollWidget({ ticks, active, onToggle }: PollWidgetProps) {
+  return (
+    <div>
+      <span>Ticks: {ticks}</span>
+      <button type="button" onClick={onToggle}>
+        {active ? 'Pause' : 'Start'}
+      </button>
+    </div>
+  );
 }
 ```
 
-Each component that calls `useOnlineStatus()` gets **its own** slots, so hooks share **logic**, not **state**. Two components using the same custom hook have independent state. (To share state, lift it up, use context, or use a store.)
+### Example 3: Failure Mode & Fix — Conditional Hook Corrupting Slots
 
-## Mount vs update: two implementations
+```tsx
+// BAD: Conditional hook shifts cursor on re-render -> React throws "Rendered fewer hooks"
+export function BrokenProfile({ isAdmin }: { isAdmin: boolean }) {
+  if (isAdmin) {
+    const [badge] = useState('ADMIN'); // Hook #1 only when isAdmin === true!
+    void badge;
+  }
+  const [name] = useState('Guest'); // Hook #2 when isAdmin=true, Hook #1 when isAdmin=false!
+  return <span>{name}</span>;
+}
 
-React uses a different implementation of each hook for the first render and for later ones. Conceptually:
-
-```text
-first render (mount):   useState → create hook, store initial state, append to list
-later renders (update): useState → take the NEXT hook in the list, process its update queue, return state
+// GOOD: Call hooks unconditionally at the top level; branch on the value instead
+export function FixedProfile({ isAdmin }: { isAdmin: boolean }) {
+  const [badge] = useState('ADMIN');
+  const [name] = useState('Guest');
+  return <span>{isAdmin ? `${name} (${badge})` : name}</span>;
+}
 ```
 
-During development there's also a "rerender" variant and checks that compare the order of hooks between renders, which is where "Rendered more hooks than during the previous render" errors come from. That message means the call order or count changed, so look for an early `return` or a condition above a hook.
+### Example 4: Modern React 19 — Conditional `use(Context)` & `useEffectEvent`
 
-## What this explains
+```tsx
+// model/useThemeAwareLogger.ts — React 19.2+ useEffectEvent + React 19 use()
+import { createContext, use, useEffect, useEffectEvent } from 'react';
 
-| Observation | Explanation |
-|---|---|
-| Hooks can't be conditional | Order-based slot matching |
-| State resets when a component unmounts | The fiber (and its hook list) is destroyed |
-| Two instances have separate state | Each has its own fiber/hook list |
-| `setState` doesn't update the variable right away | It queues an update; the new value appears in the *next* render |
-| Three `setCount(count + 1)` = +1 | Same stale closure value each time |
-| `setState(sameObjectMutated)` does nothing | `Object.is` equality bailout |
-| Effect re-runs every render with an object dep | New reference each render fails `Object.is` |
-| `useRef` changes don't re-render | It's a plain mutable object React never watches |
-| Custom hooks don't share state between callers | Slots belong to the caller's fiber |
-| StrictMode runs effects twice in dev | Deliberate mount → cleanup → mount to test cleanup |
+export const ThemeContext = createContext<'light' | 'dark'>('light');
 
-## Common mistakes
+export function useThemeAwareLogger(pageId: string, includeTheme: boolean) {
+  // Valid in React 19+: use(Context) does NOT occupy a hook slot, so conditional call is legal
+  const theme = includeTheme ? use(ThemeContext) : 'light';
 
-- **Conditional or looped hooks** (corrupting the order), or hooks after an early return.
-- **Expecting `setState` to update the variable immediately**, or reading state right after setting it.
-- **`setCount(count + 1)` repeated** instead of the functional form.
-- **Stale closures** in intervals, timeouts, and event listeners created in effects with wrong dependency arrays.
-- **Mutating state objects** and calling `setState` with the same reference.
-- **Unstable effect dependencies** (inline objects/functions), causing effects to run every render.
-- **Treating a custom hook as a way to share state** between components.
-- **Two copies of React** (or mismatched `react`/`react-dom`), producing "Invalid hook call".
-- **Disabling `exhaustive-deps`** to silence a warning instead of fixing the closure problem.
-- **Relying on `useMemo` for correctness.**
+  // React 19.2+: useEffectEvent reads latest `theme` without re-triggering the effect on theme change
+  const logVisit = useEffectEvent((id: string) => {
+    console.debug(`Visited ${id} in ${theme} mode`);
+  });
 
-## Quick summary
+  useEffect(() => {
+    logVisit(pageId);
+  }, [pageId]);
+}
+```
 
-- Hooks are stored as an **ordered linked list on the fiber**; each call is matched to its slot by **call order**, which is why they can't be conditional.
-- `useState` keeps state and a **queue of updates** processed on the next render; updates are batched, and state is a **snapshot per render** (closures capture that snapshot).
-- Effects store their function and deps; React compares deps with `Object.is`, and runs effects in the **commit phase** (layout effects before paint, passive effects after).
-- `useRef` is a stable mutable object; `useMemo`/`useCallback` cache `[value, deps]` as a hint; `useContext`/`use` read values and subscribe the fiber without using a slot.
-- Custom hooks share **logic**, not state, since each caller has its own slots.
-- "Invalid hook call" and "Rendered more hooks" point to a hook outside a component, duplicate React, or a changed call order.
+---
 
-## Next
+## 4. Common Anti-Patterns & Gotchas
 
-[03 — Scheduler and lanes](./03-scheduler-and-lanes.md)
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Calling hooks inside `if`, loops, or after early `return`** | Shifts the `fiber.memoizedState` linked-list cursor, mismatching hook slots. | Always call hooks unconditionally at the top level of `model/` hooks or components. |
+| **Calling `setCount(count + 1)` multiple times in one handler** | Each call closes over the current render's `count` snapshot, overwriting previous queued updates. | Use functional updaters: `setCount((c) => c + 1)`. |
+| **Mutating state objects in place (`state.items.push(x); setState(state)`)** | `Object.is(prev, next)` returns `true` (same reference), so React bails out and skips re-rendering. | Return a new immutable reference (`[...state.items, x]`). |
+| **Suppressing `react-hooks/exhaustive-deps` with eslint-disable** | Leaves stale closures inside `useEffect` and hides data dependencies from React Compiler 1.0. | Fix dependencies, use functional updaters, or extract non-reactive logic with `useEffectEvent`. |
+| **Sharing state by importing the same custom hook in two components** | Each caller's Fiber allocates its own `memoizedState` slots—custom hooks share *logic*, not *state*. | Lift state up, use Context, or use a `state/` store (Zustand). |
+| **Calling `useState`/`useQuery` inside `ui/` components** | Couples presentational JSX to Fiber state and data-fetching, violating layer boundaries. | Keep hooks in `model/` view-models and pass plain props to `ui/`. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+1. **Effect Linked List (`fiber.updateQueue`)**: During render, `useEffect` and `useLayoutEffect` append `Effect` objects (`{ tag, create, destroy, deps, next }`) onto a separate circular linked list on `fiber.updateQueue` (distinct from `fiber.memoizedState`).
+2. **Dependency Comparison (`areHookInputsEqual`)**: On update, React iterates `prevDeps` and `nextDeps` comparing each item with `Object.is`. If all match, the effect's `HookFlags` omits `HookHasEffect`, so the commit phase skips running it.
+3. **Eager State Bailout**: When `setState` is called on a Fiber with *no* pending work (`fiber.lanes === NoLanes`), React can eagerly compute `nextState = reducer(lastState, action)` right inside `dispatchSetState`. If `Object.is(nextState, lastState)`, React returns immediately without even scheduling a Fiber render.
+4. **React 19 `useActionState`**: Replaces `useFormState` (`react-dom`). Internally, it composes a reducer/queue with `startTransition` and tracks `isPending` automatically for async Form Actions.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **React Compiler 1.0**: Eliminates the need for manual `useMemo` and `useCallback` in most components by storing dependencies in `fiber.memoCache` (`_c()`), which uses a flat array instead of allocating linked-list Hook nodes.
+- **Lazy `useState(() => compute())`**: Passing an initializer function ensures `compute()` runs only during `mountState` (never on updates), avoiding wasted work on every re-render.
+- **Linting**: `eslint-plugin-react-hooks` v7.1+ bundles both Rules of Hooks (`rules-of-hooks`, `exhaustive-deps`) and React Compiler purity diagnostics into a single flat-config preset.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Stable `useId()` for ARIA bindings**: `useId` generates a deterministic, hydration-safe string stored in a hook slot—ideal for linking `<label htmlFor={id}>` and `aria-describedby={id}` in `ui/` primitives.
+- **Focus restoration in `useLayoutEffect`**: Because `useLayoutEffect` runs synchronously in the Layout commit sub-phase before browser paint, calling `.focus()` or measuring `getBoundingClientRect()` prevents visible focus jumps for keyboard users.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test `model/` hooks with `renderHook` and `ui/` components with pure props:
+
+```tsx
+// model/usePollViewModel.test.ts — Testing hook state & interval cleanup
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { usePollViewModel } from './usePollViewModel';
+
+describe('usePollViewModel', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('increments ticks when active and cleans up on pause', () => {
+    const { result } = renderHook(() => usePollViewModel(500));
+    expect(result.current.ticks).toBe(0);
+
+    act(() => result.current.onToggle());
+    act(() => vi.advanceTimersByTime(1500));
+    expect(result.current.ticks).toBe(3);
+
+    act(() => result.current.onToggle());
+    act(() => vi.advanceTimersByTime(1000));
+    expect(result.current.ticks).toBe(3);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Hook rules enforced; `useEffect` cleanup ran asynchronously after paint, but some edge cases weren't batched outside events. | Upgrade to `createRoot` in 18 for full automatic batching. |
+| **React 18** | Added `useId`, `useTransition`, `useDeferredValue`, `useSyncExternalStore`; StrictMode simulates unmount/remount on effects in dev. | Ensure all `useEffect`s have idempotent cleanup functions. |
+| **React 19 (19.3)** | Added `use(Promise \| Context)`, `useActionState`, `useOptimistic`; React 19.2 added `useEffectEvent`; `useFormState` deprecated. | Replace `useFormState` with `useActionState`; use `useEffectEvent` instead of suppressing `exhaustive-deps`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Never store secrets in `useState` if serialized to DOM**: Hook state is client-side JS memory; avoid keeping raw API keys or sensitive tokens in component state where browser extensions or XSS could read them.
+- **Two copies of React**: Bundler misconfigurations (e.g., linked monorepo packages) can load two instances of `ReactSharedInternals`, causing `"Invalid hook call"` and breaking dispatcher isolation. Enforce `resolve.dedupe: ['react', 'react-dom']` in Vite 8.4.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A real-time chat view suffered from duplicate WebSocket messages and stale user-mention autocompletes whenever a user switched rooms quickly.
+
+**Root Cause & Fix**:
+1. The `useEffect` subscribing to the WebSocket closed over an outdated `activeRoom` object and lacked a cleanup unsubscribe, while `setMessages([...messages, incoming])` captured stale `messages` from Render #1.
+2. Moving the subscription into `model/useChatRoomViewModel.ts` with `setMessages((prev) => appendMessage(prev, incoming))`, a proper `return () => socket.unsubscribe(roomId)` cleanup, and React 19.2's `useEffectEvent` for reading current notification preferences eliminated both stale closures and duplicate listeners.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How does React know which `useState` call corresponds to which state variable?</summary>
+
+React does not know variable names. It stores hooks as a singly-linked list on `fiber.memoizedState` and matches each hook call by its **exact call order** (cursor index) on every render.
+</details>
+
+<details>
+<summary>2. Why can't hooks be called inside `if` statements or loops?</summary>
+
+If a hook is skipped on a re-render, all subsequent hook calls shift up by one position in the linked list, reading the wrong `Hook` node's `memoizedState` and `queue`. React detects the mismatched hook count in dev and throws an error.
+</details>
+
+<details>
+<summary>3. Why is React 19's `use(Context)` allowed inside `if` blocks while `useContext` is not (by lint rule)?</summary>
+
+Neither `useContext` nor `use()` allocates a node in `fiber.memoizedState`—they read from the Context stack and register on `fiber.dependencies`. React 19's `use()` API explicitly relaxes the Rules-of-Hooks restriction for `use()` so you can read Context or Promises conditionally after early returns.
+</details>
+
+<details>
+<summary>4. What happens internally when you call `setState(nextValue)`?</summary>
+
+React creates an `Update` object tagged with the current priority lane, appends it to `hook.queue.pending` (a circular linked list), and schedules a render on the Fiber. If the Fiber has no pending work, React may eagerly compute the next state and bail out if `Object.is(next, prev)` is `true`.
+</details>
+
+<details>
+<summary>5. Explain why `setCount(count + 1)` three times in one click only increments by 1.</summary>
+
+`count` is a `const` captured from the current render's closure. All three calls enqueue an update with the same literal value (`0 + 1 = 1`). Using `setCount((c) => c + 1)` queues three updater functions that each receive the previous queued result, producing `3`.
+</details>
+
+<details>
+<summary>6. What causes `"Invalid hook call"` in a Vite/monorepo app?</summary>
+
+Three causes: (1) calling a hook outside a function component or custom hook (e.g., in an event handler or `domain/` file), (2) mismatched `react` and `react-dom` versions, or (3) duplicate copies of `react` in the bundle so the component's `useState` reads a different `ReactSharedInternals.H` dispatcher than the renderer.
+</details>
+
+<details>
+<summary>7. How do `useEffect` and `useLayoutEffect` differ in the Fiber lifecycle?</summary>
+
+Both record `Effect` objects on `fiber.updateQueue` during render. In the Commit phase, `useLayoutEffect` runs **synchronously** during the Layout sub-phase (after DOM mutation, before browser paint), while `useEffect` (passive) is scheduled to run **asynchronously after** the browser paints.
+</details>
+
+<details>
+<summary>8. Does a custom hook share state between two components that call it?</summary>
+
+No. A custom hook is just a function that calls built-in hooks. When Component A and Component B each call `useCounter()`, their hook slots are allocated on Component A's Fiber and Component B's Fiber respectively. Custom hooks share *logic*, not *state*.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Fix a Stale Closure in a Counter Interval</summary>
+
+Fix this `useEffect` so the counter increments every second instead of getting stuck at `1`:
+```tsx
+function Timer() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setCount(count + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return <span>{count}</span>;
+}
+```
+
+**Solution:**
+```tsx
+function Timer() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setCount((c) => c + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return <span>{count}</span>;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Fix Conditional Hook Order Violation</summary>
+
+Refactor `UserBanner` so hooks are never skipped on early return:
+```tsx
+function UserBanner({ user }: { user: { name: string } | null }) {
+  if (!user) return <p>Guest</p>;
+  const [expanded, setExpanded] = useState(false);
+  return <button onClick={() => setExpanded((e) => !e)}>{user.name} ({String(expanded)})</button>;
+}
+```
+
+**Solution:**
+```tsx
+function UserBanner({ user }: { user: { name: string } | null }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!user) return <p>Guest</p>;
+  return (
+    <button type="button" onClick={() => setExpanded((e) => !e)}>
+      {user.name} ({String(expanded)})
+    </button>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Add `useEffect` Support to `createHookRuntime`</summary>
+
+Extend `createHookRuntime` from Example 1 with a `useEffect(fn, deps)` that compares dependencies with `Object.is` and runs after `render`.
+
+**Solution:**
+```ts
+export function createHookRuntimeWithEffects() {
+  const slots: unknown[] = [];
+  const pendingEffects: Array<() => void> = [];
+  let cursor = 0;
+
+  function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+    const idx = cursor++;
+    const prev = slots[idx] as { deps?: readonly unknown[]; cleanup?: () => void } | undefined;
+    const changed = !prev || !deps || !prev.deps || deps.some((d, i) => !Object.is(d, prev.deps![i]));
+
+    if (changed) {
+      pendingEffects.push(() => {
+        prev?.cleanup?.();
+        const cleanup = effect();
+        slots[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      });
+    }
+  }
+
+  function render(fn: () => string): string {
+    cursor = 0;
+    const out = fn();
+    while (pendingEffects.length) pendingEffects.shift()!();
+    return out;
+  }
+
+  return { useEffect, render };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Migrate `useFormState` to React 19 `useActionState`</summary>
+
+Update a legacy form view-model from `useFormState` (`react-dom`) to `useActionState` (`react`) with pending state.
+
+**Solution:**
+```tsx
+// model/useSignupViewModel.ts
+import { useActionState } from 'react';
+
+async function submitEmail(_prev: { message: string }, formData: FormData) {
+  const email = String(formData.get('email') ?? '');
+  return { message: email ? `Subscribed ${email}` : 'Email required' };
+}
+
+export function useSignupViewModel() {
+  const [state, formAction, isPending] = useActionState(submitEmail, { message: '' });
+  return { message: state.message, formAction, isPending };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Write a `renderHook` Test Proving Custom Hooks Don't Share State</summary>
+
+Write a Vitest test mounting two independent instances of a `useCounter` hook and asserting their states remain isolated.
+
+**Solution:**
+```ts
+import { act, renderHook } from '@testing-library/react';
+import { useState } from 'react';
+import { describe, expect, it } from 'vitest';
+
+function useCounter() {
+  const [count, setCount] = useState(0);
+  return { count, inc: () => setCount((c) => c + 1) };
+}
+
+describe('hook slot isolation', () => {
+  it('keeps state independent across two callers', () => {
+    const first = renderHook(() => useCounter());
+    const second = renderHook(() => useCounter());
+
+    act(() => first.result.current.inc());
+    expect(first.result.current.count).toBe(1);
+    expect(second.result.current.count).toBe(0);
+  });
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Eager Bailout Verification</summary>
+
+Explain why `onClick={() => setValue(sameValue)}` logs `"render"` at most once (or zero times) in React 19, and write a Vitest test verifying no extra render occurs when setting an `Object.is`-identical value.
+
+**Solution:**
+When `setValue(sameValue)` is called on an idle Fiber, React computes the next state eagerly and sees `Object.is(sameValue, currentState) === true`, bailing out before scheduling a render. (If one update was already queued, React renders once to verify, then bails out on subsequent identical sets.)
+```tsx
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
+import { describe, expect, it } from 'vitest';
+
+describe('Object.is bailout', () => {
+  it('skips re-render when setting identical primitive', async () => {
+    const user = userEvent.setup();
+    let renders = 0;
+    function Box() {
+      renders++;
+      const [val, setVal] = useState('A');
+      return <button onClick={() => setVal('A')}>{val}</button>;
+    }
+    render(<Box />);
+    expect(renders).toBe(1);
+    await user.click(screen.getByRole('button'));
+    expect(renders).toBe(1);
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 01 — Reconciliation](./01-reconciliation.md) | [Module Index](./README.md) | [Next: 03 — Scheduler and Lanes →](./03-scheduler-and-lanes.md)

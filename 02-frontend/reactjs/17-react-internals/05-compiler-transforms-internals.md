@@ -1,105 +1,93 @@
-# 05 — React Compiler Transforms & HIR Internals
+# React Compiler Transforms & HIR Internals
 
-## Metadata
-- **React Version**: 19.0.0+ (Compiler v1.0.0-rc+)
-- **Prerequisites**: [00-fiber-architecture.md](./00-fiber-architecture.md), [01-reconciliation.md](./01-reconciliation.md), Compiler Theory & Intermediate Representations
-- **Difficulty**: Expert
-- **Estimated Read Time**: 31 minutes
-- **Tags**: `compiler-internals`, `hir`, `ssa`, `reactive-scopes`, `alias-analysis`, `babel-transforms`, `internals`
+- **Topic**: `17-react-internals`
+- **React version**: React 19+ (React Compiler 1.0 Stable; React 19.3 baseline)
+- **Tested with**: React 19.3, React Compiler 1.0, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `babel-plugin-react-compiler` (1.0) emits `_c(size)` calls from `react/compiler-runtime`; compiler diagnostics are merged into `eslint-plugin-react-hooks` v7.1+ (standalone `eslint-plugin-react-compiler` is deprecated).
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The flowchart below illustrates the internal compilation pipeline of the **React Compiler** (formerly *React Forget*), tracing how raw JavaScript/TypeScript source code is ingested, validated, transformed into High-level Intermediate Representation (HIR), analyzed via Static Single Assignment (SSA) and Alias Graphs, partitioned into Reactive Scopes, and finally emitted as optimized JavaScript utilizing runtime cache slots (`_c()`).
+Traditional JS transpilers (Babel, SWC, TypeScript) perform **syntactic transforms**: they lower JSX or modern syntax into older JS without understanding dataflow or mutability. **React Compiler 1.0** is a **semantic optimizing compiler** that understands both JavaScript mutability semantics and the Rules of React.
+
+Its pipeline transforms raw TSX into High-level Intermediate Representation (**HIR**), analyzes variable lifetimes via Static Single Assignment (**SSA**) and **Alias Graphs**, partitions statements into **Reactive Scopes**, and emits fine-grained memoization guards backed by a flat Fiber cache array (`_c(size)`).
 
 ```mermaid
 flowchart TD
-    subgraph Frontend["1. Frontend & AST Parsing"]
-        Source["React TSX / JSX Source"]
-        BabelAST["Babel / SWC AST Parser"]
-        Validate["Rules of React Validation (Bailout if impure)"]
-        Source --> BabelAST --> Validate
-    end
-
-    subgraph Midend["2. HIR & Dataflow Analysis"]
-        HIR["HIR Generation (High-Level Intermediate Representation)"]
-        CFG["Control Flow Graph (Basic Blocks & Edges)"]
-        SSA["SSA Lowering (Static Single Assignment)"]
-        Alias["Alias Analysis & Mutability Graph"]
-        Scopes["Infer Reactive Scopes (Identify invariant boundaries)"]
-
-        Validate --> HIR
-        HIR --> CFG
-        CFG --> SSA
-        SSA --> Alias
-        Alias --> Scopes
-    end
-
-    subgraph Backend["3. Backend & Code Emission"]
-        Codegen["Reconstruct AST with Cache Logic"]
-        Slots["Emit _c(size) Cache Slots & Guards"]
-        TargetJS["Optimized Target JavaScript Bundle"]
-
-        Scopes --> Codegen
-        Codegen --> Slots
-        Slots --> TargetJS
-    end
+    Source["React TSX / JSX Source"] --> AST["Babel / SWC AST Parser"]
+    AST --> Validate["Rules of React Check (Bailout if impure)"]
+    Validate --> HIR["Lower to HIR (Control Flow Graph of Basic Blocks)"]
+    HIR --> SSA["SSA Lowering (x_0, x_1, Phi nodes)"]
+    SSA --> Alias["Alias & Mutability Graph"]
+    Alias --> Scopes["Infer & Align Reactive Scopes"]
+    Scopes --> Codegen["Emit _c(size) Cache Slots & Guards"]
 ```
 
----
-
-## Concept Overview
-
-Traditional JavaScript compilers (such as Babel or TypeScript) perform **syntactic transforms**: they convert newer syntax (e.g., optional chaining `?.`, JSX, or class properties) into older syntax that target browsers understand. They treat JavaScript code as a nested tree of syntactic nodes (AST) without understanding dataflow, object mutations, or runtime semantics.
-
-The **React Compiler** is a true **semantic optimizing compiler**. It understands both JavaScript language semantics (mutability, scopes, control flow) and the **Rules of React** (hooks, pure render functions, immutable props).
-
-### The Four Stages of the React Compiler:
-
-1. **Lowering to HIR (High-level Intermediate Representation)**: The compiler converts the deeply nested AST into a flat list of basic blocks with explicit control flow edges, stripping out language complexities like nested ternary expressions or switch statements.
-2. **Static Single Assignment (SSA)**: Every variable assignment is broken down such that variables are declared and assigned exactly once (`x_0 = ...; x_1 = ...`). This allows algorithms to trace exactly where every value originated.
-3. **Alias Analysis & Type Inference**: The compiler constructs an Alias Graph to determine if an object allocated in step A is mutated in step B, or if it escapes the component's scope (e.g. passed to JSX or returned from a hook).
-4. **Reactive Scope Construction & Codegen**: Statements whose inputs are reactive (props, state) are grouped into **Reactive Scopes**. The compiler emits guarding `if` conditions that compare dependencies and reuse cached values stored in an indexed Fiber vector (`_c()`).
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- **Pure `ui/` components are ideal compiler targets**: Because `ui/` takes plain props and returns JSX without side effects, React Compiler 1.0 can cache every sub-expression and JSX element in `_c()`.
+- **`domain/` functions stay framework-free**: Pure TypeScript helpers are compiled normally (or inlined/memoized at call sites inside `model/` and `ui/`).
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Tracing Source Code to Emitted Target JavaScript
+### The Four Compiler Stages
 
-Let's examine how a natural component with an inline object and mapped array is transformed.
+1. **Lowering to HIR (Control Flow Graph)**: Converts nested AST expressions (ternaries, `switch`, loops) into flat **Basic Blocks** connected by explicit control-flow edges.
+2. **Static Single Assignment (SSA)**: Assigns every variable write a unique version (`x_0`, `x_1`) and inserts `Phi(x_0, x_1)` nodes at control-flow merge points so every value's exact origin is unambiguous.
+3. **Alias Analysis & Mutability Graph**: Tracks which identifiers alias the same heap allocation. If an object created in Scope A is mutated in Scope B, those scopes merge—or if a frozen prop/hook return value is mutated, the compiler triggers a **bailout**.
+4. **Reactive Scope Construction & Codegen**: Groups reactive instructions into **Reactive Scopes** guarded by `if ($[i] !== dep)` checks stored in `const $ = _c(size)` on the component's Fiber (`fiber.memoCache`).
 
-**Input Source Code:**
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Analysis & codegen run at **build time**; `_c(size)` slot checks run during the **Render phase** (`beginWork`). |
+| **Batching Semantics** | Orthogonal to batching; cached JSX references allow `beginWork` to bail out of child diffing after batched updates. |
+| **StrictMode Behavior** | Compiler-generated `_c()` caches are idempotent; StrictMode double-renders still test render purity and bailout safety. |
+| **React Compiler Impact** | Eliminates most manual `useMemo`, `useCallback`, and `React.memo` boilerplate while using a flat array instead of linked-list Hook nodes. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Example 1: Source `ui/` Component → Emitted `_c()` Cache Slots
+
 ```tsx
-// src/components/ProductCard.tsx
-import React from 'react';
+// ui/ProductSummaryCard.tsx — Strictly presentational
+export interface ProductSummaryCardProps {
+  title: string;
+  price: number;
+  tags: readonly string[];
+}
 
-export function ProductCard({ title, price, tags }: { title: string; price: number; tags: string[] }) {
+export function ProductSummaryCard({ title, price, tags }: ProductSummaryCardProps) {
   const formattedPrice = `$${price.toFixed(2)}`;
-  const style = { color: price > 100 ? 'red' : 'green' };
+  const badgeStyle = { color: price > 100 ? 'crimson' : 'seagreen' };
 
   return (
-    <div style={style}>
+    <article style={badgeStyle}>
       <h3>{title}</h3>
       <span>{formattedPrice}</span>
       <ul>
-        {tags.map((t) => (
-          <li key={t}>{t}</li>
+        {tags.map((tag) => (
+          <li key={tag}>{tag}</li>
         ))}
       </ul>
-    </div>
+    </article>
   );
 }
 ```
 
-**Emitted JavaScript Code (Decompiled from Compiler Output):**
+**Compiled Output (Conceptual Decompilation of Compiler 1.0 Output):**
 ```js
-function ProductCard(t0) {
-  const $ = _c(11); // Fiber cache vector with 11 slots
+import { c as _c } from 'react/compiler-runtime';
+
+export function ProductSummaryCard(t0) {
+  const $ = _c(11);
   const { title, price, tags } = t0;
 
-  // Reactive Scope 1: formattedPrice (Depends on: price)
   let t1;
   if ($[0] !== price) {
     t1 = `$${price.toFixed(2)}`;
@@ -108,42 +96,37 @@ function ProductCard(t0) {
   } else {
     t1 = $[1];
   }
-  const formattedPrice = t1;
 
-  // Reactive Scope 2: style object (Depends on: price)
   let t2;
   if ($[2] !== price) {
-    t2 = { color: price > 100 ? 'red' : 'green' };
+    t2 = { color: price > 100 ? 'crimson' : 'seagreen' };
     $[2] = price;
     $[3] = t2;
   } else {
     t2 = $[3];
   }
-  const style = t2;
 
-  // Reactive Scope 3: Mapped list items (Depends on: tags)
   let t3;
   if ($[4] !== tags) {
-    t3 = tags.map((t) => <li key={t}>{t}</li>);
+    t3 = tags.map((tag) => <li key={tag}>{tag}</li>);
     $[4] = tags;
     $[5] = t3;
   } else {
     t3 = $[5];
   }
 
-  // Reactive Scope 4: Final JSX element tree (Depends on: style, title, formattedPrice, t3)
   let t4;
-  if ($[6] !== style || $[7] !== title || $[8] !== formattedPrice || $[9] !== t3) {
+  if ($[6] !== t2 || $[7] !== title || $[8] !== t1 || $[9] !== t3) {
     t4 = (
-      <div style={style}>
+      <article style={t2}>
         <h3>{title}</h3>
-        <span>{formattedPrice}</span>
+        <span>{t1}</span>
         <ul>{t3}</ul>
-      </div>
+      </article>
     );
-    $[6] = style;
+    $[6] = t2;
     $[7] = title;
-    $[8] = formattedPrice;
+    $[8] = t1;
     $[9] = t3;
     $[10] = t4;
   } else {
@@ -154,314 +137,330 @@ function ProductCard(t0) {
 }
 ```
 
-*Expected Verification Output:*
+`Output:`
 ```text
-If parent re-renders with identical props:
-  - All 4 if guards evaluate to false.
-  - $[10] is returned immediately by reference.
-  - VDOM diffing for <div>, <h3>, <span>, <ul>, and <li> is 100% skipped.
+Re-render with identical props -> all 4 guards evaluate false -> $[10] returned by reference -> O(1) child bailout.
+Re-render with only `title` changed -> Scopes 1, 2, 3 reuse $[1], $[3], $[5]; only <article> JSX rebuilds.
 ```
 
----
-
-### Example 2: Static Single Assignment (SSA) Transformation
-
-To understand how the compiler analyzes mutable variables, consider re-assigned variables:
+### Example 2: SSA Lowering for Conditional Reassignment
 
 ```ts
-// Developer writes mutable JavaScript:
-let x = 10;
-if (condition) {
-  x = x + 5;
+// Original JS
+let discount = 0;
+if (isVip) {
+  discount = 0.2;
 }
-console.log(x);
+const finalPrice = basePrice * (1 - discount);
 ```
 
-**Compiler Lowers to SSA Representation:**
 ```text
-bb0 (Entry Block):
-  x_0 = 10
-  if condition goto bb1 else goto bb2
-
-bb1 (Then Block):
-  x_1 = x_0 + 5
+// Lowered HIR in SSA form:
+bb0:
+  discount_0 = 0
+  if isVip goto bb1 else goto bb2
+bb1:
+  discount_1 = 0.2
   goto bb2
-
-bb2 (Merge Block):
-  x_2 = Phi(x_0, x_1)  // Phi node merges values based on execution path
-  call console.log(x_2)
+bb2:
+  discount_2 = Phi(discount_0, discount_1)
+  finalPrice_0 = basePrice * (1 - discount_2)
 ```
 
-*Explanation*: In SSA form, every version of a variable has a unique subscript. The compiler knows that `x_2` depends on the branch condition and `x_0`, allowing it to cleanly calculate whether `x_2` is invariant without running into mutation bugs.
-
----
-
-### Example 3: Alias Analysis and Mutability Graph
-
-The compiler traces whether objects can be safely cached or if they are mutated later in the function.
+### Example 3: Failure Mode & Fix — Prop Alias Mutation Triggers Bailout
 
 ```tsx
-// Source code
-function BadMutationExample({ item }: { item: { count: number } }) {
-  const copy = item; // Alias created: 'copy' points to 'item'
-  copy.count++;      // MUTATION of prop!
-  return <div>{copy.count}</div>;
+// BAD: Mutating an alias of a frozen prop violates Rules of React -> Compiler bails out!
+export function BrokenTagList({ tags }: { tags: string[] }) {
+  const list = tags;
+  list.push('featured'); // Alias graph detects mutation of frozen prop `tags`!
+  return <ul>{list.map((t) => <li key={t}>{t}</li>)}</ul>;
+}
+
+// GOOD: Clone before transforming; keep props immutable
+export function FixedTagList({ tags }: { tags: readonly string[] }) {
+  const list = [...tags, 'featured'];
+  return <ul>{list.map((t) => <li key={t}>{t}</li>)}</ul>;
 }
 ```
 
-**Compiler Alias Graph Analysis:**
-1. `item` is identified as an **Immutable Function Argument** (Rule of React: props are frozen).
-2. `copy` is linked in the Alias Graph to the same memory reference as `item`.
-3. Statement `copy.count++` attempts to mutate a frozen reference.
-4. **Action**: The compiler triggers a **Bailout** (or throws a compilation error if `eslint-plugin-react-compiler` is enabled), refusing to generate cache slots for unsafe code.
+### Example 4: Invariant Hoisting (Compile-Time Constant Extraction)
 
----
-
-### Example 4: The Runtime Cache Hook: `_c(size)`
-
-Where does the `$` cache array actually live? In React 19, `_c` is an optimized hook exported by the React runtime (`react/compiler-runtime`).
+When values have zero reactive dependencies (no props, state, or hooks), the compiler hoists them to module scope:
 
 ```tsx
-// Conceptual implementation of the runtime cache primitive
-import { __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED } from 'react';
-
-// Conceptually, _c(size) operates like an indexed memoization slot on Fiber:
-export function _c(size: number): any[] {
-  // Accesses current Fiber's memoizedState linked list
-  const fiber = getCurrentFiber();
-  let memoCache = fiber.memoCache;
-
-  if (!memoCache) {
-    // Allocate flat fixed-size array on initial mount
-    memoCache = new Array(size);
-    fiber.memoCache = memoCache;
-  }
-
-  return memoCache;
+// Source
+export function LegendView() {
+  const labels = ['Low', 'Medium', 'High'];
+  return <p>{labels.join(' / ')}</p>;
 }
 ```
 
-*Performance Insight*: Unlike `useMemo` (which allocates a linked list node `{ memoizedState: [val, deps], next: ... }` for every single memoized value), `_c(size)` allocates a **single, flat, continuous array** per component Fiber. This drastically reduces JavaScript heap memory fragmentation and garbage collection overhead.
-
----
-
-### Example 5: Invariant Hoisting (Compile-Time Constant Evaluation)
-
-When expressions do not depend on props, state, or hooks, the React Compiler hovers them entirely out of the component function, turning them into module-scoped constants!
-
-**Source Code:**
-```tsx
-export function MetricView() {
-  // Pure static config
-  const columns = ['Timestamp', 'Metric', 'Value', 'Status'];
-  const baseRate = 1.05 * 100;
-
-  return <div>{columns.join(' | ')} - Base: {baseRate}</div>;
-}
-```
-
-**Compiled Output:**
 ```js
-// HOISTED OUTSIDE FUNCTION ENTIRELY!
-const CONST_COLUMNS = ['Timestamp', 'Metric', 'Value', 'Status'];
-const CONST_BASE_RATE = 105;
-const CONST_JSX = <div>Timestamp | Metric | Value | Status - Base: 105</div>;
-
-export function MetricView() {
-  // Zero computations, zero allocations, zero cache lookups during render!
-  return CONST_JSX;
+// Compiled: zero _c() slots needed
+const _hoisted = <p>{['Low', 'Medium', 'High'].join(' / ')}</p>;
+export function LegendView() {
+  return _hoisted;
 }
 ```
 
-*Expected Verification Output:*
-```text
-MetricView execution time drops to <0.01ms.
-Returns exact module-level constant JSX reference on every render.
-```
-
 ---
 
-## Mental Model & Analogies
+## 4. Common Anti-Patterns & Gotchas
 
-### The Assembly Line Inspection
-
-- **Standard Bundler (Babel/Vite)** is a **translator**:
-  - Translates English sentences into Spanish sentences word-for-word (`() => {}` becomes `function() {}`). It does not care if the sentence describes something impossible.
-- **The React Compiler** is an **industrial manufacturing engineer**:
-  - It studies the entire assembly line blueprint (HIR).
-  - It notices that Part #3 (`style` object) and Part #7 (`formattedPrice`) only need to be stamped when the raw steel (`price`) changes.
-  - It installs automated robotic arms with sensors (`if ($[0] !== price)`) at each station.
-  - If identical steel arrives, the robotic arm pulls the finished part from the storage shelf instead of re-stamping it from scratch.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. The Reactive Scope Graph
-
-The central optimization artifact inside the compiler is the **Reactive Scope**:
-- A Reactive Scope has **Inputs** (values read inside the scope created outside of it) and **Outputs** (values created inside the scope and read after it).
-- **Rule of Scope Merging**: If Scope A produces an object that is mutated inside Scope B, Scope A and Scope B are **merged into a single, unified Reactive Scope**.
-- **Scope Alignment**: Scopes must strictly nest; they cannot interleave. The compiler reorders independent statements to achieve optimal, non-interleaved scope nesting.
-
-### 2. Bailout Classification
-
-When the compiler cannot optimize a function, it categorizes the bailout into one of three classifications:
-1. **Critical Syntax**: Code containing `eval`, `with`, or non-standard `arguments`.
-2. **Rule of React Violation**: Mutating props, calling hooks conditionally, or writing to module globals during render.
-3. **Complex Control Flow**: Unresolvable loops or deeply complex exception handling structures that cannot be reduced to clean SSA forms.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Mutating Prop Values (`props.items.push(x)`)** | Breaks compiler alias tracking; triggers an immediate compilation bailout. | Treat props as read-only; clone arrays before appending (`[...props.items, x]`). |
-| **Writing to Global Variables During Render**| Compiler assumes component functions are idempotent pure mathematical transformations. | Move side-effects into `useEffect` or event handlers. |
-| **Passing Dynamically Mutated Objects to Hooks**| Causes Reactive Scopes to merge indefinitely, expanding cache boundaries and defeating memoization. | Keep objects immutable and scoped to their specific consumers. |
-| **Using `Date.now()` or `Math.random()` in Render** | Nondeterministic values produce different outputs on every render, invalidating cache slots. | Store dynamic timestamps in state or retrieve them in effects. |
-| **Relying on Function Identity for Reset Logic** | Because the compiler memoizes inline callbacks across renders, patterns that rely on new callback identities to trigger effects fail. | Explicitly trigger reset logic via state or keys rather than function references. |
-| **Disabling ESLint Rules for Dependencies** | Suppressing `react-hooks/exhaustive-deps` hides underlying state bugs from the compiler. | Fix the true dependencies rather than disabling the linter. |
+| **Mutating props or hook return values (`props.items.sort()`)** | Alias Graph flags mutation of frozen values and bails out of compiling the component. | Copy first (`[...props.items].sort()` or `toSorted()`). |
+| **Reading `Date.now()` or `Math.random()` during render** | Non-deterministic values break idempotence; cached JSX disagrees with fresh values. | Pass timestamps/IDs from `model/` state or `useEffect`. |
+| **Writing to module-level variables during render** | Violates render purity; Compiler bails out and `eslint-plugin-react-hooks` reports an error. | Keep module constants immutable; store mutable state in `useState`/`useRef`. |
+| **Relying on unstable callback identity to trigger `useEffect`** | Compiler 1.0 memoizes inline functions automatically, so identity no longer changes every render. | Trigger effects from explicit state values or `key` changes, not function references. |
+| **Using standalone `eslint-plugin-react-compiler`** | Deprecated in favor of unified `eslint-plugin-react-hooks` v7.1+ recommended preset. | Use `eslint-plugin-react-hooks` in ESLint 10 flat config (`eslint.config.js`). |
+| **Mixing business logic into `ui/` components** | Large monolithic components create huge merged Reactive Scopes that re-run too often. | Keep `ui/` small and presentational; isolate state/effects in `model/` view-models. |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Maximizing Compiler Effectiveness
-
-To help the compiler achieve maximum optimization:
-1. **Keep components small and focused**: Smaller functions produce simpler Control Flow Graphs with tighter Reactive Scopes.
-2. **Colocate state**: Avoid passing giant monolithic objects through multiple intermediate components.
-3. **Use TypeScript strict mode**: Type annotations assist the compiler's type-inference pass in identifying immutable primitives vs mutable objects.
-
----
-
-## Edge Cases & Debugging
-
-### Inspecting Compiler Output in the Playground
-The React team maintains the official **React Compiler Playground** (`https://playground.react.dev/`):
-- Paste your component code into the left pane.
-- Inspect the generated **HIR (High-Level Intermediate Representation)** in the center pane.
-- View the finalized JavaScript with cache slots (`_c()`) and reactive scopes in the right pane.
+1. **`fiber.memoCache` vs `fiber.memoizedState`**: Each `useMemo` call allocates a `Hook` object in a linked list (`next` pointers). React Compiler's `_c(size)` allocates a **single flat array** (`new Array(size)` initialized with a sentinel `Symbol.for('react.memo_cache_sentinel')`) stored on `fiber.memoCache`, cutting heap allocations and GC pressure.
+2. **Scope Merging & Alignment**: Reactive Scopes must form a strict tree (nested, never interleaved). If Scope A allocates an object mutated in Scope B, the compiler merges A and B into one scope so no half-mutated reference can ever be cached.
+3. **Three Bailout Categories**:
+   - **Critical syntax**: `eval`, `with`, dynamic `arguments` manipulation.
+   - **Rules of React violation**: Prop/state mutation, conditional hooks, reading/writing `ref.current` during render.
+   - **Unsupported control flow**: Complex `try/catch/finally` or unanalyzable mutations across closures.
 
 ---
 
-## Ecosystem & Alternative Approaches
+## 6. Performance, Bundling & React Compiler
 
-- **Babel Plugin React Compiler (`babel-plugin-react-compiler`)**: The official Babel transform.
-- **SWC / Rust React Compiler (In Development)**: Porting the compiler pipeline to Rust for ultra-fast Next.js and Turbopack builds.
-- **Manual Memoization (`useMemo`, `React.memo`)**: Fallback for environments unable to run the compiler build step.
+- **Smaller components = tighter Reactive Scopes**: Keeping `ui/` components focused yields small, independent `if ($[i] !== dep)` guards instead of one coarse scope.
+- **TypeScript strict mode helps**: Accurate types help the compiler distinguish immutable primitives from potentially mutable objects.
+- **Bundle impact**: `react/compiler-runtime` (`_c`) adds < 0.5 KB min+gzip, while removing manual `useMemo`/`useCallback` dependency arrays often shrinks component bundle size overall.
 
 ---
 
-## Exercises & Challenges
+## 7. Accessibility (a11y) & Usability
 
-<details>
-<summary><strong>Exercise 1: Predict the Reactive Scopes</strong></summary>
+- **Stable event handlers & ARIA attributes**: Because Compiler 1.0 memoizes inline callbacks (`onKeyDown`, `onClick`) and JSX subtrees, focusable elements inside `ui/` lists avoid unnecessary prop churn and work seamlessly with `React.memo`-less virtualization.
+- **Inspecting compiler behavior**: Use the [React Compiler Playground](https://playground.react.dev/) or React DevTools (which displays a `Memo ✨` badge next to compiled components) to verify optimization without guessing.
 
-**Challenge**: In the snippet below, identify how many distinct Reactive Scopes the compiler will construct and what their inputs are.
+---
+
+## 8. Testing & Verification Patterns
+
+Test compiled `ui/` components with props-only Vitest tests—React Compiler preserves exact runtime semantics when Rules of React are followed:
 
 ```tsx
-function Dashboard({ user, theme }: { user: { name: string; age: number }; theme: string }) {
-  const greeting = `Hello, ${user.name}`;
-  const isAdult = user.age >= 18;
-  const themeClass = `theme-${theme}`;
+// ui/ProductSummaryCard.test.tsx
+import { render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { ProductSummaryCard } from './ProductSummaryCard';
 
-  return <div className={themeClass}>{greeting} - {isAdult ? 'Adult' : 'Minor'}</div>;
+describe('ProductSummaryCard', () => {
+  it('renders formatted price and tags cleanly', () => {
+    render(<ProductSummaryCard title="Desk" price={149.5} tags={['wood', 'office']} />);
+    expect(screen.getByText('$149.50')).toBeInTheDocument();
+    expect(screen.getByText('wood')).toBeInTheDocument();
+    expect(screen.getByText('office')).toBeInTheDocument();
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Manual `useMemo`, `useCallback`, and `React.memo` required everywhere for referential stability. | No compiler support. |
+| **React 18** | Experimental *React Forget* / Compiler RC; `react-compiler-runtime` polyfill package needed for 18. | Upgrade to React 19+ for built-in `react/compiler-runtime`. |
+| **React 19 (19.3)** | **React Compiler 1.0 Stable**; built-in `react/compiler-runtime` (`_c`); diagnostics merged into `eslint-plugin-react-hooks` v7.1+. | Remove standalone `eslint-plugin-react-compiler`; delete redundant manual `useMemo`/`useCallback` gradually. |
+
+---
+
+## 10. Security & Hardening
+
+- **Never use `eval` or `new Function()` in components**: Besides severe XSS/RCE risks, dynamic code evaluation forces an immediate Compiler bailout.
+- **Strict ESLint enforcement**: Enable `eslint-plugin-react-hooks` recommended rules in CI so mutating props or reading `ref.current` during render fails lint before reaching production.
+
+---
+
+## 11. Real-World Case Study
+
+**Scenario**: A SaaS analytics workspace had over 400 manual `useMemo` and `useCallback` calls across 60 dashboard components, yet still suffered re-render cascades because a single un-memoized `style={{ ... }}` object invalidated `React.memo` on a chart wrapper.
+
+**Resolution**:
+1. Enabled **React Compiler 1.0** via `babel-plugin-react-compiler` in Vite 8.4 and enabled `eslint-plugin-react-hooks` v7.1+ in `eslint.config.js`.
+2. Fixed 3 flagged Rule-of-React violations (an in-place `.sort()` on a prop array and a `ref.current` read during render).
+3. Removed 90% of manual `useMemo`/`useCallback` wrappers; React DevTools showed `Memo ✨` across all `ui/` components and chart re-renders dropped to zero when unrelated sidebar state changed.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. How does React Compiler 1.0 differ from Babel or TypeScript transpilers?</summary>
+
+Babel and TypeScript perform syntactic transforms without modeling dataflow or heap mutability. React Compiler 1.0 is a semantic optimizing compiler that lowers TSX to HIR/SSA, builds an Alias & Mutability Graph, and emits fine-grained `_c()` memoization scopes while enforcing Rules of React.
+</details>
+
+<details>
+<summary>2. What is HIR and why does the compiler convert the AST into it?</summary>
+
+High-level Intermediate Representation (HIR) is a Control Flow Graph of basic blocks. Converting nested AST syntax (ternaries, loops, reassignments) into flat basic blocks makes dataflow, mutability, and dependency analysis tractable and uniform.
+</details>
+
+<details>
+<summary>3. How does Static Single Assignment (SSA) help the compiler?</summary>
+
+In SSA form, every variable assignment creates a new version (`x_0`, `x_1`), with `Phi` nodes at control-flow merges. This lets the compiler trace the exact origin and dependencies of every value without ambiguity from variable reassignments.
+</details>
+
+<details>
+<summary>4. What is the Alias Graph used for?</summary>
+
+The Alias Graph tracks whether two variables reference the same object in memory. If `b = a` and `b.x = 1`, the compiler knows `a` was mutated too—preventing it from caching `a` prematurely or allowing illegal prop mutations.
+</details>
+
+<details>
+<summary>5. How does `_c(size)` compare to `useMemo` internally?</summary>
+
+`useMemo` allocates an individual linked-list `Hook` node on `fiber.memoizedState` for every call. `_c(size)` allocates a single flat fixed-size array on `fiber.memoCache`, indexed by integer offsets (`$[0]`, `$[1]`), reducing memory overhead and GC churn.
+</details>
+
+<details>
+<summary>6. What causes the React Compiler to bail out of optimizing a component?</summary>
+
+Critical unsupported syntax (`eval`, `with`), Rules of React violations (mutating props/state in place, conditional hooks, reading/writing refs during render, writing module globals during render), or unanalyzable control flow.
+</details>
+
+<details>
+<summary>7. Does React Compiler 1.0 eliminate the Virtual DOM?</summary>
+
+No. It optimizes React's Virtual DOM by caching created JSX elements in `_c()` slots. When inputs don't change, the component returns the exact same element object reference, allowing `beginWork` to bail out of diffing child subtrees in $O(1)$.
+</details>
+
+<details>
+<summary>8. Which ESLint plugin should you use with React Compiler 1.0?</summary>
+
+Use `eslint-plugin-react-hooks` (v7.1+ recommended preset in ESLint 10 flat config), which now includes all React Compiler diagnostics. The standalone `eslint-plugin-react-compiler` package is deprecated.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Predict Reactive Scopes</summary>
+
+Identify the Reactive Scopes and their inputs for:
+```tsx
+function UserBadge({ name, role }: { name: string; role: string }) {
+  const upper = name.toUpperCase();
+  const label = `${upper} (${role})`;
+  return <span title={role}>{label}</span>;
 }
 ```
 
-**Answer**:
-- **Scope 1**: `greeting` (Inputs: `user.name`)
-- **Scope 2**: `isAdult` (Inputs: `user.age`)
-- **Scope 3**: `themeClass` (Inputs: `theme`)
-- **Scope 4**: Final JSX Element (Inputs: `themeClass`, `greeting`, `isAdult`)
+**Solution:**
+- Scope 1 (`upper`): depends on `name`.
+- Scope 2 (`label`): depends on `upper` and `role`.
+- Scope 3 (`<span>` JSX): depends on `role` and `label`.
 </details>
 
 <details>
-<summary><strong>Exercise 2: Refactoring a Bailout Pattern</strong></summary>
+<summary>Exercise 2 (Easy): Fix a Prop Mutation Bailout</summary>
 
-**Challenge**: Fix this component so the compiler does not bail out:
-
+Fix this component so React Compiler 1.0 can optimize it:
 ```tsx
-// Before (Triggers Bailout due to external mutation):
-let renderCount = 0;
-export function Counter() {
-  renderCount++; // Violation!
-  return <div>Renders: {renderCount}</div>;
+function SortedList({ items }: { items: string[] }) {
+  items.sort();
+  return <ul>{items.map((i) => <li key={i}>{i}</li>)}</ul>;
 }
+```
 
-// After (Pure React conforming to Rules of React):
-export function CounterFixed() {
-  const [renders, setRenders] = useState(0);
-  useEffect(() => {
-    setRenders((r) => r + 1);
-  }, []);
-  return <div>Mounted cleanly</div>;
+**Solution:**
+```tsx
+function SortedList({ items }: { items: readonly string[] }) {
+  const sorted = items.toSorted();
+  return <ul>{sorted.map((i) => <li key={i}>{i}</li>)}</ul>;
 }
 ```
 </details>
 
+<details>
+<summary>Exercise 3 (Medium): Convert Imperative Code to SSA Form</summary>
+
+Write the conceptual SSA basic blocks for:
+```ts
+let fee = 5;
+if (express) {
+  fee = fee + 10;
+}
+return total + fee;
+```
+
+**Solution:**
+```text
+bb0:
+  fee_0 = 5
+  if express goto bb1 else goto bb2
+bb1:
+  fee_1 = fee_0 + 10
+  goto bb2
+bb2:
+  fee_2 = Phi(fee_0, fee_1)
+  res_0 = total + fee_2
+  return res_0
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Fix an Impure `ref.current` Read During Render</summary>
+
+Refactor this component so it no longer violates Rules of React / Compiler checks:
+```tsx
+function BadFocusCount({ label }: { label: string }) {
+  const renders = useRef(0);
+  renders.current += 1;
+  return <span>{label}: {renders.current}</span>;
+}
+```
+
+**Solution:**
+If the count is displayed in UI, store it in `useState` (or pass it as a prop from `model/`). If it's for telemetry only, increment `renders.current` inside `useEffect`, never during render.
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Implement a Minimal `_c(size)` Cache Simulator</summary>
+
+Write a pure TS function `createCompilerCache(size)` using a sentinel symbol to simulate how `_c(size)` distinguishes uninitialized slots from `undefined` values.
+
+**Solution:**
+```ts
+const UNINITIALIZED = Symbol.for('react.memo_cache_sentinel');
+
+export function createCompilerCache(size: number): unknown[] {
+  return new Array(size).fill(UNINITIALIZED);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Explain Scope Merging on Shared Mutable Objects</summary>
+
+Why does the compiler merge the two steps below into a single Reactive Scope instead of caching `arr` separately?
+```tsx
+function ChartData({ x, y }: { x: number; y: number }) {
+  const points = [x];
+  points.push(y);
+  return <Plot points={points} />;
+}
+```
+
+**Solution:**
+Because `points` is mutated by `points.push(y)` after creation. If `points` were cached in Scope 1 (`[x]`) and `push(y)` ran in Scope 2 (`y` changed, `x` unchanged), `points` would be mutated repeatedly in place (`[x, y1, y2, ...]`). Merging creation and mutation into one Reactive Scope (`deps: [x, y]`) ensures a fresh, deterministic array is built whenever either `x` or `y` changes.
+</details>
+
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is High-level Intermediate Representation (HIR) in the React Compiler?</strong></summary>
-
-HIR is an intermediate data structure between the raw Abstract Syntax Tree (AST) and target JavaScript. It represents component code as a Control Flow Graph (CFG) of basic blocks in Static Single Assignment (SSA) form. HIR simplifies complex language constructs (such as nested loops, ternaries, and variable reassignment), enabling compiler algorithms to analyze mutability, dataflow, and reactive dependencies accurately.
-</details>
-
-<details>
-<summary><strong>2. How does Static Single Assignment (SSA) form aid the React Compiler?</strong></summary>
-
-In SSA form, every variable is declared and assigned exactly once. If a variable is reassigned in original code, the compiler creates versioned identifiers (`x_0`, `x_1`) and uses $\Phi$ (Phi) nodes at control flow merge points. This guarantees that every value's origin and dependencies can be traced backward without ambiguity caused by intermediate mutations.
-</details>
-
-<details>
-<summary><strong>3. How does `_c(size)` differ architecturally from `useMemo`?</strong></summary>
-
-`useMemo` creates an individual linked-list node on the Fiber's hook list for every call, requiring separate dependency array comparisons and object allocations. 
-`_c(size)` allocates a single, flat array of fixed size per component Fiber. Indices inside the array are accessed directly by numerical offset (`$[0]`, `$[1]`), minimizing memory overhead and eliminating hook allocation churn.
-</details>
-
-<details>
-<summary><strong>4. What is a "Reactive Scope" and how is it bounded?</strong></summary>
-
-A Reactive Scope is a group of instructions that compute one or more values depending on reactive inputs (props, state). The scope is bounded by an `if` guard that compares current inputs against previously cached inputs. If all inputs match by reference (`Object.is`), the entire scope block is skipped, and cached output values are returned directly.
-</details>
-
-<details>
-<summary><strong>5. What is the Alias Graph and why is it essential for compiler correctness?</strong></summary>
-
-The Alias Graph tracks whether two or more variable names point to the same underlying object in memory. If variable `b` is assigned from `a`, and `b.prop = 123` is mutated later, the Alias Graph informs the compiler that `a` was also mutated. This prevents the compiler from erroneously caching `a` as invariant when its underlying data was modified.
-</details>
-
-<details>
-<summary><strong>6. What causes the React Compiler to "Bailout" during build?</strong></summary>
-
-The compiler bails out when it encounters code that violates JavaScript purity or the Rules of React: mutating props or state in place, modifying global variables during render, calling hooks conditionally, or using language constructs like `eval()`. When a bailout occurs, the compiler skips optimizing that specific function and leaves it as standard uncompiled JavaScript.
-</details>
-
-<details>
-<summary><strong>7. How does the compiler handle callbacks passed as props to children?</strong></summary>
-
-The compiler groups the callback's declaration into a Reactive Scope based on the variables it closes over. If the closed-over variables remain unchanged across renders, the callback maintains identical reference identity, preventing downstream child components from re-rendering due to function recreation.
-</details>
-
-<details>
-<summary><strong>8. Does the React Compiler eliminate the Virtual DOM?</strong></summary>
-
-No. The React Compiler does not eliminate the Virtual DOM (unlike Solid.js or Svelte). It optimizes the Virtual DOM by automatically caching VDOM element subtrees. If a component's props do not change, the compiler returns the exact previously created VDOM element object by reference, allowing React's reconciler to bail out of diffing child subtrees in $O(1)$ time.
-</details>
-
----
-
-## References & Further Reading
-
-- [Official React Compiler Documentation](https://react.dev/learn/react-compiler)
-- [React Compiler Working Group Discussions](https://github.com/reactwg/react-compiler)
-- [Static Single Assignment (SSA) Book](http://ssabook.gforge.inria.fr/latest/book.pdf)
-- [React Compiler Interactive Playground](https://playground.react.dev/)
-- [React Conf 2024: Forget About Memo - React Compiler Deep Dive](https://www.youtube.com/watch?v=qOQWTOqMB98)
+**Navigation:** [← Previous: 04 — Event System](./04-event-system.md) | [Module Index](./README.md) | Next: —

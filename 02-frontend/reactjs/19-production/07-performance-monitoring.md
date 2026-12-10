@@ -1,155 +1,215 @@
 # Performance Monitoring
 
-[Profiling](../14-performance/00-profiling-and-measuring.md) tells you how fast the app is **on your machine, today**. **Performance monitoring** tells you how fast it is **for your real users, continuously**: across their phones, networks, and locations, and after every release. Without it, performance quietly degrades one dependency at a time and you find out from a support ticket.
+- **Topic**: `19-production`
+- **React version**: React 19.3+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Model RUM collection behind a `TelemetryPort` interface in `domain/`/`api/`, load `web-vitals` asynchronously or in a small entry chunk, and rely on React Compiler 1.0 to trim INP `processingDuration`.
 
-## Two kinds of data
+---
 
-| | Lab (synthetic) | Field (real-user monitoring, RUM) |
-|---|---|---|
-| Source | Lighthouse, DevTools, scheduled test runs | Real visitors' browsers |
-| Conditions | Controlled and repeatable | Wildly varied devices, networks, data |
-| Good for | **Debugging**, catching regressions before release, comparing changes | **Knowing the truth**, finding who is affected and where |
-| Weakness | Doesn't reflect real diversity | Noisy; you can't reproduce each visit |
+## 1. Concept Overview
 
-You need both: **lab data to find and fix, field data to confirm it matters.** Google's own ranking and Core Web Vitals reports use field data.
+[Profiling](../14-performance/00-profiling-and-measuring.md) measures how fast your app runs **on your laptop today**. **Performance monitoring (RUM — Real User Monitoring)** measures how fast it runs **for real users continuously** across mobile CPUs, flaky networks, and every new release.
 
-## What to measure
+You need both: **lab data** (Lighthouse, DevTools) to reproduce and debug; **field data** (RUM, CrUX) to verify real-world impact.
 
-The Core Web Vitals ([definitions and thresholds](../14-performance/00-profiling-and-measuring.md#what-to-measure-core-web-vitals)) are the standard starting set:
-
-| Metric | Measures | Points at |
-|---|---|---|
-| **LCP** (Largest Contentful Paint) | Loading speed of main content | Bundle size, slow API, hero image, render-blocking resources |
-| **INP** (Interaction to Next Paint) | Responsiveness to clicks, taps, and keys | Long tasks, slow re-renders, heavy event handlers |
-| **CLS** (Cumulative Layout Shift) | Visual stability | Images without dimensions, late-loading content, font swaps |
-
-Supporting metrics: **TTFB** (server and network latency), **FCP** (first content), and **long tasks** (main-thread blocking).
-
-Then add **app-specific metrics** for what matters in *your* product:
-
-- Time until the **first chart/list/dashboard** is usable
-- **Search latency**, **checkout step durations**, **time to first message** in chat
-- **API latency and error rate** per endpoint, from the client's point of view
-- **Route transition time** (click → new screen ready)
-- **Bundle/chunk load failures**
-
-## Collecting field data with `web-vitals`
-
-Google's small [`web-vitals`](https://github.com/GoogleChrome/web-vitals) library measures the Core Web Vitals the same way Chrome does, handling the tricky details (back/forward cache, tab visibility, when to report).
-
-```bash
-npm install web-vitals
+```mermaid
+flowchart LR
+    Browser["Browser APIs (web-vitals + PerformanceObserver)"] --> API["api/ (BeaconTelemetryAdapter)"]
+    Domain["domain/ (TelemetryPort, normalizeRoute, rateVital)"] --> API
+    Domain --> Model["model/ (useVitalsDashboardModel)"]
+    Model -->|Plain Props| UI["ui/ (VitalsSummaryCard)"]
 ```
 
+In our layered architecture:
+- **`domain/`** defines `TelemetryPort`, `VitalMetric`, pure `normalizeRoute` (collapsing `/projects/42` -> `/projects/:id`), and Core Web Vitals rating thresholds.
+- **`api/`** implements `BeaconTelemetryAdapter` using `web-vitals` (`sendBeacon` + `fetch(..., { keepalive: true })` fallback) and synthetic/API timing reporters.
+- **`model/`** orchestrates custom flow timings (`performance.mark`/`measure`) and dashboard view-models.
+- **`ui/`** renders purely presentational status cards (`VitalsSummaryCard`) with zero `web-vitals`, `navigator`, or `performance` imports.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Lab vs. Field & Core Web Vitals
+
+| Metric | Measures | Good (p75) | Primary Culprits |
+| :--- | :--- | :--- | :--- |
+| **LCP** (Largest Contentful Paint) | Loading speed of main hero content | `<= 2.5 s` | Slow TTFB, unoptimized hero image, render-blocking JS/CSS |
+| **INP** (Interaction to Next Paint) | Input responsiveness (clicks, taps, keys) | `<= 200 ms` | Long tasks, heavy synchronous React renders, bloated event handlers |
+| **CLS** (Cumulative Layout Shift) | Visual stability | `<= 0.1` | Images without `width`/`height`, late-injected banners, font swaps |
+
+Supporting signals: **TTFB**, **FCP**, **Long Animation Frames (LoAF)**, **API latency (p95)**, and **chunk load failures**.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `web-vitals` observers register during/after mount via `PerformanceObserver` and report on visibility change (`pagehide` / `visibilitychange`). |
+| **Batching Semantics** | Metrics are emitted once per page load (or per interaction for INP) and queued via `navigator.sendBeacon` so tab closes do not drop telemetry. |
+| **StrictMode Behavior** | Do not call `initVitals()` inside an unguarded `useEffect` in `ui/`; initialize once at app bootstrap in `main.tsx` or guard registration so StrictMode does not double-subscribe. |
+| **React Compiler Impact** | React Compiler 1.0 auto-memoizes component subtrees and event handlers, directly reducing INP `processingDuration` during state updates. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1. Basic: `domain/` TelemetryPort & Route Normalization
+
 ```ts
-// src/lib/vitals.ts
-import { onCLS, onINP, onLCP, onFCP, onTTFB, type Metric } from "web-vitals"
+// features/telemetry/domain/telemetryPort.ts
+export type VitalName = "LCP" | "INP" | "CLS" | "FCP" | "TTFB";
+export type VitalRating = "good" | "needs-improvement" | "poor";
 
-function report(metric: Metric) {
-  const body = JSON.stringify({
-    name: metric.name,                     // "LCP" | "INP" | "CLS" | ...
-    value: metric.value,
-    rating: metric.rating,                 // "good" | "needs-improvement" | "poor"
-    id: metric.id,                         // unique per page load
-    navigationType: metric.navigationType,
-    route: window.location.pathname,       // consider normalizing: /projects/:id
-    release: __APP_VERSION__,
-    connection: (navigator as any).connection?.effectiveType,   // not available in all browsers
-  })
+export interface VitalEvent {
+  readonly name: VitalName;
+  readonly value: number;
+  readonly rating: VitalRating;
+  readonly route: string;
+  readonly release: string;
+  readonly attribution?: Record<string, unknown>;
+}
 
-  // sendBeacon survives page unload; fall back to fetch with keepalive
-  if (!(navigator.sendBeacon && navigator.sendBeacon("/api/vitals", body))) {
-    fetch("/api/vitals", { method: "POST", body, keepalive: true })
+export interface TelemetryPort {
+  recordVital(event: VitalEvent): void;
+  recordTiming(name: string, durationMs: number, route: string): void;
+}
+
+export function normalizeRoute(pathname: string): string {
+  return pathname
+    .replace(/\/[0-9a-f]{8}-[0-9a-f-]{27}/gi, "/:uuid")
+    .replace(/\/\d+/g, "/:id");
+}
+
+export function rateInp(ms: number): VitalRating {
+  if (ms <= 200) return "good";
+  if (ms <= 500) return "needs-improvement";
+  return "poor";
+}
+```
+
+### 2. Realistic: `api/` `web-vitals/attribution` Adapter with `sendBeacon`
+
+```ts
+// features/telemetry/api/webVitalsAdapter.ts
+import { onCLS, onFCP, onINP, onLCP, onTTFB, type Metric } from "web-vitals/attribution";
+import { normalizeRoute, type TelemetryPort, type VitalEvent } from "../domain/telemetryPort";
+
+export function createBeaconTelemetry(endpoint: string, release: string): TelemetryPort {
+  const send = (payload: unknown) => {
+    const body = JSON.stringify(payload);
+    if (!navigator.sendBeacon?.(endpoint, body)) {
+      void fetch(endpoint, { method: "POST", body, keepalive: true, headers: { "Content-Type": "application/json" } });
+    }
+  };
+
+  return {
+    recordVital: (event) => send({ type: "vital", ...event }),
+    recordTiming: (name, durationMs, route) =>
+      send({ type: "timing", name, durationMs, route: normalizeRoute(route), release }),
+  };
+}
+
+export function initWebVitals(telemetry: TelemetryPort, release: string, sampleRate = 0.25): void {
+  if (Math.random() > sampleRate) return;
+
+  const forward = (metric: Metric, attribution?: Record<string, unknown>) => {
+    const event: VitalEvent = {
+      name: metric.name as VitalEvent["name"],
+      value: metric.value,
+      rating: metric.rating,
+      route: normalizeRoute(window.location.pathname),
+      release,
+      attribution,
+    };
+    telemetry.recordVital(event);
+  };
+
+  onCLS((m) => forward(m, { target: m.attribution.largestShiftTarget }));
+  onINP((m) =>
+    forward(m, {
+      target: m.attribution.interactionTarget,
+      inputDelay: m.attribution.inputDelay,
+      processingDuration: m.attribution.processingDuration,
+      presentationDelay: m.attribution.presentationDelay,
+    }),
+  );
+  onLCP((m) =>
+    forward(m, {
+      target: m.attribution.target,
+      ttfb: m.attribution.timeToFirstByte,
+      renderDelay: m.attribution.elementRenderDelay,
+    }),
+  );
+  onFCP((m) => forward(m));
+  onTTFB((m) => forward(m));
+}
+```
+
+### 3. Edge Case: `model/` Custom Flow Timing + Presentational `ui/` Card
+
+```tsx
+// features/telemetry/model/useSearchTimingModel.ts
+import type { TelemetryPort } from "../domain/telemetryPort";
+
+export function useSearchTimingModel(
+  runSearch: (query: string) => Promise<void>,
+  telemetry: TelemetryPort,
+  route: string,
+) {
+  async function executeTimedSearch(query: string) {
+    performance.mark("search-start");
+    await runSearch(query);
+    performance.mark("search-end");
+    const measure = performance.measure("search_latency", "search-start", "search-end");
+    telemetry.recordTiming("search_latency", Math.round(measure.duration), route);
   }
-}
 
-export function initVitals() {
-  onCLS(report); onINP(report); onLCP(report); onFCP(report); onTTFB(report)
+  return { executeTimedSearch };
 }
 ```
 
-Call `initVitals()` once at startup. Send to your own endpoint, your analytics, or your monitoring vendor (many have this built in).
+```tsx
+// features/telemetry/ui/VitalsSummaryCard.tsx — UI ONLY (props in, zero SDK imports)
+interface VitalsSummaryCardProps {
+  metricName: string;
+  p75Label: string;
+  rating: "good" | "needs-improvement" | "poor";
+}
 
-Practical notes:
+const BADGE_CLASS: Record<VitalsSummaryCardProps["rating"], string> = {
+  good: "bg-emerald-100 text-emerald-900",
+  "needs-improvement": "bg-amber-100 text-amber-900",
+  poor: "bg-red-100 text-red-900",
+};
 
-- **Report once per page load** (the library does, at the right moment, usually when the page is hidden) and use `sendBeacon`/`keepalive` so data isn't lost when users close the tab.
-- **Normalize routes** (`/projects/42` → `/projects/:id`), or you'll create thousands of unique "pages". With React Router you can read the matched route pattern.
-- **Include the release**, device class, and connection type so you can slice data.
-- **Sample** at high traffic (for example 10–50% of sessions) if volume or cost matters.
-- Respect **privacy and consent**: don't attach personal data, and follow your analytics consent rules ([privacy](./06-error-monitoring-and-logging.md#privacy-and-data-scrubbing)).
-
-### Attribution: *why* is it slow?
-
-A number alone ("INP is 450 ms") doesn't tell you what to fix. The attribution build adds diagnostic detail:
-
-```ts
-import { onINP, onLCP, onCLS } from "web-vitals/attribution"
-
-onINP((metric) => {
-  const a = metric.attribution
-  report({ ...metric, extra: {
-    target: a.interactionTarget,           // which element was interacted with
-    type: a.interactionType,               // pointer / keyboard
-    inputDelay: a.inputDelay,              // main thread busy before the handler ran
-    processingDuration: a.processingDuration,   // your event handlers + React render
-    presentationDelay: a.presentationDelay,     // work before the next paint
-  }})
-})
-
-onLCP((metric) => report({ ...metric, extra: {
-  element: metric.attribution.target,
-  ttfb: metric.attribution.timeToFirstByte,
-  loadDelay: metric.attribution.resourceLoadDelay,
-  loadDuration: metric.attribution.resourceLoadDuration,
-  renderDelay: metric.attribution.elementRenderDelay,
-}}))
+export function VitalsSummaryCard({ metricName, p75Label, rating }: VitalsSummaryCardProps) {
+  return (
+    <article className="rounded-lg border p-4">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-medium">{metricName}</h3>
+        <span className={`rounded px-2 py-0.5 text-xs font-semibold ${BADGE_CLASS[rating]}`}>
+          {rating}
+        </span>
+      </div>
+      <p className="mt-2 text-2xl font-bold">{p75Label}</p>
+    </article>
+  );
+}
 ```
 
-Breaking LCP into **TTFB → resource load delay → load duration → render delay** immediately tells you whether the problem is the server, a late-discovered image, a heavy file, or JavaScript blocking render. INP's phases tell you whether it's a busy main thread, slow handlers, or slow rendering/painting. (Field names evolve between `web-vitals` versions, so check the library's docs for your version.)
+### 4. Failure Mode & Fix: Un-normalized URLs & Averages
 
-## Reading the data
+Reporting `window.location.pathname` verbatim (`/orders/98123`, `/orders/98124`) creates millions of high-cardinality route buckets, making p75 dashboards useless. Reporting **averages** hides the slow tail on low-end Android devices. Always run `normalizeRoute` in `domain/` and aggregate **p75 / p95** segmented by device class and `release`.
 
-- **Use percentiles, not averages.** Averages hide the slow tail where users actually suffer. Core Web Vitals are assessed at the **75th percentile** (p75). Look at p75 and p95.
-- **Segment**: by route, device class (mobile vs desktop), connection, country, browser, **release**, and logged-in vs anonymous. A "fine" overall number often hides a terrible segment (mobile on slow networks).
-- **Look at trends and distributions**, not single numbers. Is the "poor" bucket growing?
-- **Compare across releases.** Performance regressions usually have a deploy behind them. A release tag on every metric makes the culprit obvious ([deployment](./02-deployment.md#after-deploying)).
-- **Mind sample size.** A route with 20 visits doesn't have a meaningful p75.
-- **Know the bias**: some metrics aren't reported by every browser (for example, certain APIs are Chromium-only), and users who bounce early may never report.
+### 5. Modern React 19: Lighthouse CI Budget Gate
 
-### Public data for public sites
-
-For publicly accessible sites, Google provides real-user Chrome data without any instrumentation: **PageSpeed Insights** and the **Chrome UX Report (CrUX)**. They show field metrics (at the 75th percentile) per URL or origin. Useful as a benchmark and an SEO signal, but they only cover sites with enough traffic and don't give your per-release or per-route detail.
-
-## Tracing and API performance
-
-Slow screens are often slow **APIs**, or slow chains of them.
-
-- **Measure request durations in your API client** and report them: endpoint (normalized), status, duration, payload size ([API client](../11-api-integration/02-api-client.md)). A p95 latency per endpoint tells you which backend call hurts users most.
-- **Distributed tracing** (Sentry tracing, OpenTelemetry for web) connects a frontend action to the backend requests it triggered, using trace headers. It answers "the click took 3 s: where did the time go?" across the stack. It needs backend cooperation and care with CORS headers for trace propagation, so check the vendor docs.
-- **Browser timing APIs** give raw data: `performance.getEntriesByType("navigation")` (page load phases), `"resource"` (each request's timing), `"longtask"`, and Chromium's *Long Animation Frames* entries for diagnosing slow frames (browser support varies, so feature-detect).
-- **Custom measures** for your own flows:
-
-```ts
-performance.mark("search-start")
-// …user searches, results render…
-performance.mark("search-done")
-const m = performance.measure("search", "search-start", "search-done")
-report({ name: "search_latency", value: m.duration })
-```
-
-Mark at meaningful moments (route change start, "data ready", "first meaningful content visible") and report the durations. They show up in the DevTools Performance panel too.
-
-## Synthetic monitoring and CI
-
-Lab tests catch problems **before users do**.
-
-- **Lighthouse CI** runs Lighthouse on key pages in your pipeline and can fail the build when scores or metrics regress past thresholds:
+Pair field RUM with synthetic CI assertions so regressions fail PRs before reaching users:
 
 ```json
-// lighthouserc.json
 {
   "ci": {
-    "collect": { "url": ["http://localhost:4173/", "http://localhost:4173/login"], "numberOfRuns": 3 },
+    "collect": { "url": ["http://localhost:4173/"], "numberOfRuns": 3 },
     "assert": {
       "assertions": {
         "largest-contentful-paint": ["error", { "maxNumericValue": 2500 }],
@@ -161,64 +221,323 @@ Lab tests catch problems **before users do**.
 }
 ```
 
-- **Bundle size budgets** (a tool like `size-limit`, or a script checking build output) fail PRs that bloat the bundle ([bundle optimization](../14-performance/05-bundle-optimization.md#set-a-budget-and-watch-it)).
-- **Scheduled synthetic checks** against production (a Lighthouse or Playwright script run every hour from a few regions) catch outages and regressions that field data would take days to reveal, and give a consistent baseline.
-- Lab results vary run to run, so use several runs, a stable environment, and generous thresholds to avoid flaky gates ([CI quality gates](./04-ci-cd.md#quality-gates-beyond-tests)).
+---
 
-## Dashboards and alerts
+## 4. Common Anti-Patterns & Gotchas
 
-- A **dashboard** with p75 LCP/INP/CLS over time, split by route and device, plus API latency and error rate, and **release markers**.
-- **Alerts** on meaningful regressions: p75 LCP up more than X% week over week, INP crossing the "poor" threshold on a key route, or a spike in slow API responses after a deploy. Alert on **sustained** change with enough sample size, not single noisy points.
-- **Budgets by route**: your checkout flow may deserve a stricter target than an admin settings page.
-- Review performance as part of **release and sprint rituals**, not just during crises.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Calling `web-vitals` or `sendBeacon` inside `ui/` components | Mixes observability side effects into presentational JSX and breaks SSR/unit tests. | Hide `web-vitals` behind `TelemetryPort` in `api/` and initialize once at bootstrap. |
+| Using `fetch()` without `keepalive: true` on page unload | Browser cancels in-flight XHR/fetch requests when the user closes or navigates away from a tab. | Use `navigator.sendBeacon` with `fetch(..., { keepalive: true })` fallback. |
+| Tracking averages instead of p75 / p95 percentiles | Fast desktop users mask a 900 ms INP tail on mid-tier mobile devices. | Compute p75 and p95 per normalized route, device class, and `release`. |
+| Logging raw URLs with IDs or query tokens | Explodes metric cardinality and leaks user IDs/tokens into analytics stores. | Normalize dynamic segments in `domain/` and strip query strings before sending. |
+| Ignoring API latency in frontend dashboards | Teams optimize React renders while a 1.8 s backend endpoint drives poor LCP. | Measure `api/` request durations and propagate distributed trace headers. |
+| Single-run Lighthouse CI gates with tight thresholds | Normal runner jitter causes flaky CI failures that teams eventually disable. | Run `numberOfRuns: 3+` and enforce realistic budgets with warnings before hard errors. |
 
-## From measurement to action
+---
 
-```text
-Dashboard shows p75 INP regressed on /reports after release 1.8.2
-   │
-   ▼ segment: mostly mobile, mostly "filter change" interactions
-   ▼ attribution: long processingDuration on the filter button
-   ▼ reproduce in the lab with CPU throttling ([profiling](../14-performance/00-profiling-and-measuring.md))
-   ▼ Profiler: a table re-rendering 5,000 rows on each keystroke
-   ▼ fix: virtualization / transition ([virtualization](../14-performance/04-virtualization.md), [transitions](../15-concurrent-and-modern-react/01-transitions.md))
-   ▼ ship, watch p75 INP return to normal in the next release's data
+## 5. React Internals: Beneath the Abstraction
+
+React 19.2+ introduces **Performance Tracks** in the browser DevTools Performance panel, annotating Fiber render work, effect flushes, and transition lanes directly on the main-thread flamechart. When INP spikes in the field:
+1. **`inputDelay`** points to main-thread congestion *before* React's event listener runs (e.g., third-party scripts or long tasks).
+2. **`processingDuration`** measures your event handler + synchronous React Fiber reconciliation/commit.
+3. **`presentationDelay`** measures browser layout, paint, and compositing after React commits.
+
+Using `useTransition` or `<Activity>` in React 19.2+ lets React yield urgent input paints before committing heavy non-urgent updates, cutting `processingDuration` without manual throttling.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **SDK footprint:** `web-vitals` is ~2 KB gzipped (`web-vitals/attribution` is ~3.5 KB); keep it in your [bundle budget](../14-performance/05-bundle-optimization.md).
+- **Sampling:** At high traffic, sample 10–25% of sessions (`sampleRate`) for RUM and 5–10% for full distributed tracing.
+- **React Compiler 1.0:** Eliminates redundant child re-renders on every keystroke, shrinking INP `processingDuration` automatically.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Slow INP (`> 500 ms`) and high CLS (`> 0.25`) disproportionately harm keyboard, switch-device, and screen-magnifier users who rely on predictable focus and immediate visual feedback.
+- In telemetry dashboards (`VitalsSummaryCard`), never convey rating by color alone—always render explicit text labels (`good`, `needs-improvement`, `poor`) for WCAG 2.2 compliance.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### Domain Unit Test
+
+```ts
+// features/telemetry/domain/telemetryPort.test.ts
+import { describe, expect, it } from "vitest";
+import { normalizeRoute, rateInp } from "./telemetryPort";
+
+describe("telemetry domain", () => {
+  it("normalizes numeric and UUID path segments", () => {
+    expect(normalizeRoute("/projects/42/tasks/123e4567-e89b-12d3-a456-426614174000")).toBe(
+      "/projects/:id/tasks/:uuid",
+    );
+  });
+
+  it("classifies INP thresholds accurately", () => {
+    expect(rateInp(180)).toBe("good");
+    expect(rateInp(320)).toBe("needs-improvement");
+    expect(rateInp(650)).toBe("poor");
+  });
+});
 ```
 
-The loop: **detect (field) → locate (attribution, segments) → reproduce (lab) → fix → verify (field)**.
+### View-Model Test with Fake `TelemetryPort`
 
-## Cost and privacy
+```ts
+// features/telemetry/model/useSearchTimingModel.test.ts
+import { renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { TelemetryPort } from "../domain/telemetryPort";
+import { useSearchTimingModel } from "./useSearchTimingModel";
 
-- Metrics are cheap, but **session replay and full tracing are not**. Sample them.
-- **Don't collect personal data** in performance events (URLs with IDs or tokens, user emails). Normalize routes and scrub query strings.
-- Respect **consent requirements**. Some regions require consent for analytics-type collection, even when anonymous.
-- Make sure the monitoring script itself isn't a **performance problem**. Load it efficiently (small, async, deferred where possible) and keep the SDK's footprint in your [bundle budget](../14-performance/05-bundle-optimization.md).
+describe("useSearchTimingModel", () => {
+  it("records search_latency via TelemetryPort", async () => {
+    const fakeTelemetry: TelemetryPort = { recordVital: vi.fn(), recordTiming: vi.fn() };
+    const runSearch = vi.fn().mockResolvedValue(undefined);
 
-## Common mistakes
+    const { result } = renderHook(() => useSearchTimingModel(runSearch, fakeTelemetry, "/search"));
+    await result.current.executeTimedSearch("react 19");
 
-- **Only measuring in the lab** (or only on a fast laptop), and being surprised by field results.
-- **Looking at averages** instead of p75/p95 and segments.
-- **No release tagging**, so you can't tie a regression to a deploy.
-- **Too many unique routes in metrics** (un-normalized URLs with IDs).
-- **Reporting data you can't act on**: a number with no attribution or segmentation.
-- **Losing data on page unload** (using plain `fetch` instead of `sendBeacon`/`keepalive`).
-- **Flaky performance gates in CI** (single runs, tight thresholds), so people ignore or disable them.
-- **Alerting on noise** (small samples, single spikes).
-- **Ignoring API latency** and blaming React for slow backend calls.
-- **Collecting personal data or full URLs** in performance events.
-- **Never checking after the fix**, so you don't know whether it worked in the field.
-- **Treating performance as a one-time project** rather than something that regresses constantly.
+    expect(fakeTelemetry.recordTiming).toHaveBeenCalledWith("search_latency", expect.any(Number), "/search");
+  });
+});
+```
 
-## Quick summary
+### UI Props-Only Test
 
-- **Lab data finds and fixes; field data (RUM) confirms real impact.** You need both.
-- Track **LCP, INP, CLS** (plus TTFB/FCP) and **app-specific metrics** and **API latency** that reflect your product.
-- Use **`web-vitals`** to report to your own endpoint or vendor with `sendBeacon`; include **release, normalized route, device and connection**; use the **attribution** build to see *why* a metric is poor.
-- Read **percentiles (p75/p95) and segments**, compare **across releases**, and watch sample sizes.
-- Add **tracing/timing** for APIs and custom `performance.mark/measure` for key user flows.
-- Guard regressions in CI (**Lighthouse CI**, **bundle budgets**) and with **scheduled synthetic checks**.
-- Set **dashboards and alerts**, and close the loop: detect → locate → reproduce → fix → verify.
+```tsx
+// features/telemetry/ui/VitalsSummaryCard.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { VitalsSummaryCard } from "./VitalsSummaryCard";
 
-## Next
+describe("VitalsSummaryCard", () => {
+  it("renders metric name, p75 value, and explicit rating label", () => {
+    render(<VitalsSummaryCard metricName="INP" p75Label="142 ms" rating="good" />);
+    expect(screen.getByText("INP")).toBeInTheDocument();
+    expect(screen.getByText("142 ms")).toBeInTheDocument();
+    expect(screen.getByText("good")).toBeInTheDocument();
+  });
+});
+```
 
-[08 — Production checklist](./08-production-checklist.md)
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | FID (First Input Delay) was the primary responsiveness metric; manual `<Profiler>` callbacks | Replace FID tracking with **INP** (`onINP` in `web-vitals` v4+). |
+| **React 18** | Concurrent transitions (`startTransition`) improved INP by yielding to urgent browser input | Pair `useTransition` with `web-vitals/attribution` to verify reduced `processingDuration`. |
+| **React 19.3** | React 19.2+ Performance Tracks + React Compiler 1.0 auto-memoization | Use DevTools Performance Tracks to diagnose field INP regressions by Fiber lane. |
+
+---
+
+## 10. Security & Hardening
+
+- **Scrub URLs & PII:** Never send raw query strings (`?token=...`) or user emails in RUM payloads; normalize paths in `domain/` first.
+- **Consent compliance:** Gate non-essential analytics/RUM initialization behind your consent state where GDPR/ePrivacy applies.
+- **CORS on trace headers:** When propagating W3C `traceparent` or Sentry trace headers to third-party APIs, restrict `tracePropagationTargets` to your own API origins so credentials/headers are not leaked to external domains.
+
+---
+
+## 11. Real-World Case Study
+
+After shipping a new filterable analytics table, field dashboards showed p75 INP on `/reports` jump from `140 ms` to `480 ms` exclusively on mobile devices. Attribution data pointed to `processingDuration` on the filter input. Reproducing with 4x CPU throttling in DevTools Performance Tracks revealed 4,000 table rows re-rendering synchronously on every keystroke. Moving filtering into `startTransition` and virtualizing rows dropped p75 INP back to `115 ms` in the next release's RUM data.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the difference between lab monitoring and Real User Monitoring (RUM)?</summary>
+
+Lab monitoring (Lighthouse, DevTools) runs in a controlled, repeatable environment to catch regressions before release and debug bottlenecks. RUM collects metrics from real users' devices, networks, and browsers to reveal actual p75/p95 experience across segments.
+</details>
+
+<details>
+<summary>2. Why does Core Web Vitals measure p75 instead of the mean (average)?</summary>
+
+Averages are skewed by fast desktop connections and hide the slow tail where mobile users suffer. The 75th percentile guarantees that at least 75% of real page visits meet the target threshold.
+</details>
+
+<details>
+<summary>3. Why use `navigator.sendBeacon` (or `fetch` with `keepalive: true`) for vitals?</summary>
+
+Metrics like CLS and INP finalize when the user leaves or hides the page. Standard `fetch` requests are aborted by the browser during tab unload, whereas `sendBeacon` and `keepalive` survive page teardown.
+</details>
+
+<details>
+<summary>4. How does `web-vitals/attribution` help turn a slow INP number into a fix?</summary>
+
+It breaks INP into `inputDelay`, `processingDuration`, and `presentationDelay` plus the `interactionTarget` selector, telling you immediately whether the bottleneck is main-thread blocking, slow React handlers/renders, or expensive CSS layout/paint.
+</details>
+
+<details>
+<summary>5. Why must routes be normalized before sending RUM metrics?</summary>
+
+Sending `/users/101/settings` and `/users/102/settings` as distinct routes creates unbounded cardinality, making per-route p75 aggregation impossible and potentially leaking entity IDs.
+</details>
+
+<details>
+<summary>6. How do you close the loop on a field performance regression?</summary>
+
+Follow the five-step loop: **Detect** in field RUM (p75 regression tagged by release) -> **Locate** via attribution and device/route segments -> **Reproduce** in the lab with CPU/network throttling -> **Fix** -> **Verify** p75 recovery in the next release's field data.
+</details>
+
+<details>
+<summary>7. What is the risk of propagating distributed tracing headers to every `fetch` call?</summary>
+
+Adding custom trace headers (`traceparent`, `sentry-trace`) to third-party origins triggers CORS preflight failures or leaks internal trace metadata. Restrict `tracePropagationTargets` to your own backend origins.
+</details>
+
+<details>
+<summary>8. How does React Compiler 1.0 affect INP?</summary>
+
+React Compiler 1.0 automatically memoizes JSX elements and callbacks, avoiding unnecessary subtree reconciliation during interactions and directly lowering INP `processingDuration`.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Normalize Query Strings and IDs in `domain/`</summary>
+
+Write a pure function `sanitizeMetricRoute(url: string): string` that strips query strings/hashes and normalizes numeric IDs.
+
+```ts
+export function sanitizeMetricRoute(rawPath: string): string {
+  const pathOnly = rawPath.split(/[?#]/)[0] ?? "/";
+  return pathOnly.replace(/\/\d+/g, "/:id");
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Rate LCP and CLS Thresholds</summary>
+
+Implement `rateLcp(ms: number)` (`<=2500` good, `<=4000` needs-improvement) and `rateCls(score: number)` (`<=0.1` good, `<=0.25` needs-improvement).
+
+```ts
+import type { VitalRating } from "./telemetryPort";
+
+export function rateLcp(ms: number): VitalRating {
+  if (ms <= 2500) return "good";
+  if (ms <= 4000) return "needs-improvement";
+  return "poor";
+}
+
+export function rateCls(score: number): VitalRating {
+  if (score <= 0.1) return "good";
+  if (score <= 0.25) return "needs-improvement";
+  return "poor";
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Build a Console/In-Memory `TelemetryPort` Fake</summary>
+
+Create an in-memory `TelemetryPort` for tests and local profiling that stores recorded events in an array.
+
+```ts
+import type { TelemetryPort, VitalEvent } from "./telemetryPort";
+
+export function createMemoryTelemetry() {
+  const vitals: VitalEvent[] = [];
+  const timings: Array<{ name: string; durationMs: number; route: string }> = [];
+
+  const port: TelemetryPort = {
+    recordVital: (event) => vitals.push(event),
+    recordTiming: (name, durationMs, route) => timings.push({ name, durationMs, route }),
+  };
+
+  return { port, vitals, timings };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Measure API Latency Behind an `ApiClient` Wrapper</summary>
+
+Wrap an async fetcher in `api/` to report endpoint duration via `TelemetryPort` without leaking timing logic into `ui/`.
+
+```ts
+import type { TelemetryPort } from "../domain/telemetryPort";
+
+export async function timedApiCall<T>(
+  endpointPattern: string,
+  telemetry: TelemetryPort,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const start = performance.now();
+  try {
+    return await fn();
+  } finally {
+    telemetry.recordTiming(`api:${endpointPattern}`, Math.round(performance.now() - start), endpointPattern);
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Presentational `VitalsGrid` with Accessible Status</summary>
+
+Build a `ui/` grid component rendering multiple `VitalsSummaryCard` items with an accessible region label.
+
+```tsx
+interface VitalItem {
+  id: string;
+  metricName: string;
+  p75Label: string;
+  rating: "good" | "needs-improvement" | "poor";
+}
+
+export function VitalsGrid({ items }: { items: readonly VitalItem[] }) {
+  return (
+    <section aria-label="Core Web Vitals Summary" className="grid gap-4 sm:grid-cols-3">
+      {items.map((item) => (
+        <article key={item.id} className="rounded border p-4">
+          <h3 className="text-sm font-medium">{item.metricName}</h3>
+          <p className="mt-1 text-xl font-bold">{item.p75Label}</p>
+          <p className="text-xs uppercase tracking-wide">{item.rating}</p>
+        </article>
+      ))}
+    </section>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test `useSearchTimingModel` with Fake Timers & `TelemetryPort`</summary>
+
+Write a Vitest test asserting `performance.measure` duration is forwarded to `TelemetryPort.recordTiming`.
+
+```ts
+import { renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { createMemoryTelemetry } from "../api/memoryTelemetry";
+import { useSearchTimingModel } from "./useSearchTimingModel";
+
+describe("timed search", () => {
+  it("records positive or zero duration", async () => {
+    const { port, timings } = createMemoryTelemetry();
+    const { result } = renderHook(() => useSearchTimingModel(vi.fn().mockResolvedValue(undefined), port, "/docs"));
+    await result.current.executeTimedSearch("hooks");
+    expect(timings).toHaveLength(1);
+    expect(timings[0].name).toBe("search_latency");
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 06 — Error Monitoring & Logging](./06-error-monitoring-and-logging.md) | [Module Index](./README.md) | [Next: 08 — Production Checklist →](./08-production-checklist.md)

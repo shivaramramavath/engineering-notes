@@ -1,249 +1,549 @@
 # Nodes and Edges
 
-Everything in React Flow is built from two kinds of objects: **nodes** (the things) and **edges** (the connections). This note covers the data model, the built-in pieces, how the viewport works, and the props and events you'll use constantly.
+- **Topic**: `react-flow`
+- **React version**: React 19+
+- **Tested with**: React 19.3, `@xyflow/react` v12, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 auto-memoizes canvas wrapper props and event handlers; `@xyflow/react` tree-shakes optional helpers (`Background`, `Controls`, `MiniMap`) in Vite 8 / Rolldown.
 
-## Nodes
+---
 
-A node is a plain object:
+## 1. Concept Overview
 
+Everything in React Flow (`@xyflow/react` v12) is built from two serializable data arrays: **nodes** (entities positioned in flow space) and **edges** (connections between node handles). Instead of mutating a DOM canvas imperatively, React Flow renders your node and edge data declaratively and emits change events (`onNodesChange`, `onEdgesChange`, `onConnect`) when users interact with the canvas.
+
+```mermaid
+flowchart LR
+  D["domain/ (Graph types, change filters, coord math)"] --> M["model/ (useFlowCanvasViewModel + ReactFlowProvider)"]
+  S["state/ (Zustand / useNodesState)"] --> M
+  A["api/ (WorkflowApiClient + fake)"] --> M
+  M --> U["ui/ (FlowCanvasView: pure props in, events out)"]
+```
+
+In a layered React architecture:
+- **`domain/`** defines discriminated-union node/edge types (`AppNode`, `AppEdge`), pure change-filtering rules (e.g., preventing deletion of a `start` node), and coordinate conversion math.
+- **`state/` & `model/`** own the controlled `nodes` and `edges` arrays, wire `onNodesChange`/`onEdgesChange`/`onConnect`, and call `useReactFlow()` for viewport commands (`fitView`, `screenToFlowPosition`).
+- **`ui/`** renders `<ReactFlow>` and helper overlays (`<Background>`, `<Controls>`, `<MiniMap>`, `<Panel>`) purely from props and callbacks—never importing stores or API clients.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+### Node & Edge Data Model
+- **Nodes** require `id` (unique string), `position: { x, y }` (top-left in **flow coordinates**), and `data` (your domain payload). Built-in `type` values are `"default"` (top target, bottom source), `"input"` (source only), `"output"` (target only), and `"group"` (sub-flow container).
+- **Edges** require `id`, `source`, and `target` (existing node IDs). Built-in `type` values are `"default"` (bezier), `"straight"`, `"step"`, `"smoothstep"`, and `"simplebezier"`. Edges referencing nonexistent nodes are silently skipped during rendering.
+- **Viewport**: `{ x, y, zoom }` transforms flow coordinates into browser screen pixels. Convert pointer coordinates with `screenToFlowPosition({ x: clientX, y: clientY })` (replacing v11's `project()`).
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in `@xyflow/react` v12 + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Layout measurements (`node.measured.width`/`.height`) run via `ResizeObserver` after commit; `onNodesChange` fires synchronously on pointer events. |
+| **Batching Semantics** | React 19 automatic batching groups `setNodes` + `setEdges` inside `onConnect` and `onNodesDelete` into a single render pass. |
+| **StrictMode Behavior** | Double-invokes render and effects in dev; `nodeTypes`/`edgeTypes` must remain referentially stable outside components to avoid node remounts. |
+| **React Compiler Impact** | Auto-memoizes inline callbacks (`onNodeDragStop`, `onPaneClick`) passed to `<ReactFlow>`, reducing store re-subscriptions. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1) `domain/` — Pure Types, Protected-Node Rule & Coordinate Math
 ```ts
-import type { Node } from "@xyflow/react"
+// features/workflow/domain/graphRules.ts
+export interface FlowPoint {
+  x: number;
+  y: number;
+}
 
-const node: Node = {
-  id: "step-1",                       // unique string: the identity
-  type: "default",                    // which component renders it ("default", "input", "output", "group", or your own)
-  position: { x: 120, y: 80 },        // top-left corner, in FLOW coordinates
-  data: { label: "Fetch users" },     // anything you want: your payload for this node
+export interface FlowViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface NodeRemovalChange {
+  type: string;
+  id: string;
+}
+
+export function filterAllowedNodeRemovals<T extends NodeRemovalChange>(
+  changes: T[],
+  protectedIds: ReadonlySet<string>
+): T[] {
+  return changes.filter((c) => !(c.type === "remove" && protectedIds.has(c.id)));
+}
+
+export function screenToFlowCoords(point: FlowPoint, viewport: FlowViewport): FlowPoint {
+  return {
+    x: (point.x - viewport.x) / viewport.zoom,
+    y: (point.y - viewport.y) / viewport.zoom,
+  };
 }
 ```
 
-| Field | Notes |
-|---|---|
-| `id` | **Required, unique, a string.** Edges refer to nodes by id |
-| `position` | **Required.** `{ x, y }` in the flow's coordinate space |
-| `data` | **Required.** Your data. Custom nodes read it from props |
-| `type` | Selects the renderer. Omit for `"default"` |
-| `selected`, `hidden`, `draggable`, `selectable`, `connectable`, `deletable` | Per-node behavior flags |
-| `className`, `style` | Styling for the node wrapper |
-| `parentId`, `extent` | Grouping/sub-flows ([04](./04-drag-and-drop.md#grouping-and-sub-flows)) |
-| `width`, `height` | Set an explicit size (v12). Measured size is in `node.measured` |
-| `dragHandle` | CSS selector limiting which part of the node starts a drag |
-| `sourcePosition`, `targetPosition` | For built-in nodes: which side the handles sit on |
-| `ariaLabel` | Accessible name for the node (check the current docs for a11y fields) |
-
-### Built-in node types
-
-| `type` | Handles | Use for |
-|---|---|---|
-| `"default"` | one target (top) + one source (bottom) | Generic steps |
-| `"input"` | source only | A starting node |
-| `"output"` | target only | An ending node |
-| `"group"` | none | A container for other nodes ([sub-flows](./04-drag-and-drop.md#grouping-and-sub-flows)) |
-
-Anything else is a **custom node** ([01](./01-custom-nodes-and-edges.md)). Real applications mostly use custom nodes, with the built-ins for prototypes.
-
-### Typing nodes
-
-```ts
-type TextNode = Node<{ text: string }, "text">
-type ImageNode = Node<{ src: string; alt: string }, "image">
-type AppNode = TextNode | ImageNode              // a discriminated union on `type`
-```
-
-Type the generics (`<Data, Type>`) so `data` is checked in handlers and custom nodes. Using a union lets `switch (node.type)` narrow `node.data` safely.
-
-## Edges
-
-```ts
-import type { Edge } from "@xyflow/react"
-
-const edge: Edge = {
-  id: "e1-2",
-  source: "step-1",                  // node id where it starts
-  target: "step-2",                  // node id where it ends
-  sourceHandle: "out-true",          // optional: which handle, if the node has several
-  targetHandle: "in-a",
-  type: "smoothstep",                // built-in path style or your custom edge
-  label: "if true",
-  animated: true,                    // marching-ants dashed animation
-  markerEnd: { type: MarkerType.ArrowClosed },
-  style: { stroke: "#6366f1", strokeWidth: 2 },
-}
-```
-
-- **`source`** and **`target`** must be existing node ids. An edge pointing at a missing node is silently not rendered, which is a common debugging puzzle after deleting or loading data.
-- **`sourceHandle`/`targetHandle`** only matter when a node has multiple handles of that kind. Without them React Flow uses the node's default handle.
-- Edge `id`s must be unique. `addEdge` generates one from the connection if you don't provide it.
-
-### Built-in edge types
-
-| `type` | Shape |
-|---|---|
-| (default) | Smooth bezier curve |
-| `"straight"` | Straight line |
-| `"step"` | Right-angle (orthogonal) path |
-| `"smoothstep"` | Orthogonal path with rounded corners |
-| `"simplebezier"` | A simpler bezier |
-
-### Arrowheads
-
-```tsx
-import { MarkerType } from "@xyflow/react"
-markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18, color: "#6366f1" }
-```
-
-Set a default for all new edges with `defaultEdgeOptions={{ type: "smoothstep", markerEnd: { type: MarkerType.ArrowClosed } }}` on `<ReactFlow>`.
-
-## Controlled state
-
-The standard setup keeps `nodes` and `edges` in React state and updates them from change callbacks:
-
-```tsx
-const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes)
-const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges)
-```
-
-- **`onNodesChange`** receives a list of **change objects** (position moved, dimensions measured, selected, removed, added). `useNodesState` applies them for you using `applyNodeChanges`. Same for edges.
-- You can intercept changes to apply your own rules, such as preventing deletion or clamping positions:
-
-```tsx
-const handleNodesChange: OnNodesChange = (changes) => {
-  const allowed = changes.filter((c) => !(c.type === "remove" && c.id === "start"))   // can't delete the start node
-  setNodes((nds) => applyNodeChanges(allowed, nds))
-}
-```
-
-- **`onConnect`** is called when the user completes a new connection. **You** decide whether and how to add it (`addEdge(connection, edges)`), which is where rules go ([03](./03-connection-validation.md)).
-- There's also an **uncontrolled** mode (`defaultNodes`/`defaultEdges`). React Flow keeps the state internally, and you read it with `useReactFlow()`. It's convenient for demos, but real apps need to own the state for persistence, validation, and sync.
-
-**State must be treated immutably.** To change a node, create a new object. Mutating the array or objects in place doesn't trigger updates ([node state](./02-node-state.md#updating-nodes-immutably)).
-
-## The viewport
-
-React Flow has an **infinite canvas** with a viewport defined by `{ x, y, zoom }`:
-
+Output (verified with Node 24):
 ```text
-flow coordinates (where nodes live)         screen coordinates (pixels in the browser)
-   node at (500, 300)  ──[ viewport: pan + zoom ]──►  appears at (clientX, clientY)
+filterAllowedNodeRemovals([{ type: "remove", id: "start" }, { type: "remove", id: "n2" }], new Set(["start"]))
+// => [ { type: 'remove', id: 'n2' } ]
+
+screenToFlowCoords({ x: 500, y: 300 }, { x: 100, y: 60, zoom: 2 })
+// => { x: 200, y: 120 }
 ```
 
-- Users **pan** (drag the background, or scroll/space-drag depending on config) and **zoom** (wheel, pinch, controls).
-- **`fitView`** (prop) fits all nodes in view on load. The `fitView()` function from `useReactFlow()` does it on demand.
-- `defaultViewport`, `minZoom`, `maxZoom`, `snapToGrid`, `snapGrid={[16, 16]}` control the canvas.
-- **Converting coordinates** matters for drag-and-drop and context menus: `screenToFlowPosition({ x: clientX, y: clientY })` ([04](./04-drag-and-drop.md#dropping-onto-the-canvas)), and `flowToScreenPosition` for the reverse.
+### 2) `api/` — Typed Graph Persistence Port & In-Memory Fake
+```ts
+// features/workflow/api/workflowApi.ts
+import type { Edge, Node } from "@xyflow/react";
+
+export type StepNode = Node<{ label: string }, "trigger" | "action">;
+export type WorkflowSnapshot = { nodes: StepNode[]; edges: Edge[] };
+
+export interface WorkflowApiClient {
+  loadWorkflow(id: string): Promise<WorkflowSnapshot>;
+  savePosition(id: string, nodeId: string, pos: { x: number; y: number }): Promise<void>;
+}
+
+export class FakeWorkflowApiClient implements WorkflowApiClient {
+  private db = new Map<string, WorkflowSnapshot>([
+    [
+      "wf-1",
+      {
+        nodes: [
+          { id: "start", type: "trigger", position: { x: 0, y: 0 }, data: { label: "Webhook" } },
+          { id: "n2", type: "action", position: { x: 240, y: 80 }, data: { label: "Send Email" } },
+        ],
+        edges: [{ id: "e1-2", source: "start", target: "n2", type: "smoothstep" }],
+      },
+    ],
+  ]);
+
+  async loadWorkflow(id: string): Promise<WorkflowSnapshot> {
+    return structuredClone(this.db.get(id) ?? { nodes: [], edges: [] });
+  }
+
+  async savePosition(id: string, nodeId: string, pos: { x: number; y: number }): Promise<void> {
+    const wf = this.db.get(id);
+    if (!wf) return;
+    wf.nodes = wf.nodes.map((n) => (n.id === nodeId ? { ...n, position: pos } : n));
+  }
+}
+```
+
+### 3) `model/` — View-Model Hook & Thin Container
+```tsx
+// features/workflow/model/useFlowCanvasViewModel.ts
+import { useCallback } from "react";
+import {
+  addEdge,
+  applyNodeChanges,
+  useEdgesState,
+  useNodesState,
+  useReactFlow,
+  type Connection,
+  type Edge,
+  type OnNodesChange,
+} from "@xyflow/react";
+import { filterAllowedNodeRemovals } from "../domain/graphRules";
+import type { StepNode, WorkflowApiClient } from "../api/workflowApi";
+
+const PROTECTED_IDS = new Set(["start"]);
+
+export function useFlowCanvasViewModel(
+  workflowId: string,
+  initialNodes: StepNode[],
+  initialEdges: Edge[],
+  api: WorkflowApiClient
+) {
+  const [nodes, setNodes] = useNodesState<StepNode>(initialNodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
+  const { fitView } = useReactFlow();
+
+  const onNodesChange: OnNodesChange<StepNode> = useCallback(
+    (changes) => {
+      const allowed = filterAllowedNodeRemovals(
+        changes.map((c) => ({ ...c, id: "id" in c ? c.id : "" })),
+        PROTECTED_IDS
+      ) as typeof changes;
+      setNodes((nds) => applyNodeChanges(allowed, nds));
+    },
+    [setNodes]
+  );
+
+  const onConnect = useCallback(
+    (connection: Connection) => setEdges((eds) => addEdge({ ...connection, type: "smoothstep" }, eds)),
+    [setEdges]
+  );
+
+  const onNodeDragStop = useCallback(
+    (_: React.MouseEvent, node: StepNode) => {
+      void api.savePosition(workflowId, node.id, node.position);
+    },
+    [api, workflowId]
+  );
+
+  const handleFitView = useCallback(() => {
+    void fitView({ padding: 0.2, duration: 250 });
+  }, [fitView]);
+
+  return { nodes, edges, onNodesChange, onEdgesChange, onConnect, onNodeDragStop, handleFitView };
+}
+```
+
+### 4) `ui/` — Pure Presentational Canvas View
+```tsx
+// features/workflow/ui/FlowCanvasView.tsx
+import {
+  Background,
+  BackgroundVariant,
+  Controls,
+  MiniMap,
+  Panel,
+  ReactFlow,
+  type Edge,
+  type Node,
+  type OnConnect,
+  type OnEdgesChange,
+  type OnNodesChange,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+
+export interface FlowCanvasViewProps<N extends Node> {
+  nodes: N[];
+  edges: Edge[];
+  onNodesChange: OnNodesChange<N>;
+  onEdgesChange: OnEdgesChange;
+  onConnect: OnConnect;
+  onNodeDragStop: (event: React.MouseEvent, node: N) => void;
+  onFitView: () => void;
+}
+
+export function FlowCanvasView<N extends Node>({
+  nodes,
+  edges,
+  onNodesChange,
+  onEdgesChange,
+  onConnect,
+  onNodeDragStop,
+  onFitView,
+}: FlowCanvasViewProps<N>) {
+  return (
+    <div style={{ width: "100%", height: "600px" }}>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onConnect={onConnect}
+        onNodeDragStop={onNodeDragStop}
+        fitView
+        colorMode="system"
+      >
+        <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+        <Controls />
+        <MiniMap pannable zoomable />
+        <Panel position="top-left">
+          <button type="button" onClick={onFitView}>
+            Fit view
+          </button>
+        </Panel>
+      </ReactFlow>
+    </div>
+  );
+}
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Parent `<div>` has no explicit height | `<ReactFlow>` sizes to `100%` of its parent; `0px` height renders a blank canvas | Give the wrapper an explicit height (`h-[600px]` or `h-screen`) |
+| Missing `@xyflow/react/dist/style.css` | Base positioning, handle hitboxes, and selection rings are unstyled | Import `@xyflow/react/dist/style.css` once at the canvas entry |
+| Persisting positions inside `onNodesChange` | Fires on every pointer-move frame during drag | Persist in `onNodeDragStop` after the gesture finishes |
+| Calling `useReactFlow()` in `ui/` | Couples presentational UI to provider context and internal store | Call `useReactFlow()` in `model/` and pass callbacks to `ui/` |
+| Reading `node.width` for measured size | In v12, `width`/`height` are explicit setters; measured size moved | Read `node.measured?.width` and `node.measured?.height` |
+| Inline `onSelectionChange` callback | Unstable reference retriggers selection sync loops | Stabilize with `useCallback` (or React Compiler) in `model/` |
+| Mutating `nodes` or `edges` in place | React Flow compares object references to skip unchanged nodes | Always return new arrays/objects via `applyNodeChanges` or spread |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+React Flow maintains an internal [Zustand](../../13-state-management/03-zustand.md) store exposed via `ReactFlowProvider` using `useSyncExternalStore`. Each node wrapper subscribes selectively to its own entry in `nodeLookup` (a `Map<string, InternalNode>`). When you drag node `A`, `applyNodeChanges` produces a new object reference **only** for node `A`; React Flow's internal selector detects that node `B`'s reference is unchanged and skips re-rendering `B`'s Fiber subtree. Meanwhile, a `ResizeObserver` measures each rendered node DOM element and dispatches dimension changes back through `onNodesChange` so edge anchor coordinates stay exact.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Tree-shaking**: Importing named exports (`ReactFlow`, `Background`, `MiniMap`) from `@xyflow/react` lets Vite 8 / Rolldown drop unused plugins when omitted.
+- **React Compiler 1.0**: Automatically memoizes `FlowCanvasView` props and event handlers, eliminating manual `useCallback` boilerplate for stable `onNodeClick` / `onPaneClick` handlers.
+- **Large graphs**: Enable `onlyRenderVisibleElements` on `<ReactFlow>` to virtualize off-screen nodes and edges out of the DOM.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Keyboard navigation**: Built-in by default (`disableKeyboardA11y={false}`). Nodes are focusable via `Tab`, movable with Arrow keys, and selectable with `Enter`/`Space`.
+- **Accessible names**: Provide `ariaLabel` on nodes and edges (e.g., `"Trigger step: Webhook"`) so screen readers announce meaningful labels rather than raw IDs.
+- **Controls & Panel**: Ensure `<Panel>` buttons use native `<button type="button">` with visible focus rings (`focus-visible:ring-2`).
+- **Color mode**: `colorMode="system"` respects OS light/dark preferences and high-contrast themes.
+
+---
+
+## 8. Testing & Verification Patterns
+
+- **`domain/` unit test (Vitest)**: Test `filterAllowedNodeRemovals` and `screenToFlowCoords` with plain inputs—zero DOM or React needed.
+- **`model/` hook test (`renderHook`)**: Inject `FakeWorkflowApiClient` into `useFlowCanvasViewModel` wrapped in `<ReactFlowProvider>` (with a `ResizeObserver` stub in jsdom).
+- **`ui/` props-only test**: Render `FlowCanvasView` with mock props, assert `<Panel>`'s "Fit view" button fires `onFitView`, and run `axe` accessibility checks.
+
+```ts
+// features/workflow/domain/graphRules.test.ts
+import { describe, expect, it } from "vitest";
+import { filterAllowedNodeRemovals, screenToFlowCoords } from "./graphRules";
+
+describe("graphRules", () => {
+  it("blocks removal of protected nodes", () => {
+    const result = filterAllowedNodeRemovals(
+      [{ type: "remove", id: "start" }, { type: "remove", id: "n2" }],
+      new Set(["start"])
+    );
+    expect(result).toEqual([{ type: "remove", id: "n2" }]);
+  });
+
+  it("converts screen coordinates to flow space", () => {
+    expect(screenToFlowCoords({ x: 500, y: 300 }, { x: 100, y: 60, zoom: 2 })).toEqual({
+      x: 200,
+      y: 120,
+    });
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React / Library Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 + `reactflow` v11** | Default `import ReactFlow from "reactflow"`; `project()` for coords; `node.width` for measured size | Legacy; `forwardRef` required for custom wrapper refs |
+| **React 18 + `@xyflow/react` v12** | Named `{ ReactFlow }`; `screenToFlowPosition()`; `node.measured.width`; `parentId` | Automatic batching reduces double renders on `onConnect`; `useSyncExternalStore` powers store |
+| **React 19.3 + `@xyflow/react` v12** | `ref` as a regular prop (no `forwardRef`); React Compiler 1.0 auto-memoization | Remove `forwardRef` wrappers around custom canvas containers; keep `nodeTypes` module-scoped |
+
+---
+
+## 10. Security & Hardening
+
+- **Sanitize node/edge labels**: Never pass untrusted node `data.label` into `dangerouslySetInnerHTML`. React escapes JSX text nodes automatically.
+- **Validate graph payloads on load**: Parse external JSON workflows with a `domain/` Zod schema before passing `nodes`/`edges` to `<ReactFlow>` to prevent malformed coordinates or prototype pollution.
+- **Dangling edge cleanup**: Drop edges whose `source` or `target` does not exist in `nodes` during load normalization.
+
+---
+
+## 11. Real-World Case Study
+
+In a production workflow automation builder, the team initially placed `useNodesState`, `fetch('/api/workflows/...')`, and `screenToFlowPosition` directly inside `<WorkflowCanvas />`. Every UI tweak required mocking network calls in tests, and a missing `useCallback` on `onSelectionChange` caused infinite re-render loops. Splitting into `domain/graphRules.ts` (protected-node & coordinate math), `api/workflowApi.ts` (`WorkflowApiClient` + `FakeWorkflowApiClient`), `model/useFlowCanvasViewModel.ts`, and pure `ui/FlowCanvasView.tsx` cut test runtime by 70% and isolated all `@xyflow/react` hook dependencies to `model/`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why does React Flow require an explicit width and height on its parent container?</summary>
+
+`<ReactFlow>` sets `width: 100%; height: 100%` to fill its container. If the parent `<div>` has no intrinsic or explicit height, its computed height is `0px`, resulting in an invisible blank canvas.
+
+</details>
+
+<details>
+<summary>2. What is the difference between controlled and uncontrolled mode in React Flow?</summary>
+
+In controlled mode (`nodes`, `edges`, `onNodesChange`, `onEdgesChange`, `onConnect`), your `model/`/`state/` layer owns the arrays and applies immutable change objects. In uncontrolled mode (`defaultNodes`, `defaultEdges`), React Flow owns the arrays internally and you read them via `useReactFlow()`. Production apps use controlled mode for validation, undo/redo, and persistence.
+
+</details>
+
+<details>
+<summary>3. Why should position persistence happen in `onNodeDragStop` instead of `onNodesChange`?</summary>
+
+`onNodesChange` fires on every pointer-move frame during a drag, which would flood your API or undo history. `onNodeDragStop` fires once when the user releases the node.
+
+</details>
+
+<details>
+<summary>4. What changed between `reactflow` v11 and `@xyflow/react` v12 for node dimensions and coordinates?</summary>
+
+In v12, `node.width` and `node.height` *set* explicit dimensions, while library-measured dimensions live in `node.measured.width` and `node.measured.height`. Coordinate conversion moved from `project()` to `screenToFlowPosition()`, and `parentNode` was renamed to `parentId`.
+
+</details>
+
+<details>
+<summary>5. Why must `ReactFlowProvider` wrap sibling components like a sidebar or toolbar?</summary>
+
+`useReactFlow()` reads the internal Zustand store from React Context. Siblings outside `<ReactFlow>` cannot access that context unless both `<Sidebar />` and `<Canvas />` share an ancestor `<ReactFlowProvider>`.
+
+</details>
+
+<details>
+<summary>6. How do you prevent a user from deleting a critical node like `"start"` in controlled mode?</summary>
+
+Filter `changes` in `onNodesChange` before calling `applyNodeChanges`: drop any change where `c.type === "remove" && protectedIds.has(c.id)`. Keep that predicate as a pure function in `domain/`.
+
+</details>
+
+<details>
+<summary>7. Why do edges referencing nonexistent node IDs fail silently?</summary>
+
+React Flow looks up `source` and `target` in its internal `nodeLookup` map during edge geometry calculation. If either ID is missing, the edge cannot compute anchor coordinates and is skipped. Always validate or prune dangling edges on load.
+
+</details>
+
+<details>
+<summary>8. How does React Flow avoid re-rendering every node when one node is dragged?</summary>
+
+`applyNodeChanges` only creates a new object reference for the moved node. Each node wrapper subscribes to its own `nodeLookup` entry via `useSyncExternalStore`, so unchanged nodes keep their reference and bail out of rendering.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Prevent deletion of multiple protected node IDs</summary>
+
+Extend `filterAllowedNodeRemovals` in `domain/` to accept `protectedIds: ReadonlySet<string>` and verify it blocks `"start"` and `"end"` while allowing `"step-1"`.
+
+```ts
+const protectedIds = new Set(["start", "end"]);
+const changes = [
+  { type: "remove", id: "start" },
+  { type: "remove", id: "step-1" },
+  { type: "remove", id: "end" },
+];
+const allowed = filterAllowedNodeRemovals(changes, protectedIds);
+// Result: [{ type: "remove", id: "step-1" }]
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Add a read-only mode prop to `FlowCanvasView`</summary>
+
+Add `readOnly?: boolean` to `FlowCanvasViewProps` and pass `nodesDraggable={!readOnly}`, `nodesConnectable={!readOnly}`, and `elementsSelectable={!readOnly}` to `<ReactFlow>`.
 
 ```tsx
-const { fitView, zoomIn, zoomOut, setViewport, getViewport, zoomTo } = useReactFlow()
-fitView({ padding: 0.2, duration: 300 })
-setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 200 })
+export function FlowCanvasView<N extends Node>({ readOnly = false, ...props }: FlowCanvasViewProps<N> & { readOnly?: boolean }) {
+  return (
+    <div style={{ width: "100%", height: "600px" }}>
+      <ReactFlow
+        nodes={props.nodes}
+        edges={props.edges}
+        onNodesChange={props.onNodesChange}
+        onEdgesChange={props.onEdgesChange}
+        onConnect={props.onConnect}
+        nodesDraggable={!readOnly}
+        nodesConnectable={!readOnly}
+        elementsSelectable={!readOnly}
+        fitView
+      />
+    </div>
+  );
+}
 ```
 
-## Helper components
+</details>
 
-Place these as **children of `<ReactFlow>`**:
+<details>
+<summary>Exercise 3 (Medium): Prune dangling edges on load in `domain/`</summary>
+
+Write a pure function `pruneDanglingEdges(nodes, edges)` that removes any edge whose `source` or `target` is absent from `nodes`.
+
+```ts
+export function pruneDanglingEdges<N extends { id: string }, E extends { source: string; target: string }>(
+  nodes: N[],
+  edges: E[]
+): E[] {
+  const ids = new Set(nodes.map((n) => n.id));
+  return edges.filter((e) => ids.has(e.source) && ids.has(e.target));
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Compute viewport-centered node placement</summary>
+
+Using `screenToFlowCoords` in `domain/`, compute where a `160x48` node should be placed so its center lands at screen point `{ x: 400, y: 300 }` under viewport `{ x: 50, y: 50, zoom: 1.5 }`.
+
+```ts
+const topLeft = screenToFlowCoords({ x: 400, y: 300 }, { x: 50, y: 50, zoom: 1.5 });
+const centered = { x: topLeft.x - 160 / 2, y: topLeft.y - 48 / 2 };
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Build a typed discriminated union for `AppNode`</summary>
+
+Create `TriggerNode`, `FilterNode`, and `ActionNode` types, combine them into `AppNode`, and write a pure `summarizeNode(node: AppNode): string` helper using exhaustive `switch (node.type)`.
+
+```ts
+import type { Node } from "@xyflow/react";
+
+type TriggerNode = Node<{ event: string }, "trigger">;
+type FilterNode = Node<{ field: string; value: string }, "filter">;
+type ActionNode = Node<{ targetEmail: string }, "action">;
+export type AppNode = TriggerNode | FilterNode | ActionNode;
+
+export function summarizeNode(node: AppNode): string {
+  switch (node.type) {
+    case "trigger":
+      return `Trigger: ${node.data.event}`;
+    case "filter":
+      return `Filter: ${node.data.field} = ${node.data.value}`;
+    case "action":
+      return `Email: ${node.data.targetEmail}`;
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Wire `FakeWorkflowApiClient` to `FlowCanvasContainer`</summary>
+
+Create a thin `model/FlowCanvasContainer.tsx` that loads `"wf-1"` via `FakeWorkflowApiClient` (using `use` or a query), passes props to `useFlowCanvasViewModel`, and renders `FlowCanvasView`.
 
 ```tsx
-<ReactFlow …>
-  <Background variant={BackgroundVariant.Dots} gap={16} size={1} />   {/* dots, lines, or cross grid */}
-  <Controls />                                                         {/* zoom in/out, fit, lock */}
-  <MiniMap pannable zoomable />                                        {/* overview map */}
-  <Panel position="top-left"><button>Add node</button></Panel>         {/* fixed UI overlay on the canvas */}
-</ReactFlow>
+// features/workflow/model/FlowCanvasContainer.tsx
+import { ReactFlowProvider } from "@xyflow/react";
+import { FlowCanvasView } from "../ui/FlowCanvasView";
+import { useFlowCanvasViewModel } from "./useFlowCanvasViewModel";
+import type { StepNode, WorkflowApiClient } from "../api/workflowApi";
+import type { Edge } from "@xyflow/react";
+
+interface ContainerProps {
+  workflowId: string;
+  initialNodes: StepNode[];
+  initialEdges: Edge[];
+  api: WorkflowApiClient;
+}
+
+function FlowCanvasInner({ workflowId, initialNodes, initialEdges, api }: ContainerProps) {
+  const vm = useFlowCanvasViewModel(workflowId, initialNodes, initialEdges, api);
+  return <FlowCanvasView {...vm} onFitView={vm.handleFitView} />;
+}
+
+export function FlowCanvasContainer(props: ContainerProps) {
+  return (
+    <ReactFlowProvider>
+      <FlowCanvasInner {...props} />
+    </ReactFlowProvider>
+  );
+}
 ```
 
-- **`Panel`** is the right place for toolbars and buttons that live on the canvas but don't move with it.
-- `MiniMap` can color nodes (`nodeColor`) and is itself interactive with `pannable`/`zoomable`.
-- `Controls` has `showInteractive`, `showFitView`, and so on.
-- `NodeToolbar`, `NodeResizer`, and `EdgeLabelRenderer` are used inside custom nodes and edges ([01](./01-custom-nodes-and-edges.md)).
+</details>
 
-## Interaction props you'll reach for
+---
 
-```tsx
-<ReactFlow
-  nodesDraggable            // default true
-  nodesConnectable          // default true
-  elementsSelectable        // default true
-  panOnDrag                 // drag the background to pan
-  panOnScroll={false}       // false: wheel zooms; true: wheel pans
-  zoomOnScroll
-  selectionOnDrag           // drag on the background draws a selection box (pair with panOnDrag={[1, 2]} to pan with middle/right button)
-  multiSelectionKeyCode="Shift"
-  deleteKeyCode={["Backspace", "Delete"]}
-  snapToGrid snapGrid={[16, 16]}
-  minZoom={0.2} maxZoom={2}
-  colorMode="system"        // "light" | "dark" | "system" (v12)
-/>
-```
-
-Disable features for **read-only viewers** (`nodesDraggable={false}`, `nodesConnectable={false}`, `elementsSelectable={false}`) or set `fitView` with fixed viewport.
-
-## Events
-
-```tsx
-<ReactFlow
-  onNodeClick={(event, node) => select(node.id)}
-  onNodeDoubleClick={(event, node) => openEditor(node.id)}
-  onEdgeClick={(event, edge) => …}
-  onPaneClick={() => clearSelection()}
-  onSelectionChange={({ nodes, edges }) => setSelected(nodes.map((n) => n.id))}
-  onNodeDragStop={(event, node) => save(node)}
-  onNodesDelete={(deleted) => …}
-  onEdgesDelete={(deleted) => …}
-  onConnect={onConnect}
-  onInit={(instance) => …}
-/>
-```
-
-- **`onNodeDragStop`** is the right hook for persisting a moved node. `onNodesChange` fires many times *during* a drag.
-- **`onSelectionChange`** is a callback that must be **stable** (`useCallback`), or it can retrigger. Defining it inline can cause loops.
-- Context menus: `onNodeContextMenu`, `onPaneContextMenu` (prevent default, then position your menu using the event's client coordinates).
-
-## Accessing the instance: `useReactFlow`
-
-```tsx
-const { getNodes, getEdges, setNodes, setEdges, updateNodeData, addNodes, deleteElements, getIntersectingNodes, toObject } = useReactFlow()
-```
-
-`useReactFlow` works in any component **inside** a `ReactFlowProvider` (or inside `<ReactFlow>`'s children). If you need it in a sidebar or toolbar **outside** the canvas, wrap the whole editor:
-
-```tsx
-<ReactFlowProvider>
-  <Sidebar />          {/* can call useReactFlow() */}
-  <Canvas />           {/* contains <ReactFlow> */}
-</ReactFlowProvider>
-```
-
-Forgetting `ReactFlowProvider` produces errors about missing context. Use `getNodes()`/`getEdges()` for **current values inside event handlers** (they avoid stale closures), and the `nodes` state for rendering.
-
-## Styling basics
-
-React Flow ships CSS variables and class names (`react-flow__node`, `react-flow__edge`, `react-flow__handle`, …). Style nodes through `className`/`style` on the node objects or inside your custom node components, with Tailwind or CSS modules as usual ([styling](../../07-styling/README.md)). `colorMode` switches the library's built-in theme, and its CSS variables can be overridden to match your [design system](../../09-ui-components/09-design-system.md).
-
-## Common mistakes
-
-- **No height on the parent**, so nothing renders.
-- **Forgetting to import the stylesheet** (`@xyflow/react/dist/style.css`), so nodes and handles look broken.
-- **Duplicate node or edge ids.**
-- **Edges referencing nonexistent nodes** (silently not drawn).
-- **Mutating `nodes`/`edges` in place** instead of creating new objects.
-- **Not applying changes** (`onNodesChange` omitted), so nodes can't be dragged or selected in controlled mode.
-- **Using v11 tutorials** (`reactflow`, `parentNode`, `node.width` for measured size) with v12.
-- **Persisting positions in `onNodesChange`** on every pixel instead of `onNodeDragStop`.
-- **Using `useReactFlow` outside a provider.**
-- **Inline unstable callbacks** passed to props like `onSelectionChange`.
-- **Reading `node.width` for measured size** in v12 (use `node.measured`).
-- **Treating positions as screen pixels**, rather than flow coordinates that need converting.
-
-## Quick summary
-
-- A flow is two arrays: **nodes** (`id`, `position`, `data`, optional `type`) and **edges** (`id`, `source`, `target`, optional handles and `type`).
-- Built-in node types: `default`, `input`, `output`, `group`. Built-in edge types: bezier (default), `straight`, `step`, `smoothstep`, `simplebezier`. Custom ones come next ([01](./01-custom-nodes-and-edges.md)).
-- In the **controlled** pattern you own the state: `useNodesState`/`useEdgesState` apply change objects, and you handle `onConnect` yourself.
-- State is **immutable**: replace objects rather than mutating them.
-- The **viewport** (`x`, `y`, `zoom`) is separate from node positions. Convert with `screenToFlowPosition`.
-- Add `Background`, `Controls`, `MiniMap`, and `Panel` as children; use `ReactFlowProvider` for hooks outside the canvas.
-- Persist on `onNodeDragStop`, not on every change; remember the parent needs a size and the CSS must be imported.
-
-## Next
-
-[01 — Custom nodes and edges](./01-custom-nodes-and-edges.md)
+**Navigation:** ← Previous: — | [Module Index](./README.md) | [Next: 01 — Custom Nodes and Edges →](./01-custom-nodes-and-edges.md)

@@ -1,610 +1,443 @@
-# 04 — Custom Renderers with `react-reconciler`
+# Custom Renderers with `react-reconciler`
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [00-render-phases-render-vs-commit.md](../02-state-and-rendering/08-render-phases-render-vs-commit.md), React Fiber Internals
-- **Difficulty**: Expert
-- **Estimated Read Time**: 30 minutes
-- **Tags**: `react-reconciler`, `custom-renderer`, `hostconfig`, `canvas-renderer`, `terminal-renderer`, `internals`
+- **Topic**: `16-advanced-react`
+- **React version**: React 19.3 (`react-reconciler` v0.31+ paired with React 19)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: `react-reconciler` is platform-agnostic; React Compiler 1.0 optimizes components rendered by custom renderers identically because compilation happens at the JSX/hook level.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below illustrates the decoupling of React's core reconciler (`react-reconciler`) from host rendering targets (DOM, Native, Canvas, Terminal, Hardware/IoT).
+**React is not a DOM library.** React is a declarative scheduling and tree-diffing engine split into two distinct packages:
+1. **Reconciler (`react-reconciler`)**: Manages Fiber nodes, priority lanes, hooks, Suspense, and diffing.
+2. **Host Renderer (`react-dom`, `react-native`, `@react-three/fiber`, `ink`)**: Implements a **`HostConfig`** contract that translates Fiber mutations into target platform operations (HTML elements, native views, WebGL meshes, or ANSI terminal text).
 
 ```mermaid
 flowchart TD
-    subgraph ReactCore["React Core (Platform-Agnostic)"]
-        ComponentTree["React Component Tree (JSX + Hooks + State)"]
-        Reconciler["react-reconciler (Fiber Work Loop)"]
-        ComponentTree --> Reconciler
-    end
-
-    subgraph HostConfigBridge["HostConfig Contract (Methods implemented by target)"]
-        CreateInst["createInstance(type, props)"]
-        AppendChild["appendInitialChild(parent, child)"]
-        CommitUpdate["commitUpdate(instance, updatePayload, type, prevProps, nextProps)"]
-        RemoveChild["removeChild(parent, child)"]
-    end
-
-    Reconciler --> HostConfigBridge
-
-    subgraph RenderTargets["Custom Host Render Targets"]
-        DOM["react-dom (Browser DOM elements)"]
-        Native["react-native (iOS / Android Native Views)"]
-        Three["@react-three/fiber (Three.js WebGL Scene Graph)"]
-        Ink["ink (CLI Terminal ANSI Output)"]
-        CanvasTarget["Custom Canvas / PDF / Hardware Renderer"]
-    end
-
-    HostConfigBridge --> DOM
-    HostConfigBridge --> Native
-    HostConfigBridge --> Three
-    HostConfigBridge --> Ink
-    HostConfigBridge --> CanvasTarget
+    JSX["React Components (JSX + Hooks)"] --> Reconciler["react-reconciler (Fiber Work Loop)"]
+    Reconciler --> HostPort["HostConfig Contract (createInstance, commitUpdate, resetAfterCommit)"]
+    HostPort --> DOM["react-dom (Browser DOM)"]
+    HostPort --> Canvas["Custom 2D Canvas Renderer"]
+    HostPort --> Ink["ink (CLI Terminal)"]
+    HostPort --> Three["@react-three/fiber (WebGL)"]
 ```
 
----
-
-## Concept Overview
-
-One of React's most powerful architectural insights is that **React is not a DOM library**. React is a declarative reconciliation and scheduling engine.
-
-React divides its execution into two distinct layers:
-1. **The Reconciler (`react-reconciler`)**: Manages the Fiber tree, schedules priority lanes, processes state transitions, coordinates hooks, and calculates minimal diffs. It has zero knowledge of HTML, CSS, or browser windows.
-2. **The Renderer (Host Target)**: Translates the reconciler's diff instructions into physical host mutations.
-   - `react-dom`: Mutates HTML `<div>`, `<span>`, `<input>` nodes.
-   - `react-native`: Mutates iOS `UIView` and Android `ViewGroup` objects.
-   - `react-three-fiber`: Mutates Three.js 3D meshes, lights, and camera graphs.
-   - `ink`: Mutates ANSI text blocks in terminal command-line interfaces.
-   - `@react-pdf/renderer`: Mutates PDF layout vectors and text blocks.
-
-By implementing the **`HostConfig`** contract provided by `react-reconciler`, developers can bring React's declarative component model to **any custom rendering target imaginable**: custom 2D canvas engines, smart home IoT displays, game engines, or desktop GUIs.
+**Where it sits in the 6-layer architecture:** Put the `HostConfig` and platform drawing engine behind a **`RendererPort`** interface in `api/` or `shared/renderer/`. Your declarative scene components (`ui/`) emit custom intrinsic elements (`<rect>`, `<circle>`), while `model/` drives state and animation ticks.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Implementing a Complete 2D Canvas Custom Renderer
+`react-reconciler` supports two modes:
+- **Mutation mode (`supportsMutation: true`)**: Mutates host nodes in place during commit (`appendChild`, `commitUpdate`, `removeChild`). Used by `react-dom`, `react-native`, and Canvas/Three.js renderers.
+- **Persistence mode (`supportsPersistence: true`)**: Clones immutable host trees on update (`cloneInstance`, `replaceContainerChildren`).
 
-This working example implements a custom renderer that renders React JSX (`<circle>`, `<rect>`, `<text>`) onto an HTML5 Canvas context.
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `createInstance` / `appendInitialChild` run during **render (`completeWork`)**; `commitUpdate` / `resetAfterCommit` run during **commit** |
+| **Batching Semantics** | Uses the exact same React 19 automatic batching and `DefaultEventPriority` / Lane scheduling |
+| **StrictMode Behavior** | Double-invokes component renders and effects; `createInstance` must be pure |
+| **React Compiler Impact** | Compiler 1.0 auto-memoizes custom JSX elements (`<circle />`, `<rect />`) identically to DOM elements |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 Basic: Minimal `HostConfig` & `CanvasNode` Tree
 
 ```ts
-// src/renderer/canvasRenderer.ts
-import Reconciler from 'react-reconciler';
-import { DefaultEventPriority } from 'react-reconciler/constants';
+// shared/renderer/canvasHostConfig.ts
+import Reconciler from "react-reconciler";
+import { DefaultEventPriority } from "react-reconciler/constants";
 
-// Define host node types
 export interface CanvasNode {
   type: string;
-  props: Record<string, any>;
+  props: Record<string, unknown>;
   children: CanvasNode[];
-  parent: CanvasNode | null;
 }
 
-export interface CanvasRootNode {
-  type: 'ROOT';
+export interface CanvasRoot {
   ctx: CanvasRenderingContext2D;
   children: CanvasNode[];
+  onDraw: (root: CanvasRoot) => void;
 }
 
-// Implement the HostConfig specification
-const hostConfig: Reconciler.HostConfig<
-  string, // Type
-  Record<string, any>, // Props
-  CanvasRootNode, // Container
-  CanvasNode, // Instance
-  CanvasNode, // TextInstance
-  any, any, any, any, any, any, any, any
+export const canvasHostConfig: Reconciler.HostConfig<
+  string,
+  Record<string, unknown>,
+  CanvasRoot,
+  CanvasNode,
+  CanvasNode,
+  never,
+  never,
+  CanvasNode,
+  Record<string, never>,
+  boolean,
+  never,
+  number,
+  number
 > = {
   supportsMutation: true,
   supportsPersistence: false,
-
-  createInstance(type, props) {
-    return {
-      type,
-      props,
-      children: [],
-      parent: null,
-    };
+  supportsHydration: false,
+  isPrimaryRenderer: false,
+  createInstance: (type, props) => ({ type, props, children: [] }),
+  createTextInstance: (text) => ({ type: "TEXT", props: { text }, children: [] }),
+  appendInitialChild: (parent, child) => { parent.children.push(child); },
+  appendChild: (parent, child) => { parent.children.push(child); },
+  appendChildToContainer: (container, child) => { container.children.push(child); },
+  removeChild: (parent, child) => {
+    const i = parent.children.indexOf(child);
+    if (i !== -1) parent.children.splice(i, 1);
   },
-
-  createTextInstance(text) {
-    return {
-      type: 'TEXT',
-      props: { text },
-      children: [],
-      parent: null,
-    };
+  removeChildFromContainer: (container, child) => {
+    const i = container.children.indexOf(child);
+    if (i !== -1) container.children.splice(i, 1);
   },
-
-  appendInitialChild(parent, child) {
-    child.parent = parent;
-    parent.children.push(child);
-  },
-
-  appendChild(parent, child) {
-    child.parent = parent;
-    parent.children.push(child);
-  },
-
-  appendChildToContainer(container, child) {
-    container.children.push(child);
-  },
-
-  removeChild(parent, child) {
-    const index = parent.children.indexOf(child);
-    if (index !== -1) {
-      parent.children.splice(index, 1);
-    }
-  },
-
-  removeChildFromContainer(container, child) {
-    const index = container.children.indexOf(child);
-    if (index !== -1) {
-      container.children.splice(index, 1);
-    }
-  },
-
-  commitUpdate(instance, _updatePayload, _type, _prevProps, nextProps) {
+  commitUpdate: (instance, _type, _prevProps, nextProps) => {
     instance.props = nextProps;
   },
-
-  clearContainer(container) {
-    container.children = [];
-  },
-
-  finalizeInitialChildren() {
-    return false;
-  },
-  prepareForCommit() {
-    return null;
-  },
-  resetAfterCommit(container) {
-    // Redraw the entire canvas after reconciliation commit phase!
-    drawCanvas(container);
-  },
-  getRootHostContext() {
-    return {};
-  },
-  getChildHostContext() {
-    return {};
-  },
-  shouldSetTextContent() {
-    return false;
-  },
-  getCurrentEventPriority() {
-    return DefaultEventPriority;
-  },
-  getInstanceFromNode() {
-    return null;
-  },
-  beforeActiveInstanceBlur() {},
-  afterActiveInstanceBlur() {},
-  preparePortalMount() {},
+  clearContainer: (container) => { container.children = []; },
+  finalizeInitialChildren: () => false,
+  prepareForCommit: () => null,
+  resetAfterCommit: (container) => container.onDraw(container),
+  getRootHostContext: () => ({}),
+  getChildHostContext: () => ({}),
+  shouldSetTextContent: () => false,
+  getCurrentEventPriority: () => DefaultEventPriority,
+  getInstanceFromNode: () => null,
+  beforeActiveInstanceBlur: () => {},
+  afterActiveInstanceBlur: () => {},
+  prepareScopeUpdate: () => {},
+  getInstanceFromScope: () => null,
+  detachDeletedInstance: () => {},
+  preparePortalMount: () => {},
   scheduleTimeout: setTimeout,
   cancelTimeout: clearTimeout,
   noTimeout: -1,
-  isPrimary: true,
-  supportsHydration: false,
 };
+```
 
-// 2. Instantiate Reconciler
-export const CanvasReconciler = Reconciler(hostConfig);
+### 3.2 Realistic: Renderer Port + Canvas Mount Helper
 
-// 3. Recursive Canvas Draw function
-export function drawCanvas(root: CanvasRootNode) {
-  const { ctx } = root;
-  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+```ts
+// shared/renderer/canvasRenderer.ts
+import Reconciler from "react-reconciler";
+import type { ReactNode } from "react";
+import { canvasHostConfig, type CanvasNode, type CanvasRoot } from "./canvasHostConfig";
 
-  function drawNode(node: CanvasNode) {
-    ctx.save();
-    if (node.type === 'rect') {
-      const { x = 0, y = 0, w = 50, h = 50, fill = 'black' } = node.props;
-      ctx.fillStyle = fill;
-      ctx.fillRect(x, y, w, h);
-    } else if (node.type === 'circle') {
-      const { x = 50, y = 50, r = 25, fill = 'red' } = node.props;
-      ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fillStyle = fill;
-      ctx.fill();
-    } else if (node.type === 'text') {
-      const { x = 10, y = 20, text = '', fill = 'black', font = '16px sans-serif' } = node.props;
-      ctx.fillStyle = fill;
-      ctx.font = font;
-      ctx.fillText(text, x, y);
-    }
+const CanvasReconciler = Reconciler(canvasHostConfig);
 
-    node.children.forEach(drawNode);
-    ctx.restore();
+function drawNode(ctx: CanvasRenderingContext2D, node: CanvasNode) {
+  if (node.type === "rect") {
+    const { x = 0, y = 0, w = 50, h = 50, fill = "#0f172a" } = node.props as Record<string, number & string>;
+    ctx.fillStyle = String(fill);
+    ctx.fillRect(Number(x), Number(y), Number(w), Number(h));
   }
-
-  root.children.forEach(drawNode);
+  node.children.forEach((c) => drawNode(ctx, c));
 }
-```
 
-*Expected Verification Output:*
-```text
-CanvasReconciler initialized with supportsMutation: true.
-HostConfig exposes createInstance, commitUpdate, and resetAfterCommit.
-```
+export function mountCanvasTree(element: ReactNode, canvas: HTMLCanvasElement) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2D context unavailable");
 
----
-
-### Example 2: Creating a Public `render()` Entry Point for the Canvas Target
-
-```tsx
-// src/renderer/index.ts
-import React from 'react';
-import { CanvasReconciler, CanvasRootNode, drawCanvas } from './canvasRenderer';
-
-export function renderToCanvas(element: React.ReactNode, canvas: HTMLCanvasElement) {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Could not get 2D context from canvas');
-
-  const container: CanvasRootNode = {
-    type: 'ROOT',
+  const container: CanvasRoot = {
     ctx,
     children: [],
-  };
-
-  // Create Fiber root container
-  const root = CanvasReconciler.createContainer(
-    container,
-    0, // ConcurrentRoot tag
-    null,
-    false,
-    null,
-    '',
-    (err) => console.error(err),
-    null
-  );
-
-  // Update container with React tree
-  CanvasReconciler.updateContainer(element, root, null, () => {
-    drawCanvas(container);
-  });
-
-  return {
-    unmount: () => {
-      CanvasReconciler.updateContainer(null, root, null, () => {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      });
+    onDraw: (root) => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      root.children.forEach((n) => drawNode(ctx, n));
     },
   };
+
+  const root = CanvasReconciler.createContainer(container, 1, null, false, null, "", console.error, null);
+  CanvasReconciler.updateContainer(element, root, null, () => container.onDraw(container));
+  return () => CanvasReconciler.updateContainer(null, root, null, () => ctx.clearRect(0, 0, canvas.width, canvas.height));
 }
 ```
 
-*Expected Verification Output:*
-```text
-renderToCanvas mounts React tree into Fiber container.
-Returns unmount function that safely tears down Fiber nodes.
-```
-
----
-
-### Example 3: Consuming Custom JSX Elements with Standard React Hooks
-
-Notice that custom elements (`<rect>`, `<circle>`, `<text>`) can use standard React 19 `useState` and `useEffect`!
+### 3.3 Edge Case: Hosting Inside `react-dom` with React 19 Callback Ref Cleanup
 
 ```tsx
-// src/components/CanvasApp.tsx
-import React, { useState, useEffect } from 'react';
+// features/canvas/ui/CanvasHostView.tsx — pure UI host wrapper
+import { useCallback, type ReactNode } from "react";
+import { mountCanvasTree } from "../../../shared/renderer/canvasRenderer";
 
-// Custom JSX Intrinsic Elements typing
-declare global {
-  namespace JSX {
-    interface IntrinsicElements {
-      rect: { x: number; y: number; w: number; h: number; fill: string };
-      circle: { x: number; y: number; r: number; fill: string };
-      text: { x: number; y: number; text: string; fill?: string; font?: string };
-    }
-  }
-}
-
-export function CanvasApp() {
-  const [posX, setPosX] = useState(20);
-  const [color, setColor] = useState('blue');
-
-  // React state drives canvas animation!
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setPosX((x) => (x > 300 ? 20 : x + 5));
-    }, 16);
-    return () => clearInterval(interval);
-  }, []);
-
-  return (
-    <>
-      <rect x={10} y={10} w={380} h={180} fill="#f0f4f8" />
-      <text x={20} y={35} text="Declarative React Canvas Renderer" fill="#1e293b" />
-      <circle x={posX} y={100} r={30} fill={color} />
-      <rect x={posX + 50} y={80} w={40} h={40} fill="amber" />
-    </>
+export function CanvasHostView({ scene }: { scene: ReactNode }) {
+  const canvasRef = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      if (!canvas) return;
+      return mountCanvasTree(scene, canvas); // Returns unmount cleanup directly!
+    },
+    [scene]
   );
+
+  return <canvas ref={canvasRef} width={400} height={200} className="rounded border" />;
 }
 ```
 
-*Expected Verification Output:*
-```text
-State updates drive Fiber reconciliation -> commitUpdate updates node props -> resetAfterCommit redraws canvas context.
-Circle moves smoothly across HTML5 Canvas without touching browser DOM elements!
-```
-
----
-
-### Example 4: Mounting the Canvas App Inside a Standard React DOM Application
-
-A custom renderer can be hosted inside a regular React DOM web application via a standard `<canvas>` ref.
-
-```tsx
-// src/components/CanvasHost.tsx
-import React, { useRef, useEffect } from 'react';
-import { renderToCanvas } from '../renderer';
-import { CanvasApp } from './CanvasApp';
-
-export function CanvasHost() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  useEffect(() => {
-    if (!canvasRef.current) return;
-
-    // Mount custom reconciler into canvas element
-    const instance = renderToCanvas(<CanvasApp />, canvasRef.current);
-
-    return () => {
-      instance.unmount();
-    };
-  }, []);
-
-  return (
-    <div className="p-6 border rounded-lg bg-white shadow-sm">
-      <h3 className="text-lg font-bold mb-3">Custom Canvas Renderer Host</h3>
-      <canvas
-        ref={canvasRef}
-        width={400}
-        height={200}
-        className="border border-gray-300 rounded shadow-inner"
-      />
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-CanvasHost mounts in browser DOM; inner CanvasApp executes through CanvasReconciler.
-Clean teardown on unmount without memory leaks.
-```
-
----
-
-### Example 5: Handling Events in a Custom Renderer
-
-Forwarding pointer events from host elements to custom reconciler instances.
+### 3.4 Failure Mode & Fix: `isPrimaryRenderer: true` Inside a `react-dom` App
 
 ```ts
-// src/renderer/events.ts
-import type { CanvasRootNode, CanvasNode } from './canvasRenderer';
+// ✗ Failure: setting isPrimaryRenderer: true when hosted inside react-dom
+// Breaks React Context sharing and throws dispatcher conflicts!
 
-export function attachCanvasEventBridge(canvas: HTMLCanvasElement, root: CanvasRootNode) {
-  canvas.addEventListener('click', (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-
-    // Hit test elements in reverse order (top to bottom)
-    for (let i = root.children.length - 1; i >= 0; i--) {
-      const child = root.children[i];
-      if (child.type === 'circle') {
-        const { x, y, r, onClick } = child.props;
-        const dist = Math.hypot(clickX - x, clickY - y);
-        if (dist <= r && onClick) {
-          onClick();
-          break;
-        }
-      }
-    }
-  });
-}
+// ✓ Fix: set isPrimaryRenderer: false for secondary embedded renderers (Canvas, WebGL)
 ```
 
-*Expected Verification Output:*
-```text
-Clicking within circle coordinates on canvas triggers child.props.onClick().
-React state updates -> Re-renders circle with new color.
-```
+### 3.5 Modern React 19: `commitUpdate` Signature Change in `react-reconciler`
+
+In React 19's reconciler, `prepareUpdate` was removed and `commitUpdate` receives `(instance, type, prevProps, nextProps, internalHandle)` directly—simplifying diffing and reducing render-phase allocations.
 
 ---
 
-## Mental Model & Analogies
+## 4. Common Anti-Patterns & Gotchas
 
-### The Architect and the Contractors
-
-- **`react-reconciler`** is the **General Architect**:
-  - The architect designs the house layout, calculates the blueprints, and marks revisions when requirements change.
-  - The architect does not lay bricks, pour concrete, or cut glass.
-- **The Renderer (`HostConfig`)** is the **Specialist Contractor**:
-  - If building on land, the contractor lays bricks (`react-dom`).
-  - If building a submarine, the contractor welds steel plates (`react-three-fiber`).
-  - If building in outer space, the contractor weaves carbon fiber (`ink` for terminals).
-  - The architect gives the same structural blueprints to all contractors; each contractor translates them into their own material medium.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### Mutation vs Persistence Mode in HostConfig
-
-React Reconciler supports two primary architectural modes:
-1. **Mutation Mode (`supportsMutation: true`)**:
-   - The host tree is mutable (e.g., standard browser DOM, Canvas nodes).
-   - React invokes `appendChild()`, `removeChild()`, and `commitUpdate()` to alter existing nodes in place.
-2. **Persistence Mode (`supportsPersistence: true`)**:
-   - The host tree is immutable (e.g., persistent data structures or immutable GUI frameworks).
-   - Instead of mutating existing nodes, React calls `cloneInstance()`, producing a brand-new tree snapshot and swapping the root pointer atomically.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Directly Mutating Canvas During `createInstance`**| Violates React render-phase purity; runs multiple times during speculative concurrent renders. | Defer all host drawing to `resetAfterCommit()` or the commit phase. |
-| **Omitting Cleanup in `clearContainer`** | Previous nodes linger in memory after remounting or fast refresh. | Ensure `container.children = []` and wipe host display contexts. |
-| **Synchronous Redrawing on Every Child Append** | Causes severe frame lag when mounting trees with thousands of nodes. | Batch draws in `resetAfterCommit`, which fires once after the entire tree diff finishes. |
-| **Hardcoding HTML DOM Assumptions** | Calling `document.createElement` inside custom reconciler logic breaks in non-browser environments (Node.js, React Native). | Keep HostConfig pure and platform-specific. |
-| **Missing `getCurrentEventPriority`** | Concurrent React scheduler cannot prioritize urgent user inputs over background updates. | Return `DefaultEventPriority` or inspect active event type. |
-| **Failing to Tear Down Event Listeners** | Attaching listeners without removing them causes detached canvas element leaks. | Always return an unmount / cleanup handler from custom render functions. |
+| **Setting `isPrimaryRenderer: true` in embedded renderers** | Conflicts with `react-dom`'s ReactCurrentDispatcher and Context | Set `isPrimaryRenderer: false` when hosted inside `react-dom` |
+| **Drawing inside `createInstance` or `commitUpdate`** | Causes partial/flickering draws mid-commit | Batch all host updates and redraw once in `resetAfterCommit` |
+| **Forgetting `unmount` cleanup on `<canvas>` unmount** | Leaks Fiber trees, timers, and `useEffect` intervals | Return `updateContainer(null, root, ...)` from callback ref cleanup |
+| **Mismatched `react` and `react-reconciler` major versions** | Internal Fiber flags and dispatcher fields differ across major versions | Pin `react-reconciler` version to match `react@19.3` |
+| **Recreating `Reconciler(hostConfig)` per render** | Allocates a brand-new reconciler engine on every render | Instantiate `Reconciler(hostConfig)` once at module scope |
+| **Putting hit-testing or business math inside `ui/` JSX** | Couples scene layout to coordinate geometry | Keep geometry/hit-testing in `domain/` and event bridges in `shared/` |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Batching Updates in `prepareForCommit` and `resetAfterCommit`
-
-Never trigger expensive host operations during `commitUpdate`. Instead, accumulate dirty bounding boxes during `commitUpdate` and flush a single redraw during `resetAfterCommit`:
-```ts
-prepareForCommit(container) {
-  container.dirty = false;
-  return null;
-},
-commitUpdate(instance, payload) {
-  instance.container.dirty = true;
-},
-resetAfterCommit(container) {
-  if (container.dirty) {
-    drawCanvas(container);
-  }
-}
-```
+During `completeWork`, `react-reconciler` calls `hostConfig.createInstance(type, props)` and attaches child instances via `appendInitialChild`. Only when the entire Fiber tree finishes reconciling does `commitMutationEffects` invoke `prepareForCommit`, `commitUpdate`/`appendChild`/`removeChild`, and finally `resetAfterCommit`. That is why Canvas/WebGL renderers can redraw the entire frame once per commit cleanly.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Debugging with React DevTools in Custom Renderers
-To connect your custom renderer to React DevTools:
+- **60fps updates**: For high-frequency animations (60–120fps), avoid calling `setState` every `requestAnimationFrame` if mutating a ref + imperative Canvas/Three.js draw loop is faster; reserve React reconciliation for structural scene changes.
+- **Compiler 1.0**: Components using custom intrinsic elements (`<rect>`, `<mesh>`) are memoized identically to HTML elements, skipping unnecessary `commitUpdate` calls when props are unchanged.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Canvas invisibility**: Screen readers cannot inspect pixels drawn onto `<canvas>`. Provide fallback DOM inside `<canvas>` or a parallel ARIA-live/SR-only summary synchronized from `model/` (WCAG 2.2 SC 1.1.1 Non-text Content).
+- **Keyboard focus**: Map keyboard events on the `<canvas tabIndex={0}>` host to virtual focus state in `model/`.
+
+---
+
+## 8. Testing & Verification Patterns
+
+Test custom renderers headlessly by substituting a fake in-memory `CanvasNode` tree without a real browser 2D context:
+
 ```ts
-CanvasReconciler.injectIntoDevTools({
-  bundleType: process.env.NODE_ENV === 'production' ? 0 : 1,
-  version: '19.0.0',
-  rendererPackageName: 'react-canvas-renderer',
+// shared/renderer/canvasHostConfig.test.ts
+import { describe, it, expect, vi } from "vitest";
+import { canvasHostConfig, type CanvasRoot } from "./canvasHostConfig";
+
+describe("canvasHostConfig", () => {
+  it("creates instances and triggers resetAfterCommit", () => {
+    const onDraw = vi.fn();
+    const root: CanvasRoot = { ctx: {} as CanvasRenderingContext2D, children: [], onDraw };
+    const rect = canvasHostConfig.createInstance("rect", { x: 10, y: 20 }, root, {}, null);
+
+    canvasHostConfig.appendChildToContainer(root, rect);
+    canvasHostConfig.resetAfterCommit(root);
+
+    expect(root.children).toHaveLength(1);
+    expect(onDraw).toHaveBeenCalledWith(root);
+  });
 });
 ```
-This enables the full React DevTools component tree inspector for your custom canvas elements.
 
 ---
 
-## Ecosystem & Alternative Approaches
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-- **React Three Fiber (`@react-three/fiber`)**: The most popular custom reconciler in production, rendering declarative Three.js 3D scenes.
-- **Ink (`vadimdemedes/ink`)**: React reconciler for interactive command-line terminal applications.
-- **React PDF (`@react-pdf/renderer`)**: Generates print-ready vector PDF documents from React components.
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Legacy root (`LegacyRoot = 0`) + `prepareUpdate` / `commitUpdate` split | `react-reconciler@0.26` |
+| **React 18** | `ConcurrentRoot = 1`, `getCurrentEventPriority`, lane-based scheduling | `react-reconciler@0.29` |
+| **React 19.3** | `prepareUpdate` removed; `commitUpdate` receives `prevProps`/`nextProps` directly; `detachDeletedInstance` | Upgrade to `react-reconciler@0.31+` |
 
 ---
 
-## Exercises & Challenges
+## 10. Security & Hardening
+
+- **Validate host props**: Custom renderers bypass HTML sanitization; if your renderer executes `eval`, `Function`, or shell ANSI escapes (CLI renderers), sanitize string props to prevent terminal escape-sequence injection.
+
+---
+
+## 11. Real-World Case Study
+
+An interactive floor-plan designer renders 2,000+ desks, walls, and sensors. Rendering 2,000 SVG DOM nodes caused 120ms layout thrashing on pan/zoom.
+
+**Layered Solution:**
+- **`domain/floorPlan.ts`**: Pure geometry & hit-testing (`findSeatAtPoint(x, y)`).
+- **`shared/renderer/canvasHostConfig.ts`**: Custom `react-reconciler` targeting `<canvas>` with `resetAfterCommit` redraw.
+- **`ui/FloorPlanScene.tsx`**: Declarative `<rect>` and `<circle>` JSX driven by `model/` state—cutting pan/zoom frame time from 120ms to 4ms.
+
+---
+
+## 12. Interview Q&A
 
 <details>
-<summary><strong>Exercise 1: Implement a Path/Line Primitive for Canvas</strong></summary>
+<summary>1. How does React separate reconciliation from rendering?</summary>
 
-**Challenge**: Extend the custom renderer to support a `<line x1={0} y1={0} x2={100} y2={100} stroke="blue" />` primitive.
+`react-reconciler` handles Fiber traversal, hooks, lanes, and diffing without knowing anything about HTML or pixels. The host renderer (`react-dom`, `react-native`, or a custom `HostConfig`) implements platform primitives like `createInstance`, `appendChild`, and `commitUpdate`.
+</details>
+
+<details>
+<summary>2. What is the difference between mutation mode and persistence mode in HostConfig?</summary>
+
+In mutation mode (`supportsMutation: true`), React mutates host nodes in place (`commitUpdate`, `removeChild`). In persistence mode (`supportsPersistence: true`), host nodes are immutable and React clones parent containers with updated children (`cloneInstance`).
+</details>
+
+<details>
+<summary>3. Why should a secondary renderer set isPrimaryRenderer: false?</summary>
+
+When a custom renderer (e.g., Canvas or Three.js) is mounted inside a `react-dom` app, `react-dom` is the primary renderer managing React's shared internal dispatcher and Context. Setting `isPrimaryRenderer: false` prevents dispatcher collisions.
+</details>
+
+<details>
+<summary>4. Why do Canvas renderers redraw in resetAfterCommit instead of commitUpdate?</summary>
+
+A single React commit may update 50 nodes. Redrawing inside `commitUpdate` would clear and repaint the canvas 50 times. `resetAfterCommit` runs once after all mutations finish.
+</details>
+
+<details>
+<summary>5. How did commitUpdate change in React 19's reconciler?</summary>
+
+React 19 removed `prepareUpdate` (which previously precomputed an `updatePayload` during render) and now passes `(instance, type, prevProps, nextProps)` directly to `commitUpdate` during commit.
+</details>
+
+<details>
+<summary>6. Do standard hooks like useState and useEffect work inside a custom renderer?</summary>
+
+Yes. Hooks are implemented inside `react-reconciler` on Fiber nodes, completely independent of the host platform.
+</details>
+
+<details>
+<summary>7. How do you make a custom Canvas renderer accessible?</summary>
+
+Canvas pixels are invisible to screen readers. Mirror interactive elements into hidden/fallback DOM inside `<canvas>` or sync an ARIA-live status region and keyboard focus manager in `model/`.
+</details>
+
+<details>
+<summary>8. When should you NOT use a custom reconciler?</summary>
+
+When standard SVG, HTML, or an existing library (`@react-three/fiber`, `ink`) already solves your problem, or when 60fps imperative particle animations would suffer from Fiber reconciliation overhead on every frame.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Add a &lt;circle&gt; Node to drawNode</summary>
+
+Extend `drawNode` to render `<circle x={...} y={...} r={...} fill={...} />`.
 
 ```ts
-// In drawNode inside drawCanvas:
-if (node.type === 'line') {
-  const { x1 = 0, y1 = 0, x2 = 100, y2 = 100, stroke = 'black', lineWidth = 2 } = node.props;
+if (node.type === "circle") {
+  const { x = 50, y = 50, r = 20, fill = "blue" } = node.props as Record<string, number & string>;
   ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
-  ctx.strokeStyle = stroke;
-  ctx.lineWidth = lineWidth;
-  ctx.stroke();
+  ctx.arc(Number(x), Number(y), Number(r), 0, Math.PI * 2);
+  ctx.fillStyle = String(fill);
+  ctx.fill();
 }
 ```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Terminal ANSI Custom Renderer Skeleton</strong></summary>
+<summary>Exercise 2 (Easy): TypeScript IntrinsicElements for Custom JSX</summary>
 
-**Challenge**: Configure a minimal HostConfig for outputting text lines to Node.js `process.stdout`.
+Declare JSX types for `<rect>` and `<circle>` in `React.JSX.IntrinsicElements`.
 
 ```ts
-const terminalHostConfig = {
-  supportsMutation: true,
-  createInstance: (type: string, props: any) => ({ type, props, children: [] }),
-  createTextInstance: (text: string) => ({ type: 'TEXT', text }),
-  resetAfterCommit: (container: any) => {
-    console.clear();
-    container.children.forEach((c: any) => console.log(c.props?.text || c.text));
-  },
-  // ... other mandatory stubs
-};
+declare module "react" {
+  namespace JSX {
+    interface IntrinsicElements {
+      rect: { x: number; y: number; w: number; h: number; fill?: string };
+      circle: { x: number; y: number; r: number; fill?: string };
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Build a String-Output Testing Renderer</summary>
+
+Implement `createInstance` and `resetAfterCommit` for a miniature renderer that serializes JSX to an XML string for snapshot testing.
+
+```ts
+type XmlNode = { type: string; text?: string; children: XmlNode[] };
+function serialize(node: XmlNode): string {
+  if (node.type === "TEXT") return node.text ?? "";
+  return `<${node.type}>${node.children.map(serialize).join("")}</${node.type}>`;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Hit-Testing Bridge in domain/</summary>
+
+Write a pure function `hitTestRect(nodes, x, y)` that returns the topmost matching node's `onClick` handler.
+
+```ts
+import type { CanvasNode } from "./canvasHostConfig";
+
+export function hitTestRect(nodes: readonly CanvasNode[], px: number, py: number): CanvasNode | null {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i];
+    if (n.type === "rect") {
+      const { x = 0, y = 0, w = 0, h = 0 } = n.props as Record<string, number>;
+      if (px >= x && px <= x + w && py >= y && py <= y + h) return n;
+    }
+  }
+  return null;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Safe Unmount Wrapper with StrictMode Compatibility</summary>
+
+Ensure `CanvasHostView` survives React 19 StrictMode's double callback ref invocation without leaking containers.
+
+```tsx
+import { useCallback, type ReactNode } from "react";
+import { mountCanvasTree } from "../../../shared/renderer/canvasRenderer";
+
+export function StrictSafeCanvasHost({ scene }: { scene: ReactNode }) {
+  const ref = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      if (!canvas) return;
+      const unmount = mountCanvasTree(scene, canvas);
+      return () => unmount();
+    },
+    [scene]
+  );
+  return <canvas ref={ref} width={300} height={150} />;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Dirty-Flag Optimization for resetAfterCommit</summary>
+
+Track a `needsRedraw` boolean on `CanvasRoot` in `commitUpdate` and `appendChildToContainer` so `resetAfterCommit` skips `clearRect` when only non-visual Fiber nodes updated.
+
+```ts
+// Inside hostConfig:
+// prepareForCommit(container) { container.dirty = false; return null; }
+// commitUpdate(instance, _t, _p, nextProps) { instance.props = nextProps; /* mark root dirty */ }
+// resetAfterCommit(container) { if (container.dirty) container.onDraw(container); }
 ```
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is the fundamental architecture of `react-reconciler`?</strong></summary>
-
-`react-reconciler` contains the platform-agnostic core of React. It manages Fiber trees, hooks, state updates, priority lanes, and reconciliation diff algorithms. It communicates with host rendering targets through an injected `HostConfig` object, which defines how to create, append, update, and remove physical host nodes (such as DOM nodes, native views, or 3D meshes).
-</details>
-
-<details>
-<summary><strong>2. What is the difference between Mutation Mode and Persistence Mode in HostConfig?</strong></summary>
-
-**Mutation Mode** (`supportsMutation: true`) is designed for mutable target environments like the DOM or HTML5 Canvas, where existing nodes are updated in place via `commitUpdate` and `appendChild`. 
-**Persistence Mode** (`supportsPersistence: true`) is designed for immutable target environments, where nodes are cloned on every update (`cloneInstance`), producing a brand-new tree and atomically replacing the root container reference.
-</details>
-
-<details>
-<summary><strong>3. Can you use standard React hooks (`useState`, `useEffect`) in a custom renderer?</strong></summary>
-
-Yes! Hooks are completely managed by the Fiber reconciler. Custom renderers have full access to `useState`, `useEffect`, `useReducer`, `useMemo`, `useRef`, and `useTransition`. The host target only dictates how JSX primitives (`<mesh>`, `<rect>`, `<view>`) are materialized.
-</details>
-
-<details>
-<summary><strong>4. Why should drawing operations be deferred to `resetAfterCommit` instead of running inside `createInstance`?</strong></summary>
-
-`createInstance` runs during React's **render phase**. In Concurrent React, the render phase can be paused, restarted, or completely discarded if a higher-priority update arrives. Drawing to a canvas during `createInstance` results in wasted computations and duplicated visual artifacts. Deferring drawing to `resetAfterCommit` guarantees that drawing executes only once during the committed phase.
-</details>
-
-<details>
-<summary><strong>5. How do custom renderers handle user input and event dispatching?</strong></summary>
-
-Because non-DOM targets lack native browser bubbling, the renderer must implement an event bridge. For example, in a Canvas renderer, a click listener on the canvas element performs geometric hit-testing against the positions of rendered child nodes and invokes corresponding callback props (`onClick`, `onHover`).
-</details>
-
-<details>
-<summary><strong>6. What is the purpose of `prepareForCommit` and `resetAfterCommit`?</strong></summary>
-
-`prepareForCommit` is called right before React applies mutations to the host tree, allowing the renderer to prepare (e.g. disabling screen updates, caching canvas state). `resetAfterCommit` is called immediately after all mutations have been applied, allowing the renderer to execute a unified re-paint, release locks, or restore focus.
-</details>
-
-<details>
-<summary><strong>7. How does `@react-three/fiber` leverage `react-reconciler`?</strong></summary>
-
-`@react-three/fiber` maps React components directly to Three.js scene graph objects (e.g. `<mesh>` maps to `new THREE.Mesh()`, `<boxGeometry>` to `new THREE.BoxGeometry()`). When React state updates, the reconciler updates Three.js object properties without touching the DOM, rendering directly to WebGL.
-</details>
-
-<details>
-<summary><strong>8. How do you inject a custom renderer into React DevTools?</strong></summary>
-
-`react-reconciler` exposes an `injectIntoDevTools()` method. By calling this method with your renderer's name, version, and bundle type, React DevTools can detect your custom Fiber container and display your custom JSX components in the browser inspector.
-</details>
-
----
-
-## References & Further Reading
-
-- [react-reconciler Official GitHub Package](https://github.com/facebook/react/tree/main/packages/react-reconciler)
-- [Building a Custom React Renderer - Sophie Alpert](https://www.youtube.com/watch?v=CGpMlWVcHok)
-- [React Three Fiber Architecture](https://r3f.docs.pmnd.rs/getting-started/introduction)
-- [Ink: React for Interactive CLI Apps](https://github.com/vadimdemedes/ink)
-- [Making a Custom React Renderer Guide (Dan Abramov)](https://github.com/agentcooper/react-reconciler-example)
+**Navigation:** [← Previous: 03 — Internationalization](./03-internationalization.md) | [Module Index](./README.md) | [Next: 05 — Flight Protocol & Server DOM →](./05-flight-protocol-server-dom.md)

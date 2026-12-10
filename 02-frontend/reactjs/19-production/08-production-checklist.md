@@ -1,197 +1,536 @@
 # Production Checklist
 
-The previous notes explain *how* each production concern works. This one is the **gate**: a checklist to run before a launch, a major release, or a new environment, and to revisit periodically. It doesn't replace understanding, it makes sure nothing you already understand gets forgotten at 5 p.m. on release day.
+- **Topic**: `19-production`
+- **React version**: React 19.3+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Verify production gates against the **deployed artifact** (staging then production)—never rely on local `vite dev` behavior or unchecked memory.
 
-How to use it:
+---
 
-- Items marked **(blocker)** should not ship unfixed. Everything else is "fix soon, or consciously accept the risk and write down why".
-- Copy it into your launch ticket or PR template, and tick items off with evidence (a link, a screenshot, a command output), not memory.
-- **Not every item applies to every app.** Delete what's irrelevant, but delete it on purpose.
-- Run it against the **deployed environment** (staging, then production), not just your laptop.
+## 1. Concept Overview
 
-## 1. Build and configuration
+The earlier notes explain *how* each production concern works. This note is the **release gate**: a structured checklist run before a launch, major release, or new environment so critical safeguards are never forgotten at 5 p.m. on release day.
 
-- [ ] **(blocker)** Production build succeeds from a clean checkout with `npm ci` ([reproducible builds](./01-build.md#reproducible-builds)).
-- [ ] **(blocker)** Type check, lint, and tests all pass in CI ([CI](./04-ci-cd.md)).
-- [ ] **(blocker)** No secrets in the bundle, `VITE_*` variables, committed `.env` files, or `public/` ([public vs secret config](./00-environment-variables.md#secret-vs-public-configuration)). Searched `dist/` for keys and tokens.
-- [ ] Environment variables validated at startup, with a committed `.env.example` ([validation](./00-environment-variables.md#validate-at-startup)).
-- [ ] Correct API URL and environment values baked into (or injected at runtime for) this environment.
-- [ ] `base`/`basename` correct for where the app is served ([build](./01-build.md#base-deploying-under-a-subpath)).
-- [ ] Node version pinned and the same in local, CI, and Docker.
-- [ ] Production build **previewed and clicked through** ([verifying a build](./01-build.md#verifying-a-build)): lazy routes load, deep link + refresh works, no console errors.
-- [ ] Release is **version-stamped** (commit SHA) and visible in the app and in monitoring ([version stamping](./01-build.md#version-stamping)).
-- [ ] No dev-only code, devtools, debug logging, or test data in the production bundle.
+```mermaid
+flowchart LR
+    Commit["Green CI Artifact (npm ci + tsc + eslint + vitest)"] --> Staging["Staging Deploy + Smoke & Header Audit"]
+    Staging --> Gate{"Blocker Checks Pass?"}
+    Gate -->|No| Fix["Fix & Re-build Artifact"]
+    Gate -->|Yes| Prod["Promote Same Artifact to Production"]
+    Prod --> Watch["First-Hour Watch (LoggerPort + TelemetryPort)"]
+```
 
-## 2. Security
+In our layered architecture:
+- **`domain/`** defines release-gate rules (`ChecklistItem`, `canShipRelease` ensuring zero unresolved blockers).
+- **`api/`** exposes health/header verification probes behind a `ReleaseProbePort` interface.
+- **`model/`** manages release-readiness state (`useReleaseGateModel`) and logs sign-off via `LoggerPort`.
+- **`ui/`** renders purely presentational checklist views (`ChecklistGateView`) with zero direct `fetch`, `localStorage`, or vendor imports.
 
-- [ ] **(blocker)** HTTPS everywhere, with HTTP redirecting to HTTPS and a valid, auto-renewing certificate.
-- [ ] **(blocker)** The server enforces **authentication, authorization, and input validation** on every endpoint. The client is not trusted ([security](./05-security.md)).
-- [ ] **(blocker)** No `dangerouslySetInnerHTML` with unsanitized input; user-supplied URLs checked against an allow-list of protocols ([XSS](./05-security.md#xss-the-biggest-one)).
-- [ ] **Security headers** set and verified on the deployed site with `curl -I` ([headers](./05-security.md#security-headers)): CSP (at least report-only), HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `frame-ancestors`.
-- [ ] **CSP** tested against the production build and third-party scripts ([CSP](./05-security.md#content-security-policy-csp)).
-- [ ] Token storage and cookie flags follow the [auth guidance](../11-api-integration/03-authentication.md#where-to-store-a-token) (`HttpOnly`, `Secure`, `SameSite`); logout clears tokens and the query cache.
-- [ ] CORS configured narrowly (no `*` with credentials), or API served same-origin ([routing the API](./02-deployment.md#routing-the-api)).
-- [ ] Third-party API keys restricted (allowed domains, quotas); CDN scripts use SRI where possible.
-- [ ] Source maps are **not publicly served** (`hidden` + uploaded to monitoring, then removed from `dist/`) ([source maps](./06-error-monitoring-and-logging.md#source-maps)).
-- [ ] Redirect targets (`next`, `returnTo`) validated as internal paths.
-- [ ] Dependencies audited; lockfile committed; new packages reviewed ([supply chain](./05-security.md#supply-chain)).
-- [ ] CI uses least-privilege permissions, scoped secrets, and pinned actions ([pipeline security](./04-ci-cd.md#pipeline-security)).
-- [ ] No sensitive data in URLs, `localStorage`, logs, analytics, or error reports.
-- [ ] Containers (if used) run as non-root, with no secrets in image layers, and are scanned ([Docker hardening](./03-docker.md#security-hardening)).
+---
 
-## 3. Performance
+## 2. Key Mechanics & Architecture
 
-- [ ] Bundle analyzed; no surprise giant dependency; chunk sizes within budget ([bundle optimization](../14-performance/05-bundle-optimization.md)).
-- [ ] Routes and heavy features are **code-split** ([code splitting](../14-performance/03-code-splitting-and-lazy-loading.md)); critical path is lean.
-- [ ] Hashed assets served with **long-lived immutable caching**; `index.html` and runtime config `no-cache` ([caching headers](./02-deployment.md#caching-headers)).
-- [ ] Brotli/gzip compression and HTTP/2 or 3 enabled ([network performance](../14-performance/06-network-performance.md)).
-- [ ] Images: modern formats, responsive sizes, explicit dimensions, lazy loading below the fold, and the **LCP image not lazy-loaded** with `fetchpriority="high"`.
-- [ ] Fonts subset, `font-display: swap`, minimal preloads.
-- [ ] Core Web Vitals checked on a **throttled mobile profile** for key pages ([profiling](../14-performance/00-profiling-and-measuring.md#test-under-realistic-conditions)); no major long tasks on critical interactions.
-- [ ] No request waterfalls on key screens; server-state caching (`staleTime`) tuned ([caching](../12-server-state/04-caching-and-synchronization.md)).
-- [ ] Long lists paginated or virtualized ([virtualization](../14-performance/04-virtualization.md)).
-- [ ] Third-party scripts audited and loaded `async`/`defer`.
+### Master Release Gate Matrix
 
-## 4. Accessibility and user experience
+| Category | **(Blocker)** Must-Pass Items | Verification Evidence |
+| :--- | :--- | :--- |
+| **1. Build & Config** | `npm ci` clean build; `tsc`, `eslint`, `vitest` green; zero secrets in `VITE_*` or `dist/` | CI run URL + `grep` of `dist/` |
+| **2. Security** | HTTPS + redirect; server-enforced auth/authz; no unsanitized `dangerouslySetInnerHTML`; `sourcemap: "hidden"` | `curl -I` headers + CSP report check |
+| **3. Performance** | Code-split routes; `index.html` `no-cache`, hashed assets `immutable`; LCP/INP/CLS checked on throttled mobile | Lighthouse CI + bundle budget |
+| **4. Accessibility** | Keyboard navigation & visible focus; semantic labels; WCAG AA contrast; designed loading/empty/error states | Keyboard + screen-reader pass |
+| **5. SEO & Metadata** | `<title>`, `robots.txt` (`noindex` on staging), custom 404 route | Staging `robots.txt` curl |
+| **6. Reliability** | Root Error Boundary + React 19 root hooks; stale-chunk reload handling; token refresh tested | Forced error & offline test |
+| **7. Testing & CI** | E2E Playwright smoke tests pass on built artifact; same artifact promoted staging -> prod | [Playwright](../18-testing-and-debugging/06-e2e-testing-playwright.md) report |
+| **8. Deployment** | SPA fallback works on deep-link refresh; rehearsed rollback plan; backwards-compatible API | Rollback drill timestamp |
+| **9. Observability** | `LoggerPort` (Sentry) live with uploaded maps + smoke test error; `TelemetryPort` (RUM p75) + release markers | Dashboard link + test event |
+| **10. Privacy & Ops** | PII scrubbed in telemetry/replays; named owner + runbook; no Friday-evening unmonitored deploys | Runbook link + on-call owner |
 
-- [ ] Keyboard navigation works for all critical flows, with visible focus and no traps ([focus management](../08-accessibility/02-keyboard-and-focus-management.md)).
-- [ ] Semantic HTML, labelled form controls, and meaningful alt text; icon-only buttons have accessible names.
-- [ ] Color contrast meets WCAG AA in light **and** dark themes; information isn't conveyed by color alone.
-- [ ] Route changes announce/move focus and update `document.title` ([navigation](../10-routing/03-navigation.md#scroll-and-focus)).
-- [ ] Tested with a screen reader on at least the main flow, plus an automated scan ([accessibility checklist](../08-accessibility/04-accessibility-checklist.md)).
-- [ ] `prefers-reduced-motion` respected; text scales to 200% without breaking.
-- [ ] **Every screen has designed loading, empty, and error states** with a next step ([loading and error states](../12-server-state/02-loading-and-error-states.md)).
-- [ ] Responsive layouts verified on real small screens; touch targets are usable.
-- [ ] `lang` (and `dir` for RTL) set on `<html>`; user-facing strings externalized if you localize ([i18n](../16-advanced-react/03-internationalization.md)).
-- [ ] Browser support matches your stated targets (build `target`, polyfills only if needed).
+### Technical Characteristics Table
 
-## 5. Metadata, SEO, and sharing
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Checklist evaluation runs pre-deploy (CI gates + staging) and post-deploy (smoke tests + first-hour telemetry watch). |
+| **Batching Semantics** | Sign-off state updates in `model/` are batched by React 19; automated CI checks run in parallel jobs before artifact promotion. |
+| **StrictMode Behavior** | Staging and production run without StrictMode double-invocation, so pre-prod verification MUST test the real `vite build` output. |
+| **React Compiler Impact** | React Compiler 1.0 transforms happen at build time—verify the compiled production bundle, not uncompiled dev modules. |
 
-- [ ] Meaningful `<title>`, description, favicon, and `theme-color`.
-- [ ] Open Graph / social preview tags, if public pages get shared (link previews don't run your JavaScript; consider prerendering) ([SEO note](./02-deployment.md#seo-and-previews-of-a-client-rendered-app)).
-- [ ] `robots.txt` correct: crawlable in production, **`noindex` on staging and previews**.
-- [ ] Sitemap and canonical URLs, if search traffic matters.
-- [ ] Custom 404 page for unknown routes (the `*` route) ([routing](../10-routing/00-react-router.md#how-matching-works)).
+---
 
-## 6. Reliability and error handling
+## 3. Real-World Code Examples
 
-- [ ] **(blocker)** A **root error boundary** exists, so a render error never produces a blank page ([error boundaries](../15-concurrent-and-modern-react/04-error-boundaries.md)); route-level boundaries/`errorElement`s on key routes.
-- [ ] API failures handled by type (network, 4xx, 5xx) with retry only where safe ([API errors](../11-api-integration/05-api-error-handling.md)).
-- [ ] **Session expiry and token refresh** tested: expired token → refresh → retry; refresh failure → clean redirect to login ([refresh flow](../11-api-integration/04-refresh-token-flow.md)).
-- [ ] **Stale-deployment chunk errors** handled (reload once, error boundary with a Reload button) ([chunk errors](../14-performance/03-code-splitting-and-lazy-loading.md#chunk-load-errors-and-deployments)).
-- [ ] Offline/slow-network behavior tested (DevTools throttling and offline).
-- [ ] Forms prevent double submission; destructive actions confirmed or undoable.
-- [ ] Graceful behavior when the backend is down (clear message, not an infinite spinner).
-- [ ] Feature flags/kill switches for risky new features, so you can disable without a deploy.
+### 1. Basic: `domain/` Release Gate Rules (Pure TS + Zod v4)
 
-## 7. Testing and CI
+```ts
+// features/release/domain/releaseGate.ts
+import { z } from "zod";
 
-- [ ] **(blocker)** CI is green on the exact commit being released, and `main` is protected with required checks ([branch protection](./04-ci-cd.md#branch-protection-and-required-checks)).
-- [ ] Unit/integration tests cover the critical flows and the known past bugs ([integration testing](../18-testing-and-debugging/05-integration-testing.md)).
-- [ ] **E2E smoke tests** pass against the deployed build of the critical journeys (sign up/login, core create-edit-delete, checkout) ([Playwright](../18-testing-and-debugging/06-e2e-testing-playwright.md)).
-- [ ] Manual exploratory pass on staging, in at least two browsers and one real mobile device.
-- [ ] No skipped/`only` tests left behind; flaky tests fixed or quarantined with an owner.
-- [ ] The **same artifact** tested on staging is the one promoted to production ([build once, deploy many](./04-ci-cd.md#build-once-deploy-many)).
+export const ChecklistItemSchema = z.object({
+  id: z.string(),
+  category: z.enum(["build", "security", "performance", "reliability", "observability"]),
+  label: z.string(),
+  isBlocker: z.boolean(),
+  passed: z.boolean(),
+  evidenceUrl: z.string().optional(),
+});
 
-## 8. Deployment and infrastructure
+export type ChecklistItem = z.infer<typeof ChecklistItemSchema>;
 
-- [ ] **(blocker)** **SPA fallback** configured and tested on the deployed site (deep link + refresh) ([fallback](./02-deployment.md#spa-fallback-routing)); missing assets return real 404s.
-- [ ] **(blocker)** **Rollback plan** exists and has been rehearsed: you know exactly how to restore the previous version, and how long it takes ([rollbacks](./02-deployment.md#rollbacks)).
-- [ ] Previous release's assets still available so open tabs don't hit chunk errors.
-- [ ] Backend/API changes are **backwards-compatible** with both the old and new frontend during rollout.
-- [ ] Environments separated (preview/staging/production) with separate data and keys; staging never touches production data.
-- [ ] Deploys are automated and traceable (who, what commit, when); no manual file copying.
-- [ ] Domain, DNS, certificate expiry, and redirects (`www`/apex, HTTP→HTTPS) verified; certificate renewal monitored.
-- [ ] Health endpoint and basic uptime monitoring for the site and its API ([Docker health checks](./03-docker.md#health-checks)).
-- [ ] Capacity/rate limits and CDN settings reviewed for expected launch traffic.
+export function getBlockingFailures(items: readonly ChecklistItem[]): ChecklistItem[] {
+  return items.filter((item) => item.isBlocker && !item.passed);
+}
 
-## 9. Observability
+export function canShipRelease(items: readonly ChecklistItem[]): boolean {
+  return items.length > 0 && getBlockingFailures(items).length === 0;
+}
+```
 
-- [ ] **(blocker)** **Error monitoring is live** in production with source maps uploaded and a verified test error ([monitoring](./06-error-monitoring-and-logging.md#monitoring-the-monitor)).
-- [ ] Errors tagged with **release and environment**; user context uses opaque IDs ([context](./06-error-monitoring-and-logging.md#context-that-makes-errors-actionable)).
-- [ ] **Alerts** configured for new issues, regressions, and error spikes, routed to someone who will see them ([alerting](./06-error-monitoring-and-logging.md#alerting-and-triage)).
-- [ ] **Real-user performance metrics** (LCP, INP, CLS) collected, segmented by route and release ([performance monitoring](./07-performance-monitoring.md)).
-- [ ] API latency and error rate tracked.
-- [ ] A dashboard exists that you can open in 10 seconds during an incident.
-- [ ] Release markers sent to monitoring on each deploy.
-- [ ] Product analytics (if used) respect consent and don't collect personal data unnecessarily.
+### 2. Realistic: `api/` Header & Smoke Probe Behind `ReleaseProbePort`
 
-## 10. Privacy and legal
+```ts
+// features/release/api/releaseProbePort.ts
+export interface ProbeResult {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly hasCspHeader: boolean;
+}
 
-- [ ] Privacy policy and terms published and linked; cookie/analytics **consent** implemented where required.
-- [ ] Personal data inventory: you know what you collect, where it goes (including third parties like analytics, error tracking, session replay), and for how long.
-- [ ] Session replay and error reports **mask sensitive data** ([scrubbing](./06-error-monitoring-and-logging.md#privacy-and-data-scrubbing)).
-- [ ] Data deletion/export processes exist if required by regulation.
-- [ ] Third-party licenses reviewed; attribution included where needed.
+export interface ReleaseProbePort {
+  verifyDeployedOrigin(url: string): Promise<ProbeResult>;
+}
 
-## 11. Operations and people
+export function createFetchReleaseProbe(): ReleaseProbePort {
+  return {
+    async verifyDeployedOrigin(url) {
+      const res = await fetch(url, { method: "HEAD" });
+      return {
+        ok: res.ok,
+        status: res.status,
+        hasCspHeader:
+          res.headers.has("content-security-policy") ||
+          res.headers.has("content-security-policy-report-only"),
+      };
+    },
+  };
+}
+```
 
-- [ ] **Owner** named for the app and for the launch; on-call or escalation path defined.
-- [ ] **Runbook** for common problems: site down, bad deploy, login broken, third-party outage, expired certificate.
-- [ ] Communication plan: where status is posted, who tells users, who tells stakeholders.
-- [ ] Support team knows what's changing and how to ask users for version/browser/steps; the app shows its version.
-- [ ] Credentials and access reviewed: who can deploy, who has production access, no shared logins, former team members removed.
-- [ ] Backups and recovery verified for any data you own (and the backend team's are confirmed, not assumed).
+### 3. Edge Case: `model/` View-Model + Presentational `ui/` Gate View
 
-## Launch day
+```tsx
+// features/release/model/useReleaseGateModel.ts
+import { useState } from "react";
+import type { LoggerPort } from "../../monitoring/domain/loggerPort";
+import { canShipRelease, getBlockingFailures, type ChecklistItem } from "../domain/releaseGate";
 
-**Before**
+export function useReleaseGateModel(initialItems: readonly ChecklistItem[], logger: LoggerPort) {
+  const [items, setItems] = useState<readonly ChecklistItem[]>(initialItems);
 
-- [ ] Freeze unrelated changes. Re-run the checklist against **staging**.
-- [ ] Confirm rollback owner and procedure; confirm who's watching dashboards.
-- [ ] Deploy at a time when people are available to respond (not Friday evening).
+  function toggleItem(id: string) {
+    setItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, passed: !item.passed } : item)),
+    );
+  }
 
-**Deploy**
+  function approveRelease(releaseSha: string) {
+    if (!canShipRelease(items)) {
+      logger.warn("release.blocked", { release: releaseSha, extra: { blockers: getBlockingFailures(items).length } });
+      return false;
+    }
+    logger.info("release.approved", { release: releaseSha });
+    return true;
+  }
 
-- [ ] Ship through the pipeline. Confirm the correct commit/artifact and environment config.
-- [ ] Run the **post-deploy smoke test** on production ([after deploying](./02-deployment.md#after-deploying)).
-- [ ] Verify headers, deep links, login, one real transaction (with a test account).
+  return {
+    items,
+    readyToShip: canShipRelease(items),
+    blockerCount: getBlockingFailures(items).length,
+    toggleItem,
+    approveRelease,
+  };
+}
+```
 
-**First hour / first day**
+```tsx
+// features/release/ui/ChecklistGateView.tsx — UI ONLY (props in, events out)
+interface GateItemView {
+  readonly id: string;
+  readonly label: string;
+  readonly isBlocker: boolean;
+  readonly passed: boolean;
+}
 
-- [ ] Watch error rate, new issues, API errors, and Web Vitals against the previous release.
-- [ ] Check logs for CSP violation reports, failed asset loads, and chunk errors.
-- [ ] Be ready to **roll back first, investigate second** if key metrics degrade.
-- [ ] Triage incoming feedback and error reports; fix or document quickly.
+interface ChecklistGateViewProps {
+  items: readonly GateItemView[];
+  readyToShip: boolean;
+  blockerCount: number;
+  onToggle: (id: string) => void;
+  onApprove: () => void;
+}
 
-**First week**
+export function ChecklistGateView({
+  items,
+  readyToShip,
+  blockerCount,
+  onToggle,
+  onApprove,
+}: ChecklistGateViewProps) {
+  return (
+    <section aria-label="Production Release Gate" className="space-y-4 rounded-lg border p-4">
+      <ul className="space-y-2">
+        {items.map((item) => (
+          <li key={item.id} className="flex items-center gap-2">
+            <input
+              id={item.id}
+              type="checkbox"
+              checked={item.passed}
+              onChange={() => onToggle(item.id)}
+            />
+            <label htmlFor={item.id} className="text-sm">
+              {item.isBlocker ? <strong>[Blocker] </strong> : null}
+              {item.label}
+            </label>
+          </li>
+        ))}
+      </ul>
+      <div className="flex items-center justify-between pt-2">
+        <span role="status" className="text-sm font-medium">
+          {readyToShip ? "Ready to ship" : `${blockerCount} blocker(s) remaining`}
+        </span>
+        <button
+          type="button"
+          disabled={!readyToShip}
+          onClick={onApprove}
+          className="rounded bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-40"
+        >
+          Approve Release
+        </button>
+      </div>
+    </section>
+  );
+}
+```
 
-- [ ] Review field performance data (p75), error trends, and user feedback.
-- [ ] Tighten what you loosened (CSP report-only → enforce, extra logging, temporary flags).
-- [ ] Hold a short **retrospective**: what went wrong, what almost did, what to automate next time.
+### 4. Failure Mode & Fix: Launch-Day Cadence
 
-## Ongoing (calendar these)
+| Phase | Required Action |
+| :--- | :--- |
+| **Before** | Freeze unrelated PRs, run checklist against **staging**, confirm rollback owner & dashboard watcher. |
+| **Deploy** | Promote the **same CI-tested artifact**; run post-deploy smoke test (deep link, login, 1 test transaction). |
+| **First Hour** | Watch `LoggerPort` error rate, CSP reports, chunk-load failures, and `TelemetryPort` p75 vs previous release. **Roll back first, investigate second.** |
+| **Ongoing** | Weekly error triage; monthly dependency audit; quarterly rollback drill and CSP/header review. |
 
-| Cadence | Task |
-|---|---|
-| Every deploy | CI gates, smoke test, release marker, watch dashboards |
-| Weekly | Triage new errors; review dependency update PRs |
-| Monthly | Dependency audit, performance trend review, access review |
-| Quarterly | Rollback drill, restore test, security header/CSP review, bundle size review |
-| Before expiry | Certificates and domains, API keys and tokens rotation |
-| After every incident | Write it up, add a test or alert so it can't silently recur |
+### 5. Modern React 19: Stale-Chunk Recovery Boundary
 
-## Common mistakes
+During rolling deploys, users with open tabs may request old lazy-route chunks that no longer exist on the CDN. Keep previous release assets briefly or reload once on `ChunkLoadError` inside your route Error Boundary, reporting via `onCaughtError`.
 
-- **Treating the checklist as a formality** (ticking boxes without evidence).
-- **Checking only locally**, not the **deployed** environment and its headers.
-- **No rehearsed rollback**, so the first attempt happens during an outage.
-- **Launching without monitoring** (or with monitoring never verified end to end).
-- **Shipping on Friday afternoon** with nobody watching.
-- **Forgetting backwards compatibility** between the new frontend and the running backend.
-- **Skipping accessibility, error, and empty states** because the happy path demos well.
-- **A one-time hardening effort** that decays: no dependency updates, expired certificates, stale access.
-- **Leaving launch-time shortcuts permanent** (report-only CSP, debug flags, broad CORS).
-- **No owner**, so everything is "someone's" job.
+---
 
-## Quick summary
+## 4. Common Anti-Patterns & Gotchas
 
-- Run this list against **staging, then production**, with **evidence** for each item. Blockers don't ship.
-- The big ones: **no secrets in the client, server-side authorization, HTTPS and security headers, SPA fallback and correct caching, a root error boundary, live and verified error monitoring, CI green, and a rehearsed rollback**.
-- Check **performance** on throttled mobile, **accessibility** with a keyboard and screen reader, and **error/empty/offline states** on purpose.
-- Launch with people watching, a smoke test, release markers, and a **roll-back-first** mindset.
-- Production readiness isn't a moment, it's a **routine**: recurring audits, rotations, drills, and post-incident follow-ups.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Putting checklist validation or `fetch` probes inside `ui/` | Couples presentational components to network/business rules and prevents pure props testing. | Keep `canShipRelease` in `domain/`, probes in `api/`, and pass plain props to `ui/`. |
+| Ticking checklist items from memory without evidence | Unverified assumptions ("CSP is probably fine") cause production outages. | Require a CI link, `curl -I` output, or staging screenshot per blocker item. |
+| Rebuilding a fresh artifact for production after testing staging | Different build timestamps or dependency resolutions can introduce untested bugs. | Build once in CI, verify on staging, and promote the exact same immutable artifact. |
+| No rehearsed rollback procedure | First rollback attempt happens under incident pressure, turning a 2-minute revert into a 45-minute outage. | Rehearse rollbacks quarterly and keep previous release chunk assets available during rollout. |
+| Shipping Friday afternoon with no on-call watcher | Regressions sit unmonitored over the weekend, compounding user impact. | Deploy during staffed hours with a named release owner watching dashboards. |
+| Leaving launch shortcuts permanent (report-only CSP, debug flags) | Temporary safety valves decay into permanent security/performance gaps. | Schedule a post-launch week-1 cleanup to enforce CSP and remove temporary flags. |
 
-## Next
+---
 
-Continue to [20 — Frontend architecture](../20-frontend-architecture/README.md).
+## 5. React Internals: Beneath the Abstraction
+
+Production readiness depends on two React 19 runtime boundaries:
+1. **Error Boundary & Root Hook Unwinding:** A missing root Error Boundary lets a single render throw unmount the entire React root, leaving a blank white screen. Wiring `createRoot` with `onUncaughtError` + `onCaughtError` ensures every Fiber unwind is reported to `LoggerPort`.
+2. **Code-Splitting & Suspense:** `React.lazy` routes suspend the Fiber subtree until the chunk loads. If a deploy deletes old hashed chunks, the rejected chunk promise bubbles to the nearest Error Boundary—making a chunk-recovery boundary essential for zero-downtime releases.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Verify the compiled output:** Run `vite build` + `vite preview` and inspect bundle chunks (`rollup-plugin-visualizer` or Vite stats) to confirm no dev-only libraries or oversized dependencies slipped in.
+- **Caching matrix:** Serve `index.html` with `Cache-Control: no-cache, no-store, must-revalidate` and hashed `assets/*.js` with `public, max-age=31536000, immutable`.
+- **React Compiler 1.0:** Confirm ESLint (`eslint-plugin-react-hooks` v7+) reports zero compiler bailouts on critical interactive routes before release.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- Run an automated scan (`axe`) plus a manual **keyboard-only** pass on login, navigation, forms, and dialogs before shipping.
+- Ensure every route updates `document.title`, manages focus on transitions, and provides designed **loading, empty, and error states** with clear next steps.
+- In `ChecklistGateView`, `role="status"` announces remaining blockers dynamically without stealing focus.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### Domain Unit Test
+
+```ts
+// features/release/domain/releaseGate.test.ts
+import { describe, expect, it } from "vitest";
+import { canShipRelease, type ChecklistItem } from "./releaseGate";
+
+describe("releaseGate", () => {
+  it("blocks release when any blocker has not passed", () => {
+    const items: ChecklistItem[] = [
+      { id: "1", category: "security", label: "HTTPS enforced", isBlocker: true, passed: false },
+      { id: "2", category: "performance", label: "Font subset", isBlocker: false, passed: false },
+    ];
+    expect(canShipRelease(items)).toBe(false);
+  });
+});
+```
+
+### View-Model Test with Fake `LoggerPort`
+
+```ts
+// features/release/model/useReleaseGateModel.test.ts
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { LoggerPort } from "../../monitoring/domain/loggerPort";
+import { useReleaseGateModel } from "./useReleaseGateModel";
+
+describe("useReleaseGateModel", () => {
+  it("logs approval only when all blockers pass", () => {
+    const logger: LoggerPort = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), setUser: vi.fn() };
+    const { result } = renderHook(() =>
+      useReleaseGateModel([{ id: "sec-1", category: "security", label: "CSP live", isBlocker: true, passed: false }], logger),
+    );
+
+    act(() => {
+      expect(result.current.approveRelease("sha-1")).toBe(false);
+    });
+    expect(logger.warn).toHaveBeenCalledWith("release.blocked", expect.any(Object));
+  });
+});
+```
+
+### UI Props-Only Test
+
+```tsx
+// features/release/ui/ChecklistGateView.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { ChecklistGateView } from "./ChecklistGateView";
+
+describe("ChecklistGateView", () => {
+  it("disables Approve button when blockers remain", () => {
+    render(
+      <ChecklistGateView
+        items={[{ id: "1", label: "Root Error Boundary", isBlocker: true, passed: false }]}
+        readyToShip={false}
+        blockerCount={1}
+        onToggle={vi.fn()}
+        onApprove={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /approve release/i })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("1 blocker(s) remaining");
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `ReactDOM.render` + manual `<meta>` / head libraries | Upgrade to `createRoot` and add Error Boundaries before production launch. |
+| **React 18** | Concurrent rendering, `Suspense` code-splitting, `onRecoverableError` | Verify chunk-load Error Boundaries and hydration mismatch monitoring. |
+| **React 19.3** | Native `<title>`/`<meta>` metadata, root `onCaughtError`/`onUncaughtError`, React Compiler 1.0 | Include native metadata, root hooks, and compiler lint checks in CI release gates. |
+
+---
+
+## 10. Security & Hardening
+
+- **Blocker checks:** HTTPS redirect, server-side authorization on every endpoint, zero secrets in `dist/`, hidden source maps, and strict CSP/HSTS headers verified via `curl -I` on the deployed origin.
+- **Supply chain:** Pin Node and package versions via `npm ci` + committed lockfile; audit dependencies and CI action permissions.
+- **Data hygiene:** Confirm `noindex` on staging `robots.txt` and PII masking on all error/replay tools.
+
+---
+
+## 11. Real-World Case Study
+
+A SaaS team skipped the "same artifact staging -> production" and "post-deploy smoke test" checklist items before a major release. Production rebuilt with a slightly newer minor dependency that broke a date parser on Safari, while `index.html` was cached with `max-age=3600` on the CDN. Users received mismatched HTML and JS chunks for an hour. Adopting this checklist—specifically immutable artifact promotion, `index.html` `no-cache`, and a 3-minute rollback drill—eliminated repeat deploy incidents.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why should you promote the exact same build artifact from staging to production?</summary>
+
+Rebuilding for production can pull different lockfile/transitive resolutions or environment timing differences, meaning you never actually tested the exact bytes users receive. Building once and injecting runtime config guarantees staging and production run identical code.
+</details>
+
+<details>
+<summary>2. What HTTP `Cache-Control` headers should `index.html` vs. hashed JS/CSS assets use?</summary>
+
+`index.html` must use `no-cache, no-store, must-revalidate` so browsers always fetch the latest chunk manifest. Content-hashed JS/CSS assets (`app.a1b2c3.js`) should use `public, max-age=31536000, immutable`.
+</details>
+
+<details>
+<summary>3. Why do stale-chunk errors happen during frontend deployments, and how do you prevent them?</summary>
+
+Users with open tabs still reference old chunk filenames from the previous `index.html`. If a deploy deletes old assets immediately, lazy-route navigation fails with a chunk load error. Keep previous assets briefly on the CDN and wrap lazy routes in an Error Boundary that reloads once.
+</details>
+
+<details>
+<summary>4. What is the difference between a blocker item and a non-blocker item in a launch checklist?</summary>
+
+Blockers (secrets in bundle, missing HTTPS, no root Error Boundary, broken SPA fallback, unverified error monitoring) must never ship. Non-blockers can be scheduled post-launch only with an explicit owner and documented risk acceptance.
+</details>
+
+<details>
+<summary>5. Why must `robots.txt` differ between staging and production?</summary>
+
+Staging and preview URLs should serve `Disallow: /` (or `X-Robots-Tag: noindex`) so search engines never index pre-release features or test data.
+</details>
+
+<details>
+<summary>6. What should happen in the first hour after a production frontend deploy?</summary>
+
+A named owner watches `LoggerPort` error rates, new issues, CSP violation reports, chunk errors, and `TelemetryPort` p75 Web Vitals against the previous release—following a "roll back first, investigate second" rule if key metrics degrade.
+</details>
+
+<details>
+<summary>7. Why is checking `curl -I` on the deployed site better than checking `vite.config.ts`?</summary>
+
+Security headers (CSP, HSTS, `X-Content-Type-Options`), caching headers, and SPA fallback rules are enforced by your CDN, Nginx, or edge gateway—not Vite's build config.
+</details>
+
+<details>
+<summary>8. How does React 19's `createRoot` improve production reliability checklists?</summary>
+
+It provides standardized `onUncaughtError`, `onCaughtError`, and `onRecoverableError` hooks so you can verify a single central error-reporting pipeline instead of auditing dozens of ad-hoc `componentDidCatch` blocks.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Filter Incomplete Blockers by Category</summary>
+
+Write a pure `domain/` helper `getIncompleteByCategory(items, category)` returning items that have not passed.
+
+```ts
+import type { ChecklistItem } from "./releaseGate";
+
+export function getIncompleteByCategory(
+  items: readonly ChecklistItem[],
+  category: ChecklistItem["category"],
+): ChecklistItem[] {
+  return items.filter((item) => item.category === category && !item.passed);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Validate Evidence URLs on Passed Blockers</summary>
+
+Write a pure function `missingEvidenceIds(items)` returning IDs of passed blockers that lack an `evidenceUrl`.
+
+```ts
+import type { ChecklistItem } from "./releaseGate";
+
+export function missingEvidenceIds(items: readonly ChecklistItem[]): string[] {
+  return items
+    .filter((item) => item.isBlocker && item.passed && !item.evidenceUrl?.trim())
+    .map((item) => item.id);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 3 (Medium): Fake `ReleaseProbePort` for Staging Tests</summary>
+
+Implement a deterministic fake `ReleaseProbePort` for testing origin header checks without network calls.
+
+```ts
+import type { ProbeResult, ReleaseProbePort } from "./releaseProbePort";
+
+export function createFakeReleaseProbe(result: ProbeResult): ReleaseProbePort {
+  return {
+    verifyDeployedOrigin: async () => result,
+  };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): Compute Release Readiness Percentage</summary>
+
+Add a pure `domain/` selector `getReadinessPercent(items)` returning `0` for empty arrays and rounded percentage otherwise.
+
+```ts
+import type { ChecklistItem } from "./releaseGate";
+
+export function getReadinessPercent(items: readonly ChecklistItem[]): number {
+  if (items.length === 0) return 0;
+  const passed = items.filter((item) => item.passed).length;
+  return Math.round((passed / items.length) * 100);
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Presentational `ReleaseStatusBadge` with Accessible Semantics</summary>
+
+Build a `ui/` badge component that displays `Ready` or `Blocked` with explicit text and `aria-live="polite"`.
+
+```tsx
+interface ReleaseStatusBadgeProps {
+  readyToShip: boolean;
+  blockerCount: number;
+}
+
+export function ReleaseStatusBadge({ readyToShip, blockerCount }: ReleaseStatusBadgeProps) {
+  return (
+    <span
+      role="status"
+      aria-live="polite"
+      className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-semibold ${
+        readyToShip ? "bg-emerald-100 text-emerald-900" : "bg-red-100 text-red-900"
+      }`}
+    >
+      {readyToShip ? "Ready for Production" : `Blocked (${blockerCount})`}
+    </span>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Test `useReleaseGateModel` Toggle & Approval Flow</summary>
+
+Write a Vitest test toggling a blocker to `passed: true` and asserting `approveRelease` returns `true` and logs `release.approved`.
+
+```ts
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { LoggerPort } from "../../monitoring/domain/loggerPort";
+import { useReleaseGateModel } from "./useReleaseGateModel";
+
+describe("release approval flow", () => {
+  it("approves after toggling the blocker", () => {
+    const logger: LoggerPort = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), setUser: vi.fn() };
+    const { result } = renderHook(() =>
+      useReleaseGateModel([{ id: "b1", category: "build", label: "CI green", isBlocker: true, passed: false }], logger),
+    );
+
+    act(() => result.current.toggleItem("b1"));
+    act(() => {
+      expect(result.current.approveRelease("abc123")).toBe(true);
+    });
+    expect(logger.info).toHaveBeenCalledWith("release.approved", { release: "abc123" });
+  });
+});
+```
+</details>
+
+---
+
+**Navigation:** [← Previous: 07 — Performance Monitoring](./07-performance-monitoring.md) | [Module Index](./README.md) | [Next: 09 — CSP & XSS Hardening →](./09-csp-and-xss-hardening.md)

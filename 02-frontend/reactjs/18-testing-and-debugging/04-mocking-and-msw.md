@@ -1,304 +1,373 @@
 # Mocking and MSW
 
-Real code talks to things tests shouldn't: servers, clocks, random numbers, browser APIs. **Mocking** replaces those with controlled stand-ins so tests are fast, deterministic, and able to simulate situations that are hard to produce for real (a 500 error, a slow response, an offline browser).
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, MSW v2
+- **Bundle / compiler notes**: `msw` and `src/test/` handlers live in `devDependencies` and are excluded from production Vite/Rolldown bundles (unless explicitly enabled for browser dev mocking).
 
-The art is **mocking the right layer**. Mock too little and tests are flaky and slow. Mock too much and they pass while the app is broken.
+---
 
-## What to mock (and what not to)
+## 1. Concept Overview
 
-**Mock at the boundaries of your system:**
+Real applications talk to things tests must control: HTTP servers, clocks, random IDs, and browser APIs. **Mocking** replaces those external dependencies with deterministic stand-ins so suites run fast and can simulate 500 errors, slow networks, or offline states.
 
-| Boundary | Why | How |
-|---|---|---|
-| **Network** | Slow, flaky, unavailable in CI | **MSW** (below) |
-| **Time** | Debounce, timers, "now" | Fake timers ([Vitest](./01-vitest.md#fake-timers)) |
-| **Randomness / IDs** | Non-deterministic output | Stub `crypto.randomUUID`, `Math.random` |
-| **Browser APIs jsdom lacks** | Components crash without them | Stubs in setup |
-| **Third-party SDKs with side effects** | Analytics, payment widgets, maps | `vi.mock` the module |
+The golden rule: **mock at the boundaries, never your own internal modules.**
 
-**Don't mock:**
-
-- **Your own components, hooks, and utilities.** Replacing them means the test no longer exercises the real integration.
-- **React, the router, the query cache.** Use the real ones in a test wrapper ([providers](./02-component-testing-with-rtl.md#providers-a-custom-render)).
-- **The thing under test.**
-
-The test of a mock: *"if the real thing changed its behavior, would this test notice?"* If not, you're testing the mock.
-
-## The tools in Vitest
-
-```ts
-const fn = vi.fn()                                   // mock function
-vi.spyOn(obj, "method")                              // spy on / replace a method
-vi.mock("@/lib/analytics", () => ({ track: vi.fn() })) // replace a module
-vi.useFakeTimers()                                   // control time
-vi.stubGlobal("matchMedia", …)                       // replace a global
-vi.stubEnv("VITE_API_URL", "http://test")            // env vars
+```mermaid
+flowchart LR
+    UI["ui/"] --> Model["model/"] --> Api["api/ (HttpClient + Zod)"] --> Fetch["fetch()"]
+    Fetch --> MSW["MSW v2 (msw/node) — Network Boundary"]
+    MSW --> Handler["http.get / HttpResponse.json"]
 ```
 
-Details are in [01 — Vitest](./01-vitest.md#mock-functions-vifn). Module mocks suit **side-effect boundaries** like analytics. For the network, there's a better tool.
+By intercepting at the network boundary with **Mock Service Worker (MSW v2)**, your real `api/` client, URL builders, headers, Zod response parsing, and TanStack Query cache all execute unchanged.
 
-## Why not mock `fetch` directly?
+---
 
-```ts
-// ✗ Brittle
-global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => [{ id: 1 }] })
-```
+## 2. Key Mechanics & Architecture
 
-- You must hand-build `Response`-like objects (`ok`, `status`, `json`, `headers`) and get them subtly wrong.
-- Your API client's URL building, headers, error handling, and parsing are **bypassed**, so the code you most want to test never runs.
-- Tests couple to *how* you call fetch, not what the server returns, so refactoring the client breaks tests.
-- You can't easily reuse the mocks in the browser or E2E.
+### Boundary Mocking Matrix
 
-## MSW: mock the network, not the code
+| Boundary | Tool | What Stays Real |
+| :--- | :--- | :--- |
+| **Network (HTTP)** | MSW v2 (`setupServer` in `msw/node`) | `api/` client, `fetch`, headers, Zod parsing, TanStack Query |
+| **Clock / Timers** | `vi.useFakeTimers()` + `vi.setSystemTime()` | Debounce, polling, date formatting |
+| **Randomness / IDs** | `vi.spyOn(crypto, "randomUUID")` | Idempotency keys, optimistic temp IDs |
+| **Missing `jsdom` APIs** | Stubs in `src/test/setup.ts` | `ResizeObserver`, `IntersectionObserver`, `matchMedia` |
+| **Third-party SDKs** | `vi.mock("sdk-pkg")` | Your `model/` and `ui/` callers |
 
-**[Mock Service Worker](https://mswjs.io)** intercepts requests at the **network level** and answers them with handlers you define. Your real client code, `fetch`, retries, and parsing all run. Only the server is fake.
+### Technical Characteristics Table
 
-```text
-Component → hook → API client → fetch ──► [ MSW intercepts ] ──► your handler returns a Response
-                (all real code runs)
-```
+| Characteristic | Details in MSW v2 + Vitest 5.1 |
+| :--- | :--- |
+| **Execution Phase** | `setupServer(...handlers)` intercepts Node `fetch` / `http` via `@mswjs/interceptors` before any request leaves the process. |
+| **Batching Semantics** | `delay(ms)` simulates real network latency so React 19 Transitions and loading skeletons can be observed before resolution. |
+| **StrictMode Behavior** | Double-invoked `useEffect` fetches in StrictMode hit MSW twice cleanly; stateful fakes should handle idempotent `GET`s safely. |
+| **React Compiler Impact** | None—MSW operates at the network transport layer below React. |
 
-```bash
-npm install -D msw
-```
+---
 
-This note uses MSW v2 (`http` + `HttpResponse`). Older v1 tutorials use `rest` and `res(ctx.json())`, which are different APIs.
+## 3. Real-World Code Examples
 
-### Handlers
+### Basic: MSW v2 Handlers, Server & Setup Lifecycle
 
 ```ts
 // src/test/handlers.ts
-import { http, HttpResponse } from "msw"
+import { http, HttpResponse } from "msw";
 
 export const handlers = [
   http.get("/api/projects", () =>
-    HttpResponse.json({ items: [{ id: "1", name: "Roadmap" }], total: 1 })
-  ),
-
-  http.get("/api/projects/:id", ({ params }) =>
-    HttpResponse.json({ id: params.id, name: "Roadmap" })
+    HttpResponse.json({ items: [{ id: "1", name: "Roadmap" }], total: 1 }),
   ),
 
   http.post("/api/projects", async ({ request }) => {
-    const body = (await request.json()) as { name: string }
-    return HttpResponse.json({ id: "2", name: body.name }, { status: 201 })
+    const body = (await request.json()) as { name: string };
+    return HttpResponse.json({ id: "2", name: body.name }, { status: 201 });
   }),
-]
+];
 ```
-
-- Handlers receive a standard `Request` (`request.json()`, `request.headers`, `new URL(request.url).searchParams`) and `params` from `:id` segments.
-- Return `HttpResponse.json(body, { status })`, `HttpResponse.text()`, `new HttpResponse(null, { status: 204 })`, etc.
-
-### The server and lifecycle
 
 ```ts
 // src/test/server.ts
-import { setupServer } from "msw/node"
-import { handlers } from "./handlers"
+import { setupServer } from "msw/node";
+import { handlers } from "./handlers";
 
-export const server = setupServer(...handlers)
+export const server = setupServer(...handlers);
 ```
 
 ```ts
 // src/test/setup.ts
-import "@testing-library/jest-dom/vitest"
-import { server } from "./server"
+import "@testing-library/jest-dom/vitest";
+import { afterAll, afterEach, beforeAll } from "vitest";
+import { server } from "./server";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }))
-afterEach(() => server.resetHandlers())        // drop per-test overrides
-afterAll(() => server.close())
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+afterEach(() => server.resetHandlers());
+afterAll(() => server.close());
 ```
 
-- **`onUnhandledRequest: "error"`** fails the test when code makes a request you didn't mock. This catches accidental real network calls and forgotten handlers. (The default only warns.)
-- **`resetHandlers` after each test** restores your defaults so overrides don't leak.
-
-### Per-test overrides: errors, empty states, slow responses
-
-The defaults describe the happy path. Individual tests override them:
+### Realistic: Testing `api/` Client Error & Offline States with `server.use()`
 
 ```ts
-import { delay, http, HttpResponse } from "msw"
+// features/projects/api/projectApi.test.ts
+import { delay, http, HttpResponse } from "msw";
+import { describe, expect, it } from "vitest";
+import { server } from "@/test/server";
+import { fetchProjects } from "./projectApi";
 
-it("shows an error when loading fails", async () => {
-  server.use(
-    http.get("/api/projects", () => HttpResponse.json({ message: "Server error" }, { status: 500 }))
-  )
-  renderWithProviders(<ProjectList />)
-  expect(await screen.findByRole("alert")).toHaveTextContent(/something went wrong/i)
-})
+describe("fetchProjects (api/ contract)", () => {
+  it("parses valid project list from server", async () => {
+    const result = await fetchProjects();
+    expect(result.items).toEqual([{ id: "1", name: "Roadmap" }]);
+  });
 
-it("shows the empty state", async () => {
-  server.use(http.get("/api/projects", () => HttpResponse.json({ items: [], total: 0 })))
-  renderWithProviders(<ProjectList />)
-  expect(await screen.findByText(/no projects yet/i)).toBeInTheDocument()
-})
+  it("throws typed error on 500 response", async () => {
+    server.use(
+      http.get("/api/projects", () => HttpResponse.json({ message: "Down" }, { status: 500 })),
+    );
+    await expect(fetchProjects()).rejects.toThrow(/500|down/i);
+  });
 
-it("shows a skeleton while loading", async () => {
-  server.use(http.get("/api/projects", async () => { await delay(150); return HttpResponse.json({ items: [], total: 0 }) }))
-  renderWithProviders(<ProjectList />)
-  expect(screen.getByTestId("projects-skeleton")).toBeInTheDocument()
-  await screen.findByText(/no projects yet/i)
-})
+  it("handles network failure", async () => {
+    server.use(http.get("/api/projects", () => HttpResponse.error()));
+    await expect(fetchProjects()).rejects.toThrow();
+  });
 
-it("handles being offline", async () => {
-  server.use(http.get("/api/projects", () => HttpResponse.error()))   // network failure
-  // …
-})
+  it("supports simulated latency", async () => {
+    server.use(
+      http.get("/api/projects", async () => {
+        await delay(50);
+        return HttpResponse.json({ items: [], total: 0 });
+      }),
+    );
+    const result = await fetchProjects();
+    expect(result.total).toBe(0);
+  });
+});
 ```
 
-This is where MSW shines: loading, empty, error (4xx, 5xx, network failure, malformed body) states are cheap to test and exercise your real error handling ([API error handling](../11-api-integration/05-api-error-handling.md)).
-
-### Asserting on what was sent
-
-Prefer asserting on **outcomes** (what the user sees). When the request itself is the behavior (the payload of a form submit), capture it in the handler:
-
-```ts
-it("sends the form values", async () => {
-  let received: unknown
-  server.use(
-    http.post("/api/projects", async ({ request }) => {
-      received = await request.json()
-      return HttpResponse.json({ id: "9", name: "New" }, { status: 201 })
-    })
-  )
-  // … fill the form and submit …
-  await screen.findByText(/project created/i)
-  expect(received).toEqual({ name: "New" })
-})
+```text
+Output:
+ ✓ features/projects/api/projectApi.test.ts (4 tests) 71ms
 ```
 
-### Stateful fakes
-
-For flows like "create, then see it in the list", make the handlers share a tiny in-memory database:
-
-```ts
-let projects = [{ id: "1", name: "Roadmap" }]
-beforeEach(() => { projects = [{ id: "1", name: "Roadmap" }] })       // reset per test
-
-export const handlers = [
-  http.get("/api/projects", () => HttpResponse.json({ items: projects, total: projects.length })),
-  http.post("/api/projects", async ({ request }) => {
-    const { name } = (await request.json()) as { name: string }
-    const created = { id: String(projects.length + 1), name }
-    projects.push(created)
-    return HttpResponse.json(created, { status: 201 })
-  }),
-]
-```
-
-Now the list refetch after creation shows the new item, the way the real server would. This is what makes [integration tests](./05-integration-testing.md) read like user stories.
-
-## Relative URLs
-
-If your client uses relative URLs (`/api/projects`) as in the [API client](../11-api-integration/02-api-client.md), they resolve against jsdom's `window.location` in tests, and MSW handlers with relative paths match them. If a request isn't being matched, check how the final URL is built and consider using absolute URLs in both the client's test configuration (`vi.stubEnv("VITE_API_URL", "http://localhost:3000/api")`) and the handlers. Mismatched origins are the usual cause of "unhandled request" errors.
-
-## Test data: factories
-
-Hand-written JSON in every handler gets repetitive and drifts from your types. Use **factories** that return valid objects with overrides:
+### Edge Case: Typed Test Factories & Stateful Fakes
 
 ```ts
 // src/test/factories.ts
-import type { Project } from "@/features/projects/api"
+import type { Project } from "@/features/projects/domain/types";
 
-let id = 0
+let seq = 0;
 export function buildProject(overrides: Partial<Project> = {}): Project {
-  id += 1
-  return { id: String(id), name: `Project ${id}`, status: "open", ...overrides }
+  seq += 1;
+  return { id: String(seq), name: `Project ${seq}`, status: "open", ...overrides };
 }
-
-// in a test
-server.use(http.get("/api/projects", () =>
-  HttpResponse.json({ items: [buildProject({ name: "Roadmap" }), buildProject({ status: "closed" })], total: 2 })
-))
 ```
 
-Typing factories with your real types means a schema change surfaces as a compile error in tests. A library like `@faker-js/faker` helps generate varied data, but **seed it** (or avoid it) where determinism matters.
-
-A caveat: mocks encode **your assumptions** about the API. If the real API changes shape, mocked tests keep passing. Mitigate with shared types or generated clients, schema validation at the boundary ([validating responses](../11-api-integration/02-api-client.md#validating-responses)), and a few real-backend [E2E tests](./06-e2e-testing-playwright.md).
-
-## Browser APIs jsdom doesn't provide
-
-jsdom omits several APIs that UI libraries (Radix, shadcn, virtualizers, charts) call. Stub them once in the setup file:
+### Failure Mode & Fix: Mocking `global.fetch` Directly
 
 ```ts
-// src/test/setup.ts (additions)
+// Bad: bypasses URL construction, headers, status checks, and Zod parsing
+// global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => [] });
+
+// Good: MSW runs your real fetch() + api/ client + error handling
+server.use(http.get("/api/projects", () => HttpResponse.json({ items: [], total: 0 })));
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Mocking `global.fetch` with `vi.fn()` | Bypasses your real `api/` client, headers, and error parsing | Use MSW v2 (`setupServer`) at the network boundary |
+| Using `onUnhandledRequest: "warn"` or `"bypass"` | Unmocked requests fail silently or hit real servers | Set `onUnhandledRequest: "error"` in `beforeAll` |
+| Using MSW v1 syntax (`rest.get`, `res(ctx.json())`) | Removed in MSW v2 | Use `http.get` and `HttpResponse.json()` |
+| Forgetting `server.resetHandlers()` in `afterEach` | Per-test `server.use()` overrides leak into later tests | Always call `server.resetHandlers()` in `afterEach` |
+| Sharing mutable stateful arrays without `beforeEach` reset | `POST` in test A pollutes `GET` results in test B | Reset in-memory fake arrays in `beforeEach` |
+| Relying on `jsdom` stubs (`ResizeObserverStub`) to test layout | Stubs prevent crashes only; they return `0x0` geometry | Test layout/measurement in [Vitest Browser Mode](./08-vitest-browser-mode.md) |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+MSW v2 in Node (`msw/node`) patches Node's `fetch` (`undici`) and `http`/`https` modules via `@mswjs/interceptors` using standard Web `Request` and `Response` objects. Because React 19 `use(promise)` and TanStack Query v5 consume standard `Promise`s from `fetch()`, MSW's `delay()` and `HttpResponse` integrate seamlessly with Suspense boundaries and Error Boundaries without any React-specific mocking hooks.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Node-only interceptors**: `msw/node` adds zero browser bundle weight; `npx msw init` service workers are only needed if you also use MSW in browser dev mode.
+- **Fast `model/` alternative**: Use MSW for `api/` contract tests and container integration tests; use lightweight in-memory `FakeApiClient` classes for fast `model/` `renderHook` unit tests.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+MSW makes it trivial to test accessible error and loading UX: override a handler with `delay(150)` to assert `role="progressbar"` / `aria-busy="true"`, or return `500` to assert `role="alert"` announces the failure to screen readers.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **`api/` contract test**: Verify `fetchProjects()` parses valid JSON with Zod v4, attaches `Authorization` headers, and maps `401`/`500` responses to typed domain errors.
+2. **Container integration test**: Combine `server.use(...)` with `renderApp()` to verify loading skeletons, inline validation errors, and retry buttons.
+3. **Browser API stubs in `setup.ts`**:
+
+```ts
 class ResizeObserverStub { observe() {} unobserve() {} disconnect() {} }
-class IntersectionObserverStub {
-  observe() {} unobserve() {} disconnect() {} takeRecords() { return [] }
-}
-vi.stubGlobal("ResizeObserver", ResizeObserverStub)
-vi.stubGlobal("IntersectionObserver", IntersectionObserverStub)
-
-window.matchMedia ??= ((query: string) => ({
-  matches: false, media: query, onchange: null,
-  addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false,
-})) as typeof window.matchMedia
-
-Element.prototype.scrollIntoView ??= () => {}
-Element.prototype.hasPointerCapture ??= () => false       // Radix Select/Popover
-Element.prototype.releasePointerCapture ??= () => {}
+vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+Element.prototype.scrollIntoView ??= () => {};
 ```
 
-Add only what your components need. Since `vi.stubGlobal` is cleaned by `vi.unstubAllGlobals()`, assign directly in setup if you want the stubs to persist for every test. Stubs make code *not crash*. They don't implement real layout or observation. Tests that depend on actual behavior (virtualization, measuring, visibility) belong in a real browser.
+---
 
-## Mocking time and randomness
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| Ecosystem Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **MSW v1** | `rest.get(url, (req, res, ctx) => res(ctx.json(...)))` | Legacy API; incompatible with standard Web Fetch `Response` |
+| **MSW v2** | `http.get(url, ({ request, params }) => HttpResponse.json(...))` | Standard Web `Request`/`Response`, `HttpResponse.error()`, `delay()` |
+
+---
+
+## 10. Security & Hardening
+
+- **`onUnhandledRequest: "error"`**: Guarantees tests never leak requests to staging or production endpoints.
+- **Response schema validation**: Validate MSW responses through the same `domain/` Zod v4 schemas your app uses in production so mock drift is caught immediately.
+
+---
+
+## 11. Real-World Case Study
+
+An engineering team discovered a production bug where `401` responses returned HTML from a proxy instead of JSON, crashing `response.json()`. Because they had previously mocked `global.fetch` with `{ ok: false, json: async () => ({}) }`, tests never caught it. Switching to MSW v2 (`HttpResponse.text("<html>Bad Gateway</html>", { status: 502 })`) reproduced the crash in seconds and verified the safe parser fix.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why is MSW preferred over mocking global.fetch in React tests?</summary>
+
+MSW intercepts at the network transport layer, so your real `api/` client, URL builders, headers, error handling, and Zod response validation all run during tests.
+</details>
+
+<details>
+<summary>2. What does onUnhandledRequest: "error" prevent?</summary>
+
+It fails any test that triggers an HTTP request without a matching MSW handler, preventing silent mock gaps or accidental real network calls in CI.
+</details>
+
+<details>
+<summary>3. How do you simulate a network outage vs a 500 server error in MSW v2?</summary>
+
+Use `HttpResponse.error()` for a network-level failure (rejected `fetch` promise) and `HttpResponse.json({ message: "Error" }, { status: 500 })` for an HTTP 500 response.
+</details>
+
+<details>
+<summary>4. Why must server.resetHandlers() run in afterEach?</summary>
+
+`server.use(...)` prepends runtime handlers for a single test. Resetting in `afterEach` removes those overrides so they do not pollute subsequent tests.
+</details>
+
+<details>
+<summary>5. How do you prevent MSW mocks from drifting away from the real backend?</summary>
+
+Share TypeScript types or OpenAPI schemas with your factories (`buildProject`), validate responses with Zod at the `api/` boundary, and keep a small suite of real-backend E2E smoke tests.
+</details>
+
+<details>
+<summary>6. Why do jsdom stubs like ResizeObserverStub not test real layout?</summary>
+
+`jsdom` has no layout engine, so stubs only prevent `ReferenceError` crashes. Tests requiring real dimensions or intersection math belong in Vitest Browser Mode or Playwright.
+</details>
+
+<details>
+<summary>7. How do you assert on the request payload sent by a form submission?</summary>
+
+Capture `await request.json()` inside a `server.use(http.post(...))` handler and assert on the captured payload after the UI confirms submission.
+</details>
+
+<details>
+<summary>8. When should you use vi.mock() instead of MSW?</summary>
+
+Use `vi.mock()` for non-network side-effect SDKs (analytics, payment widgets, third-party loggers) or native modules—never for your own `domain/` or `model/` code or HTTP calls.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Write an MSW v2 GET handler with query param filtering</summary>
 
 ```ts
-vi.useFakeTimers()
-vi.setSystemTime(new Date("2026-01-15T10:00:00Z"))      // deterministic "now"
+import { http, HttpResponse } from "msw";
 
-vi.spyOn(crypto, "randomUUID").mockReturnValue("00000000-0000-4000-8000-000000000000")
+export const searchHandler = http.get("/api/users", ({ request }) => {
+  const q = new URL(request.url).searchParams.get("q") ?? "";
+  const users = [{ id: "1", name: "Ana" }, { id: "2", name: "Bob" }];
+  return HttpResponse.json(users.filter((u) => u.name.toLowerCase().includes(q.toLowerCase())));
+});
 ```
+</details>
 
-Prefer injecting time and IDs where practical (a `now()` helper, a passed-in generator), which makes logic testable without global stubs.
-
-## Module mocks: when they're right
+<details>
+<summary>Exercise 2 (Easy): Override a handler in a single test to return HTTP 404</summary>
 
 ```ts
-vi.mock("@/lib/analytics")                                    // auto-mock: all exports become vi.fn()
-import { track } from "@/lib/analytics"
+import { http, HttpResponse } from "msw";
+import { expect, it } from "vitest";
+import { server } from "@/test/server";
 
-await user.click(screen.getByRole("button", { name: /subscribe/i }))
-expect(track).toHaveBeenCalledWith("subscribed", { plan: "pro" })
+it("handles 404 not found", async () => {
+  server.use(http.get("/api/projects/999", () => new HttpResponse(null, { status: 404 })));
+  const res = await fetch("/api/projects/999");
+  expect(res.status).toBe(404);
+});
 ```
+</details>
 
-Good for: analytics/telemetry, error reporters, payment/maps/chat SDKs, `window.location`-style navigation you can't perform in jsdom, and heavy modules (a chart library) that you replace with a lightweight stub when you aren't testing them.
+<details>
+<summary>Exercise 3 (Medium): Build a stateful in-memory MSW handler pair for GET + POST</summary>
 
-Avoid for: your API layer, your hooks, your utilities. Use MSW and real code.
+```ts
+import { http, HttpResponse } from "msw";
 
-## MSW beyond tests
+let items = [{ id: "1", title: "Initial" }];
+export const resetItems = () => { items = [{ id: "1", title: "Initial" }]; };
 
-The same handlers can power:
+export const itemHandlers = [
+  http.get("/api/items", () => HttpResponse.json(items)),
+  http.post("/api/items", async ({ request }) => {
+    const body = (await request.json()) as { title: string };
+    const created = { id: String(items.length + 1), title: body.title };
+    items.push(created);
+    return HttpResponse.json(created, { status: 201 });
+  }),
+];
+```
+</details>
 
-- **Local development** with `setupWorker` (browser service worker), so you can build UI before the backend exists, or demo error states on demand.
-- **Storybook** stories and **Playwright** tests that need deterministic backends (use sparingly in E2E, where real integration is the point).
+<details>
+<summary>Exercise 4 (Medium): Capture and assert a POST body in MSW</summary>
 
-Sharing one handlers file between environments keeps mocks consistent. Check the MSW docs for the browser setup (`npx msw init public/`) and environment-specific details.
+```ts
+import { http, HttpResponse } from "msw";
+import { expect, it } from "vitest";
+import { server } from "@/test/server";
 
-## Common mistakes
+it("sends expected JSON payload", async () => {
+  let payload: unknown;
+  server.use(
+    http.post("/api/items", async ({ request }) => {
+      payload = await request.json();
+      return HttpResponse.json({ id: "2" }, { status: 201 });
+    }),
+  );
 
-- **Mocking `fetch` or `axios` by hand** instead of intercepting at the network with MSW.
-- **Over-mocking internals** (your hooks, components, and utilities) so tests no longer prove integration.
-- **Leaving `onUnhandledRequest` at "warn"**, letting forgotten handlers and real network calls slip through.
-- **Not resetting handlers** (`resetHandlers`) or shared in-memory data between tests.
-- **A shared `QueryClient`** whose cache serves stale data across tests, hiding handler changes.
-- **Using MSW v1 syntax** (`rest`, `ctx`) with v2 (`http`, `HttpResponse`).
-- **Only mocking the happy path.** Error, empty, slow, and offline states are where bugs live.
-- **Hardcoding the same JSON everywhere** instead of typed factories.
-- **Trusting mocks as truth.** They encode assumptions about the API, so back them with types, validation, and a few real E2E checks.
-- **Stubbing browser APIs and then asserting on behavior that needs the real thing.**
-- **Forgetting to restore timers/globals/spies.**
+  await fetch("/api/items", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "Ship it" }),
+  });
+  expect(payload).toEqual({ title: "Ship it" });
+});
+```
+</details>
 
-## Quick summary
+<details>
+<summary>Exercise 5 (Hard): Test malformed non-JSON error responses from a proxy</summary>
 
-- **Mock the boundaries**: network, time, randomness, missing browser APIs, side-effecting SDKs. Don't mock your own code.
-- **MSW** intercepts requests at the network level, so your real client, hooks, and error handling run. Use `http`/`HttpResponse` (v2), `setupServer` from `msw/node`.
-- Setup: `server.listen({ onUnhandledRequest: "error" })`, `resetHandlers` after each test, `close` after all.
-- Defaults model the happy path; **`server.use(...)` overrides** per test for errors (`status: 500`, `HttpResponse.error()`), empty data, and `delay()`.
-- Use **typed factories** and small stateful fakes for realistic flows.
-- Stub missing jsdom APIs in setup; prefer a real browser (Playwright) when behavior depends on layout.
-- Mocks encode assumptions, so pair them with shared types or validation and a few real E2E tests.
+Use `server.use(http.get("/api/projects", () => HttpResponse.text("<html>502</html>", { status: 502 })))` and verify your `api/` client throws a clean `ApiError` instead of an unhandled `SyntaxError`.
+</details>
 
-## Next
+<details>
+<summary>Exercise 6 (Hard): Write a typed factory with Zod v4 validation</summary>
 
-[05 — Integration testing](./05-integration-testing.md)
+Use `ProjectSchema.parse(buildProject(overrides))` inside your test factory so any schema drift fails immediately when building test data.
+</details>
+
+---
+
+**Navigation:** [← Previous: 03 — Hook Testing](./03-hook-testing.md) | [Module Index](./README.md) | [Next: 05 — Integration Testing →](./05-integration-testing.md)

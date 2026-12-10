@@ -1,60 +1,213 @@
 # Vitest
 
-**Vitest** is the test runner built for the Vite ecosystem. It reuses your `vite.config.ts` (aliases, plugins, TypeScript, JSX), starts fast, supports ESM natively, and offers a **Jest-compatible API** (`describe`, `it`, `expect`, mocks), so most Jest knowledge transfers directly. It runs the tests; React Testing Library ([02](./02-component-testing-with-rtl.md)) renders the components inside them.
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Testing Library 16.3
+- **Bundle / compiler notes**: Vitest 5.1 shares `vite.config.ts` (Rolldown bundler, `tsconfigPaths`, React Compiler plugin) so test transforms match production builds with zero duplicate config.
 
-## Setup
+---
+
+## 1. Concept Overview
+
+**Vitest** is the Vite-native test runner. Instead of maintaining a separate Babel or Jest pipeline, Vitest reuses your `vite.config.ts`—TypeScript 7, JSX, path aliases, CSS, and React Compiler transforms—while exposing a familiar `describe` / `it` / `expect` / `vi` API.
+
+In a layered React architecture, Vitest powers **every fast feedback layer**:
+
+```mermaid
+flowchart LR
+    Config["vite.config.ts (Vite 8 + React Compiler)"] --> NodeEnv["node env: domain/ & state/"]
+    Config --> JsdomEnv["jsdom env: ui/, model/, containers"]
+    Config --> BrowserEnv["Browser Mode: real layout & CSS"]
+```
+
+---
+
+## 2. Key Mechanics & Architecture
+
+Vitest 5.1 runs test files in isolated worker threads/processes, re-running only affected tests in watch mode via Vite's module graph.
+
+### Setup & Configuration
 
 ```bash
 npm install -D vitest jsdom @testing-library/react @testing-library/dom @testing-library/jest-dom @testing-library/user-event
 ```
 
-(`@testing-library/dom` is a peer dependency of recent `@testing-library/react` versions, so install it explicitly.)
-
-### Configure it in `vite.config.ts`
-
 ```ts
 /// <reference types="vitest/config" />
-import { defineConfig } from "vite"
-import react from "@vitejs/plugin-react"
-import path from "path"
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
-  resolve: { alias: { "@": path.resolve(__dirname, "./src") } },   // reused by tests automatically
   test: {
-    environment: "jsdom",                  // simulated browser DOM
-    globals: true,                         // describe/it/expect without imports
-    setupFiles: ["./src/test/setup.ts"],   // runs before each test file
-    css: true,                             // process CSS imports (so class-based visibility works)
-    restoreMocks: true,                    // reset vi.spyOn mocks between tests
+    environment: "jsdom",
+    globals: true,
+    setupFiles: ["./src/test/setup.ts"],
+    css: true,
+    restoreMocks: true,
   },
-})
+});
 ```
-
-You can also use a separate `vitest.config.ts` (importing `defineConfig` from `vitest/config`) if you want to keep test config apart. A single shared config keeps your aliases and plugins in sync.
-
-### The setup file
 
 ```ts
 // src/test/setup.ts
-import "@testing-library/jest-dom/vitest"     // adds matchers: toBeInTheDocument, toBeDisabled, …
+import "@testing-library/jest-dom/vitest";
 ```
 
-With `globals: true`, React Testing Library automatically **cleans up** (unmounts rendered components) after each test. Without globals, call `cleanup()` yourself in an `afterEach`.
+### Technical Characteristics Table
 
-### TypeScript
+| Characteristic | Details in Vitest 5.1 + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Worker-isolated execution; `node` environment skips DOM initialization for `domain/` tests; `jsdom` simulates browser globals for React. |
+| **Batching Semantics** | Vitest 5.1 enforces strict un-awaited async assertion checks (`await expect(...).resolves`) so dangling promises fail loudly. |
+| **StrictMode Behavior** | `restoreMocks: true` resets `vi.spyOn` implementations between tests; RTL auto-cleans up DOM when `globals: true`. |
+| **React Compiler Impact** | Runs the exact same `@vitejs/plugin-react` + Compiler transform configured in `vite.config.ts`. |
 
-Make the globals and matcher types visible:
+---
 
-```json
-// tsconfig.app.json
-{
-  "compilerOptions": { "types": ["vite/client", "vitest/globals"] },
-  "include": ["src"]            // includes src/test/setup.ts so the jest-dom types apply
+## 3. Real-World Code Examples
+
+### Basic: `domain/` Pure Logic & `state/` Store Testing in `node`
+
+Add `// @vitest-environment node` at the top of pure logic files to skip `jsdom` startup completely:
+
+```ts
+// @vitest-environment node
+// features/filters/state/filterStore.test.ts
+import { beforeEach, describe, expect, it } from "vitest";
+import { useFilterStore } from "./filterStore";
+
+describe("useFilterStore", () => {
+  beforeEach(() => {
+    useFilterStore.setState({ query: "", status: "all" });
+  });
+
+  it("updates query and resets status", () => {
+    useFilterStore.getState().setQuery("invoice");
+    expect(useFilterStore.getState().query).toBe("invoice");
+
+    useFilterStore.getState().reset();
+    expect(useFilterStore.getState()).toMatchObject({ query: "", status: "all" });
+  });
+});
+```
+
+```text
+Output:
+ ✓ features/filters/state/filterStore.test.ts (1 test) 3ms
+```
+
+### Realistic: `vi.fn()`, `vi.spyOn()`, and `vi.mock()` at Boundaries
+
+```ts
+// features/billing/ui/UpgradeButton.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { UpgradeButton } from "./UpgradeButton";
+
+it("emits onUpgrade with selected plan", async () => {
+  const user = userEvent.setup();
+  const onUpgrade = vi.fn<(plan: "pro" | "team") => void>();
+
+  render(<UpgradeButton plan="pro" onUpgrade={onUpgrade} />);
+  await user.click(screen.getByRole("button", { name: /upgrade to pro/i }));
+
+  expect(onUpgrade).toHaveBeenCalledTimes(1);
+  expect(onUpgrade).toHaveBeenCalledWith("pro");
+});
+```
+
+For third-party side-effect modules (e.g., analytics SDKs), hoist mocks with `vi.mock`:
+
+```ts
+import { analytics } from "@/shared/analytics";
+vi.mock("@/shared/analytics", () => ({ analytics: { track: vi.fn() } }));
+
+it("tracks checkout started", () => {
+  analytics.track("checkout_started");
+  expect(vi.mocked(analytics.track)).toHaveBeenCalledWith("checkout_started");
+});
+```
+
+### Edge Case: Fake Timers with Debounce & System Time
+
+```ts
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+function debounce<T extends (...args: string[]) => void>(fn: T, ms: number) {
+  let id: ReturnType<typeof setTimeout> | undefined;
+  return (...args: Parameters<T>) => {
+    clearTimeout(id);
+    id = setTimeout(() => fn(...args), ms);
+  };
 }
+
+describe("debounce", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("invokes callback once after delay", () => {
+    const spy = vi.fn();
+    const run = debounce(spy, 300);
+
+    run("a");
+    run("ab");
+    vi.advanceTimersByTime(299);
+    expect(spy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(spy).toHaveBeenCalledWith("ab");
+  });
+});
 ```
 
-### Scripts
+### Failure Mode & Fix: Un-awaited Async Assertions
+
+```ts
+// Bad: missing await — test finishes before rejection is checked
+// expect(fetchUser("missing")).rejects.toThrow("Not found");
+
+// Good: Vitest 5.1 requires awaiting .resolves / .rejects
+await expect(fetchUser("missing")).rejects.toThrow("Not found");
+```
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Using `vi.mock()` to mock your own `domain/` or `model/` modules | Hides real integration bugs between layers | Mock only external boundaries (`ApiClient` fakes, analytics SDKs) |
+| Forgetting `vi.useRealTimers()` in `afterEach` | Subsequent async tests or `waitFor` hang indefinitely | Always pair `vi.useFakeTimers()` with `afterEach(() => vi.useRealTimers())` |
+| Referencing top-level `const` inside `vi.mock()` factory | `vi.mock` is hoisted above `import` statements | Use `vi.hoisted(() => ...)` for shared mock variables |
+| Leaving `it.only` committed in test files | Silently skips the rest of the CI suite | Enable `allowOnly: !process.env.CI` in Vitest config |
+| Running pure `domain/` tests in `jsdom` | Unnecessary DOM boot overhead per file | Add `// @vitest-environment node` at top of pure TS tests |
+| Missing `await` on `expect(p).resolves` / `.rejects` | False-positive green tests | Always `await` async matchers (Vitest 5.1 flags un-awaited chains) |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+Vitest's module runner transforms ESM imports on the fly using Vite 8's Rolldown pipeline. When `vi.mock()` is present, Vitest's AST transform hoists the factory registration before any module evaluation so that even static ES imports in tested files receive the mocked bindings. When testing React 19 components in `jsdom`, `setup.ts` loads `@testing-library/jest-dom/vitest`, extending Vitest's `expect` prototype with DOM-aware matchers (`toBeInTheDocument`, `toBeDisabled`, `toHaveAccessibleName`).
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Per-file environment**: Marking `domain/` and `state/` tests with `// @vitest-environment node` cuts worker memory and boot time.
+- **Watch mode**: `vitest` tracks the Vite module graph and re-runs only tests importing changed files.
+- **Coverage**: Run `vitest run --coverage` with `@vitest/coverage-v8` for fast native V8 bytecode coverage without Babel instrumentation.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+Because `setup.ts` loads `@testing-library/jest-dom/vitest`, every test automatically gains semantic accessibility matchers: `toHaveAccessibleName()`, `toHaveAccessibleDescription()`, `toBeInvalid()`, and `toBeVisible()` (when `css: true` is enabled in `vite.config.ts`).
+
+---
+
+## 8. Testing & Verification Patterns
 
 ```json
 {
@@ -66,253 +219,211 @@ Make the globals and matcher types visible:
 }
 ```
 
-- `vitest` starts **watch mode**: it re-runs only the tests affected by your changes (using the module graph). It's the daily driver.
-- `vitest run` runs once and exits (for CI).
-- Filter by file name (`vitest cart`) or test name (`vitest -t "shows an error"`).
+- **Local dev**: `npx vitest` (watch mode) or `npx vitest --ui` (visual test explorer).
+- **CI**: `npx vitest run` with `allowOnly: false` so `it.only` fails CI.
+- **Environment matrix**: `node` for `domain/` & `state/`, `jsdom` for `ui/` & `model/`, and [Vitest Browser Mode](./08-vitest-browser-mode.md) for layout/CSS tests.
 
-## Writing tests
+---
 
-```ts
-import { describe, it, expect } from "vitest"      // optional when globals: true
-import { calculateTotal } from "./cart"
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-describe("calculateTotal", () => {
-  it("sums item prices times quantity", () => {
-    expect(calculateTotal([{ price: 10, qty: 3 }])).toBe(30)
-  })
+| React / Vitest Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **Vitest 1.x / 2.x** | Vite 5/6, `poolMatchGlobs` | Replaced by `test.projects` in Vitest 3+ |
+| **Vitest 3.x / 4.x** | Browser Mode graduated; workspace configs unified | Use `test.projects` for multi-env (`node` + `jsdom` + `browser`) |
+| **Vitest 5.1 (Vite 8.4)** | Rolldown-powered transforms, strict un-awaited async checks | Upgrade `@vitest/coverage-v8` to 5.1; `await` all `resolves`/`rejects` |
 
-  it("returns 0 for an empty cart", () => {
-    expect(calculateTotal([])).toBe(0)
-  })
-})
-```
+---
 
-`test` is an alias of `it`. Files named `*.test.ts(x)` or `*.spec.ts(x)` are picked up by default.
+## 10. Security & Hardening
 
-### Organizing and controlling
+- **Env isolation**: Use `vi.stubEnv("VITE_API_URL", "https://api.test")` + `vi.unstubAllEnvs()` in `afterEach` so test env overrides never leak.
+- **Global stubs**: Clean up `vi.stubGlobal(...)` with `vi.unstubAllGlobals()` in `afterEach`.
+- **CI safety**: Never pass real API keys in `.env.test`; use dummy credentials and MSW.
 
-```ts
-describe.each / it.each(...)   // table-driven tests
-it.skip("…")                   // temporarily skip (leave a reason!)
-it.only("…")                   // run only this one (don't commit it)
-it.todo("handles expired coupons")   // reminder in the report
-it.fails("known bug", …)       // expected to fail
-```
+---
 
-Setup and teardown:
+## 11. Real-World Case Study
 
-```ts
-beforeAll(() => {})     // once per file
-beforeEach(() => {})    // before every test
-afterEach(() => {})
-afterAll(() => {})
-```
+A 400-test monorepo migrated from Jest + Babel to Vitest 5.1 + Vite 8.4. By sharing `vite.config.ts`, removing duplicate `babel.config.js` transforms, and tagging 140 `domain/` tests with `// @vitest-environment node`, full CI test execution dropped from 64 seconds to 7.2 seconds.
 
-Prefer **fresh setup in each test** (or `beforeEach`) over shared mutable state between tests.
+---
 
-## Assertions
+## 12. Interview Q&A
 
-```ts
-expect(value).toBe(3)                       // Object.is: primitives and identity
-expect(obj).toEqual({ a: 1 })               // deep equality (ignores undefined properties)
-expect(obj).toStrictEqual({ a: 1 })         // deep equality, stricter (types, undefined)
-expect(arr).toContain("x")
-expect(arr).toHaveLength(2)
-expect(str).toMatch(/error/i)
-expect(obj).toMatchObject({ id: 1 })        // subset match
-expect(n).toBeCloseTo(0.3)                  // floating point
-expect(() => parse("bad")).toThrow("invalid")
+<details>
+<summary>1. Why does Vitest run faster than Jest in Vite projects?</summary>
 
-await expect(fetchUser("1")).resolves.toEqual({ id: "1" })
-await expect(fetchUser("x")).rejects.toThrow("not found")
+Vitest reuses Vite's native ESM module graph and Rolldown/esbuild transforms instead of running a separate Babel pipeline, and in watch mode it re-runs only tests affected by the edited module.
+</details>
 
-expect(fn).toHaveBeenCalled()
-expect(fn).toHaveBeenCalledTimes(2)
-expect(fn).toHaveBeenCalledWith("a", 1)
-```
+<details>
+<summary>2. What is the difference between clearMocks, resetMocks, and restoreMocks?</summary>
 
-Plus the DOM matchers from jest-dom, covered in [02](./02-component-testing-with-rtl.md#assertions-with-jest-dom). A few tips:
+`clearMocks` clears call history (`mock.calls`); `resetMocks` also resets custom implementations to empty functions; `restoreMocks` restores original implementations on `vi.spyOn` spies.
+</details>
 
-- **`toEqual` vs `toBe`**: `toBe` for primitives, `toEqual` for objects and arrays.
-- Always `await` or `return` async assertions. A forgotten `await` on `resolves`/`rejects` makes the test pass without checking anything.
-- Assertions on async DOM updates use RTL's `findBy*`/`waitFor`, not arbitrary sleeps.
+<details>
+<summary>3. Why does vi.mock() fail if its factory references a local variable?</summary>
 
-## Mock functions: `vi.fn()`
+`vi.mock()` is hoisted to the top of the file before `import` and `const` declarations. Use `vi.hoisted(() => ...)` to declare variables accessible inside the factory.
+</details>
 
-```ts
-const onSave = vi.fn()                                  // records calls
-const getUser = vi.fn().mockResolvedValue({ id: "1" })  // returns a resolved promise
-const random = vi.fn().mockReturnValueOnce(0.1).mockReturnValue(0.9)
-const impl = vi.fn((a: number, b: number) => a + b)     // custom implementation
+<details>
+<summary>4. When should you use // @vitest-environment node instead of jsdom?</summary>
 
-render(<Form onSave={onSave} />)
-await user.click(screen.getByRole("button", { name: /save/i }))
-expect(onSave).toHaveBeenCalledWith({ name: "Ana" })
-```
+Use `node` for pure TypeScript `domain/` logic, Zod schemas, and `state/` stores that do not touch `window` or `document`. It avoids `jsdom` initialization overhead.
+</details>
 
-Passing a `vi.fn()` as a prop and asserting it was called is a legitimate way to test a component's **public contract** (its callbacks).
+<details>
+<summary>5. How do fake timers interact with userEvent and waitFor?</summary>
 
-### Spies
+If `vi.useFakeTimers()` is active without `shouldAdvanceTime: true`, `waitFor` and `userEvent` delays can stall. Pass `{ shouldAdvanceTime: true }` or `userEvent.setup({ advanceTimers: vi.advanceTimersByTime })`.
+</details>
 
-Wrap an existing method, record calls, and optionally replace the implementation:
+<details>
+<summary>6. What is the difference between toBe, toEqual, and toStrictEqual?</summary>
 
-```ts
-const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})   // silence expected errors
-// … trigger the error …
-expect(errorSpy).toHaveBeenCalled()
-// restored automatically when `restoreMocks: true`, or call errorSpy.mockRestore()
-```
+`toBe` checks `Object.is` reference/primitive identity. `toEqual` checks deep structural equality. `toStrictEqual` also checks `undefined` properties, array sparseness, and class prototypes.
+</details>
 
-### Mocking modules: `vi.mock`
+<details>
+<summary>7. Why should you enable restoreMocks: true in vite.config.ts?</summary>
 
-```ts
-import { analytics } from "@/lib/analytics"
-vi.mock("@/lib/analytics", () => ({ analytics: { track: vi.fn() } }))
+It prevents `vi.spyOn` mocks from leaking across tests when a test forgets to call `spy.mockRestore()`, keeping tests independent.
+</details>
 
-it("tracks the signup", async () => {
-  // …
-  expect(vi.mocked(analytics.track)).toHaveBeenCalledWith("signup")
-})
-```
+<details>
+<summary>8. What does Vitest 5.1's strict async assertion check catch?</summary>
 
-Key behaviors:
+It catches forgotten `await` keywords on `expect(promise).resolves` or `.rejects`, which would otherwise silently pass without verifying the promise outcome.
+</details>
 
-- **`vi.mock` is hoisted** to the top of the file, before imports. That's why it can mock a module that's imported above it, and why the factory can't reference variables declared in the file (use `vi.hoisted()` if you must share one).
-- The factory replaces the **entire module**. To keep the real exports and override some, use `importOriginal`:
+---
 
-```ts
-vi.mock("@/lib/date", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/date")>()),
-  now: () => new Date("2026-01-01"),
-}))
-```
+## 13. Practical Challenges & Exercises
 
-- `vi.mocked(fn)` gives you typed access to mock methods.
-- Mocks persist across tests in a file unless reset. Use `restoreMocks`/`clearMocks` config, or `vi.resetAllMocks()` in `beforeEach`. (`clear` resets call history; `reset` also clears implementations; `restore` also puts original implementations back for spies.)
-
-**Mock at boundaries**, not your own modules. For network use [MSW](./04-mocking-and-msw.md); module mocks are best for things like analytics, third-party SDKs, and `window` APIs.
-
-## Fake timers
-
-Control time so tests are fast and deterministic (debounce, polling, timeouts):
-
-```ts
-beforeEach(() => { vi.useFakeTimers() })
-afterEach(() => { vi.useRealTimers() })
-
-it("debounces the search", () => {
-  const onSearch = vi.fn()
-  const debounced = debounce(onSearch, 300)
-
-  debounced("a"); debounced("ab")
-  expect(onSearch).not.toHaveBeenCalled()
-
-  vi.advanceTimersByTime(300)
-  expect(onSearch).toHaveBeenCalledTimes(1)
-  expect(onSearch).toHaveBeenCalledWith("ab")
-})
-```
-
-- `vi.advanceTimersByTime(ms)`, `vi.runAllTimers()`, `vi.runOnlyPendingTimers()`.
-- `vi.setSystemTime(new Date("2026-01-01"))` fixes `Date.now()`/`new Date()`.
-- **Always restore real timers** after each test, or later tests hang.
-- With React Testing Library and user-event, fake timers need care: pass `advanceTimers` to user-event (`userEvent.setup({ advanceTimers: vi.advanceTimersByTime })`) and prefer `vi.useFakeTimers({ shouldAdvanceTime: true })` so `waitFor` and `findBy*` still make progress.
-
-## Environment and globals
-
-```ts
-vi.stubEnv("VITE_API_URL", "https://api.test")        // import.meta.env.VITE_API_URL in this test
-vi.stubGlobal("matchMedia", (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }))
-afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
-```
-
-jsdom doesn't implement every browser API (`matchMedia`, `IntersectionObserver`, `ResizeObserver`, `scrollTo`), so stub them in the setup file when components use them ([04](./04-mocking-and-msw.md#browser-apis-jsdom-doesnt-provide)).
-
-## Test environments
-
-| Environment | What it is | Use |
-|---|---|---|
-| **`node`** (default) | No DOM | Pure logic, utilities, server code |
-| **`jsdom`** | JS implementation of the DOM | Component tests (the common choice) |
-| **`happy-dom`** | A lighter, faster DOM implementation | An alternative to jsdom; a few APIs differ |
-| **Browser mode** | Runs tests in a real browser | Tests needing real layout, CSS, or browser APIs (check current docs for status) |
-
-Set per file with a comment if needed:
+<details>
+<summary>Exercise 1 (Easy): Configure a pure node test for a domain/ formatter</summary>
 
 ```ts
 // @vitest-environment node
+import { expect, it } from "vitest";
+
+const formatUsd = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+
+it("formats cents as USD", () => {
+  expect(formatUsd(1250)).toBe("$12.50");
+});
 ```
+</details>
 
-jsdom has **no layout engine**: `getBoundingClientRect` returns zeros and elements have no real size or visibility from layout. Tests that depend on actual layout (virtualization, measuring) belong in a real browser (browser mode or Playwright, [06](./06-e2e-testing-playwright.md)).
-
-## Coverage
-
-```bash
-npm install -D @vitest/coverage-v8
-```
+<details>
+<summary>Exercise 2 (Easy): Spy on console.warn and verify cleanup with restoreMocks</summary>
 
 ```ts
-// vite.config.ts → test
-coverage: {
-  provider: "v8",
-  reporter: ["text", "html"],
-  include: ["src/**/*.{ts,tsx}"],
-  exclude: ["src/**/*.test.*", "src/test/**", "src/main.tsx"],
+import { expect, it, vi } from "vitest";
+
+function warnDeprecated() {
+  console.warn("Deprecated API");
 }
+
+it("logs a deprecation warning", () => {
+  const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  warnDeprecated();
+  expect(spy).toHaveBeenCalledWith("Deprecated API");
+  spy.mockRestore();
+});
 ```
+</details>
 
-```bash
-npx vitest run --coverage     # prints a table; open coverage/index.html for line-by-line detail
+<details>
+<summary>Exercise 3 (Medium): Test a polling interval with fake timers</summary>
+
+```ts
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+function startPoller(tick: () => void, intervalMs: number) {
+  const id = setInterval(tick, intervalMs);
+  return () => clearInterval(id);
+}
+
+describe("startPoller", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("ticks every 5s and stops on cleanup", () => {
+    const tick = vi.fn();
+    const stop = startPoller(tick, 5000);
+    vi.advanceTimersByTime(15000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    stop();
+    vi.advanceTimersByTime(10000);
+    expect(tick).toHaveBeenCalledTimes(3);
+  });
+});
 ```
+</details>
 
-Use it to **find untested code**, not as a score ([coverage](./00-testing-fundamentals.md#coverage)).
+<details>
+<summary>Exercise 4 (Medium): Use vi.hoisted with vi.mock for a third-party logger</summary>
 
-## Debugging tests
+```ts
+import { expect, it, vi } from "vitest";
 
-- **`screen.debug()`** prints the current DOM. **`screen.logTestingPlaygroundURL()`** suggests queries ([02](./02-component-testing-with-rtl.md)).
-- **`it.only`** / `-t` to isolate.
-- **Vitest UI**: `npm i -D @vitest/ui` then `vitest --ui` for a browser view of tests, with module graph and re-run controls.
-- **Debugger**: in VS Code, use a JavaScript Debug Terminal and run `npx vitest --no-file-parallelism` with `debugger` statements, or the Vitest VS Code extension.
-- Add `--reporter=verbose` to see every test name.
+const { mockLog } = vi.hoisted(() => ({ mockLog: vi.fn() }));
+vi.mock("./logger", () => ({ logEvent: mockLog }));
 
-More in [07 — Debugging](./07-debugging.md#debugging-tests).
+it("records analytics event", async () => {
+  const { logEvent } = await import("./logger");
+  logEvent("signup");
+  expect(mockLog).toHaveBeenCalledWith("signup");
+});
+```
+</details>
 
-## Differences from Jest
+<details>
+<summary>Exercise 5 (Hard): Stub environment variables and globals safely</summary>
 
-If you know Jest, the API maps almost one to one:
+```ts
+import { afterEach, expect, it, vi } from "vitest";
 
-| Jest | Vitest |
-|---|---|
-| `jest.fn()`, `jest.spyOn()` | `vi.fn()`, `vi.spyOn()` |
-| `jest.mock()` | `vi.mock()` (hoisted; ESM-aware) |
-| `jest.useFakeTimers()` | `vi.useFakeTimers()` |
-| Config in `jest.config.js` + Babel/ts-jest | Reuses `vite.config.ts` |
-| CommonJS-first | ESM-first |
-| Globals on by default | Opt in with `globals: true` |
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
-Most Jest tutorials work after swapping `jest` → `vi`.
+it("reads stubbed env and matchMedia", () => {
+  vi.stubEnv("VITE_FEATURE_X", "true");
+  vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("dark") }));
+  expect(import.meta.env.VITE_FEATURE_X).toBe("true");
+  expect(window.matchMedia("(prefers-color-scheme: dark)").matches).toBe(true);
+});
+```
+</details>
 
-## Common mistakes
+<details>
+<summary>Exercise 6 (Hard): Test a Zustand store in node environment with per-test reset</summary>
 
-- **Forgetting `await`** on async assertions (`resolves`, `rejects`) or user-event calls, so tests pass vacuously or race.
-- **Not restoring** spies, timers, env, and globals, which leak into later tests.
-- **Variables in the `vi.mock` factory** (hoisting breaks them; use `vi.hoisted`).
-- **Committing `it.only`/`it.skip`.**
-- **jsdom assumptions**: expecting real layout, `matchMedia`, or `IntersectionObserver` to exist.
-- **Missing the jest-dom import**, so matchers like `toBeInTheDocument` are undefined.
-- **Shared mutable state** across tests (modules, singletons, stores). Reset it in `beforeEach`.
-- **Fake timers left on**, hanging `waitFor` and subsequent tests.
-- **Mocking your own modules heavily** instead of the boundary (network).
-- **A separate config that drifts** from the app's aliases and plugins.
+```ts
+// @vitest-environment node
+import { create } from "zustand";
+import { beforeEach, expect, it } from "vitest";
 
-## Quick summary
+const useCounterStore = create<{ count: number; inc: () => void }>((set) => ({
+  count: 0,
+  inc: () => set((s) => ({ count: s.count + 1 })),
+}));
 
-- Vitest = Jest-compatible runner that reuses your Vite config; install it with `jsdom`, RTL, `jest-dom`, and `user-event`.
-- Config: `test.environment: "jsdom"`, `globals`, a `setupFiles` entry importing `@testing-library/jest-dom/vitest`.
-- `vi.fn()` for mock functions, `vi.spyOn` to wrap, `vi.mock` (hoisted) for modules, `vi.useFakeTimers()` for time; always restore.
-- `await` everything async; use `test.each` for tables; filter with `-t`; watch mode while developing, `vitest run` in CI.
-- jsdom has no layout; stub missing browser APIs in setup; coverage reveals gaps, not quality.
+beforeEach(() => useCounterStore.setState({ count: 0 }));
 
-## Next
+it("increments count", () => {
+  useCounterStore.getState().inc();
+  expect(useCounterStore.getState().count).toBe(1);
+});
+```
+</details>
 
-[02 — Component testing with RTL](./02-component-testing-with-rtl.md)
+---
+
+**Navigation:** [← Previous: 00 — Testing Fundamentals](./00-testing-fundamentals.md) | [Module Index](./README.md) | [Next: 02 — Component Testing with RTL →](./02-component-testing-with-rtl.md)

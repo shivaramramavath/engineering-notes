@@ -7,7 +7,7 @@ Shipping a React application to production requires more than running `npm run b
 ## What you'll be able to do after this module
 
 - **Manage Environment Configurations**: Handle `import.meta.env` safely, inject build-time variables, and manage runtime configurations across environments.
-- **Master Production Builds**: Optimize Rollup/Vite output, analyze bundle sizes, configure source maps securely, and configure asset hashing.
+- **Master Production Builds**: Optimize Vite/Rolldown output, analyze bundle sizes, configure source maps securely, and configure asset hashing.
 - **Deploy to Global CDNs**: Host Single Page Applications on Vercel, Netlify, Cloudflare Pages, or AWS S3 + CloudFront with clean URL rewrite rules.
 - **Containerize with Docker**: Write production multi-stage Dockerfiles with optimized Nginx configurations for caching and SPA routing.
 - **Automate CI/CD Pipelines**: Build GitHub Actions workflows for continuous integration (lint, typecheck, test) and automated preview deployments.
@@ -28,8 +28,8 @@ Shipping a React application to production requires more than running `npm run b
 | 03 | [03-docker.md](./03-docker.md) | Multi-stage Docker builds, Alpine Nginx, container security, caching | Docker & Containers |
 | 04 | [04-ci-cd.md](./04-ci-cd.md) | GitHub Actions CI/CD workflows, automated testing, preview environments | CI / CD |
 | 05 | [05-security.md](./05-security.md) | OWASP frontend top 10, dependency audits, client secret isolation | Security |
-| 06 | [06-error-monitoring-and-logging.md](./06-error-monitoring-and-logging.md) | Sentry integration, error boundaries, sourcemap uploads, breadcrumbs | Error Monitoring |
-| 07 | [07-performance-monitoring.md](./07-performance-monitoring.md) | Real User Monitoring (RUM), web-vitals telemetry, Core Web Vitals | Telemetry & Observability |
+| 06 | [06-error-monitoring-and-logging.md](./06-error-monitoring-and-logging.md) | `LoggerPort` abstraction, React 19 root error hooks, hidden source maps, PII scrubbing | Error Monitoring |
+| 07 | [07-performance-monitoring.md](./07-performance-monitoring.md) | `TelemetryPort` RUM, `web-vitals/attribution`, Core Web Vitals, Lighthouse CI | Telemetry & Observability |
 | 08 | [08-production-checklist.md](./08-production-checklist.md) | Comprehensive launch readiness checklist, rollback procedures | Quality Assurance |
 | 09 | [09-csp-and-xss-hardening.md](./09-csp-and-xss-hardening.md) | Strict Content Security Policy, nonces, Trusted Types, DOMPurify | CSP & Hardening |
 

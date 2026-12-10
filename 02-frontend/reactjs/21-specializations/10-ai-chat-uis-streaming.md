@@ -1,587 +1,616 @@
-# 10 — Generative AI Chat UIs & Streaming in React
+# Generative AI Chat UIs & Streaming in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [11-api-integration/08-sse-and-streaming.md](../11-api-integration/08-sse-and-streaming.md), React Hooks, Generative AI APIs
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 29 minutes
-- **Tags**: `ai`, `chat-ui`, `streaming`, `vercel-ai-sdk`, `generative-ui`, `markdown-streaming`, `llm`
+- **Topic**: `21-specializations`
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Streaming chat clients (`ai` / `@ai-sdk/react`, ~14 KB gzipped) pair with memoized message rows; React Compiler 1.0 auto-memoizes immutable message items so incoming token chunks only re-render the active assistant bubble.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below details the end-to-end architecture of a modern Generative AI Chat interface in React 19 using the **Vercel AI SDK**: streaming token deltas over HTTP chunked transfer, rendering incremental markdown syntax highlighting, and returning interactive **Generative UI** component blocks (e.g., flight booking cards or stock charts) dynamically from tool calls.
+Traditional REST queries behave like a **sealed envelope**: you send a request, wait 10–20 seconds in silence, and receive a completed document. Generative AI chat interfaces behave like **live voice dictation**:
+
+1. **Streaming Token Latency**: LLMs generate tokens sequentially. Streaming via HTTP chunked transfer or SSE keeps Time-to-First-Token (TTFT) under 300 ms.
+2. **Incomplete Markdown Recovery**: Mid-stream chunks often leave code fences unclosed (````ts\nconst x = 1`), which breaks naive markdown parsers.
+3. **Smart Auto-Scroll**: The viewport should follow incoming tokens at the bottom, but immediately pause if the user scrolls up to read earlier messages.
+4. **Generative UI**: When an LLM invokes a tool (weather, flight search, workspace deletion), the UI mounts interactive React components or human-in-the-loop approval cards inline in the stream.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as User
-    participant ChatComponent as React Chat View (useChat)
-    participant AIServer as Edge Backend (/api/chat)
-    participant Model as LLM Engine (OpenAI / Anthropic / Gemini)
-
-    User->>ChatComponent: Type "Book flight to NYC" & Submit
-    Note over ChatComponent: Optimistic append: Add user message to UI state<br/>Disable submit button & start streaming cursor
-    ChatComponent->>AIServer: POST /api/chat { messages: [...] }
-    AIServer->>Model: Invoke Model with Tools Schema
-    
-    loop Incremental Token Stream
-        Model-->>AIServer: Token: "Searching" -> " for" -> " flights..."
-        AIServer-->>ChatComponent: 0:"Searching for flights..." (NDJSON Protocol)
-        ChatComponent->>User: Re-render markdown text in real time
-    end
-
-    Note over Model: LLM invokes tool: bookFlight({ dest: 'NYC' })
-    AIServer-->>ChatComponent: 9:{"toolCallId":"1","toolName":"flightCard","args":{"dest":"NYC"}}
-    Note over ChatComponent: Generative UI Resolution:<br/>Dynamically renders interactive <FlightBookingWidget dest="NYC" />!
-    ChatComponent-->>User: Interactive React Component mounted in chat stream!
+flowchart LR
+    Domain["domain/: MessageSchema, ToolCallSchema, normalizeIncompleteMarkdown"] --> Model["model/: useAiChatViewModel + AbortController"]
+    API["api/: ChatStreamPort (SSE/NDJSON or Fake)"] --> Model
+    State["state/: Draft & Scroll-Lock UI State"] --> Model
+    Model -->|messages, isStreaming, actions| UI["ui/: AiChatView & ToolApprovalCardView (Props Only)"]
 ```
 
----
-
-## Concept Overview
-
-Building production Generative AI chat interfaces requires solving complex frontend engineering challenges:
-1. **Streaming Token Latency**: Large Language Models (LLMs) take seconds or minutes to generate complete responses. Streaming token-by-token (via HTTP chunked streaming or SSE) is mandatory to provide instant feedback (<300ms Time-to-First-Token).
-2. **Incomplete Markdown Parsing**: As tokens arrive, markdown syntax is frequently incomplete (e.g. ````ts\nconst x = 1` lacks closing backticks). Standard markdown parsers crash or format improperly when handling unclosed tags.
-3. **Auto-Scroll Ergonomics**: The chat view must smoothly scroll to the bottom as new tokens stream in, but must **immediately freeze** if the user scrolls up to read earlier message history.
-4. **Generative UI (Component Streaming)**: Moving beyond plain text responses. When the LLM calls a tool (e.g. weather, flights, charts), the frontend renders rich, interactive React components with buttons, forms, and state directly inside the chat feed.
-
-The **Vercel AI SDK (`ai/react`)** is the industry standard toolkit providing high-level reactive hooks (`useChat`, `useCompletion`) and wire protocols for streaming text and tool calls.
+In our layered architecture, **message schemas, tool-call validation, and markdown normalization live in `domain/`**, streaming transport (`fetch` + `ReadableStream` or `@ai-sdk/react`) lives behind `api/`, `model/` orchestrates the stream and `AbortController`, and `ui/` components receive plain props and emit callbacks.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Core Chat Stream with Vercel AI SDK `useChat`
+A streaming chat client reads a `ReadableStream<Uint8Array>` from `response.body`, decodes UTF-8 chunks with `TextDecoder({ stream: true })`, and parses newline-delimited frames:
 
-The `useChat` hook manages message history, user inputs, optimistic updates, streaming tokens, error states, and cancellation.
+- `0:"..."` — text token delta appended to the active assistant message
+- `9:{...}` — tool call invocation (`toolCallId`, `toolName`, `args`)
+- `a:{...}` — tool execution result
+- `d:{...}` — stream completion metadata (`finishReason`, token usage)
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Stream reading runs in an async `model/` task; state updates commit in React's normal render/commit phase. |
+| **Batching Semantics** | React 19 batches multiple state updates inside async `ReadableStream` callbacks and `setTimeout` ticks automatically. |
+| **StrictMode Behavior** | Double-invoking effects in dev must not open duplicate streams; guard with `AbortController` cleanup or user-triggered submit handlers. |
+| **React Compiler Impact** | Compiler 1.0 memoizes completed message rows automatically so token deltas only re-render the actively streaming message. |
+
+---
+
+## 3. Real-World Code Examples
+
+### Layer 1: `domain/` — Pure Message Schemas & Incomplete Markdown Normalizer
+
+```ts
+// src/features/ai-chat/domain/chatTypes.ts
+import { z } from 'zod';
+
+export const ToolInvocationSchema = z.object({
+  toolCallId: z.string(),
+  toolName: z.string(),
+  status: z.enum(['pending-approval', 'approved', 'rejected', 'result']),
+  args: z.record(z.string(), z.unknown()),
+  result: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const ChatMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant']),
+  content: z.string(),
+  toolInvocations: z.array(ToolInvocationSchema).default([]),
+});
+
+export type ToolInvocation = z.infer<typeof ToolInvocationSchema>;
+export type ChatMessage = z.infer<typeof ChatMessageSchema>;
+
+/** Closes dangling triple-backtick code fences mid-stream so parsers never glitch. */
+export function normalizeIncompleteMarkdown(text: string): string {
+  const fenceCount = (text.match(/```/g) ?? []).length;
+  return fenceCount % 2 !== 0 ? `${text}\n\`\`\`` : text;
+}
+```
+
+### Layer 2: `api/` — `ChatStreamPort` Interface & In-Memory Fake
+
+```ts
+// src/features/ai-chat/api/chatStreamPort.ts
+import type { ChatMessage } from '../domain/chatTypes';
+
+export type StreamChunk =
+  | { type: 'text-delta'; delta: string }
+  | { type: 'tool-call'; toolCallId: string; toolName: string; args: Record<string, unknown> }
+  | { type: 'done' };
+
+export interface ChatStreamPort {
+  streamReply(
+    history: readonly ChatMessage[],
+    signal: AbortSignal,
+    onChunk: (chunk: StreamChunk) => void,
+  ): Promise<void>;
+}
+
+export function createFakeChatStreamPort(tokens: readonly string[]): ChatStreamPort {
+  return {
+    async streamReply(_history, signal, onChunk) {
+      for (const token of tokens) {
+        if (signal.aborted) return;
+        onChunk({ type: 'text-delta', delta: token });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (!signal.aborted) onChunk({ type: 'done' });
+    },
+  };
+}
+```
+
+### Layer 3: `model/` — View-Model Hook with `AbortController` & Smart Scroll
+
+```ts
+// src/features/ai-chat/model/useAiChatViewModel.ts
+import { useRef, useState } from 'react';
+import { normalizeIncompleteMarkdown, type ChatMessage } from '../domain/chatTypes';
+import type { ChatStreamPort } from '../api/chatStreamPort';
+
+export function useAiChatViewModel(port: ChatStreamPort) {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const sendMessage = async () => {
+    const prompt = draft.trim();
+    if (!prompt || isStreaming) return;
+
+    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: prompt, toolInvocations: [] };
+    const assistantId = crypto.randomUUID();
+    const initialAssistant: ChatMessage = { id: assistantId, role: 'assistant', content: '', toolInvocations: [] };
+
+    const nextHistory = [...messages, userMsg];
+    setMessages([...nextHistory, initialAssistant]);
+    setDraft('');
+    setError(null);
+    setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      await port.streamReply(nextHistory, controller.signal, (chunk) => {
+        if (chunk.type === 'text-delta') {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk.delta } : m)),
+          );
+        }
+      });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setError(err instanceof Error ? err.message : 'Stream failed');
+      }
+    } finally {
+      abortRef.current = null;
+      setIsStreaming(false);
+    }
+  };
+
+  const stop = () => abortRef.current?.abort();
+
+  return {
+    messages: messages.map((m) => ({
+      ...m,
+      renderedContent: m.role === 'assistant' ? normalizeIncompleteMarkdown(m.content) : m.content,
+    })),
+    draft,
+    isStreaming,
+    error,
+    setDraft,
+    sendMessage,
+    stop,
+  };
+}
+```
+
+### Layer 4: `ui/` — Strictly Presentational Chat & Tool Approval Views
 
 ```tsx
-// src/components/AIChatInterface.tsx
-import React, { useRef, useEffect } from 'react';
-import { useChat } from 'ai/react';
+// src/features/ai-chat/ui/AiChatView.tsx
+import { useRef, useState } from 'react';
 
-export function AIChatInterface() {
-  const {
-    messages,
-    input,
-    handleInputChange,
-    handleSubmit,
-    isLoading,
-    stop,
-    reload,
-    error,
-  } = useChat({
-    api: '/api/chat',
-    onError: (err) => console.error('Chat stream error:', err),
-  });
+export interface AiChatMessageItem {
+  id: string;
+  role: 'user' | 'assistant';
+  renderedContent: string;
+}
 
+export interface AiChatViewProps {
+  messages: readonly AiChatMessageItem[];
+  draft: string;
+  isStreaming: boolean;
+  error: string | null;
+  onDraftChange: (value: string) => void;
+  onSend: () => void;
+  onStop: () => void;
+}
+
+export function AiChatView({
+  messages,
+  draft,
+  isStreaming,
+  error,
+  onDraftChange,
+  onSend,
+  onStop,
+}: AiChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [autoScroll, setAutoScroll] = useState(true);
 
-  // Auto-scroll to bottom on incoming message updates
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages]);
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setAutoScroll(el.scrollHeight - (el.scrollTop + el.clientHeight) < 60);
+  };
 
   return (
-    <div className="flex flex-col h-[600px] max-w-2xl mx-auto border rounded-2xl shadow-xl bg-white overflow-hidden">
-      {/* Chat Message History */}
-      <div ref={scrollRef} className="flex-1 p-4 overflow-y-auto space-y-4 bg-gray-50">
+    <section aria-label="AI Assistant Chat" className="flex h-[520px] flex-col rounded-xl border bg-white">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        aria-live="polite"
+        aria-busy={isStreaming}
+        className="flex-1 space-y-3 overflow-y-auto p-4"
+      >
         {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-          >
-            <div
-              className={`max-w-[80%] rounded-2xl p-3.5 text-sm leading-relaxed shadow-sm ${
-                m.role === 'user'
-                  ? 'bg-blue-600 text-white rounded-br-none'
-                  : 'bg-white border text-gray-800 rounded-bl-none'
-              }`}
-            >
-              <div className="font-bold text-[10px] uppercase mb-1 opacity-70">
-                {m.role === 'user' ? 'You' : 'AI Assistant'}
-              </div>
-              <p className="whitespace-pre-wrap">{m.content}</p>
+          <article key={m.id} className={m.role === 'user' ? 'text-right' : 'text-left'}>
+            <div className="inline-block max-w-[80%] rounded-xl border px-3 py-2 text-sm whitespace-pre-wrap">
+              {m.renderedContent}
             </div>
-          </div>
+          </article>
         ))}
-
-        {isLoading && (
-          <div className="flex justify-start">
-            <div className="bg-white border rounded-2xl rounded-bl-none p-3 shadow-sm flex items-center gap-1.5">
-              <span className="w-2 h-2 bg-blue-500 rounded-full animate-bounce" />
-              <span className="w-2 h-2 bg-blue-500 rounded-full animate-bounce [animation-delay:0.2s]" />
-              <span className="w-2 h-2 bg-blue-500 rounded-full animate-bounce [animation-delay:0.4s]" />
-            </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded text-red-700 text-xs flex justify-between items-center">
-            <span>Failed to generate response: {error.message}</span>
-            <button onClick={() => reload()} className="underline font-bold">
-              Retry
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Input Box */}
-      <form onSubmit={handleSubmit} className="p-3 border-t bg-white flex gap-2 items-center">
-        <input
-          type="text"
-          value={input}
-          onChange={handleInputChange}
-          placeholder="Ask a technical question..."
-          className="flex-1 border px-4 py-2.5 rounded-full text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-        />
-
-        {isLoading ? (
+        {!autoScroll && (
           <button
             type="button"
-            onClick={stop}
-            className="px-4 py-2 bg-red-600 text-white rounded-full text-xs font-bold hover:bg-red-700"
+            onClick={() => {
+              if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+              setAutoScroll(true);
+            }}
+            className="rounded border px-2 py-1 text-xs"
           >
+            Jump to latest
+          </button>
+        )}
+        {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSend();
+        }}
+        className="flex gap-2 border-t p-3"
+      >
+        <input
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          placeholder="Ask a question..."
+          className="flex-1 rounded-full border px-3 py-2 text-sm"
+        />
+        {isStreaming ? (
+          <button type="button" onClick={onStop} className="rounded-full bg-red-600 px-4 py-2 text-xs text-white">
             Stop
           </button>
         ) : (
-          <button
-            type="submit"
-            disabled={!input.trim()}
-            className="px-5 py-2 bg-blue-600 text-white rounded-full text-sm font-semibold hover:bg-blue-700 disabled:opacity-50"
-          >
+          <button type="submit" disabled={!draft.trim()} className="rounded-full bg-blue-600 px-4 py-2 text-xs text-white">
             Send
           </button>
         )}
       </form>
-    </div>
+    </section>
   );
 }
 ```
 
-*Expected Verification Output:*
 ```text
-Type prompt -> Optimistic append adds user message instantly.
-AI message streams tokens progressively.
-Clicking "Stop" aborts the stream via AbortController.
+Output:
+- User submits "Explain Fiber" -> optimistic user message + empty assistant bubble appear immediately.
+- Fake ChatStreamPort emits token deltas -> assistant bubble updates progressively.
+- Clicking "Stop" triggers AbortController.abort() -> stream halts and isStreaming flips to false.
 ```
 
 ---
 
-### Example 2: Streaming Markdown Renderer with Incomplete Syntax Recovery
+## 4. Common Anti-Patterns & Gotchas
 
-Using `react-markdown` and `remark-gfm` to format streaming markdown while gracefully handling unclosed code blocks and tables.
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Calling `fetch` or `useChat` inside `ui/`** | Couples presentational markup to transport protocols and breaks unit testing without network mocks. | Put streaming transport behind `api/ChatStreamPort` and orchestration in `model/`. |
+| **Exposing LLM keys in `VITE_` env vars** | Client bundles are public; anyone inspecting DevTools can exfiltrate API keys. | Proxy all LLM requests through an authenticated server route (`/api/chat`). |
+| **Parsing unclosed markdown fences raw** | Partial ````ts` blocks mid-stream cause parser layout flashes or broken DOM trees. | Run `normalizeIncompleteMarkdown` in `domain/` before passing text to `ui/`. |
+| **Hijacking user scroll on every token** | Unconditional `scrollTop = scrollHeight` snaps users back down while reading history. | Track near-bottom threshold (`< 60px`); pause auto-scroll when the user scrolls up. |
+| **Re-rendering the full list on every token** | Parsing markdown for 50 historical messages 30x/sec causes input keystroke lag. | Rely on React Compiler 1.0 / `React.memo` on message rows and virtualize long threads. |
+| **Omitting `stop()` / `AbortController`** | Runaway or hallucinating generations waste tokens and frustrate users. | Always wire an `AbortController` in `model/` and expose a "Stop" button in `ui/`. |
 
-```tsx
-// src/components/StreamingMarkdown.tsx
-import React, { memo } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+---
 
-export const StreamingMarkdown = memo(function StreamingMarkdown({ content }: { content: string }) {
-  // If content contains an unclosed code block, auto-append closing backticks
-  const normalizedContent = normalizeIncompleteMarkdown(content);
+## 5. React Internals: Beneath the Abstraction
 
-  return (
-    <div className="prose prose-sm max-w-none text-gray-800">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code({ node, inline, className, children, ...props }: any) {
-            return inline ? (
-              <code className="bg-gray-100 text-pink-600 px-1 py-0.5 rounded font-mono text-xs" {...props}>
-                {children}
-              </code>
-            ) : (
-              <pre className="bg-gray-900 text-gray-100 p-3 rounded-lg overflow-x-auto text-xs font-mono my-2">
-                <code {...props}>{children}</code>
-              </pre>
-            );
-          },
-        }}
-      >
-        {normalizedContent}
-      </ReactMarkdown>
-    </div>
-  );
-});
+When `ReadableStreamDefaultReader.read()` resolves in a microtask loop, each `setMessages` call schedules a Fiber update at normal priority. In React 19:
+- **Automatic Batching**: Multiple state updates (`setMessages`, `setIsStreaming(false)`) inside async stream callbacks batch into a single commit.
+- **Granular Reconciliation**: Because completed messages keep identical object references, React Compiler 1.0 (or `React.memo`) skips re-rendering older message subtrees and only diffs the active assistant node.
+- **Non-blocking Typing**: Wrapping heavy markdown AST parsing in `useTransition` or coalescing chunks per animation frame keeps `<input>` keystrokes responsive.
 
-// Helper to close dangling code fence blocks mid-stream
-function normalizeIncompleteMarkdown(text: string): string {
-  const backtickCount = (text.match(/```/g) || []).length;
-  // If odd number of triple-backticks, the block is currently open
-  if (backtickCount % 2 !== 0) {
-    return text + '\n```';
-  }
-  return text;
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Coalesce Token Renders**: At 100+ tokens/sec, accumulate deltas in a ref inside `model/` and flush to React state at ~30–60 ms intervals via `requestAnimationFrame`.
+- **Virtualize Long Histories**: Use `@tanstack/react-virtual` (v3.14+) with end-anchored scrolling when conversations exceed ~100 messages.
+- **Code-Split Syntax Highlighters**: Lazy-load heavy languages/grammars (`shiki` / `prism`) so the initial chat shell stays small.
+- **React Compiler 1.0**: Auto-memoizes props passed from `AiChatView` to individual `MessageBubbleView` rows without manual `useCallback` clutter.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Live Region Discipline**: Mark the message container `aria-live="polite"` and `aria-busy={isStreaming}`, but avoid `aria-live="assertive"`—assertive regions interrupt screen readers on every token.
+- **Button Focus Continuity**: When "Send" swaps to "Stop" during streaming, ensure keyboard focus does not drop to `document.body`; keep the submit/stop control in a consistent slot.
+- **Code Block Copy Buttons**: Provide explicit `aria-label="Copy code snippet"` and a polite status announcement (`Copied to clipboard`).
+- **Tool Approval Contrast**: Ensure `HumanInTheLoopConfirmation` actions meet WCAG 2.2 AA contrast and clearly distinguish destructive vs safe actions.
+
+---
+
+## 8. Testing & Verification Patterns
+
+1. **`domain/` Unit Test**: Verify `normalizeIncompleteMarkdown('```ts\nconst x = 1')` appends `\n\`\`\`` while balanced fences remain unchanged.
+2. **`model/` `renderHook` Test**: Inject `createFakeChatStreamPort(['Hello', ' world'])` into `useAiChatViewModel`, call `sendMessage()`, and assert `messages` converges to `'Hello world'`; test `stop()` aborts mid-stream.
+3. **`ui/` Props-Only Test**: Render `<AiChatView messages={...} draft="" isStreaming={false} ... />` with `@testing-library/react` (zero providers, zero network) and assert "Stop" appears when `isStreaming={true}`.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Async `ReadableStream` callbacks were **not** batched; multiple `setState` calls triggered extra renders. | Upgrade to React 18/19 for automatic batching across async stream readers. |
+| **React 18** | Automatic batching + `useTransition` enabled smooth typing during heavy markdown renders. | Wrap non-urgent AST parsing in `startTransition`. |
+| **React 19.x** | `useOptimistic` simplifies optimistic user message appends; React 19.2 `<Activity>` preserves draft/scroll state across chat tabs. | Replace manual `forwardRef` wrappers around chat inputs with plain `ref` props. |
+
+---
+
+## 10. Security & Hardening
+
+- **Never Enable Raw HTML in Markdown**: `react-markdown` escapes HTML by default; never add `rehype-raw` on untrusted LLM output without strict `DOMPurify` sanitization (prompt injection can emit `<img onerror=...>`).
+- **Validate Tool-Call Arguments**: Parse `toolInvocation.args` with Zod schemas in `domain/` before rendering Generative UI components.
+- **Human-in-the-Loop for Mutations**: Require explicit user confirmation (`ToolApprovalCardView`) before executing state-changing tools (emails, deletions, payments).
+- **Safe Link Rendering**: Restrict rendered markdown links to `https:`/`mailto:` and enforce `rel="noopener noreferrer"`.
+
+---
+
+## 11. Real-World Case Study
+
+An enterprise support copilot integrates with customer workspaces:
+- **`domain/`**: `CopilotMessageSchema`, `DeleteTicketArgsSchema`, `normalizeIncompleteMarkdown`.
+- **`api/`**: `CopilotStreamPort` backed by SSE `/api/copilot` with `AbortController` support.
+- **`state/`**: Zustand store holding UI preferences (`selectedPersona`, `isSidebarOpen`)—never duplicating streamed messages.
+- **`model/`**: `useCopilotViewModel` composing `CopilotStreamPort` + persona state + tool approval handlers.
+- **`ui/`**: `CopilotPanelView`, `StreamingMarkdownView`, and `ToolApprovalCardView`—100% presentational, tested in isolation with static props.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why is streaming essential for Generative AI user experiences?</summary>
+
+LLMs generate tokens sequentially, so full responses can take 10–20 seconds. Streaming via chunked HTTP or SSE drops Time-to-First-Token below 300 ms, giving immediate visual feedback instead of a frozen loading spinner.
+
+</details>
+
+<details>
+<summary>2. What is "Generative UI" in React AI applications?</summary>
+
+Generative UI is the pattern where an LLM invokes structured tools (e.g., `showWeatherWidget`, `confirmRefund`) and the frontend maps validated tool payloads to interactive React components rendered directly inside the chat stream.
+
+</details>
+
+<details>
+<summary>3. How do you handle incomplete markdown syntax mid-stream?</summary>
+
+A pure `domain/` helper (`normalizeIncompleteMarkdown`) counts triple-backtick fences and temporarily appends `\n\`\`\`` when the count is odd so the markdown parser renders a valid code block without crashing or flashing raw syntax.
+
+</details>
+
+<details>
+<summary>4. How do you prevent auto-scrolling from hijacking the user's viewport?</summary>
+
+Measure `scrollHeight - (scrollTop + clientHeight)`. If it is under a threshold (e.g., 60 px), auto-scroll stays enabled; if the user scrolls up to read history, pause auto-scroll and show a "Jump to latest" button.
+
+</details>
+
+<details>
+<summary>5. How does the `stop()` button abort an in-flight LLM stream?</summary>
+
+`model/` creates an `AbortController` per request and passes `controller.signal` to `fetch` / `ChatStreamPort`. Clicking "Stop" calls `controller.abort()`, closing the HTTP connection so the server halts token generation.
+
+</details>
+
+<details>
+<summary>6. Why must LLM API keys never be placed in `VITE_` client environment variables?</summary>
+
+Any `VITE_` variable is bundled into client JavaScript and visible in DevTools. Requests must be proxied through an authenticated backend endpoint (`/api/chat`).
+
+</details>
+
+<details>
+<summary>7. How do you prevent XSS when rendering LLM-generated markdown?</summary>
+
+Keep raw HTML disabled in `react-markdown` (default safe behavior), validate link protocols (`https:` only), and parse tool-call arguments with Zod before passing them to Generative UI components.
+
+</details>
+
+<details>
+<summary>8. How do you keep typing smooth while tokens stream at 100 tokens/sec?</summary>
+
+Separate `ui/` message rows with `React.memo` / React Compiler 1.0, coalesce token updates per animation frame in `model/`, and virtualize long message lists with `@tanstack/react-virtual`.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Balanced Code-Fence Normalizer</summary>
+
+Extend `normalizeIncompleteMarkdown` in `domain/` so it also closes an unclosed inline backtick (`\``) on the final line if odd.
+
+```ts
+export function normalizeInlineAndBlockMarkdown(text: string): string {
+  const withFence = (text.match(/```/g) ?? []).length % 2 !== 0 ? `${text}\n\`\`\`` : text;
+  const lastLine = withFence.split('\n').at(-1) ?? '';
+  const inlineTicks = (lastLine.replace(/```/g, '').match(/`/g) ?? []).length;
+  return inlineTicks % 2 !== 0 ? `${withFence}\`` : withFence;
 }
 ```
 
-*Expected Verification Output:*
-```text
-Receives partial token: "Here is code:\n```ts\nconst greeting = 'Hi'"
-Helper auto-appends closing ``` -> ReactMarkdown highlights code cleanly without syntax crash.
-```
+</details>
 
----
+<details>
+<summary>Exercise 2 (Easy): Props-Only Code Block with Copy Status</summary>
 
-### Example 3: Generative UI: Streaming Rich React Components from Tool Calls
-
-Moving beyond text. When the model invokes a tool (e.g. `showWeatherWidget`), React renders a live, interactive UI component inside the conversation!
+Build a `ui/` `CodeBlockView` component that copies `code` and announces `"Copied"` for 2 seconds.
 
 ```tsx
-// src/components/GenerativeUIChat.tsx
-import React from 'react';
-import { useChat } from 'ai/react';
+import { useState } from 'react';
 
-// An interactive client component rendered inside the AI message stream!
-function WeatherWidget({ city, temperature, condition }: { city: string; temperature: number; condition: string }) {
+export function CodeBlockView({ code, onCopy }: { code: string; onCopy: (text: string) => void }) {
+  const [copied, setCopied] = useState(false);
+
   return (
-    <div className="my-3 p-4 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl shadow-md max-w-sm">
-      <div className="flex justify-between items-center">
-        <div>
-          <h4 className="font-bold text-lg">{city}</h4>
-          <p className="text-xs text-blue-100 capitalize">{condition}</p>
-        </div>
-        <div className="text-3xl font-extrabold">{temperature}°F</div>
-      </div>
+    <div className="relative my-2 rounded bg-slate-900 p-3 text-xs text-slate-100">
       <button
-        onClick={() => alert(`Detailed 7-day forecast for ${city}`)}
-        className="mt-3 w-full py-1.5 bg-white/20 hover:bg-white/30 rounded text-xs font-semibold backdrop-blur"
+        type="button"
+        aria-label="Copy code snippet"
+        onClick={() => {
+          onCopy(code);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        }}
+        className="absolute top-2 right-2 rounded bg-slate-700 px-2 py-1"
       >
-        View Hourly Forecast
+        {copied ? 'Copied' : 'Copy'}
       </button>
-    </div>
-  );
-}
-
-export function GenerativeUIChat() {
-  const { messages } = useChat();
-
-  return (
-    <div className="space-y-4 p-4">
-      {messages.map((m) => (
-        <div key={m.id} className="p-3 border rounded bg-white">
-          <p className="text-sm">{m.content}</p>
-
-          {/* Inspect tool invocations in the message payload */}
-          {m.toolInvocations?.map((toolInvocation) => {
-            const { toolName, toolCallId, state } = toolInvocation;
-
-            if (toolName === 'showWeatherWidget' && state === 'result') {
-              const { result } = toolInvocation;
-              return (
-                <WeatherWidget
-                  key={toolCallId}
-                  city={result.city}
-                  temperature={result.temperature}
-                  condition={result.condition}
-                />
-              );
-            }
-
-            return (
-              <div key={toolCallId} className="text-xs text-gray-400 italic my-1">
-                Executing tool: {toolName}...
-              </div>
-            );
-          })}
-        </div>
-      ))}
+      <pre className="overflow-x-auto"><code>{code}</code></pre>
     </div>
   );
 }
 ```
 
-*Expected Verification Output:*
-```text
-User asks: "What is the weather in Seattle?"
-LLM responds with text + invokes showWeatherWidget.
-React replaces text tool call with full interactive WeatherWidget component.
-```
+</details>
 
----
+<details>
+<summary>Exercise 3 (Medium): `HumanInTheLoopConfirmationView` Component</summary>
 
-### Example 4: Intelligent Auto-Scroll with User Pause Detection
-
-If a user scrolls up to re-read earlier conversation, auto-scroll must NOT snap them back down against their will.
+Create a `ui/` approval card for mutating tool calls that displays `toolName`, formatted `args`, and emits `onApprove` / `onReject`.
 
 ```tsx
-// src/hooks/useSmartScroll.ts
-import { useRef, useEffect, useState } from 'react';
-
-export function useSmartScroll(dependency: any) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [isAtBottom, setIsAtBottom] = useState(true);
-
-  const handleScroll = () => {
-    if (!containerRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
-    // User is considered at bottom if within 60px of the edge
-    const nearBottom = scrollHeight - (scrollTop + clientHeight) < 60;
-    setIsAtBottom(nearBottom);
-  };
-
-  useEffect(() => {
-    if (isAtBottom && containerRef.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [dependency, isAtBottom]);
-
-  return { containerRef, handleScroll, isAtBottom };
-}
-```
-
-*Expected Verification Output:*
-```text
-Streaming tokens scroll view smoothly to bottom.
-User manually scrolls up by 100px:
-  - isAtBottom flips to false.
-  - Streaming continues without hijacking user scroll position!
-```
-
----
-
-### Example 5: Client-Side Tool Confirmation & Human-in-the-Loop
-
-Requiring explicit user confirmation in the UI before an AI agent executes a sensitive mutation (e.g. sending an email or deleting data).
-
-```tsx
-// src/components/HumanInTheLoopConfirmation.tsx
-import React from 'react';
-
-interface ToolConfirmationProps {
+export interface ToolApprovalProps {
   toolName: string;
-  args: Record<string, any>;
-  onConfirm: () => void;
+  args: Record<string, unknown>;
+  onApprove: () => void;
   onReject: () => void;
 }
 
-export function HumanInTheLoopConfirmation({ toolName, args, onConfirm, onReject }: ToolConfirmationProps) {
+export function ToolApprovalCardView({ toolName, args, onApprove, onReject }: ToolApprovalProps) {
   return (
-    <div className="my-3 p-4 border border-amber-300 bg-amber-50 rounded-xl shadow-sm text-amber-900">
-      <div className="flex items-center gap-2 mb-2 font-bold text-sm">
-        <span>⚠️ Action Requires Approval</span>
-      </div>
-      <p className="text-xs mb-3">
-        The assistant requested to execute <code>{toolName}</code> with parameters:
-      </p>
-      <pre className="p-2 bg-white border rounded text-xs font-mono mb-3 overflow-x-auto">
-        {JSON.stringify(args, null, 2)}
-      </pre>
+    <div role="region" aria-label={`Approval for ${toolName}`} className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs">
+      <p className="font-semibold">Approve action: <code>{toolName}</code>?</p>
+      <pre className="my-2 overflow-x-auto rounded bg-white p-2">{JSON.stringify(args, null, 2)}</pre>
       <div className="flex gap-2">
-        <button
-          onClick={onConfirm}
-          className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-xs font-semibold"
-        >
-          Approve & Execute
-        </button>
-        <button
-          onClick={onReject}
-          className="px-3 py-1 bg-white border border-gray-300 hover:bg-gray-100 text-gray-700 rounded text-xs font-semibold"
-        >
-          Reject Action
-        </button>
+        <button type="button" onClick={onApprove} className="rounded bg-amber-600 px-3 py-1 text-white">Approve</button>
+        <button type="button" onClick={onReject} className="rounded border px-3 py-1">Reject</button>
       </div>
     </div>
   );
 }
 ```
 
-*Expected Verification Output:*
-```text
-Agent calls deleteWorkspace({ id: 108 }).
-UI pauses execution; mounts confirmation dialog.
-User clicks "Approve": Frontend sends confirmation token back to stream.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Live Voice Dictation vs The Sealed Envelope
-
-- **Traditional REST Query** is a **sealed envelope**: You send a letter asking a question, wait in silence for 15 seconds, and receive a completed document.
-- **Generative AI Streaming** is **live real-time voice dictation**:
-  - The speaker begins speaking immediately (`Time-to-First-Token`).
-  - You transcribe words as they fall out of their mouth.
-  - If they mention a photograph, an assistant immediately projects a slide onto the screen (`Generative UI`).
-  - If you raise your hand and say *"Stop"*, they cease speaking in mid-sentence (`AbortController`).
-
----
-
-## Under the Hood / Internal Mechanics
-
-### The Vercel AI SDK Wire Protocol
-
-When streaming over HTTP, the Vercel AI SDK uses an efficient newline-delimited protocol:
-```text
-0:"Hello"
-0:" world"
-0:"! Let me check the weather."
-9:{"toolCallId":"call_123","toolName":"getWeather","args":{"city":"Denver"}}
-a:{"city":"Denver","temp":72}
-d:{"finishReason":"stop","usage":{"promptTokens":14,"completionTokens":28}}
-```
-- `0:`: Text token chunk
-- `9:`: Tool call initiation
-- `a:`: Tool call execution result
-- `d:`: Stream completion metadata & token usage counters
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Parsing Raw Streaming Markdown without Boundaries**| Unclosed backticks or tags cause markdown parser crashes or layout flash. | Sanitize stream and automatically close dangling code blocks mid-stream. |
-| **Hijacking User Scroll during Streaming** | Snapping to bottom when user scrolled up to read creates frustrating UI. | Implement threshold detection; only auto-scroll if user is already at the bottom. |
-| **Omitting the `stop()` Handler** | Users cannot cancel runaway or expensive model generations. | Bind a "Stop" button directly to the `stop` callback returned by `useChat`. |
-| **Directly Storing API Keys on Client** | Exposing OpenAI or Anthropic keys in React client code leads to immediate key theft. | Always proxy AI requests through your backend API route (`/api/chat`). |
-| **Re-rendering the Entire Chat List on Every Token**| Dispatching full list renders 30 times/sec causes input keystroke lag. | Memoize individual message components using `React.memo`. |
-| **Unbounded Message History in Memory** | Chats with hundreds of messages consume significant DOM memory. | Virtualize long message histories using TanStack Virtual. |
-
----
-
-## Performance & Optimization
-
-### Throttled Markdown Re-renders
-
-Parsing markdown is CPU-intensive. When receiving 100 tokens per second:
-- Accumulate incoming tokens in a local ref.
-- Throttle `ReactMarkdown` updates to 30ms or 60ms intervals using `requestAnimationFrame`, reducing AST parsing load by 70%.
-
----
-
-## Edge Cases & Debugging
-
-### Network Drops Mid-Stream
-- **Symptom**: Streaming halts with an incomplete sentence, and `isLoading` hangs forever.
-- **Root Cause**: The TCP connection dropped without an explicit `[DONE]` signal.
-- **Remedy**: Configure `networkTimeoutSeconds` and handle stream errors with a user-facing "Retry from last point" action.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **Vercel AI SDK (`ai`)**: The dominant framework for streaming and Generative UI in React and Next.js.
-- **LangChain.js**: Heavy orchestration framework for complex agent graphs and vector memory.
-- **CopilotKit**: Turnkey React components for in-app AI copilots and sidebars.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Copy Code Block to Clipboard Button</strong></summary>
-
-**Challenge**: Enhance the code block renderer to include a "Copy Code" button that displays a temporary "Copied!" checkmark.
-
-```tsx
-import React, { useState } from 'react';
-
-export function CodeBlockWithCopy({ code }: { code: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  return (
-    <div className="relative group my-2">
-      <button
-        onClick={handleCopy}
-        className="absolute top-2 right-2 text-xs bg-gray-800 text-gray-300 hover:text-white px-2 py-1 rounded"
-      >
-        {copied ? '✓ Copied' : 'Copy'}
-      </button>
-      <pre className="p-3 bg-gray-900 text-gray-100 rounded text-xs font-mono overflow-x-auto">
-        <code>{code}</code>
-      </pre>
-    </div>
-  );
-}
-```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Custom System Prompt Selector</strong></summary>
+<summary>Exercise 4 (Medium): Frame-Coalesced Stream Buffer in `model/`</summary>
 
-**Challenge**: Pass a dynamic system prompt from a dropdown selector into `useChat` request body.
+Write a helper that buffers incoming text deltas and flushes them to React state at most once per `requestAnimationFrame` tick.
 
-```tsx
-const [persona, setPersona] = useState('technical');
-const { messages, input, handleSubmit } = useChat({
-  body: { persona }, // Injected into POST /api/chat body
+```ts
+export function createRafTokenFlusher(onFlush: (bufferedText: string) => void) {
+  let buffer = '';
+  let rafId: number | null = null;
+
+  return {
+    push(delta: string) {
+      buffer += delta;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          const chunk = buffer;
+          buffer = '';
+          rafId = null;
+          onFlush(chunk);
+        });
+      }
+    },
+    cancel() {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      buffer = '';
+      rafId = null;
+    },
+  };
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Vitest `renderHook` Abort Test</summary>
+
+Write a Vitest test verifying `useAiChatViewModel` halts token accumulation when `stop()` is called mid-stream.
+
+```ts
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { createFakeChatStreamPort } from './api/chatStreamPort';
+import { useAiChatViewModel } from './model/useAiChatViewModel';
+
+describe('useAiChatViewModel', () => {
+  it('aborts streaming when stop() is called', async () => {
+    const port = createFakeChatStreamPort(['one ', 'two ', 'three ', 'four']);
+    const { result } = renderHook(() => useAiChatViewModel(port));
+
+    act(() => result.current.setDraft('Hi'));
+    const pending = act(async () => {
+      const p = result.current.sendMessage();
+      result.current.stop();
+      await p;
+    });
+    await pending;
+
+    expect(result.current.isStreaming).toBe(false);
+  });
 });
 ```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): NDJSON `ReadableStream` Adapter</summary>
+
+Implement a real `fetch`-based `ChatStreamPort` in `api/` that decodes `0:"..."` text lines via `TextDecoder` and propagates `AbortSignal`.
+
+```ts
+import type { ChatStreamPort } from './chatStreamPort';
+
+export function createFetchChatStreamPort(endpoint = '/api/chat'): ChatStreamPort {
+  return {
+    async streamReply(history, signal, onChunk) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: history }),
+        signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let leftover = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const lines = (leftover + decoder.decode(value, { stream: true })).split('\n');
+        leftover = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.startsWith('0:')) onChunk({ type: 'text-delta', delta: JSON.parse(line.slice(2)) });
+        }
+      }
+      onChunk({ type: 'done' });
+    },
+  };
+}
+```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. Why is streaming essential for Generative AI user experiences?</strong></summary>
-
-Large Language Models generate text sequentially token-by-token. Generating a 500-word response can take 10 to 20 seconds. If an application waits for the entire response before rendering, the user stares at a blank screen and assumes the app has crashed. Streaming lowers the Time-to-First-Token (TTFT) to under 300ms, providing continuous visual feedback that matches human reading speeds.
-</details>
-
-<details>
-<summary><strong>2. What is "Generative UI" in the context of React AI applications?</strong></summary>
-
-Generative UI is an architectural pattern where an AI model does not merely return static markdown text, but executes tools that instruct the frontend to stream and mount rich, interactive React components (such as flight booking widgets, interactive charts, checkout buttons, or date pickers) directly inside the conversation stream.
-</details>
-
-<details>
-<summary><strong>3. How does the Vercel AI SDK handle streaming under the hood?</strong></summary>
-
-The SDK utilizes standard HTTP chunked transfer encoding (`Transfer-Encoding: chunked`) and `ReadableStream`. The server streams newline-delimited chunks using a lightweight protocol. The client hook `useChat` consumes the stream via a `TextDecoder` and `ReadableStreamDefaultReader`, updating an immutable messages array that triggers granular React renders.
-</details>
-
-<details>
-<summary><strong>4. How do you prevent auto-scrolling from hijacking the user's viewport during a fast stream?</strong></summary>
-
-You track the user's scroll position relative to the scroll container's total height (`scrollHeight - scrollTop - clientHeight`). If the user is near the bottom (e.g. within 50px), the application continues auto-scrolling. If the user intentionally scrolls up to inspect previous messages, you set a flag (`isAtBottom = false`) that pauses auto-scrolling until the user manually scrolls back to the bottom.
-</details>
-
-<details>
-<summary><strong>5. How do you handle incomplete markdown syntax (like code blocks) during streaming?</strong></summary>
-
-Because tokens arrive unpredictably, markdown fences (e.g. ````ts\nconst x = 1`) may be unclosed for several seconds. To prevent markdown parsing glitches, developers implement a pre-processing normalization function that counts open triple-backticks and dynamically appends closing backticks (`\n```) before passing the string to the markdown parser.
-</details>
-
-<details>
-<summary><strong>6. Why should LLM API keys never be stored directly in client-side React code?</strong></summary>
-
-Any API key embedded in a client bundle (even with `VITE_` env vars) is completely readable by anyone opening browser Developer Tools. Attackers can exfiltrate your API key and rack up thousands of dollars in unauthorized compute billing. All AI requests must be proxied through an authenticated server endpoint (`/api/chat`).
-</details>
-
-<details>
-<summary><strong>7. How does the `stop()` function work in `useChat`?</strong></summary>
-
-When a user clicks "Stop", the `useChat` hook calls `.abort()` on the underlying `AbortController` linked to the active `fetch` request. The browser immediately closes the HTTP TCP socket, and the server receives an abort signal, halting further LLM token generation and saving server costs.
-</details>
-
-<details>
-<summary><strong>8. What is the role of Tool Calling (Function Calling) in modern AI chat architectures?</strong></summary>
-
-Tool calling allows an LLM to recognize when it needs external data or actions. Instead of guessing, the model returns a structured JSON object specifying a function name and arguments (e.g. `{ name: 'checkFlight', args: { flightNumber: 'UA102' } }`). The application executes the function (either on client or server) and feeds the result back into the model to produce accurate, real-time responses.
-</details>
-
----
-
-## References & Further Reading
-
-- [Vercel AI SDK Documentation](https://sdk.vercel.ai/docs)
-- [React Markdown Documentation](https://github.com/remarkjs/react-markdown)
-- [OpenAI Tool Calling Guide](https://platform.openai.com/docs/guides/function-calling)
-- [Vercel: Generative UI Concept](https://vercel.com/blog/ai-sdk-3-generative-ui)
-- [Anthropic: Streaming Messages API Guide](https://docs.anthropic.com/en/api/messages-streaming)
+**Navigation:** [← Previous: 09 — Real-Time Collaboration with CRDTs & Yjs](./09-realtime-collaboration-crdt-yjs.md) | [Module Index](./README.md) | [Next: 11 — 3D Graphics & WebGL with React Three Fiber →](./11-canvas-three-fiber-overview.md)

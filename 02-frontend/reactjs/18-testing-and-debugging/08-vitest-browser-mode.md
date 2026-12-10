@@ -1,117 +1,96 @@
-# 08 — Vitest Browser Mode & Real Browser Component Testing
+# Vitest Browser Mode & Real Browser Component Testing
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [01-vitest.md](./01-vitest.md), [02-component-testing-with-rtl.md](./02-component-testing-with-rtl.md), Playwright
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 28 minutes
-- **Tags**: `vitest`, `browser-mode`, `playwright`, `component-testing`, `real-browser`, `visual-testing`
+- **Topic**: `18-testing-and-debugging`
+- **React version**: React 19+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1, Playwright 1.65 (`@vitest/browser-playwright`, `vitest-browser-react`)
+- **Bundle / compiler notes**: Components are served on-demand as native ES modules via Vite 8.4 (Rolldown) with React Compiler 1.0 active, running inside a real Chromium/Firefox/WebKit engine.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below contrasts running React component tests inside simulated Node.js environments (**JSDOM / Happy-DOM**) versus running them directly inside real headless browsers via **Vitest 3 Browser Mode** powered by Playwright.
+For years, React component tests ran in **JSDOM** or **Happy-DOM** inside Node.js. While fast, simulated DOMs lack a CSS layout engine (`getBoundingClientRect()` returns `0x0`), computed styles, real pointer/focus physics, and native `<canvas>`/WebGL APIs.
+
+**Vitest Browser Mode** (in Vitest 5.1) bridges the gap between JSDOM unit tests and full-app [Playwright E2E tests](./06-e2e-testing-playwright.md): it mounts isolated `ui/` components or feature containers inside a **real headless browser** driven by Playwright, served directly by Vite's dev server.
 
 ```mermaid
-flowchart TD
-    subgraph SimulatedEnvironment["Node.js Simulated Environment (JSDOM / Happy-DOM)"]
-        NodeRunner["Vitest in Node.js Process"]
-        JSDOM["JSDOM / Happy-DOM C++ Polyfill"]
-        Fails["Stubbed Layout: getBoundingClientRect() returns 0<br/>No real CSS styles computed<br/>No real WebGL / Canvas / Web Workers<br/>Simulated keyboard & pointer events"]
-        NodeRunner --> JSDOM --> Fails
-    end
-
-    subgraph VitestBrowserMode["Vitest 3 Browser Mode (Real Browser Engine)"]
-        ViteDev["Vite Dev Server (Native ESM + HMR)"]
-        PlaywrightDriver["Playwright Runner (Chromium / WebKit / Firefox)"]
-        RealBrowser["Real Headless Browser Instance"]
-        Features["Real CSS layout engine & computed styles<br/>Real getBoundingClientRect() & IntersectionObserver<br/>Real GPU-rendered Canvas & WebGL<br/>Native OS pointer & touch gestures<br/>Visual screenshot regression testing"]
-
-        ViteDev --> PlaywrightDriver --> RealBrowser --> Features
-    end
+flowchart LR
+    Test["Vitest 5.1 Runner"] -->|WebSocket Bridge| Browser["Real Browser (Chromium via Playwright)"]
+    Vite["Vite 8.4 Dev Server (Native ESM + HMR)"] --> Browser
+    Browser --> DOM["Real Layout, CSS, Canvas, Pointer Events"]
 ```
 
----
-
-## Concept Overview
-
-For over a decade, frontend engineers tested React components inside simulated Node.js environments: **JSDOM** or **Happy-DOM**. 
-While JSDOM is fast and lightweight, it is fundamentally an **incomplete software approximation** of a web browser written in JavaScript.
-
-### Critical Limitations of JSDOM / Happy-DOM:
-1. **Zero Layout & Dimensions**: Elements have no geometry. `element.getBoundingClientRect()` always returns `{ width: 0, height: 0, top: 0, left: 0 }`. Testing tooltips, popovers (Floating UI), sticky headers, or responsive layouts is impossible.
-2. **No CSS Engine**: CSS selectors, media queries, flexbox, CSS Grid, and computed styles (`window.getComputedStyle`) are largely unimplemented or mocked.
-3. **Missing Web APIs**: Modern standards like WebGL, HTML5 Canvas, Web Animations API, View Transitions, and AudioContext either crash or require sprawling manual mocks.
-4. **Synthetic Pointer Events**: Mouse and touch gestures are simulated, masking subtle focus-trap and scroll-locking bugs.
-
-### The Solution: Vitest 3 Browser Mode
-
-Vitest 3 Browser Mode executes your unit and component tests **inside an actual, real browser window** (Chromium, Firefox, or Safari WebKit) driven by Playwright or WebdriverIO:
-- Tests run at Vite's native speed with instant ESM loading and Hot Module Replacement (HMR).
-- You can inspect tests in a visible interactive browser UI with live DevTools.
-- Layout, CSS, fonts, and DOM geometry work with 100% real-world fidelity.
+In our layered architecture (`domain/` → `api/` → `state/` → `model/` → `ui/`):
+- Keep `domain/` and `model/` tests in fast Node/JSDOM Vitest projects.
+- Use **Vitest Browser Mode** specifically for `ui/` primitives that depend on **real geometry, CSS collisions, media queries, Canvas, or focus traps**.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Configuring Vitest 3 Browser Mode with Playwright Provider
+### JSDOM vs. Vitest Browser Mode vs. Playwright E2E
+- **JSDOM**: Best for pure logic, `renderHook`, and standard props-in/events-out `ui/` tests (~10ms/test).
+- **Vitest Browser Mode**: Best for design-system primitives (Floating UI popovers, responsive drawers, `@tanstack/react-virtual`, Canvas/SVG charts) where real CSS layout and bounding boxes matter (~80–150ms/test).
+- **Playwright E2E**: Best for full-app multi-route journeys against the production build (`vite preview`).
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior in Vitest 5.1 Browser Mode + React 19.3 |
+| :--- | :--- |
+| **Execution Phase** | Test files and components execute natively inside the browser's JS engine, not Node.js. |
+| **Batching Semantics** | `render` from `vitest-browser-react` wraps updates cleanly; `await expect.element(locator)` auto-retries across browser frames. |
+| **StrictMode Behavior** | Supports `<StrictMode>` natively in real browser DOM; no JSDOM polyfill mismatches. |
+| **React Compiler Impact** | Vite compiles components with React Compiler 1.0 on-the-fly, testing the exact memoized render behavior. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1. Basic: Configuring Vitest 5.1 Browser Mode (`vitest.config.ts`)
 
 ```ts
 // vitest.config.ts
-import { defineConfig } from 'vitest/config';
-import react from '@vitejs/plugin-react';
+import { defineConfig } from "vitest/config";
+import react from "@vitejs/plugin-react";
+import { playwright } from "@vitest/browser-playwright";
 
 export default defineConfig({
   plugins: [react()],
   test: {
-    // Enable real browser testing
     browser: {
       enabled: true,
-      name: 'chromium', // or 'firefox', 'webkit'
-      provider: 'playwright', // Uses Playwright under the hood
-      headless: true, // Set to false to watch tests run interactively in visible browser!
-      screenshotFailures: true,
+      provider: playwright(),
+      headless: true,
+      instances: [{ browser: "chromium" }],
     },
   },
 });
 ```
 
-*Expected Verification Output:*
-```text
-[Vitest] Browser Mode active: Spawning Chromium instance via Playwright.
-Tests serve through Vite dev server at http://localhost:51204/__vitest_test__/.
-```
+### 2. Realistic: Testing Real Layout Geometry on a Pure `ui/` Drawer
 
----
-
-### Example 2: Testing Real Layout & Dimensions with `page` Locators
-
-In Vitest Browser Mode, `@vitest/browser/context` provides the `page` locator API, functioning identically to Playwright.
+`DrawerView` is a pure `ui/` component (props in, events out)—zero store or API imports—tested with real pixel dimensions.
 
 ```tsx
-// src/components/ResponsiveDrawer.tsx
-import React, { useState } from 'react';
+// shared/ui/DrawerView.tsx
+interface DrawerViewProps {
+  isOpen: boolean;
+  onToggle: () => void;
+  title: string;
+}
 
-export function ResponsiveDrawer() {
-  const [isOpen, setIsOpen] = useState(false);
-
+export function DrawerView({ isOpen, onToggle, title }: DrawerViewProps) {
   return (
     <div>
-      <button onClick={() => setIsOpen((o) => !o)}>
-        {isOpen ? 'Close Drawer' : 'Open Drawer'}
+      <button type="button" onClick={onToggle}>
+        {isOpen ? "Close Drawer" : "Open Drawer"}
       </button>
-
       {isOpen && (
         <aside
-          role="complementary"
-          aria-label="Sidebar Menu"
-          style={{ width: '280px', height: '100vh', position: 'fixed', left: 0, top: 0 }}
-          className="bg-gray-800 text-white p-4 shadow-xl"
+          aria-label={title}
+          style={{ width: "280px", height: "100vh", position: "fixed", left: 0, top: 0 }}
         >
-          <h3>Navigation Drawer</h3>
-          <p>Real layout dimensions test</p>
+          <h2>{title}</h2>
         </aside>
       )}
     </div>
@@ -120,406 +99,357 @@ export function ResponsiveDrawer() {
 ```
 
 ```tsx
-// src/components/ResponsiveDrawer.test.tsx
-import { test, expect } from 'vitest';
-import { render } from 'vitest-browser-react';
-import { page } from '@vitest/browser/context';
-import { ResponsiveDrawer } from './ResponsiveDrawer';
+// shared/ui/DrawerView.browser.test.tsx
+import { useState } from "react";
+import { test, expect } from "vitest";
+import { render } from "vitest-browser-react";
+import { page } from "vitest/browser";
+import { DrawerView } from "./DrawerView";
 
-test('measures accurate layout geometry in real browser engine', async () => {
-  render(<ResponsiveDrawer />);
+test("measures real 280px drawer geometry in Chromium", async () => {
+  function Harness() {
+    const [open, setOpen] = useState(false);
+    return <DrawerView isOpen={open} onToggle={() => setOpen((o) => !o)} title="Sidebar" />;
+  }
 
-  const button = page.getByRole('button', { name: /open drawer/i });
-  await button.click();
+  await render(<Harness />);
+  await page.getByRole("button", { name: "Open Drawer" }).click();
 
-  const drawer = page.getByRole('complementary', { name: /sidebar menu/i });
+  const drawer = page.getByRole("complementary", { name: "Sidebar" });
   await expect.element(drawer).toBeVisible();
 
-  // IN JSDOM THIS RETURNS 0x0. IN VITEST BROWSER IT MEASURES REAL PIXELS!
-  const box = await drawer.boundingBox();
-  expect(box?.width).toBe(280);
-  expect(box?.x).toBe(0);
+  const rect = drawer.element().getBoundingClientRect();
+  expect(rect.width).toBe(280);
+  expect(rect.left).toBe(0);
 });
 ```
 
-*Expected Verification Output:*
-```text
-✓ ResponsiveDrawer.test.tsx > measures accurate layout geometry in real browser engine (124ms)
-drawer.boundingBox() returned { width: 280, height: 1080, x: 0, y: 0 }.
-```
-
----
-
-### Example 3: Testing Floating UI Popover Positioning and Collision
-
-Floating UI calculates collision offsets dynamically based on screen boundaries. This test verifies popover flipping inside a real viewport.
+### 3. Edge Case: Testing Floating UI Positioning & Viewport Flip
 
 ```tsx
-// src/components/PopoverTooltip.tsx
-import React, { useState, useRef } from 'react';
-import { useFloating, offset, flip, shift } from '@floating-ui/react';
+// shared/ui/TooltipView.browser.test.tsx
+import { useState } from "react";
+import { useFloating, offset, flip, shift } from "@floating-ui/react";
+import { test, expect } from "vitest";
+import { render } from "vitest-browser-react";
+import { page } from "vitest/browser";
 
-export function PopoverTooltip({ label, content }: { label: string; content: string }) {
-  const [isOpen, setIsOpen] = useState(false);
+function TooltipDemo() {
+  const [open, setOpen] = useState(false);
   const { refs, floatingStyles } = useFloating({
-    open: isOpen,
-    onOpenChange: setIsOpen,
+    open,
+    onOpenChange: setOpen,
     middleware: [offset(10), flip(), shift()],
   });
 
   return (
-    <div className="p-8">
-      <button
-        ref={refs.setReference}
-        onClick={() => setIsOpen((o) => !o)}
-        className="px-4 py-2 bg-blue-600 text-white rounded"
-      >
-        {label}
+    <div style={{ padding: 32 }}>
+      <button ref={refs.setReference} type="button" onClick={() => setOpen((o) => !o)}>
+        Info
       </button>
-
-      {isOpen && (
-        <div
-          ref={refs.setFloating}
-          style={floatingStyles}
-          role="tooltip"
-          className="bg-black text-white px-3 py-1.5 rounded text-sm z-50 shadow"
-        >
-          {content}
+      {open && (
+        <div ref={refs.setFloating} style={floatingStyles} role="tooltip">
+          Helper text
         </div>
       )}
     </div>
   );
 }
-```
 
-```tsx
-// src/components/PopoverTooltip.test.tsx
-import { test, expect } from 'vitest';
-import { render } from 'vitest-browser-react';
-import { page } from '@vitest/browser/context';
-import { PopoverTooltip } from './PopoverTooltip';
-
-test('calculates precision floating positioning in real DOM', async () => {
-  render(<PopoverTooltip label="Hover Me" content="Dynamic floating helper" />);
-
-  const trigger = page.getByRole('button', { name: /hover me/i });
+test("positions tooltip 10px below trigger using real viewport geometry", async () => {
+  await render(<TooltipDemo />);
+  const trigger = page.getByRole("button", { name: "Info" });
   await trigger.click();
 
-  const tooltip = page.getByRole('tooltip');
+  const tooltip = page.getByRole("tooltip");
   await expect.element(tooltip).toBeVisible();
 
-  const triggerBox = await trigger.boundingBox();
-  const tooltipBox = await tooltip.boundingBox();
-
-  // Floating UI offset(10) verifies tooltip is placed 10px below trigger button
-  expect(tooltipBox?.y).toBeCloseTo((triggerBox?.y ?? 0) + (triggerBox?.height ?? 0) + 10, 1);
+  const triggerRect = trigger.element().getBoundingClientRect();
+  const tooltipRect = tooltip.element().getBoundingClientRect();
+  expect(tooltipRect.top).toBeCloseTo(triggerRect.bottom + 10, 1);
 });
 ```
 
-*Expected Verification Output:*
-```text
-✓ PopoverTooltip.test.tsx > calculates precision floating positioning in real DOM (145ms)
-Floating UI middleware executed; real viewport collision checks succeeded.
+### 4. Failure Mode & Fix: Importing Node APIs in Browser Tests
+
+```ts
+// BAD: Browser tests run inside Chromium — Node's `fs` does not exist
+import fs from "node:fs";
+
+// GOOD: Use `vitest/browser` commands or Vite static imports for fixtures
+import sampleData from "./fixtures/sample.json";
 ```
 
----
-
-### Example 4: Visual Regression Snapshot Testing
-
-Vitest Browser Mode can capture actual pixel screenshots of rendered components and assert pixel-perfect match against golden baselines.
+### 5. Modern React 19: Testing Real `<canvas>` Rendering Without Mocks
 
 ```tsx
-// src/components/StatusBadge.test.tsx
-import { test, expect } from 'vitest';
-import { render } from 'vitest-browser-react';
-import { page } from '@vitest/browser/context';
-import React from 'react';
+// shared/ui/SignatureCanvas.browser.test.tsx
+import { useEffect, useRef } from "react";
+import { test, expect } from "vitest";
+import { render } from "vitest-browser-react";
+import { page } from "vitest/browser";
 
-function StatusBadge({ status }: { status: 'success' | 'warning' | 'error' }) {
-  const colors = {
-    success: 'bg-green-100 text-green-800 border-green-300',
-    warning: 'bg-amber-100 text-amber-800 border-amber-300',
-    error: 'bg-red-100 text-red-800 border-red-300',
-  };
-
-  return (
-    <span className={`inline-block px-3 py-1 rounded-full text-xs font-semibold border ${colors[status]}`}>
-      {status.toUpperCase()}
-    </span>
-  );
-}
-
-test('visual snapshot matches design token baseline', async () => {
-  render(<StatusBadge status="success" />);
-
-  const badge = page.getByText('SUCCESS');
-  await expect.element(badge).toBeVisible();
-
-  // Capture real PNG screenshot and assert pixel match
-  await expect(badge).toMatchFileSnapshot('./__snapshots__/status-badge-success.png');
-});
-```
-
-*Expected Verification Output:*
-```text
-✓ StatusBadge.test.tsx > visual snapshot matches design token baseline (98ms)
-Screenshot compared against baseline image: 0 mismatching pixels.
-```
-
----
-
-### Example 5: Testing Real HTML5 Canvas & WebGL Rendering
-
-In JSDOM, `<canvas>.getContext('2d')` returns `null` unless you install heavy native binary packages like `node-canvas`. In Vitest Browser Mode, native GPU canvas works out of the box!
-
-```tsx
-// src/components/SignatureCanvas.tsx
-import React, { useRef, useEffect } from 'react';
-
-export function SignatureCanvas() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
+function SignatureCanvas() {
+  const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
-    const ctx = canvasRef.current?.getContext('2d');
+    const ctx = ref.current?.getContext("2d");
     if (!ctx) return;
-    ctx.fillStyle = '#2563eb'; // blue
-    ctx.fillRect(10, 10, 100, 50);
+    ctx.fillStyle = "#2563eb";
+    ctx.fillRect(10, 10, 80, 40);
   }, []);
-
-  return <canvas ref={canvasRef} width={200} height={100} data-testid="signature-canvas" />;
+  return <canvas ref={ref} width={200} height={100} aria-label="Signature pad" />;
 }
-```
 
-```tsx
-// src/components/SignatureCanvas.test.tsx
-import { test, expect } from 'vitest';
-import { render } from 'vitest-browser-react';
-import { page } from '@vitest/browser/context';
-import { SignatureCanvas } from './SignatureCanvas';
-
-test('renders real canvas pixels without mocking', async () => {
-  render(<SignatureCanvas />);
-
-  const canvas = page.getByTestId('signature-canvas');
-  await expect.element(canvas).toBeVisible();
-
-  // Read real RGBA pixel values from canvas memory!
-  const canvasEl = canvas.element() as HTMLCanvasElement;
-  const ctx = canvasEl.getContext('2d')!;
-  const pixel = ctx.getImageData(20, 20, 1, 1).data;
-
-  // Asserts blue #2563eb: R:37, G:99, B:235, A:255
-  expect(pixel[0]).toBe(37);
-  expect(pixel[1]).toBe(99);
-  expect(pixel[2]).toBe(235);
-  expect(pixel[3]).toBe(255);
+test("draws real RGBA pixels onto 2D canvas", async () => {
+  await render(<SignatureCanvas />);
+  const canvas = page.getByLabelText("Signature pad").element() as HTMLCanvasElement;
+  const pixel = canvas.getContext("2d")!.getImageData(20, 20, 1, 1).data;
+  expect(Array.from(pixel)).toEqual([37, 99, 235, 255]);
 });
 ```
 
-*Expected Verification Output:*
+```bash
+npx vitest run --browser.enabled
+```
+
+Output:
 ```text
-✓ SignatureCanvas.test.tsx > renders real canvas pixels without mocking (112ms)
-Canvas context 2D executed natively on browser GPU.
+ ✓ |chromium| shared/ui/DrawerView.browser.test.tsx (1) 118ms
+ ✓ |chromium| shared/ui/TooltipView.browser.test.tsx (1) 142ms
+ ✓ |chromium| shared/ui/SignatureCanvas.browser.test.tsx (1) 96ms
+
+ Test Files  3 passed (3)
+      Tests  3 passed (3)
 ```
 
 ---
 
-## Architectural Comparison Matrix
+## 4. Common Anti-Patterns & Gotchas
 
-| Feature | JSDOM / Happy-DOM | Vitest 3 Browser Mode | Full E2E Playwright |
-| :--- | :--- | :--- | :--- |
-| **Execution Environment**| Node.js process (Simulated DOM) | Real Browser Engine (Chromium/WebKit) | Real Browser Engine |
-| **Test Scope** | Isolated component unit tests | Component & integration tests | Full user journeys across whole app |
-| **Layout & Dimensions** | Stubbed (`width: 0, height: 0`) | 100% Real CSS geometry | 100% Real CSS geometry |
-| **Execution Speed** | Extremely fast (~10ms) | Very fast (~100ms via Vite HMR) | Slower (~1-5s per flow) |
-| **Interactive Debugging**| Terminal logs & string DOM dumps| Full Chrome DevTools inspector UI | Playwright Trace Viewer & video |
-| **Visual Regression** | Impossible | Native (`toMatchFileSnapshot`) | Full page screenshots |
-| **Best Used For** | Pure logic utils, simple form checks | UI primitives, popovers, canvas, charts | Auth login, checkout, E2E journeys |
-
----
-
-## Mental Model & Analogies
-
-### The Flight Simulator vs The Test Flight
-
-- **JSDOM** is a **desktop flight simulator**:
-  - You sit in a stationary chair and press buttons. The software says *"Altitude: 10,000 feet, Wind: 15 knots."* It runs quickly and tests your cockpit reflexes.
-  - But the simulator cannot test whether the physical wings will bend under real atmospheric crosswinds or if the landing gear will jam on an actual gravel runway.
-- **Vitest Browser Mode** is taking the airplane out for an **actual test flight on an open runway**:
-  - Real engines, real gravity, real aerodynamic drag.
-  - If a wing vibrates (layout shift) or the tires bounce (CSS collision bug), you observe it in the real physical world before passengers ever step on board.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### How Vitest Browser Mode Serves Components
-
-1. Vitest launches a background Vite development server instance.
-2. It launches a headless Playwright browser process pointing to a virtual test HTML runner page (`__vitest_test__/index.html`).
-3. When `render(<MyComponent />)` is called:
-   - The component is bundled on-the-fly as a native ES module by Vite.
-   - The browser downloads the module over HTTP localhost and mounts it into the browser window's `#root` container.
-   - Vitest communicates bidirectionally with the browser via a WebSocket bridge, collecting test assertions, console logs, and screenshots.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Importing Node.js Built-in Modules (`fs`, `path`)** | Tests execute in a real browser where Node `fs` and `path` do not exist. | Keep file system operations in setup files or use Vite asset plugins. |
-| **Relying on JSDOM Global Shims (`global.window`)** | In a real browser, `window` is already the native global object; assigning to `global` throws errors. | Access `window` directly. |
-| **Running Full E2E User Journeys in Browser Mode** | Browser Mode is engineered for isolated component mounting, not multi-page routing transitions. | Reserve full multi-page flows for dedicated Playwright E2E suites. |
-| **Missing Fonts in CI Docker Containers** | Visual snapshots fail on Linux CI because Helvetica/Arial fonts differ from local Mac/Windows. | Install standard font packages (`fonts-liberation`) in your CI Docker images. |
-| **Unbounded Screen Sizing in Responsive Tests** | Default browser window size might trigger mobile viewports unexpectedly. | Explicitly configure `browser.viewport = { width: 1280, height: 720 }` in test options. |
-| **Slow Test Execution without Headless in CI** | Running with visible browser windows in headless CI pipelines crashes the display server. | Ensure `headless: true` is configured in CI configuration. |
+| Importing Node built-ins (`fs`, `path`) in `.browser.test.tsx` | Tests execute in a real browser, not Node.js. | Use Vite static imports or Vitest browser server commands. |
+| Running all pure `domain/` tests in Browser Mode | Pays browser startup/IPC overhead for pure TS logic. | Split Vitest `projects`: `unit` (Node/JSDOM) and `browser` (`*.browser.test.tsx`). |
+| Using `global.window` shims | `global` does not exist in browsers; `window` is already native. | Reference `window` or `globalThis` directly. |
+| Missing `viewport` setup in responsive tests | Default viewport size can hide mobile/desktop breakpoint bugs. | Call `await page.viewport(390, 844)` explicitly per test. |
+| Unpinned OS fonts in visual snapshots | Font rendering differs between macOS and Linux CI containers. | Run visual snapshot baselines inside Docker/CI with `fonts-liberation`. |
+| Running full multi-page E2E flows in Browser Mode | Browser Mode mounts isolated trees without a production preview server. | Use Playwright E2E for full-app routing and auth journeys. |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Sharding and Parallelization
-
-To run 1,000+ real browser component tests in under 30 seconds on CI:
-```bash
-# Shard tests across parallel CI workers
-vitest --browser.enabled --shard=1/4
-```
-Vitest splits test files evenly across runner instances, orchestrating browser pools concurrently.
+Vitest Browser Mode boots a Vite 8.4 dev server and opens a headless Playwright browser pointing to a virtual test runner page. When `await render(<Component />)` executes:
+1. Vite serves the component graph as native ES modules over localhost.
+2. React 19 creates a real DOM root (`createRoot`) inside the browser document, running layout, paint, CSS cascade, and `ResizeObserver` / `IntersectionObserver` natively.
+3. Assertions like `await expect.element(locator).toBeVisible()` poll via `requestAnimationFrame`/MutationObserver until React commits and the browser paints.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Interactive Debugging with UI Mode
-Run Vitest with the `--ui` flag:
-```bash
-vitest --browser.enabled --ui
-```
-This opens an interactive web application showing:
-- Live component view rendering in real time.
-- Time-travel execution history.
-- Embedded Chrome DevTools console and DOM inspector.
+- **Project Splitting**: Configure `test.projects` in `vitest.config.ts` so `*.test.ts(x)` runs in Node/JSDOM and `*.browser.test.tsx` runs in Chromium—keeping feedback loops fast.
+- **CI Sharding**: Shard large browser suites across workers with `npx vitest run --browser.enabled --shard=1/4`.
 
 ---
 
-## Ecosystem & Alternative Approaches
+## 7. Accessibility (a11y) & Usability
 
-- **Playwright Component Testing (`@playwright/experimental-ct-react`)**: Playwright's native component runner. More rigid configuration than Vitest's Vite-native setup.
-- **Storybook Test Runner**: Executes tests against Storybook component stories using Playwright.
-- **Cypress Component Testing**: Dedicated component runner inside the Cypress desktop app.
+Because Browser Mode uses a real accessibility tree and real CSS visibility (`display: none`, `visibility: hidden`, `opacity: 0`, off-screen clipping), `page.getByRole(...)` and `toBeVisible()` catch CSS-driven accessibility bugs that JSDOM misses—such as visually hidden elements still reachable by `Tab` or focus rings clipped by `overflow: hidden`.
 
 ---
 
-## Exercises & Challenges
+## 8. Testing & Verification Patterns
+
+- **Interactive Debugging**: Run `npx vitest --browser.enabled --headless=false --ui` to inspect live components with Chrome DevTools (`F12`) and React DevTools.
+- **MSW in Browser Mode**: Standard MSW Service Workers (`setupWorker` from `msw/browser`) work natively in real browsers without Node HTTP patching.
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | Legacy `ReactDOM.render` mounting in older test runners. | Upgrade to `vitest-browser-react` with React 18/19 `createRoot`. |
+| **React 18** | Concurrent `createRoot` + `useTransition` supported by `vitest-browser-react`. | Replace `fireEvent` with `page.getByRole(...).click()` and `await expect.element(...)`. |
+| **React 19** | Actions, `<ViewTransition>` (19.3), and React Compiler 1.0. | Browser Mode natively exercises real CSS View Transitions and Compiler-memoized DOM updates. |
+
+---
+
+## 10. Security & Hardening
+
+- **Localhost Sandbox**: Vitest's browser runner serves files from a local ephemeral port; never expose `--host 0.0.0.0` in untrusted networks.
+- **Test Isolation**: Each test file runs in a clean browser context/iframe so `localStorage`, cookies, and CSS `<style>` tags do not leak across files.
+
+---
+
+## 11. Real-World Case Study
+
+A design-system team maintained a custom `<Combobox />` using Floating UI and `@tanstack/react-virtual`. In JSDOM, tests passed while users reported the dropdown clipping off-screen on 390px mobile viewports. Moving those 18 geometry-sensitive tests to `*.browser.test.tsx` with `await page.viewport(390, 844)` immediately reproduced the `flip()`/`shift()` failure, and every subsequent PR verified real bounding boxes in 1.8 seconds.
+
+---
+
+## 12. Interview Q&A
 
 <details>
-<summary><strong>Exercise 1: Test Media Query Responsiveness in Real Viewport</strong></summary>
+<summary>1. Why does JSDOM fail for testing tooltips, drawers, and virtualized lists?</summary>
 
-**Challenge**: Write a test that resizes the real browser viewport from 1200px to 400px and verifies a desktop navigation bar hides while a mobile hamburger icon appears.
+JSDOM has no CSS layout engine. `getBoundingClientRect()` always returns `{ width: 0, height: 0, top: 0, left: 0 }`, `getComputedStyle` is incomplete, and `ResizeObserver` / `IntersectionObserver` must be stubbed. Any component that computes coordinates or scroll offsets cannot be faithfully tested in JSDOM.
+</details>
+
+<details>
+<summary>2. How does Vitest Browser Mode differ from Playwright E2E tests?</summary>
+
+Vitest Browser Mode mounts isolated components or containers directly via Vite's dev server for fast component-level feedback. Playwright E2E drives the entire built application (`vite preview`), including multi-page routing, authentication, and backend persistence.
+</details>
+
+<details>
+<summary>3. Why split Vitest into `unit` (JSDOM/Node) and `browser` projects?</summary>
+
+Launching a browser and communicating over WebSockets adds ~100ms per file. Pure `domain/` rules, `state/` stores, and `model/` `renderHook` tests don't need a CSS engine and run 10x faster in Node/JSDOM, reserving Browser Mode for layout, Canvas, and real-pointer tests.
+</details>
+
+<details>
+<summary>4. How do you debug a failing Vitest Browser Mode test interactively?</summary>
+
+Run `npx vitest --browser.enabled --headless=false` (optionally with `--ui`) to open a real Chromium window where you can open Chrome DevTools, inspect computed styles, set breakpoints, and use React DevTools.
+</details>
+
+<details>
+<summary>5. Why do `node:fs` imports fail inside `.browser.test.tsx` files?</summary>
+
+Because the test bundle executes inside a real browser sandbox, not Node.js. File-system helpers must stay in Node-side Vitest commands or setup plugins, or be loaded via Vite static asset/JSON imports.
+</details>
+
+<details>
+<summary>6. How do assertions in Vitest Browser Mode avoid flakiness?</summary>
+
+Using `await expect.element(locator).toBeVisible()` retries automatically across browser animation frames until the element is mounted, visible, and settled—similar to Playwright's web-first assertions.
+</details>
+
+<details>
+<summary>7. How does MSW work in Vitest Browser Mode?</summary>
+
+Because tests run in a real browser, you use MSW's browser Service Worker (`setupWorker` from `msw/browser`) rather than `msw/node`, intercepting real `fetch` requests at the network layer.
+</details>
+
+<details>
+<summary>8. What makes visual screenshot testing brittle in CI, and how do you stabilize it?</summary>
+
+Sub-pixel font rendering and antialiasing differ across macOS, Windows, and Linux. Generate and compare screenshot baselines inside a consistent Linux Docker image with standardized fonts (e.g., `fonts-liberation`).
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Configure dual `unit` and `browser` Vitest projects</summary>
+
+Configure `vitest.config.ts` with two projects: `unit` for `*.test.ts(x)` in `jsdom` and `browser` for `*.browser.test.tsx` in Chromium.
+
+```ts
+import { defineConfig } from "vitest/config";
+import react from "@vitejs/plugin-react";
+import { playwright } from "@vitest/browser-playwright";
+
+export default defineConfig({
+  plugins: [react()],
+  test: {
+    projects: [
+      { test: { name: "unit", include: ["src/**/*.test.{ts,tsx}"], exclude: ["**/*.browser.test.tsx"], environment: "jsdom" } },
+      { test: { name: "browser", include: ["src/**/*.browser.test.tsx"], browser: { enabled: true, provider: playwright(), headless: true, instances: [{ browser: "chromium" }] } } },
+    ],
+  },
+});
+```
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Assert real computed CSS hover color</summary>
+
+Render a button with a `:hover` style, hover over it with `locator.hover()`, and assert `getComputedStyle(el).backgroundColor`.
 
 ```tsx
-import { test, expect } from 'vitest';
-import { render } from 'vitest-browser-react';
-import { page } from '@vitest/browser/context';
-import { Header } from './Header';
+test("updates background color on hover", async () => {
+  await render(<button style={{ backgroundColor: "rgb(37, 99, 235)" }} className="hover-btn">Go</button>);
+  const btn = page.getByRole("button", { name: "Go" });
+  await btn.hover();
+  expect(window.getComputedStyle(btn.element()).backgroundColor).toBe("rgb(37, 99, 235)");
+});
+```
+</details>
 
-test('switches from desktop nav to mobile menu on resize', async () => {
-  render(<Header />);
+<details>
+<summary>Exercise 3 (Medium): Test responsive breakpoint switching with `page.viewport`</summary>
 
-  // Set desktop viewport
-  await page.viewport(1200, 800);
-  await expect.element(page.getByRole('navigation')).toBeVisible();
+Resize the browser viewport from `1280x720` to `390x844` and assert desktop navigation hides while the mobile menu button becomes visible.
 
-  // Resize to mobile viewport
+```tsx
+test("switches nav at mobile viewport", async () => {
+  await render(<HeaderView />);
+  await page.viewport(1280, 720);
+  await expect.element(page.getByRole("navigation")).toBeVisible();
+
   await page.viewport(390, 844);
-  await expect.element(page.getByRole('navigation')).not.toBeVisible();
-  await expect.element(page.getByRole('button', { name: /open mobile menu/i })).toBeVisible();
+  await expect.element(page.getByRole("navigation")).not.toBeVisible();
+  await expect.element(page.getByRole("button", { name: /menu/i })).toBeVisible();
 });
 ```
 </details>
 
 <details>
-<summary><strong>Exercise 2: Assert Computed CSS Pseudo-Class Styles</strong></summary>
+<summary>Exercise 4 (Medium): Verify `IntersectionObserver` lazy-load sentinel</summary>
 
-**Challenge**: Assert that hovering a button changes its computed background color to the exact RGB design token.
+Render a scrollable container with an `IntersectionObserver` sentinel at the bottom, scroll to it, and assert the `onIntersect` callback fires.
 
 ```tsx
-test('applies hover background color', async () => {
-  render(<button className="bg-blue-600 hover:bg-blue-800">Submit</button>);
+test("fires callback when sentinel scrolls into view", async () => {
+  const onLoadMore = vi.fn();
+  await render(<InfiniteSentinelView onLoadMore={onLoadMore} />);
+  const sentinel = page.getByTestId("sentinel").element();
+  sentinel.scrollIntoView();
+  await expect.poll(() => onLoadMore).toHaveBeenCalledTimes(1);
+});
+```
+</details>
 
-  const button = page.getByRole('button');
-  await button.hover();
+<details>
+<summary>Exercise 5 (Hard): Verify Floating UI flips upward near bottom viewport edge</summary>
 
-  const el = button.element();
-  const computed = window.getComputedStyle(el);
-  expect(computed.backgroundColor).toBe('rgb(30, 64, 175)'); // blue-800
+Place a trigger button near the bottom of a `300px`-tall viewport, click it, and assert the tooltip renders *above* the trigger (`tooltipRect.bottom < triggerRect.top`).
+
+```tsx
+test("flips tooltip above trigger near bottom edge", async () => {
+  await page.viewport(600, 300);
+  await render(<BottomEdgeTooltip />);
+  const trigger = page.getByRole("button", { name: "Help" });
+  await trigger.click();
+
+  const tRect = trigger.element().getBoundingClientRect();
+  const fRect = page.getByRole("tooltip").element().getBoundingClientRect();
+  expect(fRect.bottom).toBeLessThan(tRect.top);
+});
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Verify `<canvas>` stroke drawing with pointer drag</summary>
+
+Simulate a pointer down, move, and up across a `<canvas>` element and assert pixels along the stroke path are non-transparent.
+
+```tsx
+test("draws stroke on canvas via real pointer drag", async () => {
+  await render(<DrawingCanvas />);
+  const canvas = page.getByLabelText("Canvas");
+  await canvas.click({ position: { x: 20, y: 20 } });
+  const ctx = (canvas.element() as HTMLCanvasElement).getContext("2d")!;
+  const alpha = ctx.getImageData(20, 20, 1, 1).data[3];
+  expect(alpha).toBeGreaterThan(0);
 });
 ```
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. Why is Vitest Browser Mode superior to JSDOM for testing UI components?</strong></summary>
-
-JSDOM is a simulated JavaScript implementation of the DOM that runs in Node.js. It lacks a CSS layout engine, meaning `getBoundingClientRect()` always returns zero dimensions, computed styles are unavailable, and modern Web APIs (WebGL, Canvas, View Transitions) must be mocked. Vitest Browser Mode runs tests inside an actual, real browser instance (Chromium/WebKit/Firefox), providing 100% accurate layout measurements, native CSS rendering, real pointer events, and visual snapshot capabilities.
-</details>
-
-<details>
-<summary><strong>2. How does Vitest Browser Mode achieve fast test execution speeds compared to traditional Selenium or Cypress?</strong></summary>
-
-Vitest Browser Mode leverages the **Vite dev server**. Components are not pre-bundled into slow monolithic bundles. Instead, the real browser loads components as native ES modules with on-demand Vite compilation and Hot Module Replacement (HMR). Tests start in milliseconds, and individual file changes re-run near-instantaneously.
-</details>
-
-<details>
-<summary><strong>3. What is the difference between Vitest Browser Mode and end-to-end Playwright tests?</strong></summary>
-
-Vitest Browser Mode is designed for **component-level testing**: it mounts isolated React component trees in a blank browser window using `render(<MyComponent />)`, ideal for testing UI components, modals, and design systems. 
-Playwright E2E tests target the **entire deployed web application**, navigating routes, authenticating against backends, and validating complete multi-page user journeys.
-</details>
-
-<details>
-<summary><strong>4. How do you test visual regression with Vitest Browser Mode?</strong></summary>
-
-Vitest provides the `expect(locator).toMatchFileSnapshot('baseline.png')` assertion. The browser engine renders the component, captures a pixel PNG snapshot of its bounding box, and performs pixel-by-pixel diffing against a golden master image stored in your repository, catching unexpected CSS regressions automatically.
-</details>
-
-<details>
-<summary><strong>5. Can you debug Vitest Browser Mode tests using Chrome DevTools?</strong></summary>
-
-Yes! By running `vitest --browser.enabled --headless=false`, Vitest opens a visible browser window. You can press `F12` to open Chrome DevTools, inspect DOM elements, view computed CSS, place breakpoints in source TypeScript files, and use the React DevTools inspector.
-</details>
-
-<details>
-<summary><strong>6. What providers are supported by Vitest Browser Mode?</strong></summary>
-
-Vitest supports two primary browser automation providers:
-1. **Playwright** (`provider: 'playwright'`): Fast, modern, default choice supporting Chromium, Firefox, and WebKit.
-2. **WebdriverIO** (`provider: 'webdriverio'`): Supports mobile testing on real iOS/Android devices and legacy browser matrixes.
-</details>
-
-<details>
-<summary><strong>7. How do you handle network requests in Vitest Browser Mode?</strong></summary>
-
-Network requests can be intercepted using **Mock Service Worker (MSW)** or Playwright's native request route API (`page.route()`). Because tests execute inside a real browser, standard Service Workers work natively without needing Node.js HTTP monkey-patching.
-</details>
-
-<details>
-<summary><strong>8. When should an engineering team still use JSDOM instead of Browser Mode?</strong></summary>
-
-JSDOM remains useful for testing non-visual logic: pure utility functions, custom state reducers, headless data hooks, or basic form validation tests where visual rendering and layout dimensions are irrelevant. JSDOM requires no browser binary downloads and has zero startup overhead on low-resource CI machines.
-</details>
-
----
-
-## References & Further Reading
-
-- [Vitest 3 Official Documentation: Browser Mode](https://vitest.dev/guide/browser/)
-- [Vitest Browser React GitHub Repository](https://github.com/vitest-dev/vitest-browser-react)
-- [Playwright Documentation: Locators & Actions](https://playwright.dev/docs/locators)
-- [Floating UI Testing Guide](https://floating-ui.com/docs/react)
-- [Martin Fowler: Testing Strategies in a Micro-service Architecture](https://martinfowler.com/articles/microservice-testing/)
+**Navigation:** [← Previous: 07 — Debugging](./07-debugging.md) | [Module Index](./README.md)

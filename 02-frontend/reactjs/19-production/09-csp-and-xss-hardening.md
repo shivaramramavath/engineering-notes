@@ -1,205 +1,182 @@
-# 09 — Content Security Policy (CSP) & XSS Hardening in React
+# CSP & XSS Hardening in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [05-security.md](./05-security.md), Web Application Security Basics (OWASP Top 10)
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 28 minutes
-- **Tags**: `security`, `csp`, `xss`, `content-security-policy`, `trusted-types`, `dompurify`, `production`
+- **Topic**: `19-production`
+- **React version**: React 19.3+
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: Keep `DOMPurify` and URL allow-listing in `domain/`, pass pre-sanitized strings (`cleanHtml`, `safeHref`) to `ui/`, and pair React JSX escaping with a nonce-based Strict CSP + Trusted Types.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below illustrates how a Strict Content Security Policy (CSP) with cryptographic nonces, Trusted Types, and sanitized markup boundaries protects a React 19 Single Page Application against Cross-Site Scripting (XSS) and data exfiltration.
+React escapes text interpolated in JSX (`{userInput}`) automatically, neutralizing basic reflected HTML injection. However, enterprise React apps still face **XSS** through `dangerouslySetInnerHTML`, `javascript:` URLs in `<a href>`, compromised npm dependencies, and injected third-party scripts.
+
+A **Strict Content Security Policy (CSP)** with cryptographic nonces and **W3C Trusted Types** provides browser-enforced defense in depth.
 
 ```mermaid
-flowchart TD
-    subgraph Browser["User Browser"]
-        HTML["index.html (Delivered with CSP Header)"]
-        ReactApp["React 19 Application Execution"]
-        AttackerScript["Injected Malicious Script / Malicious NPM Dependency"]
-    end
-
-    subgraph ServerHeaders["HTTP Security Headers (Origin Server / Edge CDN)"]
-        CSP["Content-Security-Policy: <br/>default-src 'self';<br/>script-src 'self' 'nonce-rAnd0m123';<br/>object-src 'none';<br/>require-trusted-types-for 'script';"]
-    end
-
-    ServerHeaders -->|Enforce Policy| Browser
-    HTML --> ReactApp
-
-    subgraph DefenseMechanism["Browser Security Enforcement Engine"]
-        ValidScript["<script nonce='rAnd0m123' src='/app.js'>"] -->|Nonce Matches| Allow["Executed Successfully"]
-        AttackerScript -->|No Nonce / Untrusted HTML| Block["BLOCKED: Refused to execute inline script / Eval<br/>(Report-To / CSP Violation Logged)"]
-    end
-
-    ReactApp --> ValidScript
+flowchart LR
+    Edge["Edge / Origin Server"] -->|"CSP Header + Nonce"| Browser["Browser Engine"]
+    Untrusted["Untrusted HTML / URL"] --> Domain["domain/ (DOMPurify + toSafeHttpUrl)"]
+    Domain -->|"cleanHtml / safeHref"| Model["model/ (View-Model)"]
+    Model -->|"Plain Props Only"| UI["ui/ (SanitizedArticleView, SafeLink)"]
+    Browser -->|"Blocked Script / Sink"| Telemetry["api/ (TelemetryPort CSP Report)"]
 ```
 
----
-
-## Concept Overview
-
-While React protects against basic Cross-Site Scripting (XSS) by default (automatically escaping strings embedded in JSX: `{userInput}` renders as harmless text rather than HTML), modern enterprise applications face sophisticated attack vectors:
-1. **`dangerouslySetInnerHTML`**: Unsanitized HTML rendering from rich text editors or third-party CMS inputs.
-2. **Insecure URL Schemes**: `javascript:...` links embedded in `<a href={userLink}>`.
-3. **Compromised NPM Dependencies (Supply Chain Attacks)**: Malicious third-party packages running script payloads in browser memory.
-4. **Browser Extension Injections**: Rogue extensions injecting inline `<script>` tags to harvest authentication tokens.
-
-A **Content Security Policy (CSP)** is an HTTP response header that restricts the resources (scripts, styles, images, iframes, network connections) the browser is permitted to load and execute.
-
-### Why Legacy CSPs Fail in React SPAs:
-Many legacy tutorials recommend `script-src 'unsafe-inline'`. This completely defeats the CSP—any injected XSS attack can execute immediately.
-Modern production React applications must adopt a **Strict CSP based on cryptographic nonces or hashes** combined with **Trusted Types**.
+In our layered architecture:
+- **`domain/`** performs HTML sanitization (`sanitizeRichHtml`) and URL protocol allow-listing (`toSafeHttpUrl`).
+- **`api/`** receives CSP violation reports (`Reporting-Endpoints`) and routes them through `LoggerPort` / `TelemetryPort`.
+- **`model/`** transforms untrusted DTOs into sanitized view-model props.
+- **`ui/`** renders `cleanHtml` and `safeHref` purely from props—never importing `dompurify`, `window.trustedTypes`, or raw `new URL()`.
 
 ---
 
-## Practical Implementation
+## 2. Key Mechanics & Architecture
 
-### Example 1: Strict CSP HTTP Header with Dynamic Nonce Generation
+### Defense-in-Depth Layers
 
-A cryptographic nonce is a single-use random string generated per HTTP request on your SSR server or Edge gateway (Cloudflare, Fastly, AWS Lambda@Edge).
+| Layer | Threat Addressed | Mechanism |
+| :--- | :--- | :--- |
+| **React JSX Escaping** | Text-node XSS (`{comment}`) | React encodes `<`, `>`, `&`, `"`, `'` as text nodes via `textContent`. |
+| **`domain/` Sanitization** | Rich-text `dangerouslySetInnerHTML` & `javascript:` links | `DOMPurify.sanitize` with tag/attr allow-list + `https:`/`http:` URL check. |
+| **Strict Nonce CSP** | Injected `<script>` tags & supply-chain exfiltration | Per-request 128-bit nonce + `'strict-dynamic'`, `object-src 'none'`, `base-uri 'none'`. |
+| **Trusted Types** | DOM XSS sinks (`innerHTML`, `script.src`) | `require-trusted-types-for 'script'` enforces `TrustedHTML` policy. |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | CSP headers are enforced by the browser parser before JS executes; `domain/` sanitization runs prior to React's render/commit of `dangerouslySetInnerHTML`. |
+| **Batching Semantics** | CSP violation reports are dispatched asynchronously by the browser via `Reporting-Endpoints` without blocking React renders or transitions. |
+| **StrictMode Behavior** | StrictMode double-renders `ui/` in dev; because `DOMPurify.sanitize` lives in `domain/`/`model/` (not inside `ui/` render), sanitization overhead is not duplicated on visual re-renders. |
+| **React Compiler Impact** | React Compiler 1.0 memoizes `ui/` views receiving `cleanHtml` strings, eliminating manual `useMemo` wrappers in components. |
+
+---
+
+## 3. Real-World Code Examples
+
+### 1. Basic: `domain/` URL Allow-List & DOMPurify Sanitizer (Pure Functions)
 
 ```ts
-// server/cspMiddleware.ts (Express / Node.js)
-import crypto from 'crypto';
-import type { Request, Response, NextFunction } from 'express';
+// features/security/domain/sanitize.ts
+import DOMPurify from "dompurify";
 
-export function cspMiddleware(req: Request, res: Response, next: NextFunction) {
-  // 1. Generate a cryptographically secure random 128-bit base64 nonce per request
-  const nonce = crypto.randomBytes(16).toString('base64');
+export function toSafeHttpUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, "https://placeholder.invalid");
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return rawUrl;
+    }
+    return "#";
+  } catch {
+    return "#";
+  }
+}
+
+export function sanitizeRichHtml(dirtyHtml: string): string {
+  return DOMPurify.sanitize(dirtyHtml, {
+    ALLOWED_TAGS: ["b", "i", "em", "strong", "a", "p", "ul", "ol", "li", "code", "pre"],
+    ALLOWED_ATTR: ["href", "title", "target", "rel"],
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
+    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+  });
+}
+```
+
+### 2. Realistic: Strict Nonce CSP Header (Edge / Express Middleware)
+
+```ts
+// server/cspMiddleware.ts
+import crypto from "node:crypto";
+import type { NextFunction, Request, Response } from "express";
+
+export function cspMiddleware(_req: Request, res: Response, next: NextFunction): void {
+  const nonce = crypto.randomBytes(16).toString("base64");
   res.locals.nonce = nonce;
 
-  // 2. Strict Content Security Policy definition
-  const cspHeader = [
+  const policy = [
     "default-src 'self'",
-    // Only scripts from same origin or carrying this specific request's nonce
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
-    // Style src allowing hashed or nonced styles
     `style-src 'self' 'nonce-${nonce}'`,
-    "img-src 'self' data: https://images.unsplash.com",
-    "font-src 'self' https://fonts.gstatic.com",
-    "connect-src 'self' https://api.company.com https://telemetry.company.com",
-    "object-src 'none'", // Block Flash and Java applets
-    "base-uri 'none'",   // Prevent <base> tag hijacking
-    "frame-ancestors 'none'", // Prevent Clickjacking (blocks iframe embedding)
+    "img-src 'self' data: https:",
+    "connect-src 'self' https://api.company.com",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
     "form-action 'self'",
-    // Modern DOM XSS defense
     "require-trusted-types-for 'script'",
-    "report-uri /api/security/csp-reports",
-  ].join('; ');
+    "report-to csp-violations",
+  ].join("; ");
 
-  res.setHeader('Content-Security-Policy', cspHeader);
+  res.setHeader("Content-Security-Policy", policy);
   next();
 }
 ```
 
-*Expected Verification Output:*
-```text
-HTTP Response Header:
-Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-W2h5Zk...==' 'strict-dynamic'; ...
-Any inline script without matching nonce attribute is immediately blocked by the browser.
-```
-
----
-
-### Example 2: Injecting the Nonce into the HTML Template and React Scripts
-
-```html
-<!-- server/views/index.html -->
-<!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <title>Enterprise Secure React App</title>
-    <!-- Nonce applied to critical entry script -->
-    <script type="module" nonce="<%= nonce %>" src="/src/main.tsx"></script>
-    <!-- Nonce applied to initial CSS styles -->
-    <style nonce="<%= nonce %>">
-      body { margin: 0; font-family: sans-serif; }
-    </style>
-  </head>
-  <body>
-    <div id="root"></div>
-  </body>
-</html>
-```
-
-*Expected Verification Output:*
-```text
-Browser verifies script nonce matches header nonce; executes main.tsx safely.
-Injected <script>alert(1)</script> lacks nonce attribute -> Blocked with console security error!
-```
-
----
-
-### Example 3: Sanitizing Rich Text with DOMPurify Before `dangerouslySetInnerHTML`
-
-When you must render user-provided HTML (e.g. from a CMS or rich text editor), always sanitize with DOMPurify to strip malicious script payloads, event handlers, and data URLs.
+### 3. Edge Case: `model/` Preparation + Presentational `ui/` Views
 
 ```tsx
-// src/components/SanitizedHtml.tsx
-import React, { useMemo } from 'react';
-import DOMPurify from 'dompurify';
+// features/article/model/useArticleViewModel.ts
+import { sanitizeRichHtml, toSafeHttpUrl } from "../../security/domain/sanitize";
 
-interface SanitizedHtmlProps {
-  dirtyHtml: string;
-  className?: string;
+export interface ArticleDto {
+  readonly title: string;
+  readonly bodyHtml: string;
+  readonly authorUrl: string;
 }
 
-export function SanitizedHtml({ dirtyHtml, className }: SanitizedHtmlProps) {
-  // Memoize purification to avoid re-parsing on unrelated renders
-  const cleanHtml = useMemo(() => {
-    return DOMPurify.sanitize(dirtyHtml, {
-      ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'a', 'p', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'code', 'pre'],
-      ALLOWED_ATTR: ['href', 'title', 'target', 'rel'],
-      // Enforce safe link behaviors
-      ADD_ATTR: ['target', 'rel'],
-      FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style'],
-      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
-    });
-  }, [dirtyHtml]);
+export function useArticleViewModel(dto: ArticleDto) {
+  return {
+    title: dto.title,
+    cleanHtml: sanitizeRichHtml(dto.bodyHtml),
+    safeAuthorHref: toSafeHttpUrl(dto.authorUrl),
+  };
+}
+```
 
+```tsx
+// features/article/ui/ArticleView.tsx — UI ONLY (zero DOMPurify or URL parsing)
+interface ArticleViewProps {
+  title: string;
+  cleanHtml: string;
+  safeAuthorHref: string;
+}
+
+export function ArticleView({ title, cleanHtml, safeAuthorHref }: ArticleViewProps) {
   return (
-    <div
-      className={className}
-      // Safe to render purified markup
-      dangerouslySetInnerHTML={{ __html: cleanHtml }}
-    />
+    <article className="space-y-4">
+      <h1 className="text-2xl font-bold">{title}</h1>
+      <div className="prose" dangerouslySetInnerHTML={{ __html: cleanHtml }} />
+      <a
+        href={safeAuthorHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-blue-600 hover:underline"
+      >
+        Author Profile
+      </a>
+    </article>
   );
 }
 ```
 
-*Expected Verification Output:*
-```text
-Input: `<p>Hello</p><img src=x onerror="alert('XSS')"><script>stealCookie()</script>`
-Sanitized: `<p>Hello</p><img src="x">` (Malicious onerror attribute and <script> tag completely stripped!)
-```
+### 4. Failure Mode & Fix: Trusted Types Policy in Bootstrap
 
----
-
-### Example 4: Enforcing W3C Trusted Types in React 19
-
-Trusted Types prevents DOM XSS by requiring all strings assigned to dangerous sinks (such as `innerHTML`, `outerHTML`, or `script.src`) to be wrapped in a verified `TrustedHTML` object.
+Without a Trusted Types policy, enabling `require-trusted-types-for 'script'` breaks legitimate sanitization sinks. Register the default policy in `src/security/trustedTypes.ts` before `createRoot`:
 
 ```ts
 // src/security/trustedTypes.ts
-import DOMPurify from 'dompurify';
+import DOMPurify from "dompurify";
 
-// Create a Trusted Types policy
-if (window.trustedTypes && window.trustedTypes.createPolicy) {
-  window.trustedTypes.createPolicy('default', {
-    createHTML: (string) => {
-      // All strings assigned to innerHTML must pass through DOMPurify!
-      return DOMPurify.sanitize(string, { RETURN_TRUSTED_TYPE: true }) as unknown as string;
-    },
+export function initTrustedTypes(): void {
+  if (!window.trustedTypes?.createPolicy) return;
+  window.trustedTypes.createPolicy("default", {
+    createHTML: (input) =>
+      DOMPurify.sanitize(input, { RETURN_TRUSTED_TYPE: true }) as unknown as string,
     createScript: () => {
-      // Disallow runtime string-to-script conversions
-      throw new Error('Dynamic script creation is prohibited by security policy.');
+      throw new Error("Dynamic script creation is blocked by Trusted Types policy.");
     },
     createScriptURL: (url) => {
-      // Restrict script sources to internal domain
-      if (url.startsWith('https://trusted-cdn.company.com/')) {
+      if (url.startsWith(window.location.origin) || url.startsWith("https://trusted-cdn.company.com/")) {
         return url;
       }
       throw new Error(`Untrusted script URL: ${url}`);
@@ -208,231 +185,299 @@ if (window.trustedTypes && window.trustedTypes.createPolicy) {
 }
 ```
 
-*Expected Verification Output:*
-```text
-Any component or library attempting raw `element.innerHTML = userInput` is instantly intercepted:
-TypeError: Failed to set the 'innerHTML' property on 'Element': This document requires 'TrustedHTML' assignment.
+### 5. Modern React 19: Report-Only Rollout & `LoggerPort` Forwarding
+
+Before enforcing a strict CSP, deploy `Content-Security-Policy-Report-Only` for 7 days, collect violation reports via `Reporting-Endpoints`, and forward unexpected violations through `LoggerPort` so third-party widgets or Vite chunks are never broken silently.
+
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| Calling `DOMPurify.sanitize` or `dangerouslySetInnerHTML` with raw DTOs inside `ui/` | Mixes security sanitization into presentational markup and risks forgetting sanitization on another view. | Sanitize in `domain/`/`model/` and pass `cleanHtml` props to `ui/`. |
+| Using `script-src 'unsafe-inline'` | Allows any injected `<script>` or `onclick=` attribute to execute immediately. | Use per-request cryptographic nonces with `'strict-dynamic'`. |
+| Hardcoding a static nonce (`nonce="dev123"`) | Attackers read the static nonce from source and attach it to injected scripts. | Generate a fresh 128-bit random nonce per HTTP response at the edge or origin. |
+| Allowing `data:` or `blob:` in `script-src` | Bypasses host allow-lists via `<script src="data:text/javascript,...">`. | Omit `data:` and `blob:` from `script-src`. |
+| Setting CSP only in `<meta http-equiv="Content-Security-Policy">` | `<meta>` CSPs ignore `frame-ancestors`, `report-uri`, and Trusted Types enforcement. | Emit CSP as an HTTP response header from Nginx, CDN edge, or Node server. |
+| Storing JWTs in `localStorage` | Any successful XSS or compromised dependency can read `localStorage` instantly. | Store session tokens in `HttpOnly; Secure; SameSite=Strict` cookies. |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+React 19 handles DOM properties and text safely by default, with two explicit escape hatches:
+1. **Text vs. HTML sinks:** Standard JSX `{value}` sets `textContent` / text nodes, so `<script>` renders literally. `dangerouslySetInnerHTML={{ __html }}` assigns directly to `element.innerHTML` during Fiber commit—which Trusted Types intercepts unless the string is a `TrustedHTML` instance.
+2. **Href & event attributes:** React 19 warns in development on `javascript:` URLs in `href`, but does **not** strip them in production builds. Enforcing `toSafeHttpUrl` in `domain/` closes this gap deterministically.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **DOMPurify size:** `dompurify` is ~7 KB gzipped; keep it isolated in `domain/` so routes that never render rich HTML can tree-shake or lazy-load it.
+- **Edge Worker nonce injection:** For static SPAs on S3/Cloudflare Pages, an Edge Worker replaces `__NONCE__` in `index.html` and attaches the `Content-Security-Policy` header at near-zero latency while keeping hashed JS/CSS chunks `immutable`.
+- **React Compiler 1.0:** Automatically memoizes `ArticleView` props so `dangerouslySetInnerHTML` does not re-apply identical `cleanHtml` on parent re-renders.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- When `toSafeHttpUrl` falls back to `"#"` on an invalid link, avoid rendering a dead interactive `<a>` that scrolls to the top; in `model/`, prefer omitting the link (`safeAuthorHref: string | null`) so `ui/` renders plain text instead of a confusing trap for keyboard/screen-reader users.
+- Always pair `target="_blank"` with `rel="noopener noreferrer"` and indicate external links clearly to assistive tech.
+
+---
+
+## 8. Testing & Verification Patterns
+
+### Domain Unit Test (XSS & `javascript:` Vectors)
+
+```ts
+// features/security/domain/sanitize.test.ts
+import { describe, expect, it } from "vitest";
+import { sanitizeRichHtml, toSafeHttpUrl } from "./sanitize";
+
+describe("security domain sanitization", () => {
+  it("strips script tags and inline event handlers", () => {
+    const dirty = `<p>Hello</p><img src="x" onerror="alert(1)"><script>steal()</script>`;
+    const clean = sanitizeRichHtml(dirty);
+    expect(clean).not.toContain("<script>");
+    expect(clean).not.toContain("onerror");
+    expect(clean).toContain("<p>Hello</p>");
+  });
+
+  it("blocks javascript: and data: URLs", () => {
+    expect(toSafeHttpUrl("javascript:alert(1)")).toBe("#");
+    expect(toSafeHttpUrl("data:text/html,<script>alert(1)</script>")).toBe("#");
+    expect(toSafeHttpUrl("https://react.dev")).toBe("https://react.dev");
+  });
+});
+```
+
+### UI Props-Only Test
+
+```tsx
+// features/article/ui/ArticleView.test.tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { ArticleView } from "./ArticleView";
+
+describe("ArticleView", () => {
+  it("renders sanitized HTML and safe external link attributes", () => {
+    render(
+      <ArticleView
+        title="CSP Guide"
+        cleanHtml="<p>Safe body</p>"
+        safeAuthorHref="https://example.com"
+      />,
+    );
+    expect(screen.getByText("Safe body")).toBeInTheDocument();
+    const link = screen.getByRole("link", { name: /author profile/i });
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link).toHaveAttribute("target", "_blank");
+  });
+});
 ```
 
 ---
 
-### Example 5: Defending Against Insecure URL Schemes (`javascript:...`)
+## 9. Version History & Migration (React 17 -> 18 -> 19)
 
-When rendering dynamic links provided by users (e.g. user profiles or website links), an attacker can supply `javascript:alert(document.cookie)`.
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `javascript:` URLs in `href` executed silently with no warning | Always validate URLs in `domain/` with an `https:`/`http:` allow-list. |
+| **React 18** | Dev warning on `javascript:` URLs; `nonce` prop supported on `<script>`/`<style>` | Pass request `nonce` for SSR streaming scripts. |
+| **React 19.3** | Native `<script>`/`<link>` hoisting + Trusted Types compatibility for `innerHTML` | Combine `domain/` DOMPurify sanitization with `require-trusted-types-for 'script'`. |
 
-```tsx
-// src/components/SafeExternalLink.tsx
-import React from 'react';
+---
 
-interface SafeExternalLinkProps {
-  href: string;
-  children: React.ReactNode;
-}
+## 10. Security & Hardening
 
-// Validates that URL scheme is strictly http or https
-function isSafeUrl(url: string): boolean {
+- **Never trust client-only checks:** CSP and DOMPurify protect the browser, but the backend must also validate and sanitize persisted rich text before storing it.
+- **Clickjacking & MIME sniffing:** Pair CSP `frame-ancestors 'none'` with `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`.
+- **Subresource Integrity (SRI):** Any third-party CDN script not covered by your own nonce/hash should carry `integrity="sha384-..."` and `crossOrigin="anonymous"`.
+
+---
+
+## 11. Real-World Case Study
+
+A SaaS knowledge-base product allowed Markdown-to-HTML rendering via `dangerouslySetInnerHTML` without `DOMPurify` or CSP. A user pasted a crafted `<img src=x onerror=fetch(...)>` payload that exfiltrated session tokens from `localStorage`. The team remediated by: (1) moving auth tokens to `HttpOnly; SameSite=Strict` cookies, (2) routing all HTML through `sanitizeRichHtml` in `domain/`, (3) rolling out `Content-Security-Policy-Report-Only` with nonces + `'strict-dynamic'` for 7 days, and (4) flipping to enforced CSP + `require-trusted-types-for 'script'`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Does React's built-in JSX escaping make a Content Security Policy unnecessary?</summary>
+
+No. JSX escaping only protects `{value}` text interpolations. It does not protect `dangerouslySetInnerHTML`, `javascript:` links in `href`, compromised npm packages, or injected browser-extension scripts. CSP provides browser-level defense in depth.
+</details>
+
+<details>
+<summary>2. Why is `script-src 'unsafe-inline'` effectively the same as having no script CSP?</summary>
+
+`'unsafe-inline'` allows any inline `<script>` block or `onerror=`/`onclick=` handler to execute, so any HTML injection immediately achieves full JavaScript execution.
+</details>
+
+<details>
+<summary>3. How does `'strict-dynamic'` simplify third-party scripts in a nonce-based CSP?</summary>
+
+When a root script carrying a valid nonce loads, `'strict-dynamic'` transitively trusts child `<script>` elements that it creates dynamically, eliminating the need to maintain brittle domain allow-lists for tag managers or analytics loaders.
+</details>
+
+<details>
+<summary>4. What do W3C Trusted Types prevent that JSX escaping cannot?</summary>
+
+Trusted Types locks down native DOM XSS sinks (`innerHTML`, `outerHTML`, `script.src`). Any library or developer code attempting to assign a raw string to `innerHTML` throws a `TypeError` unless it passes through a verified `TrustedHTML` policy (such as DOMPurify).
+</details>
+
+<details>
+<summary>5. Why roll out `Content-Security-Policy-Report-Only` before enforcing CSP?</summary>
+
+Report-Only logs violations to `Reporting-Endpoints` without blocking scripts or styles in production, letting you catch legitimate third-party widgets or inline styles before switching to blocking mode.
+</details>
+
+<details>
+<summary>6. Why must `target="_blank"` always include `rel="noopener noreferrer"`?</summary>
+
+Without `noopener`, opened tabs in older browsers can access `window.opener.location` and redirect the original tab to a phishing page (reverse tabnabbing).
+</details>
+
+<details>
+<summary>7. Why is an HTTP header CSP superior to a `<meta http-equiv="Content-Security-Policy">` tag?</summary>
+
+Meta-tag CSPs cannot enforce `frame-ancestors` (clickjacking protection), `report-to`/`report-uri` reporting, or `require-trusted-types-for`. Always emit CSP as an HTTP response header.
+</details>
+
+<details>
+<summary>8. How do you inject per-request nonces into a static Vite SPA?</summary>
+
+Use an Edge Worker (Cloudflare Worker, CloudFront Function, or Nginx `sub_filter`) on `index.html` requests to generate a cryptographic nonce, replace a `__NONCE__` placeholder in HTML `<script>` tags, and set the matching `Content-Security-Policy` response header.
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Audit a Broken CSP Header</summary>
+
+Identify the three critical flaws in `Content-Security-Policy: default-src *; script-src 'self' 'unsafe-inline' 'unsafe-eval';`
+
+**Solution:**
+1. `default-src *` permits loading images, frames, objects, and fonts from any origin.
+2. `'unsafe-inline'` allows arbitrary inline `<script>` XSS execution.
+3. `'unsafe-eval'` enables `eval()` and `new Function()`, weakening DOM XSS defenses.
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Harden `toSafeHttpUrl` to Return `null` for Invalid URLs</summary>
+
+Update `toSafeHttpUrl` in `domain/` so invalid schemes return `null` instead of `"#"`, allowing `ui/` to omit dead links.
+
+```ts
+export function toSafeHttpUrlOrNull(rawUrl: string): string | null {
   try {
-    const parsed = new URL(url, window.location.origin);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    const parsed = new URL(rawUrl, "https://placeholder.invalid");
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? rawUrl : null;
   } catch {
-    return false;
+    return null;
   }
 }
+```
+</details>
 
-export function SafeExternalLink({ href, children }: SafeExternalLinkProps) {
-  const safeHref = isSafeUrl(href) ? href : '#';
+<details>
+<summary>Exercise 3 (Medium): Presentational `SafeExternalLink` Component</summary>
 
+Build a `ui/` link component that accepts `safeHref: string | null` and renders plain text when `null`.
+
+```tsx
+interface SafeExternalLinkProps {
+  safeHref: string | null;
+  label: string;
+}
+
+export function SafeExternalLink({ safeHref, label }: SafeExternalLinkProps) {
+  if (!safeHref) return <span className="text-slate-500">{label}</span>;
   return (
-    <a
-      href={safeHref}
-      target="_blank"
-      // rel="noopener noreferrer" prevents tabnabbing and window.opener theft
-      rel="noopener noreferrer"
-      className="text-blue-600 hover:underline"
-    >
-      {children}
+    <a href={safeHref} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline">
+      {label}
     </a>
   );
 }
 ```
-
-*Expected Verification Output:*
-```text
-Input: href="javascript:alert(1)" -> Evaluates isSafeUrl() as false.
-Renders <a href="#" rel="noopener noreferrer"> -> Execution blocked!
-Input: href="https://google.com" -> Renders valid external link.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Airport Security Checkpoint
-
-- **No CSP** is an open field where anyone can walk directly onto the airplane tarmac carrying whatever bags they want.
-- **Legacy CSP (`unsafe-inline`)** is a security guard who checks passports, but allows passengers to carry bottles labeled *"Definitely Not Explosive"*.
-- **Strict CSP with Nonce** is a **VIP Security Clearance Wristband**:
-  - Every morning, airport security prints a cryptographic barcode for that flight only.
-  - No matter how legitimate someone looks, if they don't have the exact matching wristband printed for this specific hour, they cannot board the aircraft.
-  - Even if an attacker smuggles a script into the luggage area (`injected XSS`), the engine refuses to run it because it lacks the valid security wristband.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### 1. The `strict-dynamic` Directive
-
-In modern CSP Level 3, the `'strict-dynamic'` keyword drastically simplifies managing third-party scripts:
-- When a script marked with a valid nonce (e.g. `<script nonce="xyz" src="analytics.js">`) loads, `'strict-dynamic'` allows *that* trusted script to dynamically create and append child `<script>` elements at runtime.
-- You do not need to maintain an exhaustive whitelist of 50 third-party analytics hostnames (e.g. Google Analytics, Hotjar, Datadog) in your CSP header. As long as the root loader script carried the nonce, downstream modules are transitively trusted.
-
-### 2. CSP Violation Reporting
-
-Always configure automated violation reporting in production to catch attacks and misconfigurations:
-```http
-Report-To: {"group":"csp-violations","max_age":10886400,"endpoints":[{"url":"https://api.company.com/csp-report"}]}
-Reporting-Endpoints: csp-violations="https://api.company.com/csp-report"
-```
-When a browser blocks an untrusted script, it emits a background JSON POST report detailing the blocked URI, violated directive, and stack trace without interrupting the user.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
-| :--- | :--- | :--- |
-| **Using `script-src 'unsafe-inline'`** | Completely disables CSP script protection; any XSS injection executes. | Use strict nonce-based CSP (`'nonce-...' 'strict-dynamic'`). |
-| **Static Hardcoded Nonces (`nonce="secret123"`)** | Attackers can read the static nonce from source and append it to malicious injected scripts. | Generate a fresh, cryptographically random nonce on every HTTP response. |
-| **Using `dangerouslySetInnerHTML` without DOMPurify**| Directly injects unsanitized strings into DOM, causing instant XSS. | Always sanitize via `DOMPurify.sanitize()` with explicit tag whitelists. |
-| **Allowing `data:` or `blob:` in `script-src`** | Attackers can bypass host whitelists by executing `<script src="data:text/javascript,...">`. | Explicitly disallow `data:` and `blob:` in `script-src`. |
-| **Neglecting `target="_blank"` Protection** | Older browsers allow opened tabs to access `window.opener.location`, enabling phishing (reverse tabnabbing). | Always pair `target="_blank"` with `rel="noopener noreferrer"`. |
-| **Storing JWT Auth Tokens in `localStorage`** | Bypasses CSP and React escaping; any successful XSS can steal tokens instantly. | Store tokens in React memory or `HttpOnly; SameSite=Strict; Secure` cookies. |
-
----
-
-## Performance & Optimization
-
-### Edge Worker Nonce Injection
-
-For Single Page Applications hosted on static object stores (AWS S3, Cloudflare Pages), you can generate nonces at zero latency using an Edge Worker (Cloudflare Worker or CloudFront Function):
-1. The Edge Worker intercepts the incoming GET request for `index.html`.
-2. Generates a random nonce in memory (`crypto.randomUUID()`).
-3. Replaces the placeholder `__NONCE__` string in `index.html` on the fly.
-4. Adds the `Content-Security-Policy` header to the response stream.
-
----
-
-## Edge Cases & Debugging
-
-### Debugging with `Content-Security-Policy-Report-Only`
-Before enforcing a strict CSP on production users:
-- Set the header as `Content-Security-Policy-Report-Only: ...`.
-- The browser will **not** block any scripts or styles, but will log console warnings and dispatch JSON reports for any rule that *would* have failed.
-- Monitor your telemetry dashboard for 7 days to eliminate false positives before switching to enforcement mode.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **DOMPurify**: The gold standard HTML sanitization library for JavaScript/React (~7KB).
-- **Trusted Types API**: Native W3C browser standard for DOM XSS prevention.
-- **Helmet (Node.js)**: Middleware package that sets CSP and security headers automatically in Express.
-
----
-
-## Exercises & Challenges
-
-<details>
-<summary><strong>Exercise 1: Audit a Vulnerable CSP Header</strong></summary>
-
-**Challenge**: Identify three security flaws in this CSP header:
-`Content-Security-Policy: default-src *; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:;`
-
-**Answer**:
-1. `default-src *`: Wildcard allows unrestricted loading of objects, fonts, media, and iframes from any origin.
-2. `'unsafe-inline'`: Defeats XSS defense; allows any inline script injection to execute.
-3. `'unsafe-eval'`: Allows `eval()`, `new Function()`, and string-based execution, enabling prototype pollution payloads.
-4. `https:`: Allows scripts from *any* HTTPS domain on the internet, enabling attackers to host malicious payloads on cloud storage.
 </details>
 
 <details>
-<summary><strong>Exercise 2: Write a Custom Nonce Script Component</strong></summary>
+<summary>Exercise 4 (Medium): Forward CSP Violations to `LoggerPort`</summary>
 
-**Challenge**: Create a React component that accesses the request nonce from React Context and applies it to dynamically rendered scripts.
+Listen to `securitypolicyviolation` in `api/` and forward blocked URIs to `LoggerPort.warn` without touching `ui/`.
 
-```tsx
-import React, { createContext, useContext } from 'react';
+```ts
+import type { LoggerPort } from "../../monitoring/domain/loggerPort";
 
-const NonceContext = createContext<string>('');
-
-export const NonceProvider = NonceContext.Provider;
-
-export function NonceScript({ src }: { src: string }) {
-  const nonce = useContext(NonceContext);
-  return <script nonce={nonce} src={src} async />;
+export function attachCspViolationListener(logger: LoggerPort): () => void {
+  const handler = (event: SecurityPolicyViolationEvent) => {
+    logger.warn("csp.violation", {
+      extra: {
+        directive: event.violatedDirective,
+        blockedUri: event.blockedURI,
+        disposition: event.disposition,
+      },
+    });
+  };
+  document.addEventListener("securitypolicyviolation", handler);
+  return () => document.removeEventListener("securitypolicyviolation", handler);
 }
 ```
 </details>
 
----
-
-## Frequently Asked Interview Questions
-
 <details>
-<summary><strong>1. Does React's built-in JSX escaping make Content Security Policy unnecessary?</strong></summary>
+<summary>Exercise 5 (Hard): Edge Worker Nonce Replacement</summary>
 
-No! While React automatically escapes values in JSX expressions (`{userInput}` becomes safe text), React cannot protect against XSS if developers use `dangerouslySetInnerHTML`, bind unvalidated `javascript:` URLs to `<a href>`, or if a compromised third-party NPM package executes malicious JavaScript in the client bundle. CSP provides a critical defense-in-depth security layer enforced by the browser engine itself.
+Write a Web Standard `fetch` handler (Cloudflare Worker style) that injects a fresh `crypto.randomUUID()` nonce into `index.html` and sets the `Content-Security-Policy` header.
+
+```ts
+export async function injectCspNonce(htmlResponse: Response): Promise<Response> {
+  const nonce = crypto.randomUUID().replaceAll("-", "");
+  const html = (await htmlResponse.text()).replaceAll("__CSP_NONCE__", nonce);
+  const headers = new Headers(htmlResponse.headers);
+  headers.set(
+    "Content-Security-Policy",
+    `default-src 'self'; script-src 'self' 'nonce-${nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+  );
+  return new Response(html, { status: htmlResponse.status, headers });
+}
+```
 </details>
 
 <details>
-<summary><strong>2. Why is `'unsafe-inline'` dangerous in a Content Security Policy?</strong></summary>
+<summary>Exercise 6 (Hard): Unit Test `useArticleViewModel` Against XSS Payloads</summary>
 
-`'unsafe-inline'` permits the execution of inline `<script>` tags, inline event attributes (`onclick=...`), and inline style blocks. If an attacker discovers any injection flaw, they can inject an inline script block, and the browser will execute it without hesitation, rendering the CSP completely ineffective against XSS.
-</details>
+Write a Vitest test proving `useArticleViewModel` strips `<script>` tags and neutralizes `javascript:` author URLs.
 
-<details>
-<summary><strong>3. How does a Strict Nonce-based CSP work in React?</strong></summary>
+```ts
+import { renderHook } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { useArticleViewModel } from "./useArticleViewModel";
 
-The server generates a fresh, cryptographically random nonce (number used once) for each HTTP request and includes it in both the `Content-Security-Policy` header (`script-src 'nonce-XYZ'`) and on valid `<script nonce="XYZ">` tags in the HTML. When the page executes, the browser only executes scripts that bear the exact matching nonce attribute, blocking any untrusted or injected script.
-</details>
+describe("useArticleViewModel", () => {
+  it("sanitizes HTML and rejects javascript: links", () => {
+    const { result } = renderHook(() =>
+      useArticleViewModel({
+        title: "Test",
+        bodyHtml: `<p>Hi</p><script>alert(1)</script>`,
+        authorUrl: "javascript:alert(document.cookie)",
+      }),
+    );
 
-<details>
-<summary><strong>4. What is the purpose of W3C Trusted Types in modern frontend security?</strong></summary>
-
-Trusted Types locks down dangerous DOM "sinks" (such as `element.innerHTML`, `outerHTML`, `document.write`, and `script.src`). Instead of allowing arbitrary strings to be assigned, the browser enforces that only objects created by verified security policies (such as strings sanitized through DOMPurify) can be passed, eliminating entire classes of Client-Side DOM XSS.
-</details>
-
-<details>
-<summary><strong>5. What is the difference between `Content-Security-Policy` and `Content-Security-Policy-Report-Only`?</strong></summary>
-
-`Content-Security-Policy` actively enforces the rules, blocking violating scripts or styles and logging warnings. 
-`Content-Security-Policy-Report-Only` monitors compliance without blocking any execution; it emits violation reports to your specified endpoint, allowing teams to test strict policies in production safely before full enforcement.
-</details>
-
-<details>
-<summary><strong>6. How does `'strict-dynamic'` improve CSP management for modern web applications?</strong></summary>
-
-Without `'strict-dynamic'`, developers must manually whitelist every third-party domain loaded by their scripts in the CSP header. With `'strict-dynamic'`, any script that executes with a valid nonce is permitted to dynamically load and append additional child scripts, allowing complex third-party SDKs (analytics, tag managers) to function without maintaining brittle domain whitelists.
-</details>
-
-<details>
-<summary><strong>7. Why should external links with `target="_blank"` always include `rel="noopener noreferrer"`?</strong></summary>
-
-When a link opens a new tab via `target="_blank"`, older browsers give the newly opened tab a reference to the opening window via `window.opener`. A malicious destination website can execute `window.opener.location = 'https://fake-login.com'`, redirecting the original tab to a phishing clone. Adding `rel="noopener noreferrer"` sets `window.opener` to `null`, completely isolating the new tab.
-</details>
-
-<details>
-<summary><strong>8. Can a Content Security Policy be set in a `<meta>` tag inside `index.html`?</strong></summary>
-
-Yes, via `<meta http-equiv="Content-Security-Policy" content="...">`. However, meta tags have significant security limitations: they do not support `frame-ancestors` (clickjacking defense), `report-uri`, or `require-trusted-types-for`. For maximum enterprise security, CSP must be emitted as an HTTP response header from the server or CDN edge.
+    expect(result.current.cleanHtml).toBe("<p>Hi</p>");
+    expect(result.current.safeAuthorHref).toBe("#");
+  });
+});
+```
 </details>
 
 ---
 
-## References & Further Reading
-
-- [MDN Web Docs: Content Security Policy (CSP)](https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP)
-- [web.dev: Mitigate XSS with a Strict Content Security Policy (CSP)](https://web.dev/articles/strict-csp)
-- [W3C Trusted Types Specification](https://w3c.github.io/trusted-types/dist/spec/)
-- [DOMPurify GitHub Repository](https://github.com/cure53/DOMPurify)
-- [OWASP Cross-Site Scripting (XSS) Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html)
+**Navigation:** [← Previous: 08 — Production Checklist](./08-production-checklist.md) | [Module Index](./README.md)

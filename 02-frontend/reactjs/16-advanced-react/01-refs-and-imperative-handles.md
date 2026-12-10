@@ -1,274 +1,520 @@
 # Refs and Imperative Handles
 
-React is **declarative**: you describe the UI for a given state, and React updates the DOM. But some things are inherently *imperative*: focus this input, scroll to that element, play this video, measure that box, hand this node to a charting library. **Refs** are the escape hatch for reaching the underlying DOM node or holding a value that doesn't belong in state.
+- **Topic**: `16-advanced-react`
+- **React version**: React 19.3 (`ref` as a regular prop, callback ref cleanups, Fragment Refs; `forwardRef` deprecated/legacy)
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 enforces that `ref.current` is never read or written during render; `useImperativeHandle` deps are auto-tracked when Compiler is active.
 
-(`useRef` basics: [useRef](../03-hooks/04-useRef.md). This note covers the advanced patterns: callback refs, passing refs through components, and exposing a limited imperative API.)
+---
 
-## Two uses of refs
+## 1. Concept Overview
 
-```tsx
-const inputRef = useRef<HTMLInputElement>(null)   // 1. a handle to a DOM node
-const timerRef = useRef<number | null>(null)       // 2. a mutable box that survives renders, without causing re-renders
+React is **declarative**: you describe UI as a function of state, and React reconciles the DOM. However, some browser operations are inherently **imperative**: focusing an input, scrolling to an element, controlling `<video>` playback, measuring layout boxes, or handing a node to a charting library.
+
+**Refs** are React's escape hatch for holding a mutable reference across renders without triggering re-renders—either to a DOM node or to a restricted imperative API (`useImperativeHandle`).
+
+```text
+Parent (Declarative)
+  │  passes ref={playerRef} (regular prop in React 19)
+  ▼
+Player (ui/)
+  │  useImperativeHandle(ref, () => ({ play, pause, seek }), [])
+  ▼
+<video ref={videoRef} />  ◄── internal DOM node stays encapsulated
 ```
 
-**DOM refs**: attach to an element and React sets `ref.current` to the node after mount (and back to `null` on unmount).
+**Where it sits in the 6-layer architecture:** DOM refs, callback refs, and `useImperativeHandle` live in `ui/` and `shared/dom-hooks/` (purely visual/DOM behavior). `domain/` and `api/` must never touch `RefObject` or DOM nodes. `model/` may hold a `RefObject<Handle>` only to trigger high-level UI commands (like `focusFirstError()`) after validation.
+
+---
+
+## 2. Key Mechanics & Architecture
+
+1. **React 19 `ref` as a regular prop**: Function components accept `ref` directly in `props` (`{ ref, ...rest }`). `forwardRef` is no longer needed.
+2. **Callback ref cleanups (React 19)**: A callback ref `ref={(node) => { ...; return () => cleanup() }}` runs its returned cleanup function on unmount or ref change, instead of calling the callback with `null`.
+3. **`useImperativeHandle(ref, createHandle, deps)`**: Exposes a curated command object (`{ focus, reset, seek }`) instead of leaking the raw DOM node.
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | `ref.current` is attached and callback refs run during **commit (layout phase)**, before `useLayoutEffect` |
+| **Batching Semantics** | Mutating `ref.current` never schedules a render or enters React's lane queue |
+| **StrictMode Behavior** | In dev, React runs ref attach -> cleanup -> attach again (just like effects) to verify cleanup symmetry |
+| **React Compiler Impact** | Compiler 1.0 forbids reading/writing `ref.current` during render; flags violations via `eslint-plugin-react-hooks` |
+
+---
+
+## 3. Real-World Code Examples
+
+### 3.1 Basic: React 19 `ref` Prop on a Design-System Input
 
 ```tsx
-function SearchBox() {
-  const inputRef = useRef<HTMLInputElement>(null)
+// shared/ui/TextInput.tsx — no forwardRef needed in React 19!
+import type { ComponentProps } from "react";
+
+export function TextInput({ ref, className = "", ...props }: ComponentProps<"input">) {
   return (
-    <>
-      <input ref={inputRef} />
-      <button onClick={() => inputRef.current?.focus()}>Focus</button>
-    </>
-  )
+    <input
+      ref={ref}
+      className={`rounded border border-slate-300 px-3 py-2 ${className}`}
+      {...props}
+    />
+  );
 }
 ```
 
-**Value refs**: store anything mutable that must persist but shouldn't trigger a re-render: timer IDs, the previous value, "latest callback", an `IntersectionObserver` instance.
-
-### The rules
-
-- **Don't read or write `ref.current` during render.** Render must stay pure ([concurrent rendering](../15-concurrent-and-modern-react/00-concurrent-rendering.md#what-this-means-for-how-you-write-components)). Read and write refs in **event handlers and effects**. (The one exception is lazy initialization like `ref.current ??= new Thing()`.)
-- **`ref.current` is `null` until the DOM node exists.** It's set after the commit, so it's available in effects and handlers, not on the first render pass.
-- **Changing a ref doesn't re-render.** If the UI must reflect the value, it belongs in state.
-- Prefer props and state. Reach for a ref only when you must call something *on* the DOM.
-
-## Good uses
-
-| Use | Example |
-|---|---|
-| Focus management | Focus the first invalid field, return focus after closing a dialog ([focus management](../08-accessibility/02-keyboard-and-focus-management.md)) |
-| Scrolling | `ref.current.scrollIntoView()`, scroll a chat to the bottom |
-| Media control | `video.play()`, `audio.pause()` |
-| Measuring | `getBoundingClientRect()`, with [`useLayoutEffect`](../03-hooks/08-useLayoutEffect.md) to avoid flicker |
-| Third-party DOM libraries | Charts, maps, editors that need a container node |
-| Observers | `ResizeObserver`, `IntersectionObserver` attached to a node |
-| Storing non-render values | Timers, previous values, latest-callback pattern |
-
-**Avoid** refs for things React already models: showing/hiding, changing text, toggling classes, reading an input's value in a controlled form. If you find yourself setting `ref.current.style.x` or `ref.current.textContent`, you're fighting React. Use state.
-
-## Callback refs
-
-A ref can be a **function** instead of an object. React calls it with the node when it's attached, which is useful when you need to *do something* the moment the element appears, or when you manage **many** refs:
+### 3.2 Realistic: Encapsulated `PlayerHandle` with `useImperativeHandle`
 
 ```tsx
-<div ref={(node) => { if (node) node.scrollIntoView() }} />
+// features/media/ui/VideoPlayerView.tsx — strict UI layer
+import { useImperativeHandle, useRef, type Ref } from "react";
+
+export interface VideoPlayerHandle {
+  play: () => void;
+  pause: () => void;
+  seekTo: (seconds: number) => void;
+}
+
+export interface VideoPlayerViewProps {
+  src: string;
+  title: string;
+  ref?: Ref<VideoPlayerHandle>;
+}
+
+export function VideoPlayerView({ src, title, ref }: VideoPlayerViewProps) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      play: () => {
+        void videoRef.current?.play();
+      },
+      pause: () => videoRef.current?.pause(),
+      seekTo: (seconds: number) => {
+        if (videoRef.current) videoRef.current.currentTime = seconds;
+      },
+    }),
+    []
+  );
+
+  return <video ref={videoRef} src={src} aria-label={title} controls className="w-full rounded" />;
+}
 ```
 
-### React 19: cleanup functions
-
-A callback ref may **return a cleanup function**, run when the element is removed. That pairs setup and teardown in one place, like an effect:
+### 3.3 Edge Case: Dynamic List Refs with `Map` + React 19 Callback Ref Cleanup
 
 ```tsx
-<div
-  ref={(node) => {
-    if (!node) return
-    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
-    observer.observe(node)
-    return () => observer.disconnect()            // cleanup (React 19)
-  }}
-/>
+// shared/ui/TabStrip.tsx
+import { useRef } from "react";
+
+export interface TabItem {
+  id: string;
+  label: string;
+}
+
+export function TabStrip({ tabs, activeId, onSelect }: { tabs: readonly TabItem[]; activeId: string; onSelect: (id: string) => void }) {
+  const buttonMapRef = useRef(new Map<string, HTMLButtonElement>());
+
+  const focusTab = (id: string) => {
+    buttonMapRef.current.get(id)?.focus();
+  };
+
+  return (
+    <div role="tablist" className="flex gap-2">
+      {tabs.map((tab, idx) => (
+        <button
+          key={tab.id}
+          role="tab"
+          aria-selected={tab.id === activeId}
+          ref={(node) => {
+            if (node) buttonMapRef.current.set(tab.id, node);
+            return () => {
+              buttonMapRef.current.delete(tab.id); // React 19 cleanup
+            };
+          }}
+          onClick={() => onSelect(tab.id)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight") {
+              const next = tabs[(idx + 1) % tabs.length];
+              focusTab(next.id);
+            }
+          }}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 ```
 
-Before React 19, callback refs were called with `null` on unmount instead. When a callback returns a cleanup function, React calls the cleanup and **doesn't** call the ref with `null`. If you're typing these in TypeScript, avoid expression-bodied arrows that accidentally return a value (`ref={(n) => (cache = n)}`), because the return value is now interpreted as a cleanup.
-
-### Refs for lists
-
-You can't call `useRef` in a loop, so collect nodes in a `Map` with a callback ref:
+### 3.4 Failure Mode & Fix: Reading/Writing `ref.current` During Render
 
 ```tsx
-function Tabs({ tabs }: { tabs: Tab[] }) {
-  const nodes = useRef(new Map<string, HTMLButtonElement>())
+// ✗ Failure: breaks React purity & fails React Compiler 1.0 validation
+function BrokenCounter({ count }: { count: number }) {
+  const prevRef = useRef(count);
+  const diff = count - prevRef.current; // Reading ref during render!
+  prevRef.current = count;              // Writing ref during render!
+  return <span>Delta: {diff}</span>;
+}
 
-  function focusTab(id: string) {
-    nodes.current.get(id)?.focus()
+// ✓ Fix: derive during render with state or read/write refs only in effects/handlers
+function CleanCounter({ count }: { count: number }) {
+  const [prev, setPrev] = useState(count);
+  const [diff, setDiff] = useState(0);
+  if (count !== prev) {
+    setDiff(count - prev);
+    setPrev(count);
   }
-
-  return tabs.map((tab) => (
-    <button
-      key={tab.id}
-      ref={(node) => {
-        if (node) nodes.current.set(tab.id, node)
-        return () => { nodes.current.delete(tab.id) }      // React 19 cleanup
-      }}
-    >
-      {tab.label}
-    </button>
-  ))
+  return <span>Delta: {diff}</span>;
 }
 ```
 
-## Passing refs through components
-
-A ref on a **DOM element** gives you the node. A ref on your **own component** gives you whatever that component chooses to pass on.
-
-### React 19: `ref` is just a prop
-
-```tsx
-function TextInput({ ref, ...props }: React.ComponentProps<"input">) {
-  return <input ref={ref} className="rounded border px-2" {...props} />
-}
-
-const inputRef = useRef<HTMLInputElement>(null)
-<TextInput ref={inputRef} />
+```text
+Output (ESLint eslint-plugin-react-hooks v7.1.1 / React Compiler):
+Error: Cannot access refs during render. React refs are values that are not needed for rendering.
 ```
 
-`React.ComponentProps<"input">` already includes `ref`, so you just forward it. No wrapper needed.
-
-### React 18 and earlier: `forwardRef`
-
-Function components couldn't receive `ref` as a prop. `forwardRef` was required:
+### 3.5 Modern React 19: Callback Ref Cleanup for `ResizeObserver`
 
 ```tsx
-const TextInput = forwardRef<HTMLInputElement, React.ComponentPropsWithoutRef<"input">>((props, ref) => (
-  <input ref={ref} {...props} />
-))
-```
+// shared/dom-hooks/useElementWidth.ts — neutral DOM hook
+import { useCallback, useState } from "react";
 
-It still works in 19 but is no longer needed ([React 19 features](../15-concurrent-and-modern-react/05-react-19-features.md#ref-is-a-regular-prop)). You'll see it throughout older code and libraries, so recognize it.
+export function useElementWidth() {
+  const [width, setWidth] = useState(0);
 
-## `useImperativeHandle`: expose a *limited* API
+  const ref = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(node);
+    return () => observer.disconnect(); // Automatically runs on unmount
+  }, []);
 
-Forwarding a ref to a DOM node hands the parent **everything** (`.style`, `.remove()`, `.innerHTML`). Sometimes you want to expose **a few deliberate methods** instead, hiding the DOM:
-
-```tsx
-import { useImperativeHandle, useRef } from "react"
-
-export type PlayerHandle = {
-  play: () => void
-  pause: () => void
-  seek: (seconds: number) => void
-}
-
-type PlayerProps = { src: string; ref?: React.Ref<PlayerHandle> }
-
-export function Player({ src, ref }: PlayerProps) {
-  const videoRef = useRef<HTMLVideoElement>(null)
-
-  useImperativeHandle(ref, () => ({
-    play: () => { void videoRef.current?.play() },
-    pause: () => videoRef.current?.pause(),
-    seek: (seconds) => { if (videoRef.current) videoRef.current.currentTime = seconds },
-  }), [])
-
-  return <video ref={videoRef} src={src} controls />
+  return { ref, width };
 }
 ```
 
+---
+
+## 4. Common Anti-Patterns & Gotchas
+
+| Bad Practice | Root Cause | Clean Solution |
+| :--- | :--- | :--- |
+| **Using `forwardRef` in new React 19 code** | `forwardRef` is legacy boilerplate; `ref` is now a standard prop | Accept `ref` directly in component props (`ComponentProps<"input">`) |
+| **Accidental implicit return in arrow callback ref** | `ref={(n) => (myRef.current = n)}` returns `n`, which React 19 treats as a cleanup function | Use block body `{ myRef.current = n; }` |
+| **Exposing raw DOM nodes from reusable widgets** | Leaks `.style`, `.remove()`, `.innerHTML` to parents | Use `useImperativeHandle` to expose a minimal command interface |
+| **Using `modalRef.current.open()` for open/close state** | Imperative state control hides data flow and breaks predictability | Drive visibility via declarative `<Modal open={isOpen} />` props |
+| **Calling `scrollIntoView()` right after `setState()`** | State updates are batched asynchronously; the new DOM node doesn't exist yet | Scroll inside a `useEffect` keyed on list length (or `flushSync` as last resort) |
+| **Passing `RefObject` into `domain/` or `api/` functions** | Couples pure business logic to React/DOM primitives | Keep `domain/` pure TS; only pass plain values/callbacks |
+
+---
+
+## 5. React Internals: Beneath the Abstraction
+
+On the Fiber node, `fiber.ref` holds either `{ current: T }` or a callback function `(instance) => cleanup | void`.
+- **Commit (Before Mutation / Layout)**: If `fiber.flags` includes `Ref`, React first detaches the old ref (invoking the stored `refCleanup` function if one was returned in React 19, or setting `ref.current = null`).
+- **Commit (Layout)**: `safelyAttachRef` assigns `ref.current = fiber.stateNode` (for host Fibers) or the return value of `useImperativeHandle` (for function components), or invokes the callback ref and stores any returned cleanup function on `fiber.refCleanup`.
+- **React 19.3 Fragment Refs**: Allow attaching a `ref` to `<Fragment>` to observe/measure multiple child DOM nodes as a group without introducing wrapper `<div>` elements.
+
+---
+
+## 6. Performance, Bundling & React Compiler
+
+- **Zero re-renders**: Updating `ref.current` bypasses `scheduleUpdateOnFiber`, making refs ideal for 60fps animation frames, timer IDs, and observer instances.
+- **Compiler 1.0**: React Compiler skips memoizing `ref.current` reads and emits a diagnostic error if `ref.current` is accessed in render. `useImperativeHandle` factories are safely analyzed when their dependencies are explicit.
+- **Stable callback refs**: Wrap callback refs in `useCallback` (or let React Compiler memoize them) so React does not detach and re-attach observers on every parent render.
+
+---
+
+## 7. Accessibility (a11y) & Usability
+
+- **Focus management**: Refs are essential for WCAG 2.2 compliance—focusing the first invalid form field on submit, moving focus into an opened drawer, and returning focus to the triggering button on close.
+- **Skip links & landmarks**: Use `ref.current?.focus()` on `<main tabIndex={-1}>` during client-side route transitions so screen-reader users start at the new page heading.
+
+---
+
+## 8. Testing & Verification Patterns
+
 ```tsx
-function Lesson() {
-  const playerRef = useRef<PlayerHandle>(null)
+// features/media/ui/VideoPlayerView.test.tsx — UI props & handle test
+import { createRef } from "react";
+import { render } from "@testing-library/react";
+import { describe, it, expect } from "vitest";
+import { VideoPlayerView, type VideoPlayerHandle } from "./VideoPlayerView";
+
+describe("VideoPlayerView", () => {
+  it("exposes seekTo via imperative handle without exposing raw DOM", () => {
+    const playerRef = createRef<VideoPlayerHandle>();
+    const { container } = render(
+      <VideoPlayerView ref={playerRef} src="/intro.mp4" title="Intro" />
+    );
+
+    playerRef.current?.seekTo(45);
+    const video = container.querySelector("video")!;
+    expect(video.currentTime).toBe(45);
+  });
+});
+```
+
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17 / 18** | `forwardRef` required to pass `ref` to function components; callback refs called with `null` on unmount | Wrap UI primitives in `forwardRef` |
+| **React 19.0** | `ref` is a regular prop; callback refs support `return () => cleanup()`; `useRef` requires an initial argument | Run `npx codemod@latest react/19/replace-forward-ref`; update `useRef<T>(null)` |
+| **React 19.3** | Fragment Refs + strict `eslint-plugin-react-hooks` v7 ref-in-render checks | Remove `forwardRef` from all new `ui/` components |
+
+---
+
+## 10. Security & Hardening
+
+- **Avoid `innerHTML` on refs**: Never write `divRef.current.innerHTML = userInput`; this bypasses React's XSS escaping.
+- **Encapsulate DOM handles**: Prefer `useImperativeHandle` over forwarding raw DOM refs across feature boundaries so consumers cannot mutate `href`, `src`, or inject scripts onto child elements.
+
+---
+
+## 11. Real-World Case Study
+
+In a collaborative code editor, a Monaco/CodeMirror instance lives inside `features/editor/ui/CodeEditorView.tsx`. Rather than passing the raw editor instance or DOM `div` up to the toolbar, `CodeEditorView` accepts `ref?: Ref<CodeEditorHandle>` and exposes `{ formatDocument, focusEditor, insertSnippet }` via `useImperativeHandle`.
+
+- **`ui/CodeEditorView.tsx`**: Owns the DOM container ref, mounts the third-party editor in a callback ref cleanup, and exposes `CodeEditorHandle`.
+- **`model/useEditorWorkspaceViewModel.ts`**: Holds `editorRef` and invokes `editorRef.current?.formatDocument()` when the user clicks "Format" or presses `Cmd+S`.
+- **Result**: Swapping CodeMirror for Monaco required zero changes to `model/`, `state/`, or `domain/`.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. Why did React 19 remove the need for forwardRef?</summary>
+
+Previously, `ref` was stripped from `props` (like `key`) and handled specially, requiring `forwardRef` to opt in. React 19 passes `ref` as an ordinary prop to function components, simplifying TypeScript types (`ComponentProps<"input">`) and reducing wrapper Fiber overhead.
+</details>
+
+<details>
+<summary>2. How do React 19 callback ref cleanups improve on the old null convention?</summary>
+
+Previously, React called `ref(node)` on mount and `ref(null)` on unmount, forcing you to store observer/listener references in an external variable to clean them up. In React 19, returning a cleanup function from the callback ref lets setup and teardown share local closure scope, just like `useEffect`.
+</details>
+
+<details>
+<summary>3. Why does React forbid reading or writing ref.current during render?</summary>
+
+Concurrent rendering can pause, restart, or discard renders, and React Compiler 1.0 caches render outputs assuming pure functions. Mutating or reading `ref.current` during render causes torn UI and stale reads across interrupted renders.
+</details>
+
+<details>
+<summary>4. When is useImperativeHandle preferable to forwarding a DOM ref?</summary>
+
+When a component wraps a complex DOM structure or third-party widget and you want to expose only specific commands (`focus()`, `scrollToIndex()`, `reset()`) while hiding internal DOM nodes so callers cannot break layout or styles.
+</details>
+
+<details>
+<summary>5. Why is ref.current null on the first render?</summary>
+
+Refs are attached during the **commit phase** after React creates the DOM nodes, whereas the function body executes during the **render phase**. `ref.current` becomes available right before `useLayoutEffect` runs.
+</details>
+
+<details>
+<summary>6. How do you manage refs for a dynamic list of items?</summary>
+
+Since hooks cannot be called inside loops, create a single `useRef(new Map<string, HTMLElement>())` and use a callback ref on each item to `map.set(id, node)` on mount and `return () => map.delete(id)` on unmount.
+</details>
+
+<details>
+<summary>7. Why can't you scroll to a newly added list item immediately after calling setItems()?</summary>
+
+`setItems` queues a state update and schedules a render; the DOM has not been updated yet on the next line of the event handler. Perform the scroll inside a `useEffect` that watches `items.length`, or use `flushSync` in rare cases.
+</details>
+
+<details>
+<summary>8. What happens if you omit the dependency array on useImperativeHandle?</summary>
+
+React recreates the handle object on every render and re-attaches it to `ref.current`. Always pass a dependency array (often `[]` if the methods only read other refs).
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): React 19 Button with Regular ref Prop</summary>
+
+Write a `PrimaryButton` component in `shared/ui/` that accepts `ref` directly via `ComponentProps<"button">`.
+
+```tsx
+import type { ComponentProps } from "react";
+
+export function PrimaryButton({ ref, className = "", children, ...props }: ComponentProps<"button">) {
   return (
-    <>
-      <Player ref={playerRef} src="/lesson.mp4" />
-      <button onClick={() => playerRef.current?.seek(30)}>Jump to 0:30</button>
-    </>
-  )
+    <button ref={ref} className={`rounded bg-blue-600 px-4 py-2 text-white ${className}`} {...props}>
+      {children}
+    </button>
+  );
 }
 ```
+</details>
 
-Why this is better than forwarding the `<video>` node:
+<details>
+<summary>Exercise 2 (Easy): Store Previous Value Without Violating Render Purity</summary>
 
-- **A small, stable contract**: the parent can only `play`, `pause`, `seek`. You can change the internals (swap `<video>` for a library) without breaking callers.
-- **Encapsulation**: the parent can't reach in and mutate the DOM.
+Build a `usePrevious(value)` hook that updates `ref.current` in `useEffect` instead of during render.
 
-On React 18, wrap the component in `forwardRef` and use its second argument as `ref`. Include a dependency array (here `[]` since the methods only touch a ref), so the handle isn't recreated every render.
+```ts
+import { useEffect, useRef } from "react";
 
-### When to use it
-
-Imperative handles suit **actions with no declarative equivalent**: `focus()`, `scrollToBottom()`, `play()`, `reset()` on a complex widget, `scrollToIndex(i)` on a virtualized list ([virtualization](../14-performance/04-virtualization.md)). They're how component libraries expose "commands".
-
-### When *not* to use it
-
-If the parent wants to control a **value or state**, use props instead:
-
-```tsx
-// ✗ imperative: parent pokes the child
-modalRef.current?.open()
-
-// ✓ declarative: parent owns the state
-<Modal open={isOpen} onClose={() => setIsOpen(false)} />
+export function usePrevious<T>(value: T): T | undefined {
+  const ref = useRef<T | undefined>(undefined);
+  useEffect(() => {
+    ref.current = value;
+  }, [value]);
+  return ref.current;
+}
 ```
+</details>
 
-Imperative APIs make data flow harder to follow and test: state changes happen "from outside". Treat them as a **last resort** for things like focus and media.
+<details>
+<summary>Exercise 3 (Medium): Callback Ref Cleanup for IntersectionObserver</summary>
 
-## Refs and timing
+Implement `useInView` in `shared/dom-hooks/` using React 19's callback ref cleanup.
+
+```ts
+import { useCallback, useState } from "react";
+
+export function useInView(threshold = 0.1) {
+  const [inView, setInView] = useState(false);
+
+  const ref = useCallback(
+    (node: Element | null) => {
+      if (!node) return;
+      const observer = new IntersectionObserver(
+        ([entry]) => setInView(entry.isIntersecting),
+        { threshold }
+      );
+      observer.observe(node);
+      return () => observer.disconnect();
+    },
+    [threshold]
+  );
+
+  return { ref, inView };
+}
+```
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): SearchInput with Curated SearchInputHandle</summary>
+
+Expose `focusAndSelect()` and `clear()` from `SearchInput` via `useImperativeHandle` without exposing the underlying `<input>`.
 
 ```tsx
-function Example() {
-  const ref = useRef<HTMLDivElement>(null)
-  console.log(ref.current)                      // null on the first render
+import { useImperativeHandle, useRef, type Ref } from "react";
 
-  useLayoutEffect(() => {
-    console.log(ref.current)                    // the node (set before layout effects run)
-  }, [])
+export interface SearchInputHandle {
+  focusAndSelect: () => void;
+  clear: () => void;
+}
+
+export function SearchInput({
+  value,
+  onChange,
+  ref,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  ref?: Ref<SearchInputHandle>;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focusAndSelect: () => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      },
+      clear: () => onChange(""),
+    }),
+    [onChange]
+  );
+
+  return <input ref={inputRef} value={value} onChange={(e) => onChange(e.target.value)} />;
+}
+```
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Dynamic List Focus Manager with Map + Callback Ref</summary>
+
+Create a `FocusList` component where pressing `ArrowDown` moves focus to the next item using a `Map<string, HTMLLIElement>`.
+
+```tsx
+import { useRef } from "react";
+
+export function FocusList({ items }: { items: readonly { id: string; text: string }[] }) {
+  const refs = useRef(new Map<string, HTMLLIElement>());
+
+  return (
+    <ul>
+      {items.map((item, i) => (
+        <li
+          key={item.id}
+          tabIndex={0}
+          ref={(node) => {
+            if (node) refs.current.set(item.id, node);
+            return () => {
+              refs.current.delete(item.id);
+            };
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && i + 1 < items.length) {
+              refs.current.get(items[i + 1].id)?.focus();
+            }
+          }}
+        >
+          {item.text}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Auto-Scrolling Chat Feed After State Update</summary>
+
+Scroll a chat container to the bottom whenever `messages.length` increases, without using `flushSync`.
+
+```tsx
+import { useEffect, useRef } from "react";
+
+export function ChatFeedView({ messages }: { messages: readonly { id: string; body: string }[] }) {
+  const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    console.log(ref.current)                    // the node
-  }, [])
-  return <div ref={ref} />
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length]);
+
+  return (
+    <div className="h-64 overflow-y-auto">
+      {messages.map((m) => (
+        <p key={m.id}>{m.body}</p>
+      ))}
+      <div ref={endRef} />
+    </div>
+  );
 }
 ```
+</details>
 
-Refs are attached during the commit, before effects run. If a ref'd element is **conditionally rendered**, `ref.current` can be `null` or change between renders, so always guard with `?.` and don't store a stale node somewhere long-lived.
+---
 
-### Acting on the DOM right after a state update
-
-State updates are batched and applied after your handler returns, so this doesn't work as you'd expect:
-
-```tsx
-setItems([...items, newItem])
-listRef.current?.lastElementChild?.scrollIntoView()      // runs BEFORE the new item exists in the DOM
-```
-
-Options: do the DOM work in an **effect** that depends on the data, or force a synchronous update with `flushSync` for the rare case that needs it:
-
-```tsx
-import { flushSync } from "react-dom"
-
-flushSync(() => setItems([...items, newItem]))
-listRef.current?.lastElementChild?.scrollIntoView()      // new item is in the DOM now
-```
-
-Prefer the effect approach. `flushSync` hurts performance and is an escape hatch.
-
-## Refs with TypeScript
-
-```tsx
-const inputRef = useRef<HTMLInputElement>(null)          // RefObject<HTMLInputElement | null>
-const countRef = useRef(0)                                // MutableRefObject<number>-style (React 19: just RefObject<number>)
-const handleRef = useRef<PlayerHandle>(null)
-
-function Comp({ ref }: { ref?: React.Ref<HTMLDivElement> }) { … }   // typing a ref prop (React 19)
-```
-
-React 19's types require an argument to `useRef` (`useRef(null)`, `useRef<T>(undefined)`), and `ref.current` for DOM refs is typed `T | null`, so use optional chaining. Update `@types/react` together with React when upgrading.
-
-## Common mistakes
-
-- **Reading or writing `ref.current` during render**, which breaks purity and gives stale or `null` values.
-- **Using refs to control things state should control**, setting text, classes, or visibility through the DOM.
-- **Expecting a ref change to re-render.**
-- **Forgetting `null`**: `ref.current.focus()` without `?.` crashes when the element isn't mounted.
-- **Passing a `ref` to a component that doesn't forward it** (React 18 without `forwardRef`), so `ref.current` stays `null`.
-- **Imperative APIs where props would do** (`modalRef.current.open()`), making data flow hard to trace.
-- **Exposing the raw DOM node** from a component library instead of a small handle.
-- **Missing dependency array on `useImperativeHandle`**, recreating the handle every render.
-- **Calling `useRef` inside loops or conditions.** Use a `Map` + callback refs instead.
-- **Acting on the DOM before React commits**, then wondering why the new element isn't there (use an effect).
-- **Callback refs with accidental return values** in React 19 (treated as cleanup).
-- **Holding onto a DOM node in a long-lived variable** after it's unmounted.
-
-## Quick summary
-
-- Refs are an **escape hatch**: DOM handles (focus, scroll, media, measuring, third-party libs) and mutable values that don't trigger renders.
-- Read and write `ref.current` in **handlers and effects**, never during render; it's `null` until commit.
-- **Callback refs** run when a node attaches (React 19 can return a cleanup); use them with a `Map` for lists.
-- React 19: **`ref` is a regular prop**; `forwardRef` is the older way.
-- **`useImperativeHandle`** exposes a small, deliberate API (`focus`, `scrollToIndex`, `play`) instead of the raw DOM node.
-- Prefer props and state; use imperative handles as a last resort for actions with no declarative equivalent.
-
-## Next
-
-[02 — External stores](./02-external-stores.md)
+**Navigation:** [← Previous: 00 — Portals](./00-portals.md) | [Module Index](./README.md) | [Next: 02 — External Stores →](./02-external-stores.md)

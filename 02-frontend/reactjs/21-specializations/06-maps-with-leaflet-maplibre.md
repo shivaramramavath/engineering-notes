@@ -1,322 +1,245 @@
-# 06 — Interactive Mapping: Leaflet vs. MapLibre GL in React
+# Interactive Mapping: Leaflet vs. MapLibre GL in React
 
-## Metadata
-- **React Version**: 19.0.0+
-- **Prerequisites**: [01-components-and-props.md](../01-fundamentals/02-components-and-props.md), WebGL & Geospatial Basics, GeoJSON
-- **Difficulty**: Advanced
-- **Estimated Read Time**: 29 minutes
-- **Tags**: `maps`, `leaflet`, `maplibre`, `geojson`, `react-leaflet`, `react-map-gl`, `geospatial`
+- **Topic**: `21-specializations`
+- **React version**: React 19.3
+- **Tested with**: React 19.3, Vite 8.4, TypeScript 7.0, Vitest 5.1
+- **Bundle / compiler notes**: React Compiler 1.0 stabilizes GeoJSON/layer style props; MapLibre GL (~200 KB WebGL) should be route-lazy-loaded via `React.lazy`, whereas Leaflet (`react-leaflet`) is ~40 KB gzipped.
 
 ---
 
-## Architecture Diagram
+## 1. Concept Overview
 
-The diagram below contrasts **Raster Tile Mapping with Leaflet** (downloading 256x256 pre-rendered PNG tiles) with **Vector Tile Mapping with MapLibre GL** (downloading compressed protocol-buffer geometry rendered via WebGL shaders on the client GPU).
+Interactive geospatial mapping powers store locators, logistics trackers, and real-estate portals. Two open-source engines dominate React:
+
+1. **Leaflet (`react-leaflet`)**: Downloads pre-rendered 256x256 PNG/JPG raster tiles and mounts DOM markers. Simple, zero WebGL requirement, ~40 KB, ideal up to ~1,000 markers.
+2. **MapLibre GL (`react-map-gl/maplibre`)**: Downloads compressed `.pbf` vector tiles and renders roads, buildings, and 100,000+ clustered points on a single WebGL `<canvas>` via GPU shaders.
 
 ```mermaid
-flowchart TD
-    subgraph LeafletArch["Leaflet (Raster Tile Architecture)"]
-        L_Map["React Leaflet <MapContainer>"]
-        L_Tiles["HTTP GET 256x256 PNG Raster Tiles"]
-        L_DOM["Mounts hundreds of <img> elements into DOM"]
-        L_Markers["HTML DOM Marker Elements (Bottleneck at ~1,000 markers)"]
-        
-        L_Map --> L_Tiles --> L_DOM
-        L_Map --> L_Markers
-    end
-
-    subgraph MapLibreArch["MapLibre GL (Vector Tile & WebGL GPU Architecture)"]
-        M_Map["React Map GL <Map> (MapLibre Engine)"]
-        M_VectorTiles["HTTP GET Vector Tiles (.pbf binary geometry)"]
-        M_WebGL["WebGL Context on Single HTML5 <canvas>"]
-        M_Shaders["GPU Shaders: Dynamic rotation, 3D pitch, continuous zoom"]
-        M_Clusters["GPU & Supercluster Marker Rendering (Handles 100,000+ points)"]
-
-        M_Map --> M_VectorTiles --> M_WebGL
-        M_WebGL --> M_Shaders
-        M_WebGL --> M_Clusters
-    end
+flowchart LR
+    API["api/: LocationsApiClient"] --> Model["model/: useMapViewModel"]
+    Domain["domain/: GeoJSON Zod & bounds math"] --> Model
+    State["state/: viewport & selectedId"] --> Model
+    Model -->|markers + viewport + callbacks| UI["ui/: StoreMapView (Leaflet / MapLibre)"]
 ```
+
+In our layered architecture, **coordinate validation, bounding-box filtering, and GeoJSON normalization live in `domain/`**, fetching lives in `api/`, and `ui/` map components are pure presentational wrappers that accept `markers`, `viewport`, and emit `onSelectMarker(id)` / `onViewportChange(next)`.
 
 ---
 
-## Concept Overview
-
-Interactive geospatial mapping is a staple of modern web applications: logistics tracking, real estate listings, store locators, and ride-hailing services.
-Two dominant open-source mapping engines power the React ecosystem:
-1. **Leaflet (`react-leaflet`)**: The classic lightweight raster map library (~40KB). It stitches together pre-rendered 256x256 pixel image tiles (PNG/JPG) served from tile servers (OpenStreetMap). It is simple to configure and works on any browser without WebGL requirements.
-2. **MapLibre GL JS (`react-map-gl/maplibre`)**: The open-source, community-governed fork of Mapbox GL. It downloads compressed vector geometries (roads, water bodies, buildings) and renders them in real time using **client-side WebGL GPU shaders**. It supports dynamic styling, 3D terrain/building extrusion, smooth vector rotation, and camera tilting.
-
-### Architectural Comparison
+## 2. Key Mechanics & Architecture
 
 | Dimension | Leaflet (`react-leaflet`) | MapLibre GL (`react-map-gl`) |
 | :--- | :--- | :--- |
-| **Rendering Engine** | DOM `<img>` elements + Canvas | Hardware-accelerated WebGL (`<canvas>`) |
-| **Tile Format** | 256x256 raster images (PNG) | Vector Protocol Buffers (`.pbf`) |
-| **Styling Capabilities**| Static tiles baked on server | Dynamic, client-side vector styling in real time |
-| **Camera Control** | Flat 2D panning, discrete zoom steps | Smooth continuous zoom, 3D tilt (pitch), rotation |
-| **Marker Capacity** | ~500–1,000 DOM markers before lag | 100,000+ markers via GPU layers or Supercluster |
-| **Bundle Size** | Lightweight (~40KB) | Heavier (~200KB WebGL bundle) |
-| **Best Used For** | Basic store locators, static geographic maps | High-density data, routing, 3D cityscapes, dynamic themes |
+| **Rendering Engine** | DOM `<img>` tiles + SVG/Canvas | Hardware-accelerated WebGL `<canvas>` |
+| **Tile Format** | Raster PNG/JPG | Vector Protocol Buffers (`.pbf`) |
+| **Camera Control** | 2D pan, discrete zoom | Smooth zoom, 3D pitch, bearing rotation |
+| **Marker Capacity** | ~500–1,000 DOM markers | 100,000+ points via GPU layers / Supercluster |
+| **Best Used For** | Simple store locators | Dense telemetry, 3D cities, custom themes |
+
+### Technical Characteristics Table
+
+| Characteristic | Behavior |
+| :--- | :--- |
+| **Execution Phase** | Imperative map instances (`L.Map` / `maplibregl.Map`) mount in `useEffect` after the container `<div>` commits. |
+| **Batching Semantics** | Pan/zoom events fire at 60 Hz; throttle or commit viewport state only on `onMoveEnd` so React doesn't re-render every frame. |
+| **StrictMode Behavior** | Double-mount in dev creates and destroys the WebGL context twice; ensure cleanup calls `map.remove()` to avoid leaking WebGL contexts. |
+| **React Compiler Impact** | Auto-memoizes `initialViewState`, `mapStyle`, and GeoJSON `paint` objects so WebGL layers don't re-upload buffers on unrelated UI updates. |
 
 ---
 
-## Practical Implementation
+## 3. Real-World Code Examples
 
-### Example 1: Basic Declarative Map with `react-leaflet`
+### 3.1 `domain/` — Coordinate Validation & GeoJSON Builder
 
-A standard Leaflet map with OpenStreetMap tiles, custom markers, and popups.
+```ts
+// src/features/maps/domain/location.ts
+import { z } from 'zod';
 
-```tsx
-// src/components/LeafletStoreLocator.tsx
-import React from 'react';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
-import 'leaflet/dist/leaflet.css';
-import L from 'leaflet';
-
-// Fix default icon asset path bug in Vite/Webpack bundlers
-const customIcon = L.icon({
-  iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
-  iconRetinaUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png',
-  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
-  iconSize: [25, 41],
-  iconAnchor: [12, 41],
-  popupAnchor: [1, -34],
+export const StoreLocationSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  lat: z.number().min(-90).max(90),
+  lng: z.number().min(-180).max(180),
+  isOpen: z.boolean(),
 });
 
-export function LeafletStoreLocator() {
-  // San Francisco coordinates: [lat, lng]
-  const position: [number, number] = [37.7749, -122.4194];
+export type StoreLocation = z.infer<typeof StoreLocationSchema>;
 
+export interface MapViewport {
+  readonly latitude: number;
+  readonly longitude: number;
+  readonly zoom: number;
+}
+
+export function toGeoJsonPoints(locations: readonly StoreLocation[]) {
+  return {
+    type: 'FeatureCollection' as const,
+    features: locations.map((loc) => ({
+      type: 'Feature' as const,
+      id: loc.id,
+      properties: { id: loc.id, name: loc.name, isOpen: loc.isOpen },
+      geometry: { type: 'Point' as const, coordinates: [loc.lng, loc.lat] as [number, number] },
+    })),
+  };
+}
+```
+
+### 3.2 `api/` & `model/` — Fake Client & View-Model Hook
+
+```ts
+// src/features/maps/api/locationsClient.ts
+import { StoreLocationSchema, type StoreLocation } from '../domain/location';
+
+export interface LocationsApiClient {
+  listStores(): Promise<StoreLocation[]>;
+}
+
+export function createFakeLocationsClient(): LocationsApiClient {
+  return {
+    async listStores() {
+      return [
+        { id: 'sf-1', name: 'Downtown Flagship', lat: 37.7749, lng: -122.4194, isOpen: true },
+        { id: 'sf-2', name: 'Mission Depot', lat: 37.7599, lng: -122.4148, isOpen: false },
+      ].map((row) => StoreLocationSchema.parse(row));
+    },
+  };
+}
+```
+
+```ts
+// src/features/maps/model/useMapViewModel.ts
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import type { LocationsApiClient } from '../api/locationsClient';
+import type { MapViewport } from '../domain/location';
+
+export function useMapViewModel(client: LocationsApiClient) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [viewport, setViewport] = useState<MapViewport>({
+    latitude: 37.7749,
+    longitude: -122.4194,
+    zoom: 12,
+  });
+
+  const { data: stores = [], isLoading } = useQuery({
+    queryKey: ['stores'],
+    queryFn: () => client.listStores(),
+  });
+
+  const selectedStore = stores.find((s) => s.id === selectedId) ?? null;
+
+  return {
+    stores,
+    selectedStore,
+    viewport,
+    isLoading,
+    onSelectStore: setSelectedId,
+    onViewportChange: setViewport,
+  };
+}
+```
+
+### 3.3 `ui/` — Presentational Leaflet & MapLibre Views (Props Only)
+
+```tsx
+// src/features/maps/ui/LeafletStoreMapView.tsx
+import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet';
+
+export interface StoreMarkerProps {
+  readonly id: string;
+  readonly name: string;
+  readonly lat: number;
+  readonly lng: number;
+  readonly isOpen: boolean;
+}
+
+interface LeafletStoreMapViewProps {
+  stores: readonly StoreMarkerProps[];
+  centerLat: number;
+  centerLng: number;
+  zoom: number;
+  onSelectStore: (id: string) => void;
+}
+
+export function LeafletStoreMapView({
+  stores,
+  centerLat,
+  centerLng,
+  zoom,
+  onSelectStore,
+}: LeafletStoreMapViewProps) {
   return (
-    <div className="w-full h-96 border rounded-xl overflow-hidden shadow-sm">
-      <MapContainer
-        center={position}
-        zoom={13}
-        scrollWheelZoom={false}
-        className="w-full h-full"
-      >
+    <div className="h-96 w-full overflow-hidden rounded-xl border" aria-label="Store locations map">
+      <MapContainer center={[centerLat, centerLng]} zoom={zoom} className="h-full w-full">
         <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+          attribution="&copy; OpenStreetMap contributors"
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
-        <Marker position={position} icon={customIcon}>
-          <Popup>
-            <div className="p-1">
-              <h4 className="font-bold text-sm">Downtown Flagship Store</h4>
-              <p className="text-xs text-gray-600">Open 9:00 AM – 8:00 PM</p>
-            </div>
-          </Popup>
-        </Marker>
+        {stores.map((store) => (
+          <CircleMarker
+            key={store.id}
+            center={[store.lat, store.lng]}
+            radius={8}
+            pathOptions={{ color: store.isOpen ? '#16a34a' : '#64748b' }}
+            eventHandlers={{ click: () => onSelectStore(store.id) }}
+          >
+            <Popup>{store.name}</Popup>
+          </CircleMarker>
+        ))}
       </MapContainer>
     </div>
   );
 }
 ```
 
-*Expected Verification Output:*
-```text
-Renders interactive raster map centered on San Francisco.
-Clicking marker opens clean popup with store hours.
-```
-
----
-
-### Example 2: High-Performance Vector Map with MapLibre GL and `react-map-gl`
-
-Using vector tiles, 3D pitch/bearing, and free open-source vector tile styles (e.g., Demotiles or Protomaps).
+### 3.4 Edge Case: MapLibre GPU Clustering & Safe Fallback
 
 ```tsx
-// src/components/MapLibreVectorMap.tsx
-import React, { useState } from 'react';
-import Map, { NavigationControl, Marker, Popup } from 'react-map-gl/maplibre';
-import 'maplibre-gl/dist/maplibre-gl.css';
-
-export function MapLibreVectorMap() {
-  const [viewState, setViewState] = useState({
-    longitude: -74.006, // New York
-    latitude: 40.7128,
-    zoom: 14,
-    pitch: 45, // 3D Camera Tilt
-    bearing: -17.6, // Camera Rotation
-  });
-
-  const [selectedPin, setSelectedPin] = useState<{ lng: number; lat: number; title: string } | null>(null);
-
-  return (
-    <div className="w-full h-96 border rounded-xl overflow-hidden shadow-sm relative">
-      <Map
-        {...viewState}
-        onMove={(evt) => setViewState(evt.viewState)}
-        mapStyle="https://demotiles.maplibre.org/style.json" // Free vector style
-        className="w-full h-full"
-      >
-        <NavigationControl position="top-right" />
-
-        <Marker
-          longitude={-74.006}
-          latitude={40.7128}
-          color="#2563eb"
-          onClick={(e) => {
-            e.originalEvent.stopPropagation();
-            setSelectedPin({ lng: -74.006, lat: 40.7128, title: 'New York HQ' });
-          }}
-        />
-
-        {selectedPin && (
-          <Popup
-            longitude={selectedPin.lng}
-            latitude={selectedPin.lat}
-            anchor="bottom"
-            onClose={() => setSelectedPin(null)}
-          >
-            <div className="p-1 text-xs">
-              <strong>{selectedPin.title}</strong>
-              <p>WebGL Hardware Accelerated</p>
-            </div>
-          </Popup>
-        )}
-      </Map>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Hardware-accelerated vector map with 45-degree 3D perspective tilt.
-Fluid 60fps pan/zoom/rotate on browser GPU.
-```
-
----
-
-### Example 3: Rendering GeoJSON Feature Layers (Polygons and Polylines)
-
-Rendering spatial GeoJSON features (such as delivery zones or transit routes) directly in MapLibre.
-
-```tsx
-// src/components/GeoJsonDeliveryZone.tsx
-import React from 'react';
-import Map, { Source, Layer } from 'react-map-gl/maplibre';
-import type { FeatureCollection } from 'geojson';
-
-const DELIVERY_ZONE_GEOJSON: FeatureCollection = {
-  type: 'FeatureCollection',
-  features: [
-    {
-      type: 'Feature',
-      properties: { name: 'Metro Fast Delivery Zone' },
-      geometry: {
-        type: 'Polygon',
-        coordinates: [
-          [
-            [-74.015, 40.715],
-            [-73.995, 40.715],
-            [-73.995, 40.705],
-            [-74.015, 40.705],
-            [-74.015, 40.715],
-          ],
-        ],
-      },
-    },
-  ],
-};
-
-export function GeoJsonDeliveryZone() {
-  return (
-    <div className="w-full h-80 border rounded">
-      <Map
-        initialViewState={{ longitude: -74.005, latitude: 40.71, zoom: 13 }}
-        mapStyle="https://demotiles.maplibre.org/style.json"
-      >
-        <Source id="delivery-zone" type="geojson" data={DELIVERY_ZONE_GEOJSON}>
-          {/* Fill layer for polygon area */}
-          <Layer
-            id="zone-fill"
-            type="fill"
-            paint={{ 'fill-color': '#10b981', 'fill-opacity': 0.35 }}
-          />
-          {/* Stroke layer for polygon boundary */}
-          <Layer
-            id="zone-outline"
-            type="line"
-            paint={{ 'line-color': '#059669', 'line-width': 2 }}
-          />
-        </Source>
-      </Map>
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Renders emerald green semi-transparent polygon representing delivery zone boundaries.
-GPU renders smooth anti-aliased boundaries without pixelation at any zoom level.
-```
-
----
-
-### Example 4: Marker Clustering with Supercluster for 20,000 Coordinates
-
-Rendering 20,000 DOM elements crashes the browser. This example uses MapLibre's built-in clustering engine (powered by Supercluster) to aggregate points dynamically.
-
-```tsx
-// src/components/ClusteredVehicleFleetMap.tsx
-import React from 'react';
+// src/features/maps/ui/MapLibreClusterView.tsx
 import Map, { Source, Layer } from 'react-map-gl/maplibre';
 
-// 1. GeoJSON Point Source with clustering enabled
-const VEHICLES_GEOJSON = 'https://docs.mapbox.com/mapbox-gl-js/assets/earthquakes.geojson';
+interface MapLibreClusterViewProps {
+  geoJsonData: GeoJSON.FeatureCollection;
+  latitude: number;
+  longitude: number;
+  zoom: number;
+  styleUrl: string;
+  onMoveEnd: (next: { latitude: number; longitude: number; zoom: number }) => void;
+}
 
-export function ClusteredVehicleFleetMap() {
+export function MapLibreClusterView({
+  geoJsonData,
+  latitude,
+  longitude,
+  zoom,
+  styleUrl,
+  onMoveEnd,
+}: MapLibreClusterViewProps) {
   return (
-    <div className="w-full h-96 border rounded">
+    <div className="h-96 w-full overflow-hidden rounded-xl border">
       <Map
-        initialViewState={{ longitude: -103.59, latitude: 40.66, zoom: 3 }}
-        mapStyle="https://demotiles.maplibre.org/style.json"
+        initialViewState={{ latitude, longitude, zoom }}
+        mapStyle={styleUrl}
+        onMoveEnd={(evt) =>
+          onMoveEnd({
+            latitude: evt.viewState.latitude,
+            longitude: evt.viewState.longitude,
+            zoom: evt.viewState.zoom,
+          })
+        }
       >
-        <Source
-          id="vehicles"
-          type="geojson"
-          data={VEHICLES_GEOJSON}
-          cluster={true}
-          clusterMaxZoom={14}
-          clusterRadius={50}
-        >
-          {/* 1. Cluster Circles: Size dynamically scales with point count */}
+        <Source id="stores" type="geojson" data={geoJsonData} cluster clusterMaxZoom={14} clusterRadius={50}>
           <Layer
             id="clusters"
             type="circle"
             filter={['has', 'point_count']}
-            paint={{
-              'circle-color': ['step', ['get', 'point_count'], '#51bbd6', 100, '#f1f075', 750, '#f28cb1'],
-              'circle-radius': ['step', ['get', 'point_count'], 20, 100, 30, 750, 40],
-            }}
+            paint={{ 'circle-color': '#2563eb', 'circle-radius': 18 }}
           />
-
-          {/* 2. Cluster Count Text Label */}
           <Layer
-            id="cluster-count"
-            type="symbol"
-            filter={['has', 'point_count']}
-            layout={{
-              'text-field': '{point_count_abbreviated}',
-              'text-size': 12,
-            }}
-          />
-
-          {/* 3. Unclustered Individual Points */}
-          <Layer
-            id="unclustered-point"
+            id="unclustered"
             type="circle"
             filter={['!', ['has', 'point_count']]}
-            paint={{
-              'circle-color': '#11b4da',
-              'circle-radius': 6,
-              'circle-stroke-width': 1,
-              'circle-stroke-color': '#fff',
-            }}
+            paint={{ 'circle-color': '#16a34a', 'circle-radius': 7 }}
           />
         </Source>
       </Map>
@@ -325,225 +248,295 @@ export function ClusteredVehicleFleetMap() {
 }
 ```
 
-*Expected Verification Output:*
 ```text
-20,000 data points cluster into numbered circles.
-Zooming in splits clusters seamlessly into individual markers at 60fps.
+Output:
+toGeoJsonPoints([{ id: 'sf-1', name: 'Downtown Flagship', lat: 37.7749, lng: -122.4194, isOpen: true }])
+-> coordinates are ordered [lng, lat] = [-122.4194, 37.7749] per RFC 7946 GeoJSON spec.
 ```
 
 ---
 
-### Example 5: Proper Map Lifecycle Management & WebGL Cleanup
+## 4. Common Anti-Patterns & Gotchas
 
-WebGL contexts are limited resources in browsers (typically max 16 contexts per tab). Unmounting maps without proper cleanup leaks GPU memory.
-
-```tsx
-// src/components/ResilientMapContainer.tsx
-import React, { useState } from 'react';
-import { MapLibreVectorMap } from './MapLibreVectorMap';
-
-export function ResilientMapContainer() {
-  const [showMap, setShowMap] = useState(true);
-
-  return (
-    <div className="p-4 border rounded bg-white">
-      <div className="flex justify-between items-center mb-3">
-        <h4 className="font-bold">Map Lifecycle Isolation</h4>
-        <button
-          onClick={() => setShowMap((s) => !s)}
-          className="px-3 py-1 bg-gray-200 text-gray-800 rounded text-sm hover:bg-gray-300"
-        >
-          {showMap ? 'Unmount Map' : 'Mount Map'}
-        </button>
-      </div>
-
-      {showMap && <MapLibreVectorMap />}
-      {!showMap && <p className="text-sm text-gray-500 italic p-8 text-center">WebGL context released cleanly.</p>}
-    </div>
-  );
-}
-```
-
-*Expected Verification Output:*
-```text
-Toggling "Unmount Map" cleans up WebGL context.
-Opening Chrome Task Manager verifies zero GPU memory leaks after 50 mount/unmount cycles.
-```
-
----
-
-## Mental Model & Analogies
-
-### The Photo Mosaic vs The Architectural Blueprint
-
-- **Leaflet (Raster Tiles)** is like a **giant photo mosaic**:
-  - The server took aerial photos, sliced them into tiny square photo prints (`256x256 PNGs`), and shipped them to you.
-  - You paste the photo prints on a table. If you want to zoom in beyond the photo's resolution, the picture becomes blurry and pixelated. You cannot rotate the table without the photos looking sideways.
-- **MapLibre GL (Vector Tiles)** is an **architectural CAD blueprint**:
-  - The server ships numbers and coordinates (points, lines, polygons).
-  - Your computer's GPU renders the blueprint from scratch on the fly.
-  - You can rotate, tilt 45 degrees into 3D, and zoom in infinitely: the street names and text remain crystal-clear and automatically re-orient themselves upright.
-
----
-
-## Under the Hood / Internal Mechanics
-
-### WebGL Shader Pipelines in MapLibre
-
-When MapLibre renders a road or building:
-1. It uploads coordinate buffers into GPU Vertex Buffer Objects (VBOs).
-2. Vertex Shaders project latitude/longitude coordinates through a mathematical Mercator Matrix into screen coordinate space.
-3. Fragment Shaders color pixels, apply anti-aliasing to line strokes, and cast dynamic lighting shadows for 3D buildings.
-4. Because the GPU processes millions of vertices in parallel, panning and zooming operate at native 120Hz monitor refresh rates with near-zero CPU usage.
-
----
-
-## Common Pitfalls & Anti-Patterns
-
-| Anti-Pattern | Why It Breaks | Recommended Solution |
+| Bad Practice | Root Cause | Clean Solution |
 | :--- | :--- | :--- |
-| **Forgetting to Import Leaflet CSS** | Markers and tiles scatter across the entire web page; map appears broken. | Always include `import 'leaflet/dist/leaflet.css';`. |
-| **Rendering 5,000 DOM `<Marker>` Elements**| Saturates React's work loop and DOM tree, dropping frames to <5fps. | Use GeoJSON circle layers or cluster markers via Supercluster. |
-| **Missing Missing Map Container Height** | Map container with default `height: auto` collapses to 0px, appearing invisible. | Always assign an explicit CSS height (e.g. `className="h-96 w-full"`). |
-| **Leaking WebGL Contexts on Fast Navigation**| Navigating rapidly between tabs exceeds browser WebGL limit (16 contexts), crashing the tab. | Ensure `react-map-gl` properly destroys map instances in `useEffect` cleanup. |
-| **Calling Leaflet API during Component Render**| Mutating Leaflet DOM during render violates React purity. | Execute Leaflet imperative APIs inside `useMap()` hooks or `useEffect`. |
-| **Exposing Proprietary Mapbox Access Tokens**| Hardcoding public tokens on client code allows unauthorized domain billing. | Restrict Mapbox / MapLibre token domains in provider security settings. |
+| Updating React state on `onMove` (every frame) | Triggers 60 React re-renders/sec while panning | Commit viewport changes on `onMoveEnd` or debounce in `model/` |
+| Mixing `[lat, lng]` (Leaflet) with `[lng, lat]` (GeoJSON) | Inverted coordinates place markers in the ocean | Standardize `domain/` entities with explicit `lat`/`lng` fields and convert in `toGeoJsonPoints` |
+| Rendering 5,000 `<Marker>` DOM nodes in Leaflet | DOM layout & hit-testing freeze the main thread | Use MapLibre GPU `<Source cluster>` or `CircleMarker` on Canvas renderer |
+| Importing `leaflet/dist/leaflet.css` inside a lazy chunk only when SSR runs | `window is not defined` crash during SSR | Guard map mount behind client-only `React.lazy` or `useEffect` |
+| Fetching stores inside `<LeafletStoreMapView>` | Violates `ui/` purity and couples map UI to network | Fetch in `model/` via `LocationsApiClient` and pass `stores` prop |
+| Hardcoding Mapbox/MapTiler API keys in `ui/` | Secrets leaked in client bundle & non-configurable | Inject `styleUrl` from `api/`/env config via `model/` |
 
 ---
 
-## Performance & Optimization
+## 5. React Internals: Beneath the Abstraction
 
-### Using Raster/Vector Hybrid Fallbacks
-
-For low-end mobile devices or embedded browsers that lack WebGL hardware acceleration:
-- Detect WebGL support via `window.WebGLRenderingContext`.
-- If WebGL is supported, load MapLibre GL; if unsupported, fall back gracefully to lightweight Leaflet raster tiles.
+Both `react-leaflet` and `react-map-gl` bridge React's declarative Fiber tree to **imperative third-party engines** (`L.Map` / `maplibregl.Map`). React does not manage individual vector tiles or WebGL shaders; instead, `<MapContainer>` creates an opaque host container `<div>` and uses `useEffect` + React Context internally to register layers (`<Source>`, `<Layer>`, `<TileLayer>`) onto the imperative map instance. When React StrictMode mounts, unmounts, and remounts in development, `react-map-gl` must cleanly dispose the WebGL context on unmount or browsers hit the 8–16 active WebGL context limit.
 
 ---
 
-## Edge Cases & Debugging
+## 6. Performance, Bundling & React Compiler
 
-### Map Container Resizing Glitches
-- **Symptom**: Map loads inside a tab or modal, but only displays a small gray corner tile until the window is manually resized.
-- **Root Cause**: The map initialized while its container was hidden (`display: none`), reading dimensions of 0x0.
-- **Remedy**: In Leaflet, invoke `map.invalidateSize()` after the modal finishes opening. In MapLibre, `react-map-gl` handles resizing automatically if wrapped in `ResizeObserver`.
-
----
-
-## Ecosystem & Alternative Approaches
-
-- **Mapbox GL JS**: The commercial predecessor to MapLibre. Excellent documentation, but requires commercial billing tokens and proprietary licenses (v2+).
-- **OpenLayers**: Heavy enterprise GIS mapping library (~150KB) with extensive projection and spatial analysis support.
-- **Deck.gl**: High-performance WebGL data visualization layers built on top of MapLibre/Mapbox for massive geospatial datasets (millions of points).
+- **Route-level splitting**: MapLibre GL JS is ~200 KB gzipped; wrap `<StoreMapContainer />` in `React.lazy` so non-map routes never download WebGL shaders.
+- **Worker offloading**: MapLibre automatically parses `.pbf` vector tiles in a Web Worker, keeping the React main thread free for UI interactions.
+- **React Compiler 1.0**: Auto-memoizes `paint` and `layout` style objects passed to `<Layer>`, preventing MapLibre from re-evaluating style expressions on every parent render.
 
 ---
 
-## Exercises & Challenges
+## 7. Accessibility (a11y) & Usability
 
-<details>
-<summary><strong>Exercise 1: Center Map on User's Geolocation with Smooth FlyTo</strong></summary>
+- **Keyboard panning & zooming**: Ensure the map container is focusable (`tabIndex={0}`), supports `+`/`-` zoom and arrow-key panning, and provides visible HTML zoom/reset buttons outside the canvas.
+- **Accessible store list companion**: WebGL `<canvas>` elements are opaque to screen readers. Always pair the map with a keyboard-navigable list/sidebar of locations in `ui/` that triggers `onSelectStore(id)`.
+- **Touch ergonomics**: Enable `cooperativeGestures` on MapLibre or `scrollWheelZoom={false}` on embedded Leaflet maps so page scrolling doesn't trap users inside the map.
 
-**Challenge**: Add a "Locate Me" button that queries `navigator.geolocation` and flies the MapLibre camera to the user's coordinates.
+---
+
+## 8. Testing & Verification Patterns
+
+```ts
+// src/features/maps/domain/location.test.ts
+import { describe, it, expect } from 'vitest';
+import { toGeoJsonPoints } from './location';
+
+describe('toGeoJsonPoints', () => {
+  it('orders coordinates as [lng, lat] per RFC 7946', () => {
+    const fc = toGeoJsonPoints([
+      { id: '1', name: 'HQ', lat: 37.77, lng: -122.41, isOpen: true },
+    ]);
+    expect(fc.features[0]?.geometry.coordinates).toEqual([-122.41, 37.77]);
+  });
+});
+```
 
 ```tsx
-import { useMap } from 'react-map-gl/maplibre';
+// src/features/maps/model/useMapViewModel.test.tsx
+import { renderHook, waitFor, act } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { describe, it, expect } from 'vitest';
+import { createFakeLocationsClient } from '../api/locationsClient';
+import { useMapViewModel } from './useMapViewModel';
 
-export function LocateMeButton() {
-  const { current: map } = useMap();
+describe('useMapViewModel', () => {
+  it('loads stores and selects one by id', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useMapViewModel(createFakeLocationsClient()), { wrapper });
+    await waitFor(() => expect(result.current.stores).toHaveLength(2));
+    act(() => result.current.onSelectStore('sf-2'));
+    expect(result.current.selectedStore?.name).toBe('Mission Depot');
+  });
+});
+```
 
-  const handleLocate = () => {
-    navigator.geolocation.getCurrentPosition((pos) => {
-      map?.flyTo({
-        center: [pos.coords.longitude, pos.coords.latitude],
-        zoom: 15,
-        duration: 2000, // 2 second smooth camera fly
-      });
-    });
-  };
+```text
+Output:
+ ✓ src/features/maps/domain/location.test.ts (1)
+ ✓ src/features/maps/model/useMapViewModel.test.tsx (1)
+Test Files  2 passed (2)
+```
 
+---
+
+## 9. Version History & Migration (React 17 -> 18 -> 19)
+
+| React Version | Behavior / API Status | Migration Notes |
+| :--- | :--- | :--- |
+| **React 17** | `react-leaflet` v3 and `react-map-gl` v6 used legacy Context/refs. | Upgrade to `react-leaflet` v5 (React 19 peer) or `react-map-gl` v7/v8. |
+| **React 18** | StrictMode double-effects exposed WebGL context leaks in older map wrappers. | Ensure map cleanup calls `.remove()` and use `useEffect` idempotently. |
+| **React 19.3** | `ref` as regular prop simplifies custom map control overlays; React Compiler 1.0 stabilizes layer props. | Drop `forwardRef` on custom marker/popup components; use `react-map-gl/maplibre`. |
+
+---
+
+## 10. Security & Hardening
+
+- **Popup XSS**: Never build Leaflet `.bindPopup(\`<b>${userTitle}</b>\`)` with raw HTML strings. Use React `<Popup>{store.name}</Popup>` JSX so React escapes text.
+- **Tile & Style URL allowlisting**: Validate tile/style URLs in `domain/` or `api/` config against an HTTPS allowlist to prevent mixed-content or SSRF/tracker injection.
+
+---
+
+## 11. Real-World Case Study
+
+A fleet-tracking dashboard migrated from 3,200 DOM `<Marker>` elements in Leaflet (which took 1.4 s to pan) to MapLibre GL `<Source cluster>` in `ui/` backed by a `domain/toGeoJsonPoints` mapper and `useMapViewModel` in `model/`. Panning stabilized at 60 fps, and swapping the map engine required zero changes to `domain/`, `api/`, or `model/` tests.
+
+---
+
+## 12. Interview Q&A
+
+<details>
+<summary>1. What is the fundamental architectural difference between Leaflet and MapLibre GL?</summary>
+
+Leaflet renders 256x256 pre-baked raster PNG tiles and DOM markers, whereas MapLibre GL renders compressed `.pbf` vector geometry on a single WebGL `<canvas>` using client-side GPU shaders.
+
+</details>
+
+<details>
+<summary>2. Why does GeoJSON use `[lng, lat]` while Leaflet uses `[lat, lng]`?</summary>
+
+GeoJSON (RFC 7946) follows mathematical `(x, y)` Cartesian order (`[longitude, latitude]`), whereas Leaflet follows traditional geographic `(latitude, longitude)`. Keep explicit `{ lat, lng }` fields in `domain/` to prevent silent coordinate swaps.
+
+</details>
+
+<details>
+<summary>3. Why should viewport state update on `onMoveEnd` instead of `onMove`?</summary>
+
+`onMove` fires on every animation frame (~60 Hz). Updating React state on every frame forces 60 React reconciliations per second; `onMoveEnd` commits only when the user finishes panning or zooming.
+
+</details>
+
+<details>
+<summary>4. How do you handle 50,000 map markers without freezing the browser?</summary>
+
+Use MapLibre GL's GPU-accelerated `<Source cluster>` or `supercluster` in a Web Worker, never 50,000 DOM `<Marker>` components.
+
+</details>
+
+<details>
+<summary>5. How do you test a map feature when JSDOM has no WebGL?</summary>
+
+Test `domain/` GeoJSON/bounds logic in pure Vitest, test `useMapViewModel` via `renderHook` with a fake `LocationsApiClient`, and run real WebGL/tile rendering checks in Playwright Chromium.
+
+</details>
+
+<details>
+<summary>6. What causes Leaflet's broken marker icons in Vite?</summary>
+
+Leaflet's default CSS/icon loader relies on legacy Webpack asset URLs. Either use `<CircleMarker>` / custom `divIcon` or import the marker PNGs explicitly as ES modules in Vite.
+
+</details>
+
+<details>
+<summary>7. How do you make a map interface accessible under WCAG 2.2?</summary>
+
+Provide a synchronized, keyboard-navigable list of locations alongside the map, HTML zoom/reset controls, and `cooperativeGestures` so scroll-wheel zooming doesn't trap page scrolling.
+
+</details>
+
+<details>
+<summary>8. Why must React StrictMode cleanup dispose the map instance?</summary>
+
+Browsers cap active WebGL contexts (typically 8–16 per page). If StrictMode's simulated unmount doesn't call `map.remove()`, contexts leak and subsequent mounts render blank canvases.
+
+</details>
+
+---
+
+## 13. Practical Challenges & Exercises
+
+<details>
+<summary>Exercise 1 (Easy): Pure Domain Bounding-Box Filter</summary>
+
+Write a pure `domain/` function `filterInBounds(stores, bounds)` that returns only stores inside `{ north, south, east, west }`.
+
+```ts
+export function filterInBounds<T extends { lat: number; lng: number }>(
+  items: readonly T[],
+  b: { north: number; south: number; east: number; west: number },
+): T[] {
+  return items.filter((i) => i.lat <= b.north && i.lat >= b.south && i.lng <= b.east && i.lng >= b.west);
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 2 (Easy): Accessible Store List Companion</summary>
+
+Build a `ui/` `<StoreListView>` that highlights the active store with `aria-current="true"` and calls `onSelectStore(id)`.
+
+```tsx
+export function StoreListView({
+  stores,
+  selectedId,
+  onSelectStore,
+}: {
+  stores: readonly { id: string; name: string }[];
+  selectedId: string | null;
+  onSelectStore: (id: string) => void;
+}) {
   return (
-    <button onClick={handleLocate} className="absolute bottom-4 left-4 z-10 bg-white p-2 rounded shadow text-xs font-bold">
-      📍 Center on Me
-    </button>
+    <ul aria-label="Store directory">
+      {stores.map((s) => (
+        <li key={s.id}>
+          <button type="button" aria-current={s.id === selectedId ? 'true' : undefined} onClick={() => onSelectStore(s.id)}>
+            {s.name}
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 ```
+
 </details>
 
 <details>
-<summary><strong>Exercise 2: Custom HTML Marker with Tailwind Styling</strong></summary>
+<summary>Exercise 3 (Medium): Safe Coordinate Schema</summary>
 
-**Challenge**: Create an animated pulsing beacon marker using MapLibre `<Marker>` and Tailwind CSS.
+Extend `StoreLocationSchema` with `.refine()` to reject `[0, 0]` ("Null Island") placeholder coordinates from dirty CSV imports.
+
+```ts
+import { z } from 'zod';
+
+export const SafeCoordSchema = z
+  .object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) })
+  .refine((c) => !(c.lat === 0 && c.lng === 0), { message: 'Null Island coordinates rejected' });
+```
+
+</details>
+
+<details>
+<summary>Exercise 4 (Medium): `onMoveEnd` Viewport Sync</summary>
+
+Update `useMapViewModel` to expose `storesInView` derived from `filterInBounds` when `viewport` updates.
+
+```ts
+// Inside useMapViewModel: compute bounds from viewport or store lastBounds in state,
+// then derive `const storesInView = filterInBounds(stores, bounds)` without duplicating server data.
+```
+
+</details>
+
+<details>
+<summary>Exercise 5 (Hard): Custom React-Leaflet Icon Without Unpkg CDN</summary>
+
+Configure a Vite-safe `L.divIcon` in `ui/` using pure CSS classes so zero external CDN icon requests are made.
+
+```ts
+import L from 'leaflet';
+
+export function createStatusPinIcon(isOpen: boolean) {
+  return L.divIcon({
+    className: isOpen ? 'map-pin map-pin--open' : 'map-pin map-pin--closed',
+    iconSize: [16, 16],
+    iconAnchor: [8, 8],
+  });
+}
+```
+
+</details>
+
+<details>
+<summary>Exercise 6 (Hard): Lazy-Loaded Map Container with Error Boundary</summary>
+
+Wrap `MapLibreClusterView` in `React.lazy` + `<Suspense>` + an error fallback for devices without WebGL.
 
 ```tsx
-<Marker longitude={-74.006} latitude={40.7128}>
-  <div className="relative flex items-center justify-center">
-    <div className="w-4 h-4 bg-red-600 rounded-full z-10" />
-    <div className="absolute w-8 h-8 bg-red-400 rounded-full animate-ping opacity-75" />
-  </div>
-</Marker>
+import { Suspense, lazy } from 'react';
+const LazyMap = lazy(() => import('./MapLibreClusterView').then((m) => ({ default: m.MapLibreClusterView })));
+
+export function SafeMapSlot(props: React.ComponentProps<typeof LazyMap>) {
+  return (
+    <Suspense fallback={<p role="status">Loading interactive map…</p>}>
+      <LazyMap {...props} />
+    </Suspense>
+  );
+}
 ```
+
 </details>
 
 ---
 
-## Frequently Asked Interview Questions
-
-<details>
-<summary><strong>1. What is the fundamental difference between raster tiles and vector tiles in web mapping?</strong></summary>
-
-**Raster tiles** are pre-rendered bitmap images (typically 256x256 PNGs) generated by a tile server. The client simply stitches images together. Text and roads cannot be styled dynamically on the client, zooming between discrete levels is step-based, and labels rotate awkwardly when the map rotates. 
-**Vector tiles** contain raw mathematical geometries and metadata encoded as binary protocol buffers (`.pbf`). The client GPU renders and styles features in real time using WebGL shaders, supporting smooth continuous zooming, dynamic theme changes, 3D building extrusion, and auto-orienting text labels.
-</details>
-
-<details>
-<summary><strong>2. Why do large numbers of standard DOM markers cause performance bottlenecks in Leaflet?</strong></summary>
-
-Each standard Leaflet marker creates physical DOM elements (`<div>` with `<img>` and shadow elements). When thousands of markers are mounted, the browser DOM tree bloats. Panning or zooming requires the browser to calculate layout and paint for thousands of individual DOM nodes, causing severe main-thread frame drops. The solution is marker clustering (Supercluster) or rendering markers as vector layers on a single Canvas/WebGL surface.
-</details>
-
-<details>
-<summary><strong>3. Why was MapLibre GL created, and how does it relate to Mapbox GL JS?</strong></summary>
-
-In December 2020, Mapbox switched their Mapbox GL JS library from an open-source 3-Clause BSD license to a proprietary commercial license (v2.0+) that requires paid API tokens even for self-hosted tiles. In response, a coalition of tech organizations (Amazon, Meta, Microsoft, TomTom, Elastic) forked the last open-source release (v1.13) to create **MapLibre GL**, maintaining it as a 100% free, open-source, community-governed WebGL mapping standard.
-</details>
-
-<details>
-<summary><strong>4. How does marker clustering with Supercluster work under the hood?</strong></summary>
-
-Supercluster is a spatial indexing library based on hierarchical k-d trees. Given an array of GeoJSON points, it clusters nearby points based on screen-pixel radius for each discrete zoom level ($0$ to $16$) in pre-computed spatial trees. When the user pans or zooms, querying the visible cluster takes $O(\log n)$ time, reducing 100,000 points to 50 cluster badges rendered on screen.
-</details>
-
-<details>
-<summary><strong>5. What causes the "gray tiles" bug in Leaflet maps, and how do you fix it?</strong></summary>
-
-The gray tile bug occurs when a Leaflet map initializes inside a hidden container (such as a closed modal, tab, or collapsible accordion) where the DOM container has dimensions of $0 \times 0$. When the modal opens, Leaflet still thinks the container has zero size and fails to load surrounding tiles. The fix is calling `map.invalidateSize()` after the modal transition finishes.
-</details>
-
-<details>
-<summary><strong>6. How do you prevent WebGL memory leaks when unmounting map components in React?</strong></summary>
-
-Browsers maintain a hard limit of concurrent WebGL contexts (often 8-16 per browser process). If map components are mounted and unmounted without explicit cleanup, WebGL contexts remain allocated in GPU memory. Developers must ensure that mapping libraries execute their destroy routines (`map.remove()`) inside `useEffect` cleanup returns.
-</details>
-
-<details>
-<summary><strong>7. When should an engineering team prefer Leaflet over MapLibre GL?</strong></summary>
-
-Choose Leaflet when you need a simple, lightweight map (~40KB vs ~200KB) with standard store markers, when you must support low-end legacy devices without WebGL acceleration, or when you are using simple OpenStreetMap raster tile servers that do not serve vector tiles.
-</details>
-
-<details>
-<summary><strong>8. What is GeoJSON and how is it used in React mapping?</strong></summary>
-
-GeoJSON is an open standard geospatial data interchange format based on JSON. It defines geographical features (`Point`, `LineString`, `Polygon`, `MultiPolygon`) with coordinates (`[longitude, latitude]`) and arbitrary metadata properties. Both Leaflet and MapLibre provide native methods (`<Source type="geojson">`) to parse and style GeoJSON datasets declaratively.
-</details>
-
----
-
-## References & Further Reading
-
-- [MapLibre GL JS Documentation](https://maplibre.org/maplibre-gl-js/docs/)
-- [react-map-gl Official Documentation](https://visgl.github.io/react-map-gl/)
-- [React Leaflet Documentation](https://react-leaflet.js.org/)
-- [Supercluster Geospatial Clustering Library](https://github.com/mapbox/supercluster)
-- [RFC 7946: The GeoJSON Format Specification](https://datatracker.ietf.org/doc/html/rfc7946)
+**Navigation:** [← Previous: 05 — Data Visualization: Recharts vs. Visx](./05-data-visualization-recharts-visx.md) | [Module Index](./README.md) | [Next: 07 — Rich Text Editing: Tiptap vs. Lexical →](./07-rich-text-tiptap-lexical.md)
