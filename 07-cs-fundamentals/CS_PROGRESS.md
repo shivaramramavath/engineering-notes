@@ -1,7 +1,7 @@
 # CS Fundamentals Progress (`CS_PROGRESS.md`)
 
-**Last Updated:** 2026-12-10  
-**Current Phase:** Phase 3d (`cyber-security/`)
+**Last Updated:** 2026-12-13  
+**Current Phase:** Phase 3e (`oop/` + `machine-learning-core/`)
 
 ## Checklist
 
@@ -10,7 +10,7 @@
 - [x] **Subject 1 (`dbms/`):** `00`–`08` topic modules + `09-interview-bank` (160 Qs) + `10-cheatsheets`
 - [x] **Subject 2 (`operating-systems/`):** `00`–`10` topic modules + `11-interview-bank` (156 Qs) + `12-cheatsheets`
 - [x] **Subject 3 (`computer-networks/`):** `00`–`07` topic modules + `08-interview-bank` (160 Qs) + `09-cheatsheets`
-- [ ] **Subject 4 (`cyber-security/`):** `00`–`09` topic modules + `10-interview-bank` (150+ Qs) + `11-cheatsheets`
+- [x] **Subject 4 (`cyber-security/`):** `00`–`09` topic modules + `10-interview-bank` (162 Qs) + `11-cheatsheets`
 - [ ] **Subject 5 (`oop/`):** Core OOP + `interview-bank` (100+ Qs) + `cheatsheets`
 - [ ] **Subject 6 (`machine-learning-core/`):** `00`–`09` topic modules + `10-interview-bank` (120+ Qs) + `11-cheatsheets`
 - [ ] **Subject 7 (`computer-organization-and-architecture/`):** Topic notes + `interview-bank` (60+ Qs) + `cheatsheets`
