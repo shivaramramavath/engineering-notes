@@ -6178,6 +6178,696 @@ E:.
 |                   04-input-validation.md
 |                   05-logging-and-audit.md
 |                   
++---07-cs-fundamentals
+|   |   CONTRIBUTING.md
+|   |   CS_BLOCKERS.md
+|   |   CS_CONVENTIONS.md
+|   |   CS_DECISIONS.md
+|   |   CS_FACTS.md
+|   |   CS_FINAL_REPORT.md
+|   |   CS_PLAN.md
+|   |   CS_PROGRESS.md
+|   |   CS_SCORES.md
+|   |   GLOSSARY.md
+|   |   INDEX.md
+|   |   LICENSE
+|   |   README.md
+|   |   ROADMAP.md
+|   |   
+|   +---cheatsheets
+|   |       acronyms-and-glossary-quick-list.md
+|   |       comparison-tables-master-list.md
+|   |       formulas-and-numericals-quick-reference.md
+|   |       one-page-revision-per-subject.md
+|   |       port-numbers-and-protocol-table.md
+|   |       README.md
+|   |       
+|   +---computer-networks
+|   |   |   README.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-networks-and-types.md
+|   |   |       01-topologies.md
+|   |   |       02-osi-vs-tcp-ip.md
+|   |   |       03-encapsulation-and-layering.md
+|   |   |       04-circuit-vs-packet-switching.md
+|   |   |       05-delays-throughput-and-bandwidth.md
+|   |   |       06-network-devices.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-physical-and-data-link
+|   |   |       00-encoding-and-media.md
+|   |   |       01-framing-and-error-detection.md
+|   |   |       02-error-correction-hamming.md
+|   |   |       03-flow-control-and-arq.md
+|   |   |       04-mac-and-multiple-access.md
+|   |   |       05-ethernet-and-switching.md
+|   |   |       06-vlan-and-stp.md
+|   |   |       07-arp.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-network-layer
+|   |   |       00-ipv4-addressing-and-cidr.md
+|   |   |       01-subnetting-and-vlsm.md
+|   |   |       02-nat-and-private-addresses.md
+|   |   |       03-ip-header-and-fragmentation.md
+|   |   |       04-icmp-ping-and-traceroute.md
+|   |   |       05-routing-fundamentals.md
+|   |   |       06-distance-vector-vs-link-state.md
+|   |   |       07-rip-ospf-bgp.md
+|   |   |       08-ipv6.md
+|   |   |       09-dhcp.md
+|   |   |       10-multicast-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-transport-layer
+|   |   |       00-ports-and-sockets.md
+|   |   |       01-udp.md
+|   |   |       02-tcp-segment-and-header.md
+|   |   |       03-tcp-handshake-and-teardown.md
+|   |   |       04-tcp-reliability-and-flow-control.md
+|   |   |       05-tcp-congestion-control.md
+|   |   |       06-tcp-states-and-time-wait.md
+|   |   |       07-tcp-vs-udp.md
+|   |   |       08-quic-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-application-layer
+|   |   |       00-http-evolution.md
+|   |   |       01-http-methods-status-codes-headers-cookies-caching.md
+|   |   |       02-https-and-tls-handshake.md
+|   |   |       03-dns-in-depth.md
+|   |   |       04-email-protocols.md
+|   |   |       05-ssh-ftp-telnet.md
+|   |   |       06-websockets-and-sse.md
+|   |   |       07-rest-vs-grpc-vs-graphql-overview.md
+|   |   |       08-cdn-proxies-and-reverse-proxies.md
+|   |   |       09-load-balancers.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-network-security
+|   |   |       00-firewalls-ids-ips.md
+|   |   |       01-vpn-and-ipsec-overview.md
+|   |   |       02-pki-and-certificates.md
+|   |   |       03-common-network-attacks-and-defences.md
+|   |   |       04-wifi-security.md
+|   |   |       05-zero-trust-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-modern-networking
+|   |   |       00-wifi-and-cellular-basics.md
+|   |   |       01-sdn-and-nfv-overview.md
+|   |   |       02-cloud-networking-vpc-concepts.md
+|   |   |       03-iot-protocols-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-scenarios
+|   |   |       00-what-happens-when-you-type-a-url.md
+|   |   |       01-how-a-packet-travels.md
+|   |   |       02-troubleshooting-connectivity-concepts.md
+|   |   |       03-designing-an-office-network.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-interview-bank
+|   |   |       00-cn-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---09-cheatsheets
+|   |           00-cn-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---computer-organization-and-architecture
+|   |   |   00-number-systems-and-representation.md
+|   |   |   01-boolean-algebra-and-logic-gates.md
+|   |   |   02-combinational-and-sequential-circuits-overview.md
+|   |   |   03-cpu-organisation-and-instruction-cycle.md
+|   |   |   04-instruction-formats-and-addressing-modes.md
+|   |   |   05-risc-vs-cisc.md
+|   |   |   06-pipelining-and-hazards.md
+|   |   |   07-memory-hierarchy-and-cache.md
+|   |   |   08-virtual-memory-link-os.md
+|   |   |   09-io-organisation-and-dma.md
+|   |   |   10-performance-metrics-and-amdahl.md
+|   |   |   11-parallelism-and-multicore.md
+|   |   |   README.md
+|   |   |   
+|   |   +---12-interview-bank
+|   |   |       00-coa-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---13-cheatsheets
+|   |           00-coa-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---cyber-security
+|   |   |   README.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-cia-triad.md
+|   |   |       01-threats-vulnerabilities-and-risk.md
+|   |   |       02-attack-taxonomy.md
+|   |   |       03-security-principles.md
+|   |   |       04-threat-actors.md
+|   |   |       05-cyber-kill-chain-and-mitre-attack.md
+|   |   |       06-security-terminology.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-cryptography
+|   |   |       00-symmetric-encryption-and-modes.md
+|   |   |       01-asymmetric-encryption-rsa-and-ecc.md
+|   |   |       02-key-exchange.md
+|   |   |       03-hashing-and-integrity.md
+|   |   |       04-mac-and-hmac.md
+|   |   |       05-digital-signatures.md
+|   |   |       06-pki-and-certificates.md
+|   |   |       07-password-storage.md
+|   |   |       08-randomness.md
+|   |   |       09-cryptographic-failures-concepts.md
+|   |   |       10-post-quantum-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-identity-and-access
+|   |   |       00-authentication-factors-and-mfa.md
+|   |   |       01-sso-saml-oauth-oidc.md
+|   |   |       02-sessions-and-jwt.md
+|   |   |       03-authorisation-models.md
+|   |   |       04-kerberos-overview.md
+|   |   |       05-zero-trust.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-web-security
+|   |   |       00-owasp-top-10-overview.md
+|   |   |       01-sql-injection.md
+|   |   |       02-xss.md
+|   |   |       03-csrf.md
+|   |   |       04-ssrf.md
+|   |   |       05-broken-access-control-and-idor.md
+|   |   |       06-security-misconfiguration.md
+|   |   |       07-insecure-deserialisation.md
+|   |   |       08-file-upload-risks.md
+|   |   |       09-clickjacking.md
+|   |   |       10-cors-csp-and-security-headers.md
+|   |   |       11-api-security.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-network-security
+|   |   |       00-sniffing-spoofing-and-mitm.md
+|   |   |       01-dos-and-ddos.md
+|   |   |       02-dns-attacks.md
+|   |   |       03-scanning-and-reconnaissance-concepts.md
+|   |   |       04-firewalls-ids-ips-and-siem.md
+|   |   |       05-wireless-attacks-concepts.md
+|   |   |       06-vpns.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-malware-and-endpoint
+|   |   |       00-malware-types.md
+|   |   |       01-ransomware-concepts.md
+|   |   |       02-persistence-concepts.md
+|   |   |       03-antivirus-and-edr.md
+|   |   |       04-patch-management.md
+|   |   |       05-system-hardening.md
+|   |   |       06-social-engineering-and-phishing.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-application-security-and-sdlc
+|   |   |       00-secure-sdlc.md
+|   |   |       01-threat-modelling-stride.md
+|   |   |       02-sast-dast-sca.md
+|   |   |       03-secrets-management.md
+|   |   |       04-software-supply-chain-security.md
+|   |   |       05-secure-coding-practices.md
+|   |   |       06-devsecops.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-cloud-and-infrastructure-security
+|   |   |       00-shared-responsibility.md
+|   |   |       01-cloud-iam.md
+|   |   |       02-container-security.md
+|   |   |       03-network-segmentation.md
+|   |   |       04-logging-and-monitoring.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-defensive-operations
+|   |   |       00-incident-response-lifecycle.md
+|   |   |       01-digital-forensics-basics.md
+|   |   |       02-soc-and-siem.md
+|   |   |       03-vulnerability-management.md
+|   |   |       04-penetration-testing-methodology.md
+|   |   |       05-bug-bounty-overview.md
+|   |   |       06-business-continuity-and-disaster-recovery.md
+|   |   |       README.md
+|   |   |       
+|   |   +---09-governance-and-law
+|   |   |       00-iso-27001-and-nist-csf-overview.md
+|   |   |       01-risk-management.md
+|   |   |       02-compliance-and-audits.md
+|   |   |       03-privacy-law-overview.md
+|   |   |       04-security-ethics.md
+|   |   |       README.md
+|   |   |       
+|   |   +---10-interview-bank
+|   |   |       00-cyber-security-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---11-cheatsheets
+|   |           00-cyber-security-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---dbms
+|   |   |   README.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-what-is-dbms-and-why-not-files.md
+|   |   |       01-dbms-architecture-and-three-schema.md
+|   |   |       02-data-independence.md
+|   |   |       03-data-models-overview.md
+|   |   |       04-database-languages-ddl-dml-dcl-tcl.md
+|   |   |       05-database-users-and-roles.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-er-and-relational-model
+|   |   |       00-er-model.md
+|   |   |       01-er-to-relational-mapping.md
+|   |   |       02-extended-er-specialisation-generalisation-aggregation.md
+|   |   |       03-keys-in-depth.md
+|   |   |       04-integrity-constraints.md
+|   |   |       05-relational-algebra-and-calculus.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-sql-essentials
+|   |   |       00-sql-command-categories.md
+|   |   |       01-joins-explained.md
+|   |   |       02-aggregation-group-by-having.md
+|   |   |       03-subqueries-and-correlated-subqueries.md
+|   |   |       04-set-operations.md
+|   |   |       05-views.md
+|   |   |       06-delete-vs-truncate-vs-drop.md
+|   |   |       07-nulls-and-three-valued-logic.md
+|   |   |       08-stored-procedures-functions-triggers-cursors.md
+|   |   |       09-classic-sql-interview-problems.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-normalisation
+|   |   |       00-functional-dependencies-and-closure.md
+|   |   |       01-armstrong-axioms.md
+|   |   |       02-finding-candidate-keys.md
+|   |   |       03-1nf-2nf-3nf-bcnf.md
+|   |   |       04-mvd-4nf-and-5nf-overview.md
+|   |   |       05-lossless-join-and-dependency-preservation.md
+|   |   |       06-canonical-cover-and-minimal-cover.md
+|   |   |       07-denormalisation-and-when-to-use.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-transactions-and-concurrency
+|   |   |       00-acid-in-depth.md
+|   |   |       01-transaction-states.md
+|   |   |       02-schedules-and-serialisability.md
+|   |   |       03-recoverable-cascadeless-and-strict-schedules.md
+|   |   |       04-two-phase-locking-variants.md
+|   |   |       05-timestamp-ordering.md
+|   |   |       06-mvcc-and-snapshot-isolation.md
+|   |   |       07-isolation-levels-and-anomalies.md
+|   |   |       08-deadlocks-in-databases.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-recovery
+|   |   |       00-write-ahead-logging.md
+|   |   |       01-undo-redo-and-checkpoints.md
+|   |   |       02-aries-overview.md
+|   |   |       03-shadow-paging.md
+|   |   |       04-backup-and-point-in-time-recovery.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-storage-and-indexing
+|   |   |       00-disks-pages-and-buffer-pool.md
+|   |   |       01-file-organisation.md
+|   |   |       02-ordered-indexes.md
+|   |   |       03-b-tree-and-b-plus-tree.md
+|   |   |       04-hashing-static-and-extendible.md
+|   |   |       05-bitmap-and-specialised-indexes.md
+|   |   |       06-covering-and-composite-indexes.md
+|   |   |       07-when-indexes-hurt.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-query-processing
+|   |   |       00-query-pipeline.md
+|   |   |       01-cost-based-optimisation.md
+|   |   |       02-join-algorithms.md
+|   |   |       03-reading-explain-plans-concept.md
+|   |   |       04-statistics-and-cardinality.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-distributed-and-nosql
+|   |   |       00-replication.md
+|   |   |       01-partitioning-and-sharding.md
+|   |   |       02-cap-theorem-and-pacelc.md
+|   |   |       03-acid-vs-base.md
+|   |   |       04-two-phase-commit-and-saga.md
+|   |   |       05-consistency-models.md
+|   |   |       06-nosql-types.md
+|   |   |       07-sql-vs-nosql-decision.md
+|   |   |       08-oltp-vs-olap-and-warehousing.md
+|   |   |       README.md
+|   |   |       
+|   |   +---09-interview-bank
+|   |   |       00-dbms-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---10-cheatsheets
+|   |           00-dbms-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---dsa-concepts
+|   |   |   00-complexity-analysis.md
+|   |   |   01-arrays-strings-linked-lists.md
+|   |   |   02-stacks-queues-hashing.md
+|   |   |   03-trees-and-heaps.md
+|   |   |   04-graphs-and-traversals.md
+|   |   |   05-sorting-and-searching.md
+|   |   |   06-recursion-dp-greedy-backtracking.md
+|   |   |   README.md
+|   |   |   
+|   |   \---07-interview-bank
+|   |           00-dsa-concepts-interview-bank.md
+|   |           README.md
+|   |           
+|   +---interview-bank
+|   |       behavioural-and-hr-basics.md
+|   |       how-to-answer-technical-questions.md
+|   |       mock-interview-sets.md
+|   |       rapid-fire-one-liners-by-subject.md
+|   |       README.md
+|   |       scenario-and-troubleshooting-questions.md
+|   |       top-100-most-asked-core-questions.md
+|   |       
+|   +---machine-learning-core
+|   |   |   README.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-what-is-ml-and-ai-vs-ml-vs-dl.md
+|   |   |       01-types-of-learning.md
+|   |   |       02-ml-workflow.md
+|   |   |       03-train-validation-test-and-cross-validation.md
+|   |   |       04-bias-variance-tradeoff.md
+|   |   |       05-overfitting-and-underfitting-and-regularisation.md
+|   |   |       06-data-leakage.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-data-and-features
+|   |   |       00-data-cleaning-and-missing-values.md
+|   |   |       01-scaling-and-encoding.md
+|   |   |       02-feature-engineering-and-selection.md
+|   |   |       03-imbalanced-data.md
+|   |   |       04-dimensionality-reduction-pca.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-supervised-algorithms
+|   |   |       00-linear-regression.md
+|   |   |       01-logistic-regression.md
+|   |   |       02-knn.md
+|   |   |       03-naive-bayes.md
+|   |   |       04-svm.md
+|   |   |       05-decision-trees.md
+|   |   |       06-random-forest-and-bagging.md
+|   |   |       07-boosting-gradient-boosting-xgboost.md
+|   |   |       08-choosing-an-algorithm.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-unsupervised
+|   |   |       00-k-means.md
+|   |   |       01-hierarchical-clustering.md
+|   |   |       02-dbscan.md
+|   |   |       03-gaussian-mixture-models.md
+|   |   |       04-anomaly-detection.md
+|   |   |       05-association-rules.md
+|   |   |       06-recommender-system-basics.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-evaluation
+|   |   |       00-confusion-matrix-precision-recall-f1.md
+|   |   |       01-roc-auc-and-pr-curves.md
+|   |   |       02-regression-metrics.md
+|   |   |       03-threshold-selection.md
+|   |   |       04-cross-validation-pitfalls.md
+|   |   |       05-a-b-testing-basics.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-optimisation
+|   |   |       00-loss-functions.md
+|   |   |       01-gradient-descent-variants.md
+|   |   |       02-learning-rate-and-schedules.md
+|   |   |       03-regularisation-l1-l2.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-deep-learning-basics
+|   |   |       00-perceptron-and-mlp.md
+|   |   |       01-activation-functions.md
+|   |   |       02-backpropagation.md
+|   |   |       03-cnn-basics.md
+|   |   |       04-rnn-lstm-basics.md
+|   |   |       05-transformers-and-attention-basics.md
+|   |   |       06-batch-norm-dropout-and-initialisation.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-nlp-cv-genai-overview
+|   |   |       00-nlp-basics.md
+|   |   |       01-computer-vision-basics.md
+|   |   |       02-llm-basics.md
+|   |   |       03-evaluation-of-llms-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-reinforcement-learning-basics
+|   |   |       00-reinforcement-learning-basics.md
+|   |   |       README.md
+|   |   |       
+|   |   +---09-mlops-and-ethics
+|   |   |       00-deployment-and-serving.md
+|   |   |       01-monitoring-and-drift.md
+|   |   |       02-bias-fairness-and-explainability.md
+|   |   |       README.md
+|   |   |       
+|   |   +---10-interview-bank
+|   |   |       00-ml-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---11-cheatsheets
+|   |           00-ml-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---oop
+|   |   |   00-oop-fundamentals.md
+|   |   |   01-classes-objects-constructors.md
+|   |   |   02-encapsulation-abstraction-inheritance-polymorphism.md
+|   |   |   03-abstract-class-vs-interface.md
+|   |   |   04-access-modifiers-static-final.md
+|   |   |   05-method-overloading-vs-overriding.md
+|   |   |   06-inheritance-types-and-diamond-problem.md
+|   |   |   07-composition-vs-inheritance.md
+|   |   |   08-object-lifecycle-and-memory.md
+|   |   |   09-exceptions.md
+|   |   |   10-generics-concept.md
+|   |   |   11-immutability.md
+|   |   |   12-equality-and-hashing-concept.md
+|   |   |   13-design-principles-link-to-08.md
+|   |   |   14-language-specific-gotchas.md
+|   |   |   README.md
+|   |   |   
+|   |   +---15-interview-bank
+|   |   |       00-oop-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---16-cheatsheets
+|   |           00-oop-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---operating-systems
+|   |   |   README.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-what-is-an-os.md
+|   |   |       01-os-types.md
+|   |   |       02-kernel-vs-user-mode-and-system-calls.md
+|   |   |       03-monolithic-vs-microkernel-vs-hybrid.md
+|   |   |       04-boot-process.md
+|   |   |       05-interrupts-traps-and-exceptions.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-processes
+|   |   |       00-process-and-pcb.md
+|   |   |       01-process-states-and-context-switch.md
+|   |   |       02-fork-exec-wait.md
+|   |   |       03-ipc.md
+|   |   |       04-zombie-and-orphan-processes.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-threads
+|   |   |       00-threads-vs-processes.md
+|   |   |       01-threading-models.md
+|   |   |       02-user-vs-kernel-threads.md
+|   |   |       03-multicore-and-hyper-threading.md
+|   |   |       04-thread-safety-basics.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-cpu-scheduling
+|   |   |       00-scheduling-criteria.md
+|   |   |       01-fcfs-sjf-srtf.md
+|   |   |       02-round-robin-and-priority.md
+|   |   |       03-multilevel-queue-and-mlfq.md
+|   |   |       04-linux-cfs-and-real-time-overview.md
+|   |   |       05-gantt-chart-numericals.md
+|   |   |       06-convoy-starvation-and-aging.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-synchronisation
+|   |   |       00-race-conditions-and-critical-sections.md
+|   |   |       01-peterson-and-hardware-atomics.md
+|   |   |       02-mutex-spinlock-semaphore.md
+|   |   |       03-monitors-and-condition-variables.md
+|   |   |       04-classical-problems.md
+|   |   |       05-priority-inversion.md
+|   |   |       06-lock-free-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-deadlocks
+|   |   |       00-four-conditions-and-resource-allocation-graph.md
+|   |   |       01-prevention.md
+|   |   |       02-avoidance-and-bankers-algorithm.md
+|   |   |       03-detection-and-recovery.md
+|   |   |       04-livelock-vs-starvation-vs-deadlock.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-memory-management
+|   |   |       00-address-binding-and-mmu.md
+|   |   |       01-contiguous-allocation-and-fragmentation.md
+|   |   |       02-paging-and-page-tables.md
+|   |   |       03-multilevel-hashed-and-inverted-page-tables.md
+|   |   |       04-tlb-and-effective-access-time.md
+|   |   |       05-segmentation.md
+|   |   |       06-virtual-memory-and-demand-paging.md
+|   |   |       07-page-replacement.md
+|   |   |       08-beladys-anomaly.md
+|   |   |       09-thrashing-and-working-set.md
+|   |   |       10-copy-on-write-and-mmap.md
+|   |   |       11-stack-vs-heap-and-allocators.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-storage-and-file-systems
+|   |   |       00-files-and-directories.md
+|   |   |       01-allocation-methods.md
+|   |   |       02-free-space-management.md
+|   |   |       03-inodes-and-ext4-fat-ntfs.md
+|   |   |       04-journaling.md
+|   |   |       05-disk-scheduling.md
+|   |   |       06-raid-levels.md
+|   |   |       07-ssd-vs-hdd.md
+|   |   |       08-io-dma-and-drivers.md
+|   |   |       09-page-cache-and-buffering.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-protection-and-security
+|   |   |       00-protection-rings.md
+|   |   |       01-access-control-and-linux-permissions.md
+|   |   |       02-aslr-nx-stack-protection-concepts.md
+|   |   |       03-sandboxing-and-seccomp-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---09-virtualisation-and-containers
+|   |   |       00-vms-vs-containers.md
+|   |   |       01-hypervisors.md
+|   |   |       02-namespaces-and-cgroups-concept.md
+|   |   |       03-os-features-behind-docker.md
+|   |   |       README.md
+|   |   |       
+|   |   +---10-linux-in-practice
+|   |   |       00-processes-and-signals.md
+|   |   |       01-permissions-and-users.md
+|   |   |       02-init-and-systemd-concept.md
+|   |   |       03-proc-and-sys-filesystems-concept.md
+|   |   |       04-shells-and-pipes-concept.md
+|   |   |       README.md
+|   |   |       
+|   |   +---11-interview-bank
+|   |   |       00-os-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---12-cheatsheets
+|   |           00-os-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---software-engineering
+|   |   |   00-sdlc-models.md
+|   |   |   01-agile-scrum-and-kanban.md
+|   |   |   02-requirements-engineering.md
+|   |   |   03-uml-and-design-basics.md
+|   |   |   04-software-testing-levels-and-techniques.md
+|   |   |   05-version-control-concepts.md
+|   |   |   06-ci-cd-concepts.md
+|   |   |   07-estimation-and-project-management.md
+|   |   |   08-code-quality-and-reviews.md
+|   |   |   09-maintenance-and-technical-debt.md
+|   |   |   README.md
+|   |   |   
+|   |   +---10-interview-bank
+|   |   |       00-se-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---11-cheatsheets
+|   |           00-se-cheatsheets.md
+|   |           README.md
+|   |           
+|   +---study-plans
+|   |       00-7-day-crash-plan.md
+|   |       01-30-day-plan.md
+|   |       02-8-week-deep-plan.md
+|   |       03-last-day-revision-checklist.md
+|   |       04-subject-wise-priority-guide.md
+|   |       README.md
+|   |       
+|   +---system-design-fundamentals
+|   |   |   00-scalability-basics.md
+|   |   |   01-load-balancing.md
+|   |   |   02-caching.md
+|   |   |   03-databases-at-scale.md
+|   |   |   04-cap-and-consistency.md
+|   |   |   05-message-queues.md
+|   |   |   06-api-design-basics.md
+|   |   |   07-rate-limiting.md
+|   |   |   08-back-of-the-envelope-estimation.md
+|   |   |   09-reliability-and-observability.md
+|   |   |   10-common-design-questions-outlines.md
+|   |   |   README.md
+|   |   |   
+|   |   \---11-interview-bank
+|   |           00-system-design-interview-bank.md
+|   |           README.md
+|   |           
+|   +---theory-of-computation-and-compilers
+|   |   |   00-finite-automata-and-regular-expressions.md
+|   |   |   01-context-free-grammars-and-pda.md
+|   |   |   02-turing-machines-and-decidability.md
+|   |   |   03-complexity-classes-p-np.md
+|   |   |   04-compiler-phases.md
+|   |   |   05-lexical-analysis.md
+|   |   |   06-parsing-top-down-bottom-up.md
+|   |   |   07-symbol-tables-and-semantic-analysis.md
+|   |   |   08-intermediate-code-and-optimisation.md
+|   |   |   09-code-generation-overview.md
+|   |   |   README.md
+|   |   |   
+|   |   +---10-interview-bank
+|   |   |       00-toc-compilers-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---11-cheatsheets
+|   |           00-toc-compilers-cheatsheets.md
+|   |           README.md
+|   |           
+|   \---_templates
+|           cs-concept-template.md
+|           interview-bank-template.md
+|           numericals-template.md
+|           
 +---08-solid-design-patterns
 |   |   CONTRIBUTING.md
 |   |   GLOSSARY.md

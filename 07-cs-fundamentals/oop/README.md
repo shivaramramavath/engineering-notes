@@ -23,8 +23,8 @@
 | 12 | [`12-equality-and-hashing-concept.md`](./12-equality-and-hashing-concept.md) | Identity vs. value equality, `equals`/`hashCode` contract, hash collisions, inheritance trap | Complete |
 | 13 | [`13-design-principles-link-to-08.md`](./13-design-principles-link-to-08.md) | Cohesion, coupling, Tell-Don't-Ask, Law of Demeter, SOLID & GoF cross-link | Complete |
 | 14 | [`14-language-specific-gotchas.md`](./14-language-specific-gotchas.md) | Java, C++, Python, JavaScript OOP differences, `virtual`, MRO, `this`, duck typing | Complete |
-| 15 | `15-interview-bank` | Graded OOP interview questions, rapid-fire one-liners, and scenario drills | Planned |
-| 16 | `16-cheatsheets` | Four pillars, compile vs. runtime polymorphism, `equals`/`hashCode`, language matrix | Planned |
+| 15 | [`15-interview-bank/00-oop-interview-bank.md`](./15-interview-bank/00-oop-interview-bank.md) | Graded OOP interview questions (108 Qs), rapid-fire one-liners (40), and scenario drills | Complete |
+| 16 | [`16-cheatsheets/00-oop-cheatsheets.md`](./16-cheatsheets/00-oop-cheatsheets.md) | Four pillars, compile vs. runtime polymorphism, `equals`/`hashCode`, language matrix | Complete |
 
 ---
 

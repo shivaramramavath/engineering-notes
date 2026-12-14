@@ -13,10 +13,10 @@
 - [x] **Subject 4 (`cyber-security/`):** `00`–`09` topic modules + `10-interview-bank` (162 Qs) + `11-cheatsheets`
 - [x] **Subject 5 (`oop/`):** Core OOP + `15-interview-bank` (108 Qs) + `16-cheatsheets`
 - [x] **Subject 6 (`machine-learning-core/`):** `00`–`09` topic modules + `10-interview-bank` (128 Qs) + `11-cheatsheets`
-- [ ] **Subject 7 (`computer-organization-and-architecture/`):** Topic notes + `12-interview-bank` (65+ Qs) + `13-cheatsheets`
-- [ ] **Subject 8 (`software-engineering/`):** Topic notes + `10-interview-bank` (65+ Qs) + `11-cheatsheets`
-- [ ] **Subject 9 (`theory-of-computation-and-compilers/`):** Topic notes + `10-interview-bank` (65+ Qs) + `11-cheatsheets`
-- [ ] **Subject 10 (`dsa-concepts/`):** Topic notes + `07-interview-bank` (65+ Qs)
-- [ ] **Subject 11 (`system-design-fundamentals/`):** Topic notes + `11-interview-bank` (65+ Qs)
-- [ ] **Cross-Subject:** `interview-bank/`, `cheatsheets/`, `study-plans/`
-- [ ] **Root Files & Phase 4 Verify:** `README.md`, `INDEX.md`, `ROADMAP.md`, `GLOSSARY.md`, `CONTRIBUTING.md`, full lint, `tree.txt`, `CS_FINAL_REPORT.md`
+- [x] **Subject 7 (`computer-organization-and-architecture/`):** `00`–`11` topic notes + `12-interview-bank` (67 Qs) + `13-cheatsheets`
+- [x] **Subject 8 (`software-engineering/`):** `00`–`09` topic notes + `10-interview-bank` (69 Qs) + `11-cheatsheets`
+- [x] **Subject 9 (`theory-of-computation-and-compilers/`):** `00`–`09` topic notes + `10-interview-bank` (69 Qs) + `11-cheatsheets`
+- [x] **Subject 10 (`dsa-concepts/`):** `00`–`06` topic notes + `07-interview-bank` (70 Qs)
+- [x] **Subject 11 (`system-design-fundamentals/`):** `00`–`10` topic notes + `11-interview-bank` (66 Qs)
+- [x] **Cross-Subject:** `interview-bank/` (7 files), `cheatsheets/` (6 files), `study-plans/` (6 files)
+- [x] **Root Files & Phase 4 Verify:** `README.md`, `INDEX.md`, `ROADMAP.md`, `GLOSSARY.md`, `CONTRIBUTING.md`, full lint (`errorCount: 0`), `tree.txt`, `CS_FINAL_REPORT.md`
