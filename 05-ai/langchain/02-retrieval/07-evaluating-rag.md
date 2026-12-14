@@ -215,4 +215,4 @@ console.log("[07] Faithfulness/Groundedness (token overlap):", faithfulnessOverl
 
 ---
 
-**Navigation:** [Prev: Citations and Sources](./06-citations-and-sources.md) | [Module Index](./README.md) | [Next Module: 03-agents](../03-agents/README.md)
+**Navigation:** [Prev: Citations and Sources](./06-citations-and-sources.md) | [Module Index](./README.md) | [Next Module: 03-agents](../03-agents-and-tools/README.md)

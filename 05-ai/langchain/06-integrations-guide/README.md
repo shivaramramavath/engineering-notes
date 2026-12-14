@@ -25,4 +25,4 @@ After completing `06-integrations-guide/`, you will be able to:
 
 ---
 
-**Navigation:** [Prev Module: 05-testing-evals](../05-testing-evals/README.md) | [LangChain Track](../README.md) | [Start: 00 Providers Quick Table](./00-providers-quick-table.md)
+**Navigation:** [Prev Module: 05-testing-evals](../05-production/README.md) | [LangChain Track](../README.md) | [Start: 00 Providers Quick Table](./00-providers-quick-table.md)

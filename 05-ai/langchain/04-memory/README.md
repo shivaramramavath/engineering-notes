@@ -39,4 +39,4 @@ After completing `04-memory/`, you will be able to:
 
 ---
 
-**Navigation:** [Prev Module: 03-agents](../03-agents/README.md) | [LangChain Track](../README.md) | [Start: 00 Chat History Stores](./00-chat-history-stores.md)
+**Navigation:** [Prev Module: 03-agents](../03-agents-and-tools/README.md) | [LangChain Track](../README.md) | [Start: 00 Chat History Stores](./00-chat-history-stores.md)

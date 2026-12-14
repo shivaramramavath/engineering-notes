@@ -4,6 +4,35 @@ E:.
 |   README.md
 |   tree.txt
 |   
++---.mypy_cache
+|   |   .gitignore
+|   |   CACHEDIR.TAG
+|   |   
+|   \---3.14
+|           cache.0.db
+|           cache.1.db
+|           cache.10.db
+|           cache.11.db
+|           cache.12.db
+|           cache.13.db
+|           cache.14.db
+|           cache.15.db
+|           cache.2.db
+|           cache.3.db
+|           cache.4.db
+|           cache.5.db
+|           cache.6.db
+|           cache.7.db
+|           cache.8.db
+|           cache.9.db
+|           
++---.ruff_cache
+|   |   .gitignore
+|   |   CACHEDIR.TAG
+|   |   
+|   \---0.17.7
+|           2316173571803078708
+|           
 +---01-languages
 |   +---c
 |   +---java
@@ -5675,8 +5704,120 @@ E:.
 |   |   ROADMAP.md
 |   |   
 |   +---langchain
-|   |       README.md
-|   |       
+|   |   |   CONTRIBUTING.md
+|   |   |   GLOSSARY.md
+|   |   |   INDEX.md
+|   |   |   LC_BLOCKERS.md
+|   |   |   LC_CONVENTIONS.md
+|   |   |   LC_DECISIONS.md
+|   |   |   LC_FACTS.md
+|   |   |   LC_FINAL_REPORT.md
+|   |   |   LC_PLAN.md
+|   |   |   LC_PROGRESS.md
+|   |   |   LC_SCORES.md
+|   |   |   LICENSE
+|   |   |   README.md
+|   |   |   ROADMAP.md
+|   |   |   
+|   |   +---00-setup
+|   |   |       00-langchain-ecosystem-map.md
+|   |   |       01-versions-and-migration-guide.md
+|   |   |       02-setup-python.md
+|   |   |       03-setup-typescript.md
+|   |   |       04-provider-interface-and-fake-model.md
+|   |   |       05-environment-and-secrets.md
+|   |   |       06-python-vs-typescript-parity-table.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-core
+|   |   |       00-messages-and-content-blocks.md
+|   |   |       01-chat-models-and-providers.md
+|   |   |       02-model-parameters-retries-and-timeouts.md
+|   |   |       03-prompt-templates.md
+|   |   |       04-runnables-and-lcel-and-where-it-fits.md
+|   |   |       05-structured-output.md
+|   |   |       06-output-parsers.md
+|   |   |       07-tool-calling-basics.md
+|   |   |       08-streaming-and-events.md
+|   |   |       09-multimodal-inputs.md
+|   |   |       10-token-counting-and-message-trimming.md
+|   |   |       11-caching-llm-calls.md
+|   |   |       12-rate-limits-and-concurrency.md
+|   |   |       13-callbacks-and-tracing-hooks.md
+|   |   |       14-async-patterns.md
+|   |   |       15-errors-and-fallbacks.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-retrieval
+|   |   |       00-document-loaders.md
+|   |   |       01-text-splitters-compared.md
+|   |   |       02-embeddings.md
+|   |   |       03-vector-store-interface-and-adapters.md
+|   |   |       04-retrievers.md
+|   |   |       05-rag-chain-vs-agentic-rag.md
+|   |   |       06-citations-and-sources.md
+|   |   |       07-evaluating-rag.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-agents-and-tools
+|   |   |       00-tool-design-and-schemas.md
+|   |   |       01-agents-with-the-current-constructor.md
+|   |   |       02-middleware-and-guardrails.md
+|   |   |       03-human-in-the-loop-basics.md
+|   |   |       04-mcp-tools-via-adapters.md
+|   |   |       05-sql-and-api-tools.md
+|   |   |       06-safe-code-execution.md
+|   |   |       07-memory-and-state-link-to-langgraph.md
+|   |   |       08-loop-limits-and-agent-errors.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-memory
+|   |   |       00-chat-history-stores.md
+|   |   |       01-summarisation-memory.md
+|   |   |       02-session-management.md
+|   |   |       03-long-term-memory-pointer.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-production
+|   |   |       00-langsmith-tracing-and-datasets.md
+|   |   |       01-offline-evals-and-regression-tests.md
+|   |   |       02-testing-with-fakes.md
+|   |   |       03-cost-latency-and-caching-with-redis.md
+|   |   |       04-background-jobs-with-redis-queues.md
+|   |   |       05-security-and-prompt-injection.md
+|   |   |       06-serving.md
+|   |   |       07-observability-with-opentelemetry.md
+|   |   |       08-deployment-options.md
+|   |   |       09-resilience-patterns.md
+|   |   |       10-upgrades-and-version-pinning.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-integrations-guide
+|   |   |       00-providers-quick-table.md
+|   |   |       01-vector-stores-quick-table.md
+|   |   |       02-tools-and-toolkits-quick-table.md
+|   |   |       03-choosing-components.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-recipes
+|   |   |       00-document-qa-with-citations.md
+|   |   |       01-sql-analytics-agent.md
+|   |   |       02-support-ticket-triage.md
+|   |   |       03-research-assistant.md
+|   |   |       04-structured-extraction-pipeline.md
+|   |   |       05-streaming-chat-api.md
+|   |   |       06-mcp-tool-client.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-interview
+|   |   |       00-langchain-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---09-cheatsheets
+|   |           00-langchain-api-cheatsheet.md
+|   |           01-streaming-events-and-migration.md
+|   |           README.md
+|   |           
 |   +---langgraph
 |   |       README.md
 |   |       

@@ -67,4 +67,4 @@
 
 ---
 
-**Navigation:** [Prev: Environment & Secrets](./05-environment-and-secrets.md) | [Module Index](./README.md) | [Next Module: 01-core-runnables](../01-core-runnables/README.md)
+**Navigation:** [Prev: Environment & Secrets](./05-environment-and-secrets.md) | [Module Index](./README.md) | [Next Module: 01-core-runnables](../01-core/README.md)

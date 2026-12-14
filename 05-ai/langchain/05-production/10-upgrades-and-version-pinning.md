@@ -130,7 +130,7 @@ Regression gate passed: {"status":"ok","version":1}
 
 | Aspect | Python | TypeScript | Impact / Gotcha |
 | :--- | :--- | :--- | :--- |
-| **Lockfile Tooling** | `pyproject.toml` + `uv.lock` / `poetry.lock` | `package.json` + `package-lock.json` (`npm ci`) | Never run unpinned `pip install langchain` in Dockerfiles. |
+| **Lockfile Tooling** | `pyproject.toml` + `uv.lock` / `poetry.lock` | `package.json` + `package-lock.json` (`npm ci`) | Never run unpinned package installs in Dockerfiles. |
 | **Core Alignment** | Single `langchain-core` in `.venv` | Watch for duplicate `@langchain/core` in `node_modules` | Duplicate `@langchain/core` copies break `instanceof BaseMessage` checks. |
 | **Legacy Isolation** | `langchain-classic` package for old `LLMChain` / `RetrievalQA` | `@langchain/classic` / v0.x patterns | Keep legacy imports in one `legacy_adapter` file; ban them in lint rules. |
 | **Feature Parity** | Full | Full | Both support deterministic CI gates with `FakeListChatModel`. |
@@ -149,7 +149,7 @@ Regression gate passed: {"status":"ok","version":1}
 | :--- | :--- | :--- | :--- |
 | Duplicate `@langchain/core` in `node_modules` | TypeScript | `Expected BaseMessage` or callback type errors at runtime | Run `npm dedupe` / check `npm ls @langchain/core` to ensure one resolved version. |
 | Mixing `langchain-classic` and v1 `create_agent` in one chain | Python | Incompatible memory/callback contracts | Isolate `langchain-classic` behind a clean boundary and migrate feature-by-feature. |
-| Running `pip install` without lockfile in prod Docker | Python | Tuesday's container build breaks Monday's passing code | Export/sync exact hashes (`uv sync --frozen` or `pip install -r requirements.lock`). |
+| Running unpinned installs without a lockfile in prod Docker | Python | Tuesday's container build breaks Monday's passing code | Export/sync exact hashes (`uv sync --frozen` or `uv sync --frozen`). |
 | Upgrading without golden eval regression gates | Both | Subtle prompt/tool-calling accuracy drop reaches users | Gate major/minor bumps on offline contract tests + staging golden eval thresholds. |
 
 ---
@@ -166,7 +166,7 @@ Regression gate passed: {"status":"ok","version":1}
 <summary>1. [Basic] Why is `package-lock.json` or `uv.lock` critical for LangChain production deployments?</summary>
 
 - **Concise Answer:** LangChain spans multiple fast-moving packages (`langchain`, `langchain-core`, `langgraph`, provider adapters); lockfiles guarantee that CI, staging, and production resolve identical transitive versions.
-- **Go Deeper:** In CI/Docker, always install with `npm ci` or `uv sync --frozen` rather than `npm install` or unpinned `pip install`, so builds are bit-for-bit reproducible.
+- **Go Deeper:** In CI/Docker, always install with `npm ci` or `uv sync --frozen` rather than unpinned package installs, so builds are bit-for-bit reproducible.
 - **Common Trap:** Pinning only `langchain` in `pyproject.toml` while letting `langchain-core` or `langgraph` float.
 </details>
 
