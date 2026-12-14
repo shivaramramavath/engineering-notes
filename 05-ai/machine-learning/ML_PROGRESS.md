@@ -8,6 +8,6 @@
 - [x] **Batch 3:** `00-setup/`, `01-foundations/`
 - [x] **Batch 4:** `04-regression-models/`, `05-classification-models/`
 - [x] **Batch 5:** `06-clustering-models/`, `07-dimensionality-reduction-models/`, `08-anomaly-detection-models/`
-- [ ] **Batch 6:** `15-tuning-and-selection/`, `16-explainability-and-fairness/`, `17-saving-serving-and-monitoring/`
-- [ ] **Batch 7:** `09-recommenders-and-association/`, `10-time-series-models/`, `11-neural-network-models/`, `12-reinforcement-learning-models/`
+- [x] **Batch 6:** `15-tuning-and-selection/`, `16-explainability-and-fairness/`, `17-saving-serving-and-monitoring/`
+- [x] **Batch 7:** `09-recommenders-and-association/`, `10-time-series-models/`, `11-neural-network-models/`, `12-reinforcement-learning-models/`
 - [ ] **Batch 8:** `18-workflows/`, `19-interview/`, `20-cheatsheets/`, Root Docs (`README`, `INDEX`, `ROADMAP`, `GLOSSARY`, `CONTRIBUTING`), Lint, `tree.txt`, `ML_FINAL_REPORT.md`
