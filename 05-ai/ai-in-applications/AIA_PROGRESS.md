@@ -7,5 +7,5 @@
 - [x] **Batch 2:** `01-single-tool-patterns/` (10 notes + `README.md`)
 - [x] **Batch 3:** `02-combination-patterns/` (16 notes + `README.md`)
 - [x] **Batch 4:** `03-integration-concerns/` (11 notes + `README.md`), `04-language-bridging/` (6 notes + `README.md`)
-- [ ] **Batch 5:** `05-blueprints/` (7 blueprints + `README.md`), `06-decision-records-and-anti-patterns/` (3 notes + `README.md`)
+- [x] **Batch 5:** `05-blueprints/` (7 blueprints + `README.md`), `06-decision-records-and-anti-patterns/` (3 notes + `README.md`)
 - [ ] **Batch 6:** `07-interview/`, `08-cheatsheets/`, Root Docs, Lint, `tree.txt`, `AIA_FINAL_REPORT.md`
