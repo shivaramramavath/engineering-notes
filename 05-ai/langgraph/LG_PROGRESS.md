@@ -8,4 +8,4 @@
 - [x] **Batch 3:** `01-core/` (11 notes + `README.md`)
 - [x] **Batch 4:** `02-agents/`, `03-persistence-and-memory/`
 - [x] **Batch 5:** `04-patterns/`, `05-production/`
-- [ ] **Batch 6:** `06-recipes/`, `07-interview/`, `08-cheatsheets/`, Root Docs, Lint, `tree.txt`, `LG_FINAL_REPORT.md`
+- [x] **Batch 6:** `06-recipes/`, `07-interview/`, `08-cheatsheets/`, Root Docs, Lint, `tree.txt`, `LG_FINAL_REPORT.md`

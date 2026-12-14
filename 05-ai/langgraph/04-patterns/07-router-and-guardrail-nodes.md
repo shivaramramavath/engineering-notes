@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Framework** | LangGraph (`langgraph 1.3.3` / `@langchain/langgraph 1.8.0`) |
 | **Level** | Beginner |
-| **Prerequisites** | [`../00-setup/02-setup-python.md`](../00-setup/02-setup-python.md), [`../00-setup/03-setup-typescript.md`](../00-setup/03-setup-typescript.md), [`../01-core/04-edges-routing-and-command.md`](../01-core/04-edges-routing-and-command.md) |
+| **Prerequisites** | [`../00-setup/02-setup-python.md`](../00-setup/02-setup-python.md), [`../00-setup/03-setup-typescript.md`](../00-setup/03-setup-typescript.md), [`../01-core/05-command-and-send.md`](../01-core/05-command-and-send.md) |
 | **Time to Read** | 12–15 minutes |
 | **Status** | Complete |
 | **Python Baseline** | `langgraph 1.3.3`, `langchain-core 1.9.4`, Python `3.14.0` |

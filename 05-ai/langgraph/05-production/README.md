@@ -36,4 +36,4 @@
 
 ---
 
-**Navigation:** [Prev: Multi-Agent & Functional](../04-multi-agent-and-functional/README.md) | [Track Root](../README.md) | [Next: Testing Graphs](./00-testing-graphs.md)
+**Navigation:** [Prev: Multi-Agent & Functional](../04-patterns/README.md) | [Track Root](../README.md) | [Next: Testing Graphs](./00-testing-graphs.md)

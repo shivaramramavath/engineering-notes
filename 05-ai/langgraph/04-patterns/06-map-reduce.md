@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Framework** | LangGraph (`langgraph 1.3.3` / `@langchain/langgraph 1.8.0`) |
 | **Level** | Intermediate |
-| **Prerequisites** | [`../00-setup/02-setup-python.md`](../00-setup/02-setup-python.md), [`../00-setup/03-setup-typescript.md`](../00-setup/03-setup-typescript.md), [`../01-core/03-reducers-and-state-updates.md`](../01-core/03-reducers-and-state-updates.md) |
+| **Prerequisites** | [`../00-setup/02-setup-python.md`](../00-setup/02-setup-python.md), [`../00-setup/03-setup-typescript.md`](../00-setup/03-setup-typescript.md), [`../01-core/02-reducers-in-depth.md`](../01-core/02-reducers-in-depth.md) |
 | **Time to Read** | 15–20 minutes |
 | **Status** | Complete |
 | **Python Baseline** | `langgraph 1.3.3`, `langchain-core 1.9.4`, Python `3.14.0` |
