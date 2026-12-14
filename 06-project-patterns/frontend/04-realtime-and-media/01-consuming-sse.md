@@ -1,13 +1,13 @@
 # Consuming Server-Sent Events (SSE)
 
-> **Intent:** - Ideal for **server → client** one-way streams (AI token streaming, live job logs, notifications) over standard HTTP.
+> **Intent:** Stream one-way server-to-client updates over standard HTTP using `EventSource` or `fetch` + `ReadableStream` with `Last-Event-ID` resumption and strict unmount cleanup.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner–Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [00-websocket-reconnect-and-resume](./00-websocket-reconnect-and-resume.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
+| **Prerequisites** | [Polling vs Push](../../api-patterns/02-integrations/03-polling-vs-push.md), [WebSocket Reconnect and Resume](./00-websocket-reconnect-and-resume.md) |
+| **Datastores** | Client State, Redis / SQL (event replay by ID) |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,236 +37,353 @@
 ---
 
 ## 1. Problem
-In production systems, **Consuming Server-Sent Events (SSE)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Many real-time UI features are strictly **server → client** one-way streams: AI token generation, CI/CD build logs, live deployment progress, or stock/notification feeds. Reaching for WebSockets introduces unnecessary protocol upgrade complexity, sticky-session headaches, and custom reconnect logic. Conversely, short-polling every 500ms wastes bandwidth and adds latency.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: EventSource created without cleanup, custom headers, or terminal-event handling
+function watchJobLogs(jobId, onLog) {
+  const es = new EventSource(`/api/jobs/${jobId}/logs`);
+  es.onmessage = (e) => onLog(e.data);
+  // 1. Never calls es.close() when the user navigates away
+  // 2. Never stops reconnecting after the job finishes ("done" event)
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Connection leaks:** Leaving a page without calling `es.close()` keeps the HTTP stream open in the background. Under HTTP/1.1, browsers allow only **6 concurrent connections per origin**—leaking 6 streams freezes all other API calls on the site.
+- **Infinite reconnect after completion:** When the server closes the stream at the end of an AI response or build job, `EventSource` treats EOF as a network drop and automatically reconnects in a loop unless the client explicitly calls `es.close()` on a terminal event (`done` / `error`).
+- **`EventSource` limitations:** Native `EventSource` only supports `GET` requests and cannot attach custom `Authorization: Bearer ...` headers—a dealbreaker for token-authenticated `POST` endpoints like AI chat completions.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **HTTP/1.1 vs. HTTP/2:** HTTP/1.1 caps connections per domain at 6; HTTP/2 multiplexes streams over a single TCP connection (up to `SETTINGS_MAX_CONCURRENT_STREAMS`, typically 100).
+- **Proxy Buffering:** Reverse proxies (Nginx, Cloudflare) may buffer responses unless `X-Accel-Buffering: no` and `Cache-Control: no-cache` are set on the `text/event-stream` response.
+- **Resume Semantics:** Each SSE frame can include `id: <eventId>`. On reconnect, `EventSource` automatically sends `Last-Event-ID: <eventId>`—custom `fetch` SSE consumers must replicate this header manually.
+- **Chunk Boundaries:** `fetch` `ReadableStream` chunks do not align with SSE `\n\n` frame boundaries; a single chunk may contain half a line or three complete events.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Choose the right transport wrapper for the use case, and enforce **frame-buffered parsing, `Last-Event-ID` tracking, terminal-event closing, and `AbortController` / `.close()` cleanup**:
+
+- **Cookie-authenticated `GET` streams** (live notifications, job logs): Use native `EventSource`, listen for named events (`addEventListener('done', ...)`), call `es.close()` on terminal events and component unmount.
+- **`POST` or `Authorization`-header streams** (AI token streaming): Use `fetch` + `ReadableStream` + `TextDecoder({ stream: true })`, buffer incomplete lines until `\n\n`, track `lastEventId` for manual retry with `Last-Event-ID`, and cancel via `AbortController` on unmount.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    A[Start Stream] --> B{Needs POST or Bearer Header?}
+    B -->|No| C[Native EventSource GET]
+    B -->|Yes| D[fetch + AbortController + ReadableStream]
+    C --> E[Parse event + track id]
+    D --> F[Buffer chunks until double newline]
+    F --> E
+    E --> G{Terminal event or Unmount?}
+    G -->|No| E
+    G -->|Yes| H[es.close / abortController.abort]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+FUNCTION consumeSseStream(url, options, onEvent)
+    lastEventId = NULL
+    abortController = NEW AbortController()
+
+    headers = { "Accept": "text/event-stream" }
+    IF lastEventId != NULL THEN
+        headers["Last-Event-ID"] = lastEventId
+    END IF
+
+    response = HTTP_FETCH(url, headers, options.body, abortController.signal)
+    buffer = ""
+
+    FOR EACH byteChunk IN response.bodyStream
+        buffer = buffer + decodeUtf8(byteChunk)
+        WHILE buffer CONTAINS "\n\n"
+            rawFrame, buffer = splitFirst(buffer, "\n\n")
+            parsed = parseSseFrame(rawFrame)
+            IF parsed.id != NULL THEN lastEventId = parsed.id
+            onEvent(parsed)
+            IF parsed.event == "done" THEN
+                abortController.abort()
+                RETURN
+            END IF
+        END WHILE
+    END FOR
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+### Clean JavaScript Implementation
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
+```js
+// Dependency-free SSE consumer over fetch() supporting POST, Bearer auth,
+// chunk-safe frame parsing, Last-Event-ID tracking, and AbortController cleanup.
+export function streamSse({
+  url,
+  method = 'POST',
+  headers = {},
+  body,
+  onEvent,
+  onError = () => {},
+  onComplete = () => {},
+}) {
+  const controller = new AbortController();
+  let lastEventId = null;
+
+  function parseFrame(rawFrame) {
+    let event = 'message';
+    let id = null;
+    const dataLines = [];
+
+    for (const line of rawFrame.split(/\r?\n/)) {
+      if (!line || line.startsWith(':')) continue; // Ignore empty lines & comments
+      const colonIdx = line.indexOf(':');
+      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+      const value = colonIdx === -1 ? '' : line.slice(colonIdx + 1).replace(/^ /, '');
+
+      if (field === 'event') event = value;
+      else if (field === 'id') id = value;
+      else if (field === 'data') dataLines.push(value);
+    }
+
+    if (dataLines.length === 0 && event === 'message') return null;
+    return { event, id, data: dataLines.join('\n') };
+  }
+
+  async function start() {
+    try {
+      const reqHeaders = {
+        Accept: 'text/event-stream',
+        ...headers,
+        ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
+      };
+
+      const res = await fetch(url, {
+        method,
+        headers: reqHeaders,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
       });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
+
+      if (!res.ok || !res.body) {
+        throw new Error(`SSE HTTP ${res.status}`);
       }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+
+        for (const rawFrame of frames) {
+          const parsed = parseFrame(rawFrame);
+          if (!parsed) continue;
+          if (parsed.id !== null) lastEventId = parsed.id;
+          onEvent(parsed);
+
+          if (parsed.event === 'done') {
+            controller.abort();
+            onComplete();
+            return;
+          }
+        }
       }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
+
+      onComplete();
+    } catch (err) {
+      if (err.name === 'AbortError') return; // Clean unmount or terminal close
+      onError(err, lastEventId);
+    }
+  }
+
+  start();
+  return {
+    abort: () => controller.abort(),
+    getLastEventId: () => lastEventId,
   };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+
+1. **Chunk-Safe Buffering:** `decoder.decode(value, { stream: true })` preserves multi-byte UTF-8 characters split across TCP packets. `buffer.split(/\r?\n\r?\n/)` extracts complete SSE frames while `frames.pop()` keeps any trailing partial frame in `buffer` for the next chunk.
+2. **Spec-Compliant Field Parsing:** `parseFrame` strips at most one leading space after `:` (`value.replace(/^ /, '')`), ignores comment/heartbeat lines starting with `:`, and joins multiple `data:` lines with `\n`.
+3. **Resumption (`Last-Event-ID`):** Every frame with an `id:` field updates `lastEventId`, which is exposed to `onError` and automatically sent on retry.
+4. **Clean Shutdown:** Receiving `event: done` or calling `abort()` cancels the underlying `fetch` stream via `AbortController`, freeing the HTTP connection immediately without triggering `onError`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant UI as UI Component
+    participant C as SSE Consumer
+    participant S as SSE Endpoint (/stream)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    UI->>C: streamSse({ url, body })
+    C->>S: POST /stream (Accept: text/event-stream)
+    S-->>C: 200 OK (text/event-stream)
+    S-->>C: id: 1\ndata: {"token":"Hello"}
+    C->>UI: onEvent({ id: "1", data: ... })
+    Note over C,S: Network drop!
+    C->>S: Reconnect with Last-Event-ID: 1
+    S-->>C: id: 2\ndata: {"token":" world"}
+    S-->>C: event: done\ndata: [DONE]
+    C->>UI: onComplete() + abort()
 ```
 
 ## 7. Data Model & Constraints Required
+
+```text
+-- Wire format (text/event-stream)
+: keepalive-comment
+
+id: evt_001
+event: token
+data: {"text": "Hello"}
+
+id: evt_002
+event: done
+data: {"usage": 42}
+```
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Server-side replay store for resumable job logs (PostgreSQL)
+CREATE TABLE job_stream_events (
+    job_id      UUID NOT NULL,
+    event_id    BIGINT GENERATED ALWAYS AS IDENTITY,
+    event_type  TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (job_id, event_id)
+);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`EventSource` with no `.close()` on `done` or unmount):**
+| Step | User / Server Action | Client State | Network / Browser Pool | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | User opens 6 job tabs, navigates back | 6 open `EventSource` objects | 6/6 HTTP/1.1 slots occupied | Subsequent `fetch()` calls hang |
+| 2 | Job finishes, server closes stream | `EventSource` sees EOF | Reconnects after `retry:` delay | Re-streams entire job log from `0` |
+
+**Fixed (`fetch` + `AbortController` + `Last-Event-ID` + terminal `done`):**
+| Step | User / Server Action | Client State | Network / Browser Pool | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | User navigates away | Unmount calls `stream.abort()` | TCP stream closed immediately | 0 leaked connections |
+| 2 | Network drops at `id: 42` | `lastEventId = "42"` | Reconnects with `Last-Event-ID: 42` | Server resumes from `43` |
+| 3 | Server sends `event: done` | Calls `onComplete()` + `abort()` | Stream closed cleanly | No spurious reconnect |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 1 initial HTTP request + unbounded reconnect loops after completion.
+- **Fixed round trips:** 1 HTTP request for the entire stream (+1 per transient drop with `Last-Event-ID`).
+- **Locking / Isolation:** Stateless HTTP response streaming; no client-side locks needed.
+- **Consistency:** Ordered, at-least-once delivery per stream when paired with `Last-Event-ID` deduplication.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Proxy buffers chunks** | Tokens appear all at once after 30s | Server must send `X-Accel-Buffering: no`, `Content-Type: text/event-stream`, and flush each frame |
+| **Multi-byte UTF-8 split** | Emoji or CJK character splits across chunks | Pass `{ stream: true }` to `TextDecoder.decode()` |
+| **Idle proxy timeout (60s)** | Silent stream killed by ALB/Cloudflare | Server sends `: ping\n\n` comment every 15–20s |
+| **401 Unauthorized on reconnect** | Access token expired mid-stream | Refresh token before retrying `fetch`; do not loop on `401`/`403` |
+| **Partial frame at EOF** | Server crashes mid-JSON | Discard incomplete trailing buffer or emit parse error cleanly |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **CORS & Credentials:** `new EventSource(url, { withCredentials: true })` requires explicit `Access-Control-Allow-Origin` (never `*`) and `Access-Control-Allow-Credentials: true`.
+- **Token Leakage:** Avoid passing Bearer tokens in query strings for `EventSource`—use `fetch` + `Authorization` header or `HttpOnly` session cookies.
+- **XSS Prevention:** Never pass raw SSE `data` into `innerHTML` (especially for AI markdown streams); render via safe text nodes or sanitized markdown components.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Datastore / Runtime | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis** | `XADD` + `XREAD` / Pub/Sub | Pub/Sub has no replay for `Last-Event-ID`; use Redis Streams if resume is required |
+| **PostgreSQL** | `WHERE job_id = $1 AND event_id > $2` | Poll or `LISTEN/NOTIFY` to wake up the SSE handler |
+| **Client State** | `lastEventId` in closure / ref | Reset `lastEventId` when starting a brand-new prompt/job |
+| **Node / Edge Workers** | `ReadableStream` with `TextEncoder` | Ensure `request.signal` abort listener cleans up upstream DB/LLM streams |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path streaming | Mock `ReadableStream` emitting 3 frames + `done` | `onEvent` called 3 times, `onComplete` called once |
+| Split UTF-8 & split frame | Split a single `data:` JSON frame across 2 chunks | Frame buffered until `\n\n`, JSON parsed intact |
+| Component unmount | Call `abort()` mid-stream | `AbortError` swallowed, `onError` not called, stream cancelled |
+| Comment lines | Stream emits `: keepalive\n\n` | Ignored without firing `onEvent` |
+| HTTP 500 response | Server returns `500` | `onError` invoked with `lastEventId` for retry decision |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Bidirectional low-latency communication** (chat typing indicators, multiplayer games, audio/video signaling): Use [WebSocket Reconnect and Resume](./00-websocket-reconnect-and-resume.md).
+- **Binary streaming** (video/audio chunks): SSE is UTF-8 text-only; base64-encoding binary data adds 33% overhead.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [WebSocket Reconnect and Resume](./00-websocket-reconnect-and-resume.md)
+- [Polling vs Push](../../api-patterns/02-integrations/03-polling-vs-push.md)
+- [Polling Storms](../../anti-patterns-and-decisions/10-polling-storms.md)
+- [Notifications and Badges](./04-notifications-and-badges.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. When should you use SSE instead of WebSockets?</summary>
+Use SSE when communication is strictly **server → client** (AI token streaming, live notifications, build logs). SSE runs over standard HTTP/HTTPS, works cleanly with HTTP/2 multiplexing, passes through corporate proxies easily, and has built-in `Last-Event-ID` reconnection. Use WebSockets when you need low-latency bidirectional messaging or binary frames.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why do teams often implement SSE with `fetch()` + `ReadableStream` instead of the native `EventSource` API?</summary>
+Native `EventSource` only supports HTTP `GET` and does not allow custom request headers like `Authorization: Bearer <token>`. For AI chat completions or authenticated POST endpoints, `fetch()` with `ReadableStream` lets you send a JSON body and auth headers while still parsing `text/event-stream` frames.
+</details>
+
+<details>
+<summary>3. What happens if you forget to call `es.close()` on component unmount in an HTTP/1.1 environment?</summary>
+Browsers enforce a limit of 6 concurrent HTTP/1.1 connections per origin. Leaking 6 open `EventSource` streams exhausts the connection pool, causing all subsequent `fetch()` requests to the same domain to stall indefinitely.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Consuming Server-Sent Events (SSE)</summary>
+<summary>Exercise 1: Add exponential backoff retry to `streamSse`</summary>
+Extend `streamSse` so transient network errors retry up to 3 times using `Last-Event-ID`, unless `abort()` was called.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Consuming Server-Sent Events (SSE)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION streamWithRetry(config, maxRetries = 3)
+    attempt = 0
+    WHILE attempt <= maxRetries
+        result = AWAIT runStream(config)
+        IF result.completed OR result.aborted THEN RETURN
+        attempt = attempt + 1
+        SLEEP(RANDOM(0, MIN(10000, 1000 * 2^attempt)))
+    END WHILE
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Consuming Server-Sent Events (SSE):** - Ideal for **server → client** one-way streams (AI token streaming, live job logs, notifications) over standard HTTP.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- SSE is the simplest, most proxy-friendly protocol for **one-way server → client** streams.
+- Always pair `EventSource` or `fetch` streams with **`Last-Event-ID`**, **terminal event handling (`done`)**, and **unmount cleanup (`.close()` / `AbortController`)**.
+- Use `TextDecoder({ stream: true })` and `\n\n` frame buffering when parsing SSE over `fetch()`.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: Using Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)
+- [WHATWG HTML Standard: Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [00-websocket-reconnect-and-resume](./00-websocket-reconnect-and-resume.md) | [Module README](./README.md) | [02-optimistic-chat-send-with-ack](./02-optimistic-chat-send-with-ack.md) |
+**Navigation:** [Previous: WebSocket Reconnect and Resume](./00-websocket-reconnect-and-resume.md) | [Section Index](./README.md) | [Next: Optimistic Chat Send with Ack](./02-optimistic-chat-send-with-ack.md)

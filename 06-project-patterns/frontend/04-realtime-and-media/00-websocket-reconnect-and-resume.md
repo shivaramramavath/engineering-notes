@@ -1,14 +1,14 @@
 # WebSocket Reconnect and Resume
 
-> **Intent:** - Reconnect with **exponential backoff + jitter** (`1s -> 2s -> 4s -> max 30s`), pausing/throttling when offline (`navigator.onLine == false`).
+> **Intent:** Recover cleanly from transient WebSocket drops using exponential backoff with jitter and sequence-based replay, falling back to a full REST snapshot when the gap exceeds the server's replay window.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Polling vs Push](../../api-patterns/02-integrations/03-polling-vs-push.md), [Retries, Backoff, Jitter & Dead Letters](../../async-and-caching/01-queues-and-workers/02-retries-backoff-jitter-and-dead-letters.md) |
+| **Datastores** | Client State, Redis (server replay buffer), SQL (snapshot source) |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,409 @@
 ---
 
 ## 1. Problem
-In production systems, **WebSocket Reconnect and Resume** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+WebSocket connections are long-lived stateful TCP tunnels, which makes them vulnerable to mobile network handoffs (Wi-Fi to 5G), laptop sleep/wake cycles, corporate proxy idle timeouts, and rolling backend deployments. In collaborative apps (chat, live dashboards, multiplayer cursors), two things break when a socket drops:
+
+1. **Thundering herd on reconnect:** If a load balancer restarts and drops 50,000 sockets simultaneously, naive clients all reconnect at the exact same millisecond, overwhelming the auth and handshake tier.
+2. **Silent state drift (missed events):** While the socket is disconnected for 8 seconds, 12 messages or order-book updates are broadcast. Reconnecting without a cursor leaves the client showing stale state with no indication that events were missed.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: fixed-interval reconnect with no offline check, no jitter, and no resume cursor
+function connectNaive(url, onMessage) {
+  const ws = new WebSocket(url);
+  ws.onmessage = (e) => onMessage(JSON.parse(e.data));
+  ws.onclose = () => {
+    // Reconnects immediately or on a fixed 1s timer even when offline
+    setTimeout(() => connectNaive(url, onMessage), 1000);
+  };
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Synchronized retry storms:** Every disconnected client fires a handshake at `t + 1000ms`, creating a synchronized spike that repeatedly crashes recovering servers.
+- **Battery and radio drain:** When `navigator.onLine === false` (airplane mode or subway tunnel), retrying every second wastes battery and fills console/network logs with doomed DNS failures.
+- **Permanent gaps:** Opening a fresh WebSocket only subscribes to *future* events (`seq > current`). Any event emitted between `close` and `open` is lost forever.
+- **Zombie sockets:** Half-open TCP connections (e.g., silent NAT drop) never fire `onclose` until a send fails or a heartbeat times out.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Latency vs. Server Load:** Users expect sub-second recovery on brief blips, yet servers cannot absorb 50k simultaneous TLS + JWT handshakes.
+- **Replay Window Bounds:** Servers cannot keep infinite event history in memory/Redis; replay buffers have a bounded size or TTL (e.g., last 500 events or 5 minutes).
+- **Ordering & Deduplication:** Replayed events may overlap with an in-flight REST snapshot or arrive out of order if not keyed by a monotonic sequence number (`seq`).
+- **Browser Lifecycle:** Background tabs may have timers throttled by the browser, and `online`/`offline` events are hints rather than guarantees of end-to-end reachability.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Combine **bounded exponential backoff with full jitter**, **network/heartbeat awareness**, and a **two-tier resume protocol**:
+
+1. Every server event carries a monotonic `seq` (or opaque `cursor`). The client persists `lastSeenSeq` in memory (and optionally `sessionStorage` for soft reloads).
+2. On disconnect (unless intentionally closed), the client pauses if `navigator.onLine === false` and waits for the `online` event; otherwise it schedules a reconnect with `random(0, min(maxDelay, baseDelay * 2^attempt))`.
+3. On reconnect, the client sends `{ type: "RESUME", lastSeenSeq }`.
+4. If `lastSeenSeq` is within the server's replay window, the server replays missed events `seq > lastSeenSeq`. If the gap is too large (`RESUME_EXPIRED`), the server instructs the client to perform a **full REST `GET` snapshot** and reset `lastSeenSeq` to the snapshot's sequence number.
+5. Client-side **heartbeat (`ping`/`pong`)** detects silent half-open connections within a bounded timeout and triggers the same reconnect loop.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    A[Connected] -->|onclose or heartbeat timeout| B{Intentional close?}
+    B -->|Yes| C[Stopped]
+    B -->|No| D{navigator.onLine?}
+    D -->|No| E[Wait for online event]
+    E --> F[Schedule backoff + jitter]
+    D -->|Yes| F
+    F --> G[Open WebSocket + send RESUME lastSeenSeq]
+    G --> H{Server response}
+    H -->|REPLAY_OK| I[Apply missed events seq > lastSeenSeq]
+    I --> A
+    H -->|RESUME_EXPIRED| J[REST GET snapshot + update lastSeenSeq]
+    J --> A
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+STATE:
+    socket = NULL
+    attempt = 0
+    lastSeenSeq = 0
+    isClosedByClient = FALSE
+
+FUNCTION scheduleReconnect()
+    IF isClosedByClient THEN RETURN
+    IF NOT isBrowserOnline() THEN
+        WAIT_FOR_EVENT("online")
+    END IF
+    cap = MIN(30000, 1000 * (2 ^ attempt))
+    delay = RANDOM_BETWEEN(0, cap)
+    attempt = attempt + 1
+    SLEEP(delay)
+    connect()
+END FUNCTION
+
+FUNCTION handleServerFrame(frame)
+    IF frame.type == "PONG" THEN
+        resetHeartbeatTimeout()
+        RETURN
+    END IF
+    IF frame.type == "RESUME_EXPIRED" THEN
+        snapshot = httpGet("/api/state")
+        applySnapshot(snapshot)
+        lastSeenSeq = snapshot.seq
+        RETURN
+    END IF
+    IF frame.seq <= lastSeenSeq THEN
+        RETURN // Deduplicate already-applied event
+    END IF
+    applyEvent(frame)
+    lastSeenSeq = frame.seq
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+### Clean JavaScript Implementation
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
+```js
+// Dependency-free WebSocket client with exponential backoff + jitter,
+// heartbeat detection, and cursor-based resume with REST fallback.
+export function createResumableSocket({
+  url,
+  fetchSnapshot,
+  onEvent,
+  onSnapshot,
+  onStatusChange = () => {},
+  baseDelayMs = 1000,
+  maxDelayMs = 30000,
+  heartbeatIntervalMs = 20000,
+  heartbeatTimeoutMs = 5000,
+}) {
+  let ws = null;
+  let attempt = 0;
+  let lastSeenSeq = 0;
+  let closedByUser = false;
+  let reconnectTimer = null;
+  let heartbeatTimer = null;
+  let pongTimeoutTimer = null;
+
+  function clearTimers() {
+    clearTimeout(reconnectTimer);
+    clearInterval(heartbeatTimer);
+    clearTimeout(pongTimeoutTimer);
+  }
+
+  function computeJitterDelay() {
+    const expCap = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+    return Math.floor(Math.random() * expCap);
+  }
+
+  function startHeartbeat() {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'PING' }));
+      pongTimeoutTimer = setTimeout(() => {
+        // Half-open TCP socket: force close to trigger reconnect
+        ws?.close(4000, 'Heartbeat timeout');
+      }, heartbeatTimeoutMs);
+    }, heartbeatIntervalMs);
+  }
+
+  async function fallbackToSnapshot() {
+    onStatusChange('syncing');
+    const snapshot = await fetchSnapshot();
+    lastSeenSeq = snapshot.seq;
+    onSnapshot(snapshot);
+    onStatusChange('connected');
+  }
+
+  function scheduleReconnect() {
+    if (closedByUser) return;
+    onStatusChange('reconnecting');
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      window.addEventListener('online', () => connect(), { once: true });
+      return;
+    }
+
+    const delay = computeJitterDelay();
+    attempt += 1;
+    reconnectTimer = setTimeout(connect, delay);
+  }
+
+  function connect() {
+    if (closedByUser) return;
+    clearTimers();
+    onStatusChange('connecting');
+
+    ws = new WebSocket(url);
+
+    ws.addEventListener('open', () => {
+      attempt = 0;
+      startHeartbeat();
+      if (lastSeenSeq > 0) {
+        ws.send(JSON.stringify({ type: 'RESUME', lastSeenSeq }));
       }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
+      onStatusChange('connected');
+    });
+
+    ws.addEventListener('message', async (event) => {
+      const msg = JSON.parse(event.data);
+
+      if (msg.type === 'PONG') {
+        clearTimeout(pongTimeoutTimer);
+        return;
       }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
+
+      if (msg.type === 'RESUME_EXPIRED') {
+        await fallbackToSnapshot();
+        return;
       }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
-  };
+
+      // Deduplicate replayed or overlapping events
+      if (typeof msg.seq === 'number') {
+        if (msg.seq <= lastSeenSeq) return;
+        lastSeenSeq = msg.seq;
+      }
+
+      onEvent(msg);
+    });
+
+    ws.addEventListener('close', () => {
+      clearTimers();
+      scheduleReconnect();
+    });
+  }
+
+  function close() {
+    closedByUser = true;
+    clearTimers();
+    ws?.close(1000, 'Client closed');
+    onStatusChange('closed');
+  }
+
+  connect();
+  return { close, getLastSeenSeq: () => lastSeenSeq };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+
+1. **Full Jitter Backoff (`computeJitterDelay`):** Caps the exponential window at `30000ms` (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) and picks a uniform random value in `[0, expCap)`. This spreads 50k reconnecting clients across the entire window rather than clustering at powers of two.
+2. **Offline Short-Circuit (`navigator.onLine === false`):** Instead of burning timers while offline, `scheduleReconnect` attaches a single `{ once: true }` listener for the browser's `online` event.
+3. **Heartbeat Watchdog (`startHeartbeat`):** Every 20 seconds the client sends `PING`. If `PONG` does not arrive within 5 seconds, the client actively closes the socket with code `4000` so `close` fires and triggers recovery.
+4. **Resume vs. Snapshot (`RESUME` / `RESUME_EXPIRED`):** On `open`, if `lastSeenSeq > 0`, the client asks the server to replay missed events. If the server's replay buffer no longer has `lastSeenSeq + 1`, it replies `RESUME_EXPIRED`, and the client calls `fetchSnapshot()` over REST.
+5. **Idempotent Deduplication:** Because `msg.seq <= lastSeenSeq` is ignored, overlapping events between a REST snapshot and live WebSocket broadcasts are safely discarded.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant WS as WebSocket Server
+    participant R as Redis Replay Stream
+    participant API as REST API / DB
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    C->>WS: Connect + RESUME(lastSeenSeq=104)
+    WS->>R: XRANGE stream (104..latest)
+    alt Within replay window
+        R-->>WS: Events 105, 106
+        WS-->>C: Event seq=105
+        WS-->>C: Event seq=106
+    else Gap too large (oldest in Redis is 200)
+        R-->>WS: Gap detected
+        WS-->>C: RESUME_EXPIRED
+        C->>API: GET /api/channels/1/snapshot
+        API-->>C: { items, seq: 240 }
+        Note over C: Set lastSeenSeq = 240, ignore seq <= 240
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Server-side canonical event log / snapshot source (PostgreSQL)
+CREATE TABLE channel_messages (
+    channel_id  UUID NOT NULL,
+    seq         BIGINT NOT NULL,
+    message_id  UUID NOT NULL,
+    payload     JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (channel_id, seq)
+);
+
+-- Client-side state shape (in-memory)
+-- {
+--   status: 'connecting' | 'connected' | 'reconnecting' | 'syncing' | 'closed',
+--   lastSeenSeq: 106,
+--   attempt: 0
+-- }
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Fixed 1s retry, no `lastSeenSeq`):**
+| Step | Network / Server Event | Client Action | Server State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Socket drops at `seq=10` | Schedules fixed `1000ms` timer | Emits `seq=11, 12` | Client misses `11, 12` |
+| 2 | 50k clients offline | All 50k fire at `t+1000ms` | CPU spikes to 100% | Handshakes time out |
+| 3 | Client finally connects | Subscribes to live stream | Emits `seq=13` | UI jumps from `10` to `13` silently |
+
+**Fixed (Jitter + `RESUME` + REST fallback):**
+| Step | Network / Server Event | Client Action | Server State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Socket drops at `seq=10` | Waits `random(0, 1000)ms` | Emits `seq=11, 12` | Load spread smoothly |
+| 2 | Client reconnects | Sends `RESUME(lastSeenSeq=10)` | Replay buffer has `1..500` | Server replays `11, 12` |
+| 3 | Live `seq=13` arrives | Updates `lastSeenSeq=13` | In sync | Zero missed or duplicate events |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** 1 WS handshake + 0 recovery (data loss).
+- **Fixed round trips:** 1 WS handshake + 1 `RESUME` frame (hot path); +1 REST `GET` only when `RESUME_EXPIRED`.
+- **Locking / Isolation:** Client-side single-writer state machine (`lastSeenSeq` monotonically increases); server-side Redis Stream `XRANGE` is lock-free.
+- **Consistency:** Eventual consistency with monotonic reads (`seq <= lastSeenSeq` dropped).
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Half-open TCP connection** | `onclose` never fires after NAT timeout | Client `PING`/`PONG` watchdog closes socket after `5s` |
+| **Auth token expired while offline** | WS handshake fails with `401`/close `4401` | Refresh access token via single-flight before reconnecting; do not spin backoff on `4401` |
+| **Snapshot races with live events** | Event `seq=241` arrives before REST snapshot (`seq=240`) finishes | Buffer live events during `syncing` or drop `seq <= snapshot.seq` after applying snapshot |
+| **Browser tab backgrounded** | OS/browser throttles `setTimeout` | Trigger immediate `PING` or reconnect check on `visibilitychange` when tab becomes visible |
+| **Permanent server rejection (403)** | Client lacks permission for channel | Stop reconnecting on terminal close codes (`4403`, `1008`) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never put JWTs in WebSocket query strings** (`?token=...`) if avoidable—query strings leak into server access logs, proxies, and browser history. Prefer `HttpOnly` cookies on the WS upgrade or send an `AUTH` frame as the first message over `wss://`.
+- **Re-authorize on `RESUME`:** The server must verify the authenticated user still has access to the requested channel before replaying buffered events.
+- **Always use `wss://`:** Unencrypted `ws://` allows intermediaries to inject frames or hijack session cookies.
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Redis** | Redis Streams (`XADD` with `MAXLEN ~ 1000`, `XRANGE` on resume) | Bounded memory; must return `RESUME_EXPIRED` if requested ID was trimmed |
+| **PostgreSQL** | `SELECT * FROM events WHERE channel_id = $1 AND seq > $2 ORDER BY seq` | Great for durable replay, but adds DB read load during mass reconnects |
+| **Client State** | In-memory `lastSeenSeq` + `sessionStorage` | `sessionStorage` survives soft refresh; clear on logout |
+| **Kafka** | Consumer offset / timestamp seek | Heavyweight per-user; better for server-to-server fan-out |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Happy path resume | Drop WS, emit 3 events on server, reconnect | Client sends `RESUME`, receives 3 missed events in order |
+| Replay window expired | Drop WS, emit 1,000 events (beyond 500 cap), reconnect | Server sends `RESUME_EXPIRED`, client calls `fetchSnapshot()` |
+| Offline pause | Set `navigator.onLine = false`, close WS | Zero reconnect attempts until `online` event fires |
+| Half-open socket | Blackhole server `PONG` responses | Client closes socket after `heartbeatTimeoutMs` and reconnects |
+| Intentional close | Call `socket.close()` | Status becomes `closed`, no reconnect timer scheduled |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **One-way server-to-client streams** (AI token streaming, live logs): Use [Consuming SSE](./01-consuming-sse.md) instead—`EventSource` handles reconnects and `Last-Event-ID` natively.
+- **Infrequent updates (> 1 min apart):** A lightweight conditional poll with `ETag` (`If-None-Match`) avoids holding open stateful sockets.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Consuming Server-Sent Events (SSE)](./01-consuming-sse.md)
+- [Optimistic Chat Send with Ack](./02-optimistic-chat-send-with-ack.md)
+- [Polling vs Push](../../api-patterns/02-integrations/03-polling-vs-push.md)
+- [Retries, Backoff, Jitter & Dead Letters](../../async-and-caching/01-queues-and-workers/02-retries-backoff-jitter-and-dead-letters.md)
+- [Single-Flight Token Refresh](../03-auth-in-the-client/02-single-flight-token-refresh.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why do we add random jitter to exponential backoff when reconnecting WebSockets?</summary>
+Without jitter, clients that were disconnected at the same time (e.g., during a load balancer deploy) all compute the exact same delay (`1s`, `2s`, `4s`) and hit the server in synchronized waves. Full jitter (`random(0, cap)`) spreads reconnects uniformly across the interval, flattening the load spike.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you prevent duplicate or out-of-order messages when falling back from WebSocket `RESUME` to a REST snapshot?</summary>
+Every event and snapshot carries a monotonic sequence number (`seq`). The client updates `lastSeenSeq = snapshot.seq` when the snapshot is applied and drops any incoming WebSocket event with `event.seq <= lastSeenSeq`. Events that arrive *while* the snapshot is in flight are either buffered until the snapshot resolves or discarded if older than `snapshot.seq`.
+</details>
+
+<details>
+<summary>3. Why isn't `ws.onclose` enough to detect a dead connection?</summary>
+If a user's Wi-Fi drops silently or a NAT router expires the idle TCP mapping without sending a `FIN`/`RST` packet, the browser's TCP stack has no way to know the peer is gone until it tries to send data. An application-level `PING`/`PONG` heartbeat with a short timeout detects these zombie connections reliably.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for WebSocket Reconnect and Resume</summary>
+<summary>Exercise 1: Add terminal close-code handling</summary>
+Modify `scheduleReconnect` so that WebSocket close codes `4401` (Unauthorized) and `4403` (Forbidden) do not trigger blind exponential backoff.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for WebSocket Reconnect and Resume
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION onSocketClose(event)
+    clearTimers()
+    IF event.code == 4403 THEN
+        onStatusChange("forbidden")
+        RETURN
+    END IF
+    IF event.code == 4401 THEN
+        ok = refreshAccessToken()
+        IF NOT ok THEN
+            onStatusChange("auth_required")
+            RETURN
+        END IF
+    END IF
+    scheduleReconnect()
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **WebSocket Reconnect and Resume:** - Reconnect with **exponential backoff + jitter** (`1s -> 2s -> 4s -> max 30s`), pausing/throttling when offline (`navigator.onLine == false`).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Use **bounded exponential backoff with full jitter** (`1s -> 2s -> 4s -> max 30s`) to prevent thundering-herd reconnect storms.
+- Pause reconnect loops when `navigator.onLine === false` and resume on the `online` event.
+- Pair `PING`/`PONG` heartbeats with `lastSeenSeq` resume and a **REST snapshot fallback** (`RESUME_EXPIRED`) so state never silently drifts.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: The WebSocket API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API)
+- [AWS Architecture Blog: Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-consuming-sse](./01-consuming-sse.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Consuming Server-Sent Events (SSE)](./01-consuming-sse.md)

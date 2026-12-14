@@ -1,14 +1,14 @@
 # The Client Is Never Authoritative
 
-> **Intent:** - Any user can open DevTools, replay `curl`, modify localStorage, or bypass disabled `<button disabled>` elements.
+> **Intent:** Treat all UI guards, hidden buttons, and client-calculated prices/roles as UX-only—recomputing totals, enforcing ownership/RBAC (`tenant_id`, `user_id`), and validating state transitions on the server for every request.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Frontend |
-| **Prerequisites** | [02-where-validation-lives](./02-where-validation-lives.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Frontend & Backend Boundary |
+| **Prerequisites** | [Where Validation Lives](./02-where-validation-lives.md) |
+| **Datastores** | Client State (Untrusted) + Backend DB (Authoritative) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,281 @@
 ---
 
 ## 1. Problem
-In production systems, **The Client Is Never Authoritative** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A checkout page computes the cart total (`$120.00`), applies a promo code, and disables the "Refund Order" button for non-admin users. If the backend trusts `totalCents: 100` from the request body, or assumes only admins can hit `POST /api/orders/:id/refund` because the button was hidden in the UI, any user can open DevTools, replay a `curl` command, or edit `localStorage` to buy items for `$0.01` or refund someone else's order.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
-}
+// Naive: client sends computed prices and role flags; server trusts them
+// Frontend:
+await fetch("/api/checkout", {
+  method: "POST",
+  body: JSON.stringify({
+    userId: localStorage.getItem("userId"),
+    role: localStorage.getItem("role"),
+    items: [{ sku: "SHOE-1", qty: 1, unitPriceCents: 1 }], // Tampered!
+    totalCents: 1,
+  }),
+});
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **DevTools & `curl` bypass everything:** Any user can intercept the HTTP request in the Network tab ("Copy as cURL"), change `unitPriceCents: 1` or `role: "admin"`, and replay it.
+- **Disabled DOM elements are not security:** Removing `disabled` from `<button disabled>` in Chrome DevTools takes two seconds.
+- **Client storage is user-writable:** `localStorage`, `sessionStorage`, and Redux/store state live on the attacker's machine and can be arbitrarily modified.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **UX Responsiveness vs Trust:** The frontend *must* still compute preview totals and hide unauthorized buttons so normal users get instant feedback and a clean UI.
+- **Zero-Trust API Boundary:** Every HTTP request arriving at the backend must be treated as untrusted user input, even when sent by your own SPA.
+- **Identity from Verified Session/JWT:** `user_id` and `tenant_id` must come from a verified server session or signed JWT, never from the JSON request body or query string.
+- **Server-Side Pricing & Transitions:** The backend must look up item prices from the database, recompute totals, verify `order.status` transitions, and scope queries by `tenant_id` / `user_id`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Maintain a strict **UX-only vs Authoritative** split:
+- **Client (UX only):** Renders preview calculations, disables buttons during `LOADING`, and hides routes/actions based on user permissions. Sends **intent** (`{ items: [{ sku, qty }], couponCode }`), never authoritative prices, roles, or identities.
+- **Server (Authoritative):** Extracts `user_id` / `tenant_id` from verified auth, loads prices from DB, enforces RBAC/ownership, validates state transitions, and returns the authoritative result for the UI to render.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Client["Client UI (Untrusted)<br/>Preview Total + Hidden Buttons"] -->|"Intent Only: { sku, qty }<br/>+ Verified Auth Token"| API["Backend API (Zero Trust)"]
+    API --> Auth["1. Verify Token -> user_id, tenant_id, role"]
+    Auth --> RBAC["2. Check Ownership / RBAC"]
+    RBAC --> Price["3. Load DB Prices & Recompute Total"]
+    Price --> DB["4. Enforce State Machine & Persist"]
+    DB -->|"Authoritative Order"| Client
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+// CLIENT: Sends intent only; displays preview total labeled as estimate
+FUNCTION submitCheckout(httpClient, cartItems, couponCode)
+    payload = {
+        items: MAP(cartItems, item -> { sku: item.sku, qty: item.qty }),
+        couponCode: couponCode
+        // NEVER send unitPrice, totalCents, userId, or role!
+    }
+    RETURN AWAIT httpClient.post("/api/checkout", payload)
+END FUNCTION
+
+// SERVER: Recomputes everything from authoritative sources
+FUNCTION handleCheckout(req, authContext, db)
+    userId = authContext.userId          // From verified JWT / session
+    tenantId = authContext.tenantId
+
+    IF NOT hasPermission(authContext.role, "ORDER_CREATE")
+        RETURN 403 Forbidden
+    END IF
+
+    totalCents = 0
+    FOR EACH item IN req.body.items
+        IF item.qty <= 0 -> RETURN 400 Bad Request
+        product = db.findProduct(tenantId, item.sku)
+        IF product IS NULL -> RETURN 404 Not Found
+        totalCents += product.priceCents * item.qty
+    END FOR
+
+    order = db.createOrder(tenantId, userId, req.body.items, totalCents)
+    RETURN 201 Created (order)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+// Client-side: UX preview + minimal intent payload (never authoritative)
+export function calculatePreviewTotalCents(cartItems, catalogBySku) {
+  let total = 0;
+  for (const item of cartItems) {
+    const product = catalogBySku.get(item.sku);
+    if (!product || item.qty <= 0) continue;
+    total += product.priceCents * item.qty;
+  }
+  return total;
+}
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
+export async function submitCheckoutIntent({ postJson, cartItems, couponCode }) {
+  // Strip prices, totals, userId, and roles—send only item SKUs, quantities, and coupon code
+  const intentPayload = {
+    items: cartItems
+      .filter((item) => item.qty > 0)
+      .map((item) => ({ sku: item.sku, qty: item.qty })),
+    couponCode: couponCode ? couponCode.trim() : null,
   };
+
+  const response = await postJson("/api/checkout", intentPayload);
+  if (!response.ok) {
+    throw Object.assign(new Error(response.body?.detail ?? "Checkout failed"), {
+      status: response.status,
+    });
+  }
+  // Render the server's authoritative order total, replacing any local preview
+  return response.body;
+}
+
+// Server-side handler (illustrative): zero-trust verification & recomputation
+export async function handleCheckoutServer({ auth, body, productRepo, orderRepo }) {
+  if (!auth?.userId || !auth?.tenantId) {
+    return { status: 401, body: { detail: "Authentication required" } };
+  }
+
+  if (!Array.isArray(body?.items) || body.items.length === 0) {
+    return { status: 400, body: { detail: "Cart cannot be empty" } };
+  }
+
+  let authoritativeTotalCents = 0;
+  const verifiedLines = [];
+
+  for (const line of body.items) {
+    if (!Number.isInteger(line.qty) || line.qty <= 0) {
+      return { status: 400, body: { detail: "Invalid item quantity" } };
+    }
+    const product = await productRepo.findBySku(auth.tenantId, line.sku);
+    if (!product) {
+      return { status: 404, body: { detail: `Unknown SKU: ${line.sku}` } };
+    }
+    const lineTotal = product.priceCents * line.qty;
+    authoritativeTotalCents += lineTotal;
+    verifiedLines.push({ sku: product.sku, qty: line.qty, unitPriceCents: product.priceCents });
+  }
+
+  const order = await orderRepo.create({
+    tenantId: auth.tenantId,
+    userId: auth.userId,
+    lines: verifiedLines,
+    totalCents: authoritativeTotalCents,
+  });
+
+  return { status: 201, body: order };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+1. **`calculatePreviewTotalCents`:** Gives the user instant feedback when they increment quantities in the browser. It is strictly for display.
+2. **`submitCheckoutIntent`:** Explicitly strips `priceCents`, `totalCents`, `userId`, and `role` from the outbound payload, sending only `{ items: [{ sku, qty }], couponCode }`.
+3. **`handleCheckoutServer`:** Never reads `userId` or `priceCents` from `body`. It derives `tenantId` and `userId` from `auth`, validates `Number.isInteger(line.qty) && line.qty > 0` (preventing negative-quantity refund exploits), fetches `product.priceCents` from `productRepo`, and persists the authoritative order.
+4. **UI reconciliation:** The client renders `response.body` returned by the server, ensuring any price change that happened between page load and checkout is reflected accurately.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Attacker / User
+    participant UI as Browser UI
+    participant API as Backend API
+    participant DB as Database
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    A->>UI: Edit DOM / replay curl with price=1, role="admin"
+    UI->>API: POST /api/checkout { items: [{ sku: "SHOE-1", qty: 1 }], price: 1 }
+    API->>API: Verify JWT -> userId=42, role="customer" (ignores body.role)
+    API->>DB: SELECT price_cents FROM products WHERE sku = 'SHOE-1'
+    DB-->>API: price_cents = 12000
+    API->>DB: INSERT INTO orders (user_id=42, total_cents=12000)
+    DB-->>API: Order created ($120.00)
+    API-->>UI: 201 Created { totalCents: 12000 }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Authoritative ownership & state constraints in the backend database
+CREATE TABLE orders (
+    id          UUID PRIMARY KEY,
+    tenant_id   UUID NOT NULL,
+    user_id     UUID NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('PENDING', 'PAID', 'CANCELLED', 'REFUNDED')),
+    total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Every query scopes by tenant_id (and user_id for non-admins)
+CREATE INDEX idx_orders_tenant_user ON orders (tenant_id, user_id);
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Server trusts client payload):**
+| Step | Request Payload | Server Action | DB State | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `{ sku: "SHOE-1", qty: 1, totalCents: 1 }` | Inserts `totalCents: 1` | Order total = `$0.01` | **Critical financial exploit** |
+| 2 | `{ userId: "victim-99", role: "admin" }` | Grants admin refund | Victim's order refunded | **IDOR / Privilege escalation** |
+
+**Fixed (Client sends intent; server recomputes & enforces):**
+| Step | Request Payload | Server Action | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `{ items: [{ sku: "SHOE-1", qty: 1 }], totalCents: 1 }` | Ignores `totalCents`; reads `12000` from `products` | Order total = `$120.00` | Tampering neutralized |
+| 2 | `curl` to `/refund` with customer JWT | Checks `auth.role` & `tenant_id` | Unchanged | `403 Forbidden` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Preview Calculation:** 0 round trips (local memory).
+- **Authoritative Checkout:** 1 HTTP round trip; server reads product prices and inserts the order inside a transaction (`READ COMMITTED` or `REPEATABLE READ` if locking inventory).
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Negative quantity (`qty: -5`)** | Multiplies `price * -5`, shrinking order total! | Enforce `Number.isInteger(qty) && qty > 0` on the server and `CHECK (qty > 0)` in SQL. |
+| **Price changed while user was browsing** | Client preview showed `$100`, server charges `$120` | Pass `expectedTotalCents` as an *optimistic check*—if server's recomputed total differs, return `409 Conflict` so the user confirms the new price. |
+| **IDOR via path param (`/orders/123`)** | User changes `123` to `124` in the URL | Always include `AND tenant_id = $tenantId AND user_id = $userId` (unless admin) in the DB query. |
+| **Disabled button bypassed** | User removes `disabled` attribute and double-submits | Enforce state transitions (`WHERE status = 'PENDING'`) and idempotency keys on the server. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never leak admin/internal fields in API responses:** Hiding a field in the UI does not hide it from the Network tab. Filter sensitive columns on the server before serializing JSON.
+- **RBAC and Ownership checks on every endpoint:** Never assume a route is "internal" or "unreachable" just because no frontend link points to it.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+- **Client State:** Holds preview calculations and UI permission flags (`canEdit`) purely for rendering.
+- **PostgreSQL / MySQL / SQLite:** Enforce `CHECK (total_cents >= 0)`, `CHECK (qty > 0)`, foreign keys, and tenant-scoped queries.
+- **Redis / JWT Claims:** Store signed or server-side session attributes (`user_id`, `tenant_id`, `role`); never trust unsigned cookies or `localStorage` values.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+- [ ] Sending tampered `unitPriceCents` or `totalCents` in `POST /api/checkout` is ignored and billed at the DB price.
+- [ ] Sending `qty: -1` or `qty: 0` returns `400 Bad Request`.
+- [ ] Calling an admin endpoint with a regular user's JWT returns `403 Forbidden` even if the UI hides the button.
+- [ ] Accessing `/api/orders/:otherUserOrderId` returns `403` or `404`.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Never skip this pattern.** Every application with authentication, money, multi-tenancy, or persistent state *must* treat the client as untrusted.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Where Validation Lives](./02-where-validation-lives.md)
+- [Route Guards and Permission-Based UI](../03-auth-in-the-client/03-route-guards-and-permission-based-ui.md)
+- [Handling 401 vs 403](../03-auth-in-the-client/05-handling-401-vs-403.md)
+- [Double-Submit Prevention with Idempotency Keys](../02-mutations/01-double-submit-prevention-with-idempotency-keys.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **If we hide the "Delete User" button for non-admins in React, is that sufficient authorization?**
+   <details><summary>Answer</summary>No. Hiding UI elements is strictly UX. Any user can inspect the JS bundle, find the endpoint, and call `DELETE /api/users/123` via `curl` or DevTools. The server must verify the caller's role and ownership on every request.</details>
+2. **How should a checkout flow handle a price change between adding to cart and clicking "Pay"?**
+   <details><summary>Answer</summary>The client sends its intent (SKUs + quantities) and optionally `expectedTotalCents`. The server always recomputes the authoritative price from the database; if it differs from `expectedTotalCents`, the server returns `409 Conflict` with the updated price so the user isn't surprised.</details>
+3. **Why is `localStorage.getItem("userId")` unsafe as an API parameter?**
+   <details><summary>Answer</summary>Anything in `localStorage` can be edited by the user in DevTools. User identity must be extracted on the backend from an `HttpOnly` session cookie or a cryptographically verified JWT.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for The Client Is Never Authoritative</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for The Client Is Never Authoritative
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. Inspect a checkout or form submission payload in your app and remove any client-computed totals, prices, or user IDs.
+2. Write an integration test that sends a `POST` request with `totalCents: 0` and verifies the server charges the database price.
 
 ## 18. Summary
-- **The Client Is Never Authoritative:** - Any user can open DevTools, replay `curl`, modify localStorage, or bypass disabled `<button disabled>` elements.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Any user can open DevTools, replay `curl`, modify `localStorage`, or bypass `<button disabled>`.
+- **UI guards, hidden buttons, and client-side prices/roles are UX only.**
+- The backend must recompute totals, enforce ownership/RBAC (`tenant_id`, `user_id`), and validate state transitions on every request.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [OWASP Top 10: Broken Access Control (A01)](https://owasp.org/Top10/A01_2021-Broken_Access_Control/)
+- [OWASP Cheat Sheet: Authorization](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-where-validation-lives](./02-where-validation-lives.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: Where Validation Lives](./02-where-validation-lives.md) | [Section Index](./README.md) | [Next: —](—)

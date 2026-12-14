@@ -6,9 +6,9 @@
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Server State vs Client State vs URL State](../00-foundations/00-server-state-vs-client-state-vs-url-state.md), [UI State Machines](../00-foundations/01-ui-state-machines.md) |
+| **Datastores** | Client Query Cache + Backend HTTP/SQL (`version` / `ETag` optimistic concurrency) |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,239 +37,447 @@
 ---
 
 ## 1. Problem
-In production systems, **Optimistic Update and Rollback** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Modern web and mobile applications feel sluggish when every low-stakes interaction—such as checking off a todo item, liking a post, or starring a repository—blocks the UI behind a loading spinner for 150–600 ms while waiting for a server round trip. Users expect instant visual feedback on high-probability-of-success actions.
+
+However, mutating client state before the server confirms the write introduces three hard problems:
+
+1. **Silent Divergence:** If the server rejects the mutation (`400`, `403`, `409`, `422`, `500`) or the network drops, the UI continues displaying a fake success state that never persisted.
+2. **Stale Refetch Clobbering:** If a background `GET /todos` refetch was already in flight when the user clicked, that older `GET` response can arrive *after* the optimistic update and overwrite the UI back to the old state before the `PATCH` even completes.
+3. **Concurrent Mutation Clobbering:** If the user toggles Todo A and then immediately toggles Todo B while Todo A is still in flight, a naive full-list snapshot rollback for Todo A will wipe out Todo B's legitimate change.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
+A common first attempt updates local state immediately and restores a full-array snapshot on error—without canceling in-flight reads, tracking per-item versions, or isolating concurrent edits.
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// NAIVE: Full-list snapshot, no read cancellation, no version guard
+async function toggleTodoNaive(cache, httpClient, todoId) {
+  const previousTodos = cache.get("todos");
+
+  cache.set(
+    "todos",
+    previousTodos.map((t) =>
+      t.id === todoId ? { ...t, done: !t.done } : t
+    )
+  );
+
+  try {
+    await httpClient.patch(`/todos/${todoId}`, {
+      done: !previousTodos.find((t) => t.id === todoId).done,
+    });
+  } catch (err) {
+    // BUG 1: Overwrites any other todos toggled while this request was in flight!
+    // BUG 2: A stale GET /todos response arriving mid-flight also corrupts state.
+    cache.set("todos", previousTodos);
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why This Fails in Production
+
+1. **Cross-Item Rollback Corruption:** User toggles Todo 1 (snapshot has `[1:false, 2:false]`), then 50 ms later toggles Todo 2 (`[1:true, 2:true]`). Todo 2's `PATCH` succeeds. Todo 1's `PATCH` fails with `500`. Restoring `previousTodos` sets Todo 2 back to `false` even though the server saved `true`.
+2. **Stale Read Overwrite:** A background poll `GET /todos` started 100 ms *before* the click. It resolves 30 ms *after* the optimistic update with `[1:false]`, reverting the checkbox visually while the `PATCH` is still in flight.
+3. **Missing Authoritative Sync:** On success, the naive code never merges the server's updated `version`, `updatedAt`, or computed fields back into the cache, causing the *next* edit on the same item to send a stale `version` and fail with `409 Conflict`.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Perceived Latency vs Truthfulness** | UI must update in `< 16 ms` (1 frame), yet the backend remains the single source of truth. |
+| **Granularity of Rollback** | Full-cache snapshots are simple but unsafe under concurrent edits; per-item (or per-field) snapshots are safe but require stable item IDs and per-mutation tracking. |
+| **In-Flight Read Races** | Active `GET` queries must be canceled or tagged with a monotonically increasing generation/epoch so stale reads cannot overwrite newer optimistic writes. |
+| **Optimistic Concurrency** | The optimistic request must carry the item's `version` (or `ETag` via `If-Match`) so the server can reject stale updates instead of silently overwriting another user's edit. |
+| **Reversibility** | Only safe when the action is cheap to reverse visually and has no irreversible real-world side effects. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+The **Optimistic Update and Rollback** pattern isolates each mutation with an **item-scoped snapshot**, **cancels or fences in-flight reads**, sends a **version-checked mutation**, and **reconciles** with the authoritative server record on success—or performs a **targeted rollback** on failure.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    A["User clicks Toggle Todo"] --> B["Cancel in-flight GET /todos"]
+    B --> C["Capture item-level snapshot (prevItem)"]
+    C --> D["Apply optimistic update + mark item pending"]
+    D --> E["Send PATCH /todos/:id with version"]
+    E --> F{"Response status?"}
+    F -- "200 OK" --> G["Replace item with server record (new version)"]
+    F -- "409 / 412 Conflict" --> H["Roll back item to prevItem + prompt conflict UI"]
+    F -- "4xx / 5xx / Network Error" --> I["Roll back ONLY target item to prevItem + toast error"]
+    G --> J{"Any other mutations in flight?"}
+    I --> J
+    J -- "No" --> K["Trigger background refetch to reconcile list"]
+    J -- "Yes" --> L["Wait for remaining mutations before refetch"]
 ```
+
+### Core Rules
+1. **Cancel Reads Before Writing:** Abort or ignore any `GET` request initiated before the optimistic write.
+2. **Snapshot at Entity Granularity:** Store the pre-mutation state of the specific entity (`prevItem`)—never blindly overwrite unrelated sibling entities on rollback.
+3. **Tag Pending State:** Mark the entity (e.g., `optimisticPending: true`) so you know not to trust its local `version` for chained edits until the server acks, or queue subsequent edits for the same item.
+4. **Reconcile on Settle:** Replace the optimistic item with the server's returned entity on `2xx`, and schedule a list invalidation only when the last in-flight mutation settles (`inFlightCount === 0`).
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
-```pseudo
-FUNCTION toggleTodoOptimistic(cache, httpClient, todoId)
-    snapshot = CALL cache.get("todos")
-    CALL cache.update("todos", t -> IF t.id == todoId THEN { ...t, done: NOT t.done } ELSE t)
 
-    res = CALL httpClient.patch("/todos/" + todoId, { version: snapshot.find(todoId).version })
-    IF res.status >= 400
-        CALL cache.set("todos", snapshot)      // Rollback!
-        CALL notifyError("Could not save change")
-    ELSE
-        CALL cache.replaceItem("todos", res.data) // Sync authoritative server version
-    END IF
+```pseudo
+FUNCTION toggleTodoOptimistic(cache, httpClient, todoId, notifyError)
+    // 1. Prevent stale in-flight GETs from clobbering optimistic state
+    CALL cache.cancelInFlightQueries("todos")
+
+    // 2. Capture item-scoped snapshot (not whole list)
+    prevItem = CALL cache.findItem("todos", todoId)
+    IF prevItem == NULL THEN RETURN
+
+    // 3. Apply optimistic update immediately
+    optimisticItem = { ...prevItem, done: NOT prevItem.done, _pending: TRUE }
+    CALL cache.replaceItem("todos", todoId, optimisticItem)
+    CALL cache.incrementInFlight("todos")
+
+    TRY
+        // 4. Send versioned mutation to server
+        res = CALL httpClient.patch("/todos/" + todoId, {
+            done: optimisticItem.done,
+            version: prevItem.version
+        })
+
+        IF res.status >= 200 AND res.status < 300 THEN
+            // 5a. Sync authoritative server record (includes incremented version)
+            CALL cache.replaceItem("todos", todoId, { ...res.data, _pending: FALSE })
+        ELSE
+            // 5b. Targeted rollback of only this item
+            CALL cache.replaceItem("todos", todoId, prevItem)
+            CALL notifyError("Could not save change (status " + res.status + ")")
+        END IF
+    CATCH networkError
+        CALL cache.replaceItem("todos", todoId, prevItem)
+        CALL notifyError("Network error — change reverted")
+    FINALLY
+        remaining = CALL cache.decrementInFlight("todos")
+        IF remaining == 0 THEN
+            CALL cache.invalidate("todos") // Reconcile once all mutations settle
+        END IF
+    END TRY
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+/**
+ * Manages optimistic mutations on a cached collection with targeted rollback,
+ * read cancellation, and settled-queue invalidation.
+ */
+export function createOptimisticTodoMutator({ cache, httpClient, notifyError }) {
+  let inFlightCount = 0;
 
   return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
+    /**
+     * Toggles a todo item optimistically and rolls back only that item on failure.
+     * @param {string} todoId
+     * @returns {Promise<{ ok: boolean, data?: object, error?: Error }>}
+     */
+    async toggleTodo(todoId) {
+      // 1. Cancel any active GET /todos so an older read cannot overwrite us
+      cache.cancelQueries("todos");
+
+      // 2. Snapshot only the target item before mutating
+      const currentList = cache.get("todos") || [];
+      const prevItem = currentList.find((item) => item.id === todoId);
+      if (!prevItem) {
+        return { ok: false, error: new Error(`Todo ${todoId} not found in cache`) };
+      }
+
+      // Guard against concurrent mutations on the exact same item
+      if (prevItem._pending) {
+        return { ok: false, error: new Error("Mutation already in progress for this item") };
+      }
+
+      const nextDone = !prevItem.done;
+      const optimisticItem = {
+        ...prevItem,
+        done: nextDone,
+        _pending: true,
+      };
+
+      // 3. Apply optimistic state immediately
+      cache.set("todos", (list) =>
+        list.map((item) => (item.id === todoId ? optimisticItem : item))
+      );
+
+      inFlightCount += 1;
+
       try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
+        // 4. Send PATCH with optimistic concurrency version
+        const response = await httpClient.patch(`/todos/${todoId}`, {
+          done: nextDone,
+          version: prevItem.version,
+        });
+
+        // 5a. Authoritative server sync (clears _pending, updates version/updatedAt)
+        const serverItem = { ...response.data, _pending: false };
+        cache.set("todos", (list) =>
+          list.map((item) => (item.id === todoId ? serverItem : item))
+        );
+
+        return { ok: true, data: serverItem };
       } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
+        // 5b. Targeted rollback: restore ONLY todoId to prevItem, preserving sibling edits
+        cache.set("todos", (list) =>
+          list.map((item) => (item.id === todoId ? prevItem : item))
+        );
+
+        const message =
+          err.status === 409 || err.status === 412
+            ? "This item was modified elsewhere. Reverted to your last known state."
+            : "Could not save change. Reverted.";
+
+        notifyError(message, err);
+        return { ok: false, error: err };
+      } finally {
+        inFlightCount -= 1;
+        // 6. Only refetch the whole list once all concurrent mutations have settled
+        if (inFlightCount === 0) {
+          cache.invalidate("todos");
+        }
       }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
     },
   };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
 
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Optimistic Update and Rollback</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Optimistic Update and Rollback
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
-
-## 18. Summary
-- **Optimistic Update and Rollback:** Update the UI immediately on user action (like toggling a Like or checking a Todo) while keeping a snapshot to roll back cleanly if the server rejects it.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
-
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+1. **Read Cancellation (`cache.cancelQueries("todos")`)**: Aborts any pending `GET /todos` `AbortController` so an older server snapshot cannot land after our optimistic write and revert the UI prematurely.
+2. **Item-Level Snapshot (`prevItem`)**: Instead of cloning the entire `todos` array and restoring the whole array on failure, we capture only `prevItem`. We also reject or queue a second click on the same item while `_pending` is `true` so we never send a duplicate `PATCH` with a stale `version`.
+3. **Functional Cache Update (`cache.set("todos", (list) => ...)`)**: Passing an updater function ensures that even if another item in `todos` changed between read and write, we map over the *latest* list rather than a stale closure.
+4. **Versioned `PATCH`**: Sending `version: prevItem.version` (or `If-Match` header) lets the backend enforce optimistic concurrency control (`UPDATE todos SET done = $1, version = version + 1 WHERE id = $2 AND version = $3`).
+5. **Targeted Rollback**: In `catch`, we restore `prevItem` only for `item.id === todoId`. Sibling items modified concurrently remain intact.
+6. **Settled Invalidation (`inFlightCount === 0`)**: If two mutations are running, invalidating `"todos"` when the first finishes would trigger a `GET` that might still reflect the pre-mutation state of the second item. Waiting until `inFlightCount === 0` avoids flickering.
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-double-submit-prevention-with-idempotency-keys](./01-double-submit-prevention-with-idempotency-keys.md) |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant UI as UI / Query Cache
+    participant Net as HTTP Client
+    participant API as Backend API
+    participant DB as PostgreSQL
+
+    Note over UI,API: Background GET /todos may be in flight
+    User->>UI: Click checkbox on Todo #42 (done: false, version: 3)
+    UI->>UI: Cancel in-flight GET /todos
+    UI->>UI: Save prevItem = {id: 42, done: false, version: 3}
+    UI->>UI: Render optimistic {id: 42, done: true, _pending: true}
+    UI->>Net: PATCH /todos/42 {done: true, version: 3}
+    Net->>API: HTTP PATCH /todos/42
+    API->>DB: UPDATE todos SET done = true, version = 4 WHERE id = 42 AND version = 3
+
+    alt 200 OK (1 row updated)
+        DB-->>API: {id: 42, done: true, version: 4}
+        API-->>Net: 200 OK {id: 42, done: true, version: 4}
+        Net-->>UI: Resolve with authoritative item
+        UI->>UI: Replace #42 with server record (_pending: false, version: 4)
+    else 409 Conflict (0 rows updated - stale version)
+        DB-->>API: 0 rows updated
+        API-->>Net: 409 Conflict {latest: ...}
+        Net-->>UI: Reject (status 409)
+        UI->>UI: Roll back ONLY #42 to prevItem
+        UI->>User: Show conflict / error notification
+    end
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+For optimistic updates to be safe, the server record must carry a monotonic `version` (or `ETag`) and enforce conditional updates atomically.
+
+```sql
+CREATE TABLE todos (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL,
+    title       TEXT NOT NULL,
+    done        BOOLEAN NOT NULL DEFAULT FALSE,
+    version     INTEGER NOT NULL DEFAULT 1,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Atomic conditional update used by PATCH /todos/:id
+UPDATE todos
+SET
+    done       = $1,
+    version    = version + 1,
+    updated_at = NOW()
+WHERE id = $2
+  AND user_id = $3
+  AND version = $4
+RETURNING id, title, done, version, updated_at;
+```
+
+**Client Cache Item Shape:**
+```text
+TodoCacheItem {
+  id: string
+  title: string
+  done: boolean
+  version: number
+  updatedAt: string
+  _pending?: boolean   // Client-only UI flag; never sent to server
+}
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: Cache starts with `[Todo 1 (done: false, v: 1), Todo 2 (done: false, v: 1)]`. User toggles Todo 1 at `t=0` (network fails at `t=200`), and toggles Todo 2 at `t=50` (succeeds at `t=120`).
+
+### Naive Approach (Full-List Snapshot)
+
+| Time | Event | Cache State | Issue |
+| :--- | :--- | :--- | :--- |
+| `t=0` | Click Todo 1 | `[1: true, 2: false]` | Snapshot `S1 = [1: false, 2: false]` captured |
+| `t=50` | Click Todo 2 | `[1: true, 2: true]` | Snapshot `S2 = [1: true, 2: false]` captured |
+| `t=120` | Todo 2 `PATCH` returns `200` | `[1: true, 2: true]` | Server has `Todo 2 = true` |
+| `t=200` | Todo 1 `PATCH` returns `500` | `[1: false, 2: false]` | **CORRUPTION:** Restoring `S1` clobbers Todo 2 back to `false`! |
+
+### Fixed Pattern (Item-Scoped Snapshot + Targeted Rollback)
+
+| Time | Event | Cache State | `inFlightCount` | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `t=0` | Click Todo 1 | `[1: true (_pending), 2: false]` | `1` | `prevItem1 = {id:1, done:false, v:1}` |
+| `t=50` | Click Todo 2 | `[1: true (_pending), 2: true (_pending)]` | `2` | `prevItem2 = {id:2, done:false, v:1}` |
+| `t=120` | Todo 2 `PATCH` returns `200` | `[1: true (_pending), 2: true (v:2)]` | `1` | Does not invalidate yet (`inFlightCount > 0`) |
+| `t=200` | Todo 1 `PATCH` returns `500` | `[1: false (v:1), 2: true (v:2)]` | `0` | Rolls back **only** Todo 1; Todo 2 stays `true`; triggers final reconcile |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+| Aspect | Detail |
+| :--- | :--- |
+| **Network Round Trips** | `1` `PATCH` round trip per mutation (plus `1` optional background `GET` reconciliation when `inFlightCount` hits `0`). |
+| **Server Locks** | Short row-level lock during the single `UPDATE ... WHERE id = $2 AND version = $4` statement (microseconds). Zero locks held across user think-time. |
+| **Consistency Level** | **Eventual on the client (0 ms perceived)**, **Strong / Linearizable per row on the server**. If the optimistic assumption is wrong, client converges back to server truth on response. |
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **Optimistic Create (Temporary IDs):** When creating a new item optimistically, assign a temporary client ID (e.g., `temp_uuid`) and disable edit/delete actions on that item until the `POST` returns the real server `id`, or map `temp_uuid -> server_id` in the cache.
+2. **Rapid Double-Click on Same Item:** Clicking a Like button twice in 50 ms without a `_pending` guard (or serialization queue) sends two `PATCH` requests with the same `version: 1`; the second fails with `409 Conflict` and rolls back the first! Either disable/guard while `_pending` or queue the second toggle to run after the first resolves.
+3. **Browser Tab Closed Mid-Flight:** If the user closes the tab 20 ms after clicking, the `PATCH` may be aborted by the browser. For critical edits, pair with `keepalive: true` on `fetch` or an offline mutation queue.
+4. **Server Computed Fields:** If toggling a todo also updates a server-computed `completedCount` badge or `streak` counter, either update both optimistically or let the `onSettled` invalidation refresh the summary.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Client State Is Never Authoritative:** Optimistic UI is purely a visual prediction. The backend must still authenticate the user, verify ownership (`AND user_id = $3`), and validate all fields on every `PATCH`/`POST`.
+- **Privilege Escalation Illusion:** Never optimistically render an admin-only action or paywalled feature if the server might reject it with `403 Forbidden`; doing so leaks UI structure or confuses users when it snaps back.
+- **Error Message Hygiene:** When rolling back on `403` or `500`, display a safe user-facing message rather than raw SQL/stack traces from the server response.
+
+---
+
+## 12. Datastore Variants
+
+| Layer / Store | Implementation Detail |
+| :--- | :--- |
+| **Client Query Cache (TanStack Query / SWR)** | Use `onMutate` (`cancelQueries` + `getQueryData` + `setQueryData`), `onError` (targeted rollback), and `onSettled` (`invalidateQueries` gated on `isMutating() === 1`). |
+| **Client Normalized Store (Redux / Zustand / Apollo)** | Store entities in a `Map<id, Entity>` by ID so targeted rollback is a single `byId[id] = prevItem` lookup without scanning arrays. |
+| **PostgreSQL** | `UPDATE ... SET version = version + 1 WHERE id = $1 AND version = $2 RETURNING *`. Zero rows returned maps to `409 Conflict`. |
+| **MySQL** | Same `UPDATE ... WHERE id = ? AND version = ?`; check `affectedRows === 0` (then `SELECT` to distinguish `404 Not Found` from `409 Conflict`). |
+| **SQLite** | Same conditional `UPDATE` inside a `BEGIN IMMEDIATE` transaction if multiple tables are updated. |
+| **Redis** | Use `WATCH key` + `MULTI` / `EXEC` or a Lua script comparing `cjson.decode(val).version == expectedVersion` before `SET`. |
+| **MongoDB / DynamoDB** | MongoDB `findOneAndUpdate({ _id, version }, { $set: {...}, $inc: { version: 1 } })`; DynamoDB `UpdateItem` with `ConditionExpression: "version = :expected"`. |
+
+---
+
+## 13. Test Checklist
+
+- [ ] **Happy Path:** UI updates synchronously (`< 1 frame`), `PATCH` succeeds with `200`, and cache adopts the new server `version`.
+- [ ] **Server Error Rollback:** Mock `500` on `PATCH`; verify item reverts to `prevItem` and error notification fires.
+- [ ] **Concurrent Sibling Edits:** Toggle Todo A (fails `500`) and Todo B (succeeds `200`) concurrently; verify Todo A reverts while Todo B remains toggled.
+- [ ] **Stale Read Cancellation:** Start a slow `GET /todos` returning old data, trigger optimistic toggle, resolve `GET` after toggle; verify stale `GET` does not overwrite optimistic state.
+- [ ] **Version Conflict (`409`):** Mock `409 Conflict`; verify rollback and conflict handling trigger cleanly.
+- [ ] **Rapid Double-Click:** Click twice within 10 ms; verify second click is guarded or serialized rather than causing a self-inflicted `409`.
+
+---
+
+## 14. When NOT to Use It
+
+- **Financial Transfers & Payments:** Never show `"$500 Sent"` optimistically before the bank/ledger commits. Use an explicit `SUBMITTING` spinner and idempotency keys.
+- **Seat Bookings & Limited Inventory:** High contention means high rejection rates (`409`); optimistic `"Seat 12A Reserved!"` followed by a rollback creates severe user frustration.
+- **Irreversible Destructive Actions:** Account deletion, publishing a broadcast email, or revoking API keys should require explicit confirmation and wait for server acknowledgment.
+- **Complex Server-Derived Calculations:** Shipping rates, tax calculations, or multi-step workflow transitions where the client cannot reliably predict the resulting state.
+
+---
+
+## 15. Related Patterns
+
+- [Double-Submit Prevention with Idempotency Keys](./01-double-submit-prevention-with-idempotency-keys.md)
+- [Conflict Handling (409 and 412 UI)](./02-conflict-handling-409-412-ui.md)
+- [Undo and Soft-Delete UX](./04-undo-and-soft-delete-ux.md)
+- [Optimistic Chat Send with Ack](../04-realtime-and-media/02-optimistic-chat-send-with-ack.md)
+- [UI State Machines](../00-foundations/01-ui-state-machines.md)
+- [CRUD with Conflict Semantics](../../api-patterns/01-resources/00-crud-with-conflict-semantics.md)
+
+---
+
+## 16. Interview Questions
+
+1. **Why does a naive full-array snapshot rollback break in real applications?**
+   <details>
+   <summary>Answer</summary>
+   If two optimistic mutations are in flight concurrently (e.g., toggling Todo A and Todo B) and Todo A fails while Todo B succeeds, restoring the full-array snapshot captured before Todo A will overwrite Todo B's committed state back to its old value. The fix is item-scoped (or patch-inverse) rollback combined with functional cache updates.
+   </details>
+
+2. **Why must you cancel in-flight `GET` queries before applying an optimistic update?**
+   <details>
+   <summary>Answer</summary>
+   An older `GET` request that started before the user clicked can resolve *after* the optimistic cache update and *before* the `PATCH` finishes. Without cancellation (via `AbortController` or query epoch checks), the stale `GET` payload overwrites the optimistic UI, causing a visible flicker back to the old state.
+   </details>
+
+3. **When should you avoid optimistic updates entirely?**
+   <details>
+   <summary>Answer</summary>
+   Avoid optimistic updates when the cost of a false positive is high or the likelihood of conflict is high—such as financial transfers, seat/inventory reservations, irreversible deletes, or actions whose output depends on complex server-side computation.
+   </details>
+
+---
+
+## 17. Exercises
+
+1. **Per-Item Serial Queue:** Extend `createOptimisticTodoMutator` so that if a user clicks the *same* `todoId` while `_pending` is `true`, instead of rejecting the second click, it queues the intent and automatically sends the second `PATCH` using the `version` returned by the first `PATCH`.
+2. **Optimistic Create with Temp ID:** Implement `createTodoOptimistic(title)` that inserts a temporary `{ id: "temp-...", title, done: false, _pending: true }` item immediately and swaps `temp-...` for the server-assigned UUID on `201 Created`.
+
+---
+
+## 18. Summary
+
+Optimistic updates deliver instant `< 16 ms` perceived responsiveness for low-stakes, high-success mutations by predicting the server outcome in the client cache. Making them production-safe requires four disciplines: **canceling stale in-flight reads**, **capturing item-scoped snapshots** for targeted rollback, **attaching `version`/`If-Match`** on the `PATCH`, and **reconciling with authoritative server state** once all concurrent mutations settle.
+
+---
+
+## 19. Further Reading
+
+- [TanStack Query — Optimistic Updates Guide](https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates)
+- [MDN — AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController)
+- [RFC 9110 — HTTP Conditional Requests (`If-Match`)](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)
+
+---
+
+**Navigation:** Previous: — | [Section Index](./README.md) | [Next: Double-Submit Prevention with Idempotency Keys](./01-double-submit-prevention-with-idempotency-keys.md)

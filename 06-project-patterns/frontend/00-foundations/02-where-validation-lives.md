@@ -1,14 +1,14 @@
 # Where Validation Lives
 
-> **Intent:** - **Client Validation (UX):** Instant inline feedback (email format, required fields, min length) before hitting the network.
+> **Intent:** Split validation into fast Client Validation (UX) and authoritative Server Validation (security & integrity), mapping backend `400`/`422` RFC 9457 field errors back onto matching form inputs.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
-| **Area** | Frontend |
-| **Prerequisites** | [01-ui-state-machines](./01-ui-state-machines.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Level** | Beginner |
+| **Area** | Frontend (with Backend Contract) |
+| **Prerequisites** | [UI State Machines](./01-ui-state-machines.md) |
+| **Datastores** | Client State (Form State) + Backend DB Constraints |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,301 @@
 ---
 
 ## 1. Problem
-In production systems, **Where Validation Lives** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A signup or checkout form needs both instant inline feedback ("Invalid email address", "Password must be at least 12 characters") and server-enforced guarantees ("Email already registered", "Coupon expired", "Insufficient inventory").
+
+Teams routinely make one of two mistakes:
+1. **Client-only validation:** Relying on HTML5 `required` or a frontend schema while skipping server checks—allowing anyone with `curl` to insert malformed or duplicate data.
+2. **Server-only validation with generic alerts:** Waiting for a round trip on every typo, or displaying a vague `"Something went wrong (422)"` toast at the top of the page instead of highlighting the exact failing input field.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: client-only checks + generic alert on server failure
+async function submitSignup(form) {
+  if (!form.email.includes("@")) {
+    alert("Bad email");
+    return;
+  }
+  const res = await fetch("/api/signup", {
+    method: "POST",
+    body: JSON.stringify(form),
+  });
+  if (!res.ok) {
+    // Discards structured field errors from 400/422!
+    showBanner("Submission failed. Please check your inputs.");
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **No field-level mapping for server errors:** When the backend returns `422 Unprocessable Content` because `email` is already taken or `couponCode` is expired, the user gets a generic banner and has no idea which input to fix.
+- **Inconsistent rules:** If the client checks `password.length >= 6` while the server enforces `>= 12`, valid-looking client submissions fail unexpectedly on the server.
+- **Bypassable if server skips checks:** If the backend trusts the client's check, attackers can send empty strings, negative quantities, or oversized payloads directly to `POST /api/signup`.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Latency vs Authority:** Client validation runs synchronously in `< 1 ms` for great UX; Server validation runs asynchronously with database access for security and data integrity.
+- **Uniqueness & Cross-Entity Rules:** Only the server (and its database `UNIQUE` constraints / transactions) can validate `"email already exists"` or `"quantity <= stock"`.
+- **Standardized Error Contract:** The backend must return structured field errors (e.g., RFC 9457 Problem Details with an `errors` array/map) so the frontend can map `errors[i].field` directly to form inputs.
+- **No Premature Nagging:** Inline client validation should trigger on blur or submit—not on the very first keystroke of an empty field.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Separate validation into two complementary layers:
+- **Client Validation (UX):** Instant inline feedback (email format, required fields, min length) before hitting the network.
+- **Server Validation (Security & Integrity):** Authoritative schema + business-rule + DB constraint checks; maps failures to RFC 9457 Problem Details field errors (`400`/`422`) rendered back onto the matching form inputs.
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+    Input["User Input"] --> ClientVal["Client Validation (UX)<br/>Format, Required, Min Length"]
+    ClientVal -->|"Invalid"| InlineUI["Render Inline Field Error<br/>(0 network calls)"]
+    ClientVal -->|"Valid"| API["POST /api/resource"]
+    API --> ServerVal["Server Validation (Authoritative)<br/>Schema + Business Rules + DB Constraints"]
+    ServerVal -->|"400 / 422 Problem Details"| MapErr["Map problem.errors[]<br/>to Matching Form Inputs"]
+    ServerVal -->|"200 / 201"| Success["Success State"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+FUNCTION validateClient(values) -> Map<Field, Message>
+    errors = EMPTY_MAP()
+    IF IS_EMPTY(values.email) -> errors.set("email", "Email is required")
+    ELSE IF NOT MATCHES_EMAIL(values.email) -> errors.set("email", "Enter a valid email")
+    IF LENGTH(values.password) < 12 -> errors.set("password", "Minimum 12 characters")
+    RETURN errors
+END FUNCTION
+
+FUNCTION submitForm(httpClient, values, setFieldErrors, setFormError)
+    clientErrors = validateClient(values)
+    IF clientErrors.IS_NOT_EMPTY()
+        setFieldErrors(clientErrors)
+        RETURN
+    END IF
+
+    res = AWAIT httpClient.post("/api/signup", values)
+    IF res.status == 400 OR res.status == 422
+        problem = res.json()   // RFC 9457 Problem Details
+        mapped = EMPTY_MAP()
+        FOR EACH err IN problem.errors
+            mapped.set(err.field, err.message)
+        END FOR
+        setFieldErrors(mapped)
+        IF problem.detail IS NOT NULL AND mapped.IS_EMPTY()
+            setFormError(problem.detail)
+        END IF
+    END IF
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+// Client UX validation + RFC 9457 Problem Details field-error mapper
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
+export function validateSignupClient(values) {
+  const errors = {};
+  const email = (values.email ?? "").trim();
+  const password = values.password ?? "";
+
+  if (!email) {
+    errors.email = "Email is required.";
+  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.email = "Enter a valid email address.";
+  }
+
+  if (password.length < 12) {
+    errors.password = "Password must be at least 12 characters.";
+  }
+
+  return errors;
+}
+
+export function mapProblemDetailsToForm(problem) {
+  const fieldErrors = {};
+  let formError = null;
+
+  if (Array.isArray(problem?.errors)) {
+    for (const item of problem.errors) {
+      if (item?.field && item?.message && !fieldErrors[item.field]) {
+        fieldErrors[item.field] = item.message;
       }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
-  };
+    }
+  }
+
+  if (Object.keys(fieldErrors).length === 0) {
+    formError = problem?.detail ?? problem?.title ?? "Validation failed.";
+  }
+
+  return { fieldErrors, formError };
+}
+
+export async function submitSignupForm({ values, postJson, onFieldErrors, onFormError, onSuccess }) {
+  const clientErrors = validateSignupClient(values);
+  if (Object.keys(clientErrors).length > 0) {
+    onFieldErrors(clientErrors);
+    return { ok: false, source: "client" };
+  }
+
+  const res = await postJson("/api/signup", values);
+  if (res.ok) {
+    onSuccess(res.body);
+    return { ok: true };
+  }
+
+  if (res.status === 400 || res.status === 422) {
+    const { fieldErrors, formError } = mapProblemDetailsToForm(res.body);
+    onFieldErrors(fieldErrors);
+    if (formError) onFormError(formError);
+    return { ok: false, source: "server" };
+  }
+
+  onFormError("An unexpected server error occurred. Please try again.");
+  return { ok: false, source: "server" };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+1. **`validateSignupClient(values)`:** Performs fast, synchronous checks for required fields, basic email syntax, and minimum password length before making any network request.
+2. **Short-circuit on client failure:** If `clientErrors` is non-empty, `submitSignupForm` populates `onFieldErrors` immediately and skips the network call.
+3. **RFC 9457 Problem Details mapping (`mapProblemDetailsToForm`):** When the server responds with `400` or `422`, it inspects `problem.errors` (e.g., `[{ field: "email", message: "Email is already registered." }]`) and attaches each message to the matching input key.
+4. **Fallback form-level error:** If `problem.errors` is empty or missing (for example, a cross-field business rule like `"Account creation is disabled for this domain"`), `formError` receives `problem.detail` so the failure is never silently swallowed.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant U as User
+    participant F as Form (Client UX)
+    participant API as Backend API
+    participant DB as Database
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    U->>F: Enter "alice" (no @) & blur
+    F->>F: validateSignupClient()
+    F-->>U: Inline error on email (0 network calls)
+
+    U->>F: Fix to "alice@example.com" & submit
+    F->>F: validateSignupClient() passes
+    F->>API: POST /api/signup { email, password }
+    API->>API: Authoritative schema validation
+    API->>DB: INSERT INTO users ... (UNIQUE email)
+    DB-->>API: UniqueViolation (23505)
+    API-->>F: 422 Problem Details { errors: [{ field: "email", message: "Already registered" }] }
+    F->>F: mapProblemDetailsToForm()
+    F-->>U: Highlight email input with server message
 ```
 
 ## 7. Data Model & Constraints Required
+
+Backend database constraints and RFC 9457 wire contract:
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Authoritative DB constraints that back server validation
+CREATE TABLE users (
+    id          UUID PRIMARY KEY,
+    email       TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    CONSTRAINT users_email_unique UNIQUE (email),
+    CONSTRAINT users_email_nonempty CHECK (length(trim(email)) > 0)
+);
+```
+
+RFC 9457 Problem Details response shape (`Content-Type: application/problem+json`, HTTP `422`):
+```text
+{
+  "type": "https://example.com/probs/validation-error",
+  "title": "Your request parameters didn't validate.",
+  "status": 422,
+  "detail": "One or more fields failed validation.",
+  "errors": [
+    { "field": "email", "message": "Email is already registered." }
+  ]
+}
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (Client-only + generic server banner):**
+| Step | Input | Client Check | Server Check | UI Feedback |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `email: "bad"` | Fails | Not reached | `alert("Bad email")` |
+| 2 | `email: "taken@x.com"` | Passes | `422` UniqueViolation | Generic `"Submission failed"` banner; email input not highlighted |
+| 3 | Attacker sends `curl` with `email: ""` | Bypassed | **Missing** | **Corrupt empty email inserted into DB** |
+
+**Fixed (Client UX + Authoritative Server + RFC 9457 Mapping):**
+| Step | Input | Client Check | Server Check | UI Feedback |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `email: "bad"` | Fails (`< 1 ms`) | Not reached | Inline error under `email` input |
+| 2 | `email: "taken@x.com"` | Passes | `422` Problem Details | Inline error `"Email is already registered."` under `email` input |
+| 3 | Attacker sends `curl` with `email: ""` | Bypassed | `400` Problem Details | Rejected cleanly; DB remains valid |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Client Validation:** 0 network round trips; catches ~80–90% of typos locally.
+- **Server Validation:** 1 network round trip; enforces authoritative uniqueness via DB `UNIQUE` indexes (`READ COMMITTED` + unique index lock) so concurrent signups with the same email cannot race.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Unknown `field` name from backend** | Server returns `{ field: "user_email" }` while form input is named `email` | Share field naming conventions (or map aliases) and fall back to `formError` for unmapped fields. |
+| **Client & server rules drift** | Client allows 8-char password; server requires 12 | Share a JSON Schema / Zod schema or keep server error messages descriptive when rules change. |
+| **Stale server error persists on edit** | User fixes `email`, but server error stays visible until next submit | Clear `fieldErrors[field]` as soon as the user modifies that input. |
+| **Accessibility of inline errors** | Screen readers don't announce newly appeared errors | Attach `aria-invalid="true"` and `aria-describedby="email-error"` on the input, with `role="alert"` or `aria-live="polite"` on the error text. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never rely on client validation for security:** Client JS can be disabled, edited in DevTools, or bypassed entirely with `curl`.
+- **Prevent account enumeration where required:** On login or password-reset forms, do not reveal `"Email not found"` vs `"Wrong password"`; use generic messages (`"Invalid credentials"`), whereas on signup forms, `"Email already registered"` is an explicit product trade-off.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+- **Client State (React Hook Form / Formik / Vanilla):** Holds `values`, `touched`, `clientErrors`, and `serverErrors` merged per field.
+- **PostgreSQL / MySQL / SQLite:** Enforce `NOT NULL`, `CHECK`, `FOREIGN KEY`, and `UNIQUE` constraints; catch constraint-violation error codes (`23505` in Postgres, `1062` in MySQL, `SQLITE_CONSTRAINT_UNIQUE` in SQLite) and translate them to `422` Problem Details.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+- [ ] Invalid email format triggers inline client error without firing a `fetch` call.
+- [ ] Valid client input sends `POST` and maps `422` `problem.errors` onto the exact matching field.
+- [ ] Editing a field clears its previous server error immediately.
+- [ ] Unmapped server errors (no matching input) render in a form-level alert banner.
+- [ ] Direct `curl` request bypassing the UI with invalid data still returns `400`/`422` from the server.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Read-only search/filter inputs** where any arbitrary string is valid—don't block search with heavy validation; sanitize/escape on the server instead.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [UI State Machines](./01-ui-state-machines.md)
+- [The Client Is Never Authoritative](./03-the-client-is-never-authoritative.md)
+- [Double-Submit Prevention with Idempotency Keys](../02-mutations/01-double-submit-prevention-with-idempotency-keys.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **If the server already validates every input, why bother validating on the client?**
+   <details><summary>Answer</summary>For UX and latency: client validation gives sub-millisecond inline feedback without a network round trip and avoids wasting server/DB capacity on obvious typos.</details>
+2. **How do you handle a server-side `UNIQUE` constraint violation without causing a TOCTOU race condition?**
+   <details><summary>Answer</summary>Don't rely solely on a pre-check `SELECT` (two concurrent requests can both see 0 rows). Always enforce a database `UNIQUE` index, attempt the `INSERT`, catch the unique-violation error, and return `422` Problem Details.</details>
+3. **What is RFC 9457 Problem Details and why is it useful for forms?**
+   <details><summary>Answer</summary>RFC 9457 (formerly RFC 7807) standardizes HTTP error payloads (`type`, `title`, `status`, `detail`) and supports extension members like `errors: [{ field, message }]`, giving the frontend a predictable contract to highlight failing form fields.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Where Validation Lives</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Where Validation Lives
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. Write a `mergeErrors(clientErrors, serverErrors)` helper that prioritizes active client errors while editing and clears stale server errors per field.
+2. Add `aria-invalid` and `aria-describedby` wiring to a vanilla JS form validator.
 
 ## 18. Summary
-- **Where Validation Lives:** - **Client Validation (UX):** Instant inline feedback (email format, required fields, min length) before hitting the network.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Client validation** is for instant UX feedback; **Server validation** is for security and data integrity.
+- Never trust client checks on the backend—always enforce schema, business rules, and DB constraints server-side.
+- Return RFC 9457 Problem Details (`400`/`422`) with structured field errors so the UI can highlight the exact input to fix.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
+- [MDN: Client-side form validation](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Forms/Form_validation)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-ui-state-machines](./01-ui-state-machines.md) | [Module README](./README.md) | [03-the-client-is-never-authoritative](./03-the-client-is-never-authoritative.md) |
+**Navigation:** [Previous: UI State Machines](./01-ui-state-machines.md) | [Section Index](./README.md) | [Next: The Client Is Never Authoritative](./03-the-client-is-never-authoritative.md)

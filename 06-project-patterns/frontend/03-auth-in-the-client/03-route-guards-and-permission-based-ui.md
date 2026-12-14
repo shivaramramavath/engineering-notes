@@ -1,13 +1,13 @@
 # Route Guards and Permission-Based UI
 
-> **Intent:** - Route guards redirect `UNAUTHENTICATED` users to `/login?returnTo=...` (validate `returnTo` is a relative path to block open redirects!).
+> **Intent:** Enforce clean navigation and UX boundaries with route guards (`returnTo` validated as a safe relative path) and `can(permission)` UI helpers, while keeping all real authorization enforcement on the backend.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner–Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [02-single-flight-token-refresh](./02-single-flight-token-refresh.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
+| **Prerequisites** | [Auth State Machine](./00-auth-state-machine.md), [Trusting Client State](../../anti-patterns-and-decisions/05-trusting-client-state.md) |
+| **Datastores** | Client State (`user.permissions`), Backend Authorization Middleware |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,236 +37,288 @@
 ---
 
 ## 1. Problem
-In production systems, **Route Guards and Permission-Based UI** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A multi-tenant SaaS app has public routes (`/login`, `/pricing`), authenticated routes (`/invoices`), and admin-only routes (`/settings/billing`). Two common failures happen when implementing client-side access control:
+
+1. **Open Redirect vulnerability:** When an unauthenticated user visits `/invoices/123`, the route guard redirects to `/login?returnTo=/invoices/123`. If `/login` blindly redirects to `searchParams.get("returnTo")` after sign-in, an attacker can craft `https://app.example.com/login?returnTo=https://evil.com/phish` (or `//evil.com`) and phish users right after they enter real credentials.
+2. **Client-only authorization:** Developers hide the "Delete Invoice" button for `viewer` roles and assume the `DELETE /api/invoices/:id` endpoint is safe—forgetting that anyone can open `curl` or DevTools and call `DELETE /api/invoices/123` directly.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: Unvalidated returnTo allows open redirects; role checks treated as security
+function onLoginSuccess(queryParams) {
+  const returnTo = queryParams.get("returnTo") || "/dashboard";
+  // BUG: returnTo = "https://evil.com" or "//evil.com" redirects off-site!
+  window.location.assign(returnTo);
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Open redirect phishing:** `window.location.assign("//evil.com")` is treated by browsers as a protocol-relative external URL (`https://evil.com`), bypassing naive `startsWith("/")` checks!
+2. **Confusing UX with security:** Client-side `can("invoices:delete")` only hides a button in JavaScript that the user owns and can edit in DevTools.
+3. **Hardcoding role names in UI:** Checking `user.role === "admin"` across 40 components breaks when a new `"billing_admin"` role is added, whereas checking capability strings (`can("invoices:delete")`) decouples UI from role hierarchies.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Safe `returnTo` validation:** Only allow relative paths starting with a single `/` (and explicitly reject `//`, `/\`, and protocol schemes like `https:` or `javascript:`).
+- **Wait for `BOOTSTRAPPING`:** Route guards must not redirect while `authMachine.status === "BOOTSTRAPPING"`.
+- **Capability-based UI:** Use `can(permission)` from `/me` for clean UX (hiding/disabling unavailable actions), while relying on the backend to enforce every authorization rule.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Route Guard:** Inspects `authMachine.status`:
+   - `BOOTSTRAPPING` -> render neutral loading shell.
+   - `UNAUTHENTICATED` -> redirect to `/login?returnTo=<encodedSafePath>`.
+   - `AUTHENTICATED` / `REFRESHING` -> if route requires a permission `reqPerm` and `!can(user, reqPerm)`, render a `403 Access Denied` view (not `/login`).
+2. **Safe `returnTo` Sanitizer:** Validates that `returnTo` starts with `/`, does not start with `//` or `/\`, and parses against `window.location.origin` with `url.origin === window.location.origin`.
+3. **Permission Helper (`can`):** Hides or disables buttons in the UI for clean UX only—**never** as a security boundary.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    Nav["Navigate to /settings/billing"] --> Boot{"status == BOOTSTRAPPING?"}
+    Boot -- Yes --> Shell["Render neutral spinner"]
+    Boot -- No --> Auth{"status == UNAUTHENTICATED?"}
+    Auth -- Yes --> Redir["Redirect to /login?returnTo=/settings/billing"]
+    Auth -- No --> Perm{"can('billing:manage')?"}
+    Perm -- Yes --> Render["Render Billing Page"]
+    Perm -- No --> Denied["Render 403 Access Denied View"]
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+FUNCTION sanitizeReturnTo(rawPath, fallback = "/dashboard")
+    IF rawPath IS NULL OR rawPath == "" -> RETURN fallback
+    IF NOT startsWith(rawPath, "/") -> RETURN fallback
+    IF startsWith(rawPath, "//") OR startsWith(rawPath, "/\\") -> RETURN fallback
+    parsed = parseURL(rawPath, "https://app.internal")
+    IF parsed.origin != "https://app.internal" -> RETURN fallback
+    RETURN parsed.pathname + parsed.search + parsed.hash
+END FUNCTION
+
+FUNCTION can(user, permission)
+    IF user IS NULL -> RETURN FALSE
+    RETURN permission IN user.permissions OR "*" IN user.permissions
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+### Clean JavaScript Implementation
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
-  };
+```js
+// Dependency-free Route Guard, Safe Redirect Sanitizer, and Permission Helper (ES2024+)
+
+export function sanitizeReturnTo(rawReturnTo, fallback = "/dashboard", appOrigin = "https://app.internal") {
+  if (typeof rawReturnTo !== "string" || rawReturnTo.length === 0) {
+    return fallback;
+  }
+  // Block protocol-relative URLs (//evil.com), backslash tricks (/\evil.com), and control chars
+  if (!rawReturnTo.startsWith("/") || rawReturnTo.startsWith("//") || rawReturnTo.startsWith("/\\")) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(rawReturnTo, appOrigin);
+    if (parsed.origin !== appOrigin) {
+      return fallback;
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return fallback;
+  }
+}
+
+export function can(user, permission) {
+  if (!user || !Array.isArray(user.permissions)) {
+    return false;
+  }
+  return user.permissions.includes(permission) || user.permissions.includes("*");
+}
+
+export function evaluateRouteGuard({ authState, currentPath, requiredPermission = null }) {
+  if (authState.status === "BOOTSTRAPPING") {
+    return { action: "RENDER_LOADING" };
+  }
+
+  if (authState.status === "UNAUTHENTICATED") {
+    const safeReturnTo = sanitizeReturnTo(currentPath, "/");
+    return {
+      action: "REDIRECT",
+      to: `/login?returnTo=${encodeURIComponent(safeReturnTo)}`,
+    };
+  }
+
+  if (requiredPermission && !can(authState.user, requiredPermission)) {
+    return { action: "RENDER_FORBIDDEN", missingPermission: requiredPermission };
+  }
+
+  return { action: "ALLOW" };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+
+1. **`sanitizeReturnTo` defense-in-depth:** First rejects any string not starting with `/` or starting with `//` or `/\`. Then resolves against a fixed `appOrigin` using the standard `URL` parser and verifies `parsed.origin === appOrigin`, neutralizing schemes like `javascript:alert(1)` or `https://evil.com`.
+2. **`can(user, permission)`:** Pure predicate checking whether `user.permissions` includes the requested capability (e.g., `"invoices:delete"`). Used strictly for UI clarity (hiding/disabling buttons).
+3. **`evaluateRouteGuard`:** Separates authentication (`UNAUTHENTICATED` -> redirect to `/login?returnTo=...`) from authorization (`AUTHENTICATED` without permission -> `RENDER_FORBIDDEN`), and holds navigation during `BOOTSTRAPPING`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant User as User
+    participant Guard as Route Guard
+    participant Login as Login Page
+    participant API as Backend API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    User->>Guard: Visit /invoices/99 (UNAUTHENTICATED)
+    Guard->>Guard: sanitizeReturnTo("/invoices/99") -> "/invoices/99"
+    Guard-->>User: Redirect to /login?returnTo=%2Finvoices%2F99
+
+    User->>Login: Submit credentials
+    Login->>API: POST /auth/login
+    API-->>Login: 200 OK { user, permissions: ["invoices:read"] }
+    Login->>Login: sanitizeReturnTo(query.returnTo) -> "/invoices/99"
+    Login-->>User: Navigate to /invoices/99
+
+    Note over User,API: User lacks "invoices:delete" -> Delete button hidden in UI
+    Note over User,API: If attacker manually calls DELETE /api/invoices/99 -> Backend returns 403
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+
+Permissions array returned by `GET /api/me`:
+
+```text
+{
+  "user": {
+    "id": "usr_123",
+    "tenantId": "org_45",
+    "roles": ["accountant"],
+    "permissions": ["invoices:read", "invoices:create"]
+  }
+}
 ```
 
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+Backend enforcement (must mirror and strictly enforce every permission):
+- Never accept `permissions` or `role` from client request headers/bodies.
+- Enforce `requirePermission("invoices:delete")` + `tenant_id = user.tenantId` in server middleware/SQL on every endpoint.
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (`returnTo` Unvalidated):**
+
+| Step | Input `returnTo` | Check | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | `//evil.com/phish` | `startsWith("/")` -> `true` | Redirects user to `https://evil.com/phish` |
+| 2 | `javascript:alert(1)` | None | Executes script on redirect |
+
+**Fixed (`sanitizeReturnTo`):**
+
+| Step | Input `returnTo` | Check | Outcome |
+| :--- | :--- | :--- | :--- |
+| 1 | `//evil.com/phish` | `startsWith("//")` -> rejected | Falls back to `"/dashboard"` |
+| 2 | `javascript:alert(1)` | `!startsWith("/")` -> rejected | Falls back to `"/dashboard"` |
+| 3 | `/invoices/99?tab=lines` | `parsed.origin === appOrigin` -> valid | Redirects to `"/invoices/99?tab=lines"` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Round trips:** 0 extra round trips; route guards and `can()` evaluate synchronously against the `user` object already fetched by `GET /me`.
+- **Consistency:** If an admin revokes a user's permission on the server while their tab is open, the UI still shows the button until `/me` refreshes or an API call returns `403 Forbidden`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Redirect loop on `/login`** | Guard wraps `/login` itself and redirects `/login?returnTo=/login` | Exclude public routes (`/login`, `/signup`, `/oauth/callback`) from auth guards; redirect authenticated users *away* from `/login` to `sanitizeReturnTo(returnTo)` |
+| **Encoded slashes (`/%2f/evil.com`)** | Decoding `returnTo` *after* validation re-introduces `//evil.com` | Always `decodeURIComponent` **before** passing to `sanitizeReturnTo` (or let `URLSearchParams` decode once) |
+| **Stale permissions after role change** | User sees enabled button, clicks it, gets `403` | Handle `403` gracefully (show toast + re-fetch `/me` to sync UI permissions) |
+| **Sensitive data in JS bundle** | Admin-only copy/endpoints bundled for all users | Use code-splitting for admin routes if bundle size or IP exposure matters |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **UI hiding is NOT security:** Anyone can inspect your minified JS bundle, find `DELETE /api/admin/users`, and call it with `curl`. Backend authorization is the sole security boundary.
+- **Open redirect prevention:** Always validate `returnTo` both on the client (before SPA navigation) and on the server (if using server-side OAuth `redirect_uri` or login redirects).
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Stack / Pattern | Implementation | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **React Router / Vue Router** | `<ProtectedRoute permission="..." />` wrapper component | Must check `BOOTSTRAPPING` before `<Navigate to="/login" />` |
+| **Next.js / Remix (SSR)** | Server loader / middleware checks session cookie & redirects `302` | Still validate `returnTo` query param on `/login` server-side |
+| **RBAC vs ABAC (Resource-level)** | `can("invoices:delete")` for static actions; `canEditInvoice(user, invoice)` for ownership | Resource-level checks (`invoice.ownerId === user.id`) require the fetched entity |
+| **PostgreSQL / Backend Middleware** | `role_permissions` join + row-level `tenant_id` filter | Source of truth for all `403` enforcement |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Unauthenticated on protected route | `status = UNAUTHENTICATED`, path `/invoices/42?view=pdf` | `REDIRECT` to `/login?returnTo=%2Finvoices%2F42%3Fview%3Dpdf` |
+| Open redirect attack | `sanitizeReturnTo("//evil.com")` and `sanitizeReturnTo("https://evil.com")` | Both return fallback `"/dashboard"` |
+| Authenticated without permission | `permissions = ["invoices:read"]`, route requires `"invoices:delete"` | `RENDER_FORBIDDEN` (does not redirect to `/login`) |
+| `BOOTSTRAPPING` state | `status = BOOTSTRAPPING` on `/invoices/42` | `RENDER_LOADING` (no redirect) |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Public pages:** Marketing, documentation, and `/login` routes should not be wrapped in auth guards.
+- **Replacing backend authz:** Never skip backend permission checks because "the UI already hides that button."
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Auth State Machine](./00-auth-state-machine.md)
+- [Handling 401 vs 403](./05-handling-401-vs-403.md)
+- [RBAC](../../auth/07-authorization/00-rbac.md)
+- [Permissions & Policies](../../auth/07-authorization/01-permissions-and-policies.md)
+- [Backend vs Frontend Responsibility](../../anti-patterns-and-decisions/16-backend-vs-frontend-responsibility.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is `returnTo.startsWith("/")` alone insufficient to prevent open redirects?</summary>
+
+A protocol-relative URL like `//evil.com` or backslash variant `/\evil.com` passes `startsWith("/")`, yet browsers interpret `window.location.assign("//evil.com")` as `https://evil.com`, redirecting the user to an attacker's domain. You must explicitly reject `//` and `/\` and verify `new URL(returnTo, origin).origin === origin`.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why prefer `can("invoices:delete")` over `user.role === "admin"` in frontend components?</summary>
+
+Capability checks decouple UI components from role names. If product adds a `"finance_manager"` role that can delete invoices, you update the role-to-permission mapping on the backend once instead of hunting through 30 frontend components for `role === "admin" || role === "finance_manager"`.
+</details>
+
+<details>
+<summary>3. If an attacker bypasses a React route guard via DevTools, what stops them from deleting data?</summary>
+
+The backend API authorization middleware. Client-side route guards and `can()` helpers exist purely for UX (preventing dead-end clicks and flashing unauthorized layouts), never as a security boundary.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Route Guards and Permission-Based UI</summary>
+<summary>Exercise 1: Implement a `canAll` and `canAny` permission helper</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Route Guards and Permission-Based UI
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION canAll(user, requiredPermissions)
+    RETURN EVERY perm IN requiredPermissions SATISFIES can(user, perm)
+END FUNCTION
+
+FUNCTION canAny(user, allowedPermissions)
+    RETURN SOME perm IN allowedPermissions SATISFIES can(user, perm)
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Route Guards and Permission-Based UI:** - Route guards redirect `UNAUTHENTICATED` users to `/login?returnTo=...` (validate `returnTo` is a relative path to block open redirects!).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Route guards redirect `UNAUTHENTICATED` users to `/login?returnTo=...` only *after* `BOOTSTRAPPING` finishes.
+- Always validate `returnTo` is a safe relative path (blocking `//`, `/\`, and external origins) to prevent open-redirect phishing.
+- Use `can("resource:action")` to hide/disable UI controls for clean UX—never as a security boundary.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [OWASP Unvalidated Redirects and Forwards Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html)
+- [OWASP Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [02-single-flight-token-refresh](./02-single-flight-token-refresh.md) | [Module README](./README.md) | [04-multi-tab-sync-and-logout-everywhere](./04-multi-tab-sync-and-logout-everywhere.md) |
+**Navigation:** [Previous: Single-Flight Token Refresh](./02-single-flight-token-refresh.md) | [Section Index](./README.md) | [Next: Multi-Tab Sync & Logout Everywhere](./04-multi-tab-sync-and-logout-everywhere.md)

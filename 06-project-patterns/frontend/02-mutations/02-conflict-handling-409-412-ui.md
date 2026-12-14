@@ -1,14 +1,14 @@
 # Conflict Handling (`409` and `412` UI)
 
-> **Intent:** - **Backend Contract:** Client sends `version` in body (or `If-Match: "<etag>"` header). Backend returns `409 Conflict` / `412 Precondition Failed` with the latest server record if
+> **Intent:** Prevent silent lost updates when two users edit the same record concurrently by detecting `409 Conflict` / `412 Precondition Failed` responses and guiding the user through explicit conflict resolution.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [01-double-submit-prevention-with-idempotency-keys](./01-double-submit-prevention-with-idempotency-keys.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [CRUD with Conflict Semantics](../../api-patterns/01-resources/00-crud-with-conflict-semantics.md), [ETags and Conditional Requests](../../api-patterns/01-resources/08-etags-and-conditional-requests.md) |
+| **Datastores** | Client Form/Draft State + Backend Optimistic Locking (`version` / `ETag`) |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,534 @@
 ---
 
 ## 1. Problem
-In production systems, **Conflict Handling (`409` and `412` UI)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+In collaborative or multi-tab applications (CRMs, admin dashboards, issue trackers, CMS editors), two users frequently open the same record at `version = 5`. Alice saves her changes first, bumping the server record to `version = 6`. Ten seconds later, Bob clicks **Save**.
+
+If Bob's client blindly sends `PUT /tickets/42` without a concurrency token—or if the UI catches a `409`/`412` and simply shows *"Something went wrong"*—one of two bad outcomes happens:
+
+1. **Silent Lost Update (Last-Write-Wins):** Bob's `PUT` overwrites Alice's changes without Bob ever knowing Alice edited the ticket.
+2. **Dead-End Error:** The backend rejects Bob's stale save with `409 Conflict` or `412 Precondition Failed`, and the UI either discards Bob's 10 minutes of typing or leaves him stuck clicking **Save** repeatedly against a stale `version = 5`.
+
+---
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// NAIVE 1: No version/If-Match sent -> silent lost update
+async function saveTicketNaive(ticketId, formValues) {
+  return fetch(`/api/tickets/${ticketId}`, {
+    method: "PATCH",
+    body: JSON.stringify(formValues), // Missing version / If-Match!
+  });
+}
+
+// NAIVE 2: Generic error toast on 409/412 -> dead-end UX
+async function saveTicketWithGenericError(ticketId, formValues, version) {
+  const res = await fetch(`/api/tickets/${ticketId}`, {
+    method: "PATCH",
+    headers: { "If-Match": `"v${version}"` },
+    body: JSON.stringify(formValues),
+  });
+  if (!res.ok) {
+    // BUG: User's draft is trapped; clicking Save again sends the same stale version!
+    alert("Save failed. Please refresh the page.");
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+### Why This Fails in Production
+
+1. **Lost Work on Refresh:** Telling the user *"Please refresh the page"* wipes out Bob's unsaved form edits.
+2. **Infinite `409` Loop:** If the UI doesn't update its tracked `version`/`ETag` from the server's latest state, any retry continues sending `version = 5` and failing forever.
+3. **Blind Overwrite Hazard:** Even if the UI auto-retries by fetching `version = 6` and re-sending Bob's entire form, it silently clobbers Alice's edits—the exact bug optimistic locking was meant to prevent.
+
+---
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+| Force | Tension |
+| :--- | :--- |
+| **Data Integrity vs User Effort** | We must protect Alice's committed changes while never throwing away Bob's unsaved draft. |
+| **HTTP Semantics (`409` vs `412`)** | `412 Precondition Failed` is the RFC-accurate response when `If-Match` fails; `409 Conflict` is common when a JSON `version` field or business rule conflicts. The UI must handle both identically for concurrency resolution. |
+| **Three-Way Context** | To show *which* fields actually collided, the client needs the **base snapshot** (loaded at `v5`), the **local draft** (Bob's edits), and the **latest server record** (`v6`). |
+| **Chained Conflicts** | While Bob is deciding between "Reload Latest" and "Overwrite Anyway", Charlie could save `v7`. "Overwrite Anyway" must carry `v6` and still be prepared for another `409`/`412`. |
+
+---
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+When the user loads a record, store `baseRecord` (including `version` / `etag`). On save, send `version` (in body) and/or `If-Match: "<etag>"` (header). If the server returns `409` or `412` with the latest `serverRecord`, transition the editor into a **`CONFLICT` state** and present a conflict banner/diff with explicit resolution actions:
+
+1. **Reload Latest (Discard Mine):** Replace `baseRecord` and `draft` with `serverRecord` (`v6`).
+2. **Overwrite Anyway (Force Mine):** Re-send `draft` using `serverRecord.version` / `serverRecord.etag` (`v6`).
+3. **Field-Level Merge (Optional for rich forms):** Highlight fields where `baseRecord[k] !== serverRecord[k]` AND `baseRecord[k] !== draft[k]`, letting the user pick per-field values before saving against `v6`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    A["Load record (v5) -> baseRecord & draft"] --> B["User edits draft"]
+    B --> C["Click Save: PATCH with If-Match / version=5"]
+    C --> D{"Server Response"}
+    D -- "200 OK (v6)" --> E["Update baseRecord & draft to v6; clear dirty"]
+    D -- "409 / 412 + latest (v6)" --> F["Enter CONFLICT state"]
+    F --> G["Compute diff: baseRecord vs draft vs serverRecord"]
+    G --> H{"User Choice"}
+    H -- "Reload Latest" --> I["Set baseRecord = serverRecord (v6), draft = serverRecord"]
+    H -- "Overwrite Anyway" --> J["Resend PATCH with draft + serverRecord.version (v6)"]
+    J --> D
+    H -- "Merge Fields" --> K["User picks per-field values -> PATCH with v6"]
+    K --> D
 ```
+
+---
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+STATE:
+    baseRecord = NULL       // Record as originally fetched (e.g., v5)
+    draft = NULL            // User's current form edits
+    serverRecord = NULL     // Latest record returned in 409/412 response
+    status = "IDLE"         // "IDLE" | "SAVING" | "CONFLICT" | "ERROR"
+
+FUNCTION saveDraft(httpClient)
+    status = "SAVING"
+    res = CALL httpClient.patch("/tickets/" + baseRecord.id, draft, {
+        headers: { "If-Match": baseRecord.etag },
+        bodyExtra: { version: baseRecord.version }
+    })
+
+    IF res.status == 200 THEN
+        baseRecord = res.data
+        draft = clone(res.data)
+        serverRecord = NULL
+        status = "IDLE"
+        RETURN { ok: TRUE }
+    ELSE IF res.status == 409 OR res.status == 412 THEN
+        // Fetch latest if not included in error body
+        serverRecord = res.data.latest OR CALL httpClient.get("/tickets/" + baseRecord.id)
+        status = "CONFLICT"
+        RETURN { ok: FALSE, conflict: computeThreeWayDiff(baseRecord, draft, serverRecord) }
+    ELSE
+        status = "ERROR"
+        RETURN { ok: FALSE, error: res.data }
+    END IF
+END FUNCTION
+
+FUNCTION resolveReloadLatest()
+    baseRecord = serverRecord
+    draft = clone(serverRecord)
+    serverRecord = NULL
+    status = "IDLE"
+END FUNCTION
+
+FUNCTION resolveOverwriteAnyway(httpClient)
+    // Advance base concurrency token to serverRecord's version so next PATCH can succeed
+    baseRecord = { ...baseRecord, version: serverRecord.version, etag: serverRecord.etag }
+    RETURN CALL saveDraft(httpClient)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+/**
+ * Computes a field-by-field three-way diff between the original base record,
+ * the user's local draft, and the latest server record from a 409/412 response.
+ */
+export function computeFieldConflicts(baseRecord, localDraft, serverRecord, fields) {
+  const conflicts = [];
+
+  for (const field of fields) {
+    const baseVal = baseRecord[field];
+    const localVal = localDraft[field];
+    const serverVal = serverRecord[field];
+
+    const localChanged = localVal !== baseVal;
+    const serverChanged = serverVal !== baseVal;
+
+    if (localChanged || serverChanged) {
+      conflicts.push({
+        field,
+        baseValue: baseVal,
+        localValue: localVal,
+        serverValue: serverVal,
+        hasTrueCollision: localChanged && serverChanged && localVal !== serverVal,
+      });
+    }
+  }
+
+  return conflicts;
+}
+
+/**
+ * Manages optimistic-concurrency form saves and 409/412 conflict resolution.
+ */
+export function createConflictAwareEditor({
+  initialRecord,
+  editableFields,
+  httpClient,
+  resourcePath,
+  onStateChange = () => {},
+}) {
+  let state = {
+    status: "IDLE", // "IDLE" | "SAVING" | "CONFLICT" | "ERROR"
+    baseRecord: structuredClone(initialRecord),
+    draft: structuredClone(initialRecord),
+    serverRecord: null,
+    diff: [],
+    errorMessage: null,
+  };
+
+  function emit(patch) {
+    state = { ...state, ...patch };
+    onStateChange(state);
+    return state;
+  }
+
+  function updateField(field, value) {
+    emit({
+      draft: { ...state.draft, [field]: value },
+    });
+  }
+
+  async function save(payloadOverride = null) {
+    const payload = payloadOverride || state.draft;
+    const { baseRecord } = state;
+
+    emit({ status: "SAVING", errorMessage: null });
+
+    try {
+      const headers = {};
+      if (baseRecord.etag) {
+        headers["If-Match"] = baseRecord.etag;
+      }
+
+      const response = await httpClient.patch(
+        resourcePath,
+        {
+          ...pickFields(payload, editableFields),
+          version: baseRecord.version,
+        },
+        { headers }
+      );
+
+      const updated = response.data;
+      return emit({
+        status: "IDLE",
+        baseRecord: structuredClone(updated),
+        draft: structuredClone(updated),
+        serverRecord: null,
+        diff: [],
+      });
+    } catch (err) {
+      if (err.status === 409 || err.status === 412) {
+        // Prefer latest record returned in 409/412 body; fall back to GET
+        const latest =
+          err.data?.latest || (await httpClient.get(resourcePath)).data;
+
+        const diff = computeFieldConflicts(
+          baseRecord,
+          payload,
+          latest,
+          editableFields
+        );
+
+        return emit({
+          status: "CONFLICT",
+          serverRecord: latest,
+          diff,
+          errorMessage:
+            "This item was updated by someone else while you were editing.",
+        });
+      }
+
+      return emit({
+        status: "ERROR",
+        errorMessage: err.message || "Failed to save changes.",
+      });
+    }
+  }
+
+  /**
+   * Action 1: Discard local edits and adopt the latest server record.
+   */
+  function reloadLatest() {
+    if (!state.serverRecord) return state;
+    return emit({
+      status: "IDLE",
+      baseRecord: structuredClone(state.serverRecord),
+      draft: structuredClone(state.serverRecord),
+      serverRecord: null,
+      diff: [],
+      errorMessage: null,
+    });
+  }
+
+  /**
+   * Action 2: Keep local draft and re-attempt save against the new server version.
+   */
+  async function overwriteAnyway() {
+    if (!state.serverRecord) return state;
+    emit({
+      baseRecord: {
+        ...state.baseRecord,
+        version: state.serverRecord.version,
+        etag: state.serverRecord.etag,
+      },
+    });
+    return save(state.draft);
+  }
+
+  /**
+   * Action 3: Save a custom merged object (e.g., user picked per-field winners).
+   */
+  async function saveMerged(mergedFields) {
+    if (!state.serverRecord) return state;
+    const mergedDraft = { ...state.serverRecord, ...mergedFields };
+    emit({
+      baseRecord: structuredClone(state.serverRecord),
+      draft: mergedDraft,
+    });
+    return save(mergedDraft);
+  }
 
   return {
+    updateField,
+    save,
+    reloadLatest,
+    overwriteAnyway,
+    saveMerged,
     getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
   };
 }
-```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
-
-## 6. Sequence Diagram
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
-
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
-```
-
-## 7. Data Model & Constraints Required
-```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
-```
-
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
-
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
-
-## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
-
-## 10. Failure Modes & Edge Cases
-| Failure / Edge Case | What Happens | Mitigation |
-| :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
-
-## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
-
-## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
-
-## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
-
-## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
-
-## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
-
-## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
-
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
-
-## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Conflict Handling (`409` and `412` UI)</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Conflict Handling (`409` and `412` UI)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
+function pickFields(obj, keys) {
+  const out = {};
+  for (const k of keys) {
+    out[k] = obj[k];
+  }
+  return out;
 }
 ```
-</details>
 
-## 18. Summary
-- **Conflict Handling (`409` and `412` UI):** - **Backend Contract:** Client sends `version` in body (or `If-Match: "<etag>"` header). Backend returns `409 Conflict` / `412 Precondition Failed` with the latest server record if
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+### Step-by-Step Explanation
 
-## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+1. **Dual Baseline (`baseRecord` vs `draft`)**: Keeping `baseRecord` untouched while the user edits `draft` allows us to compute a true **three-way diff** when a conflict occurs—distinguishing fields Bob changed from fields Alice changed.
+2. **Conditional Request (`If-Match` + `version`)**: Sends both standard HTTP `If-Match` (when `etag` is present) and `version` in the body so backends using either convention reject stale writes atomically.
+3. **`409`/`412` Interception**: Rather than throwing a generic error, the editor extracts `err.data.latest` (or falls back to `GET` if the backend only returned status `412` without a body) and enters `CONFLICT`.
+4. **Explicit Resolution Actions**:
+   - `reloadLatest()` resets both `baseRecord` and `draft` to `serverRecord`.
+   - `overwriteAnyway()` advances `baseRecord.version`/`etag` to `serverRecord`'s token and re-sends `draft`.
+   - `saveMerged(mergedFields)` lets the user combine Alice's and Bob's non-colliding fields and save against `serverRecord.version`.
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [01-double-submit-prevention-with-idempotency-keys](./01-double-submit-prevention-with-idempotency-keys.md) | [Module README](./README.md) | [03-offline-queue-and-sync](./03-offline-queue-and-sync.md) |
+## 6. Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Alice
+    actor Bob
+    participant BobUI as Bob's Editor UI
+    participant API as Backend API
+    participant DB as Database
+
+    Bob->>BobUI: Load Ticket #42 (v5, status="Open", notes="...")
+    Alice->>API: PATCH /tickets/42 {status: "In Progress", version: 5}
+    API->>DB: UPDATE tickets SET status="In Progress", version=6 WHERE id=42 AND version=5
+    DB-->>API: 1 row updated (v6)
+    API-->>Alice: 200 OK (v6)
+
+    Bob->>BobUI: Edits notes="Called customer", clicks Save
+    BobUI->>API: PATCH /tickets/42 {notes: "Called customer", version: 5}
+    API->>DB: UPDATE tickets ... WHERE id=42 AND version=5
+    DB-->>API: 0 rows updated
+    API->>DB: SELECT * FROM tickets WHERE id=42
+    API-->>BobUI: 409 Conflict {latest: {version: 6, status: "In Progress", notes: "..."}}
+
+    BobUI->>BobUI: Compute 3-way diff & show Conflict Banner
+    Bob->>BobUI: Clicks "Overwrite Anyway" (or "Merge")
+    BobUI->>API: PATCH /tickets/42 {notes: "Called customer", version: 6}
+    API->>DB: UPDATE tickets ... WHERE id=42 AND version=6
+    DB-->>API: 1 row updated (v7)
+    API-->>BobUI: 200 OK (v7)
+```
+
+---
+
+## 7. Data Model & Constraints Required
+
+```sql
+CREATE TABLE tickets (
+    id          UUID PRIMARY KEY,
+    title       TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    notes       TEXT NOT NULL DEFAULT '',
+    version     INTEGER NOT NULL DEFAULT 1,
+    updated_by  UUID NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+**Backend `409`/`412` Error Payload Contract (RFC 9457 Problem Details + `latest`):**
+```text
+HTTP/1.1 409 Conflict
+ETag: "v6"
+Content-Type: application/problem+json
+
+{
+  "type": "https://api.example.com/errors/version-conflict",
+  "title": "Version Conflict",
+  "status": 409,
+  "detail": "Resource was modified since you loaded version 5.",
+  "latest": {
+    "id": "42",
+    "status": "In Progress",
+    "notes": "Initial notes",
+    "version": 6,
+    "etag": "\"v6\"",
+    "updatedBy": "alice@example.com",
+    "updatedAt": "2026-12-05T14:02:10Z"
+  }
+}
+```
+
+---
+
+## 8. Trace Tables (Naive vs Fixed)
+
+Scenario: Ticket #42 starts at `v5` (`status: "Open"`, `notes: "A"`). Alice changes `status` to `"Closed"` (`v6`). Bob changes `notes` to `"B"` and clicks Save.
+
+### Naive Approach (No Version Check)
+
+| Step | Actor | Request | DB State | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Alice | `PATCH {status: "Closed"}` | `status: "Closed", notes: "A"` | Alice's edit saved |
+| 2 | Bob | `PATCH {status: "Open", notes: "B"}` | `status: "Open", notes: "B"` | **LOST UPDATE:** Alice's `"Closed"` status is silently wiped! |
+
+### Fixed Pattern (`409`/`412` Conflict UI)
+
+| Step | Actor | Request | Server Response | Bob's UI State |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Alice | `PATCH {status: "Closed", version: 5}` | `200 OK` (`v6`) | Still viewing `v5` |
+| 2 | Bob | `PATCH {notes: "B", version: 5}` | `409 Conflict` (`latest: v6`) | Enters `CONFLICT`; shows Alice changed `status`, Bob changed `notes` |
+| 3 | Bob | Clicks **Merge & Save** | `PATCH {status: "Closed", notes: "B", version: 6}` | `200 OK` (`v7`); both edits preserved! |
+
+---
+
+## 9. Round Trips, Locks & Consistency Level
+
+| Aspect | Detail |
+| :--- | :--- |
+| **Network Round Trips** | `1` `PATCH` on no-conflict; `1` failed `PATCH` (`409`/`412`) + `1` resolution `PATCH` on conflict (plus `1` `GET` only if the `409`/`412` response omits `latest`). |
+| **Locks** | Zero pessimistic locks held while users read or type. Row lock is held only for the single `UPDATE ... WHERE version = $v` statement. |
+| **Consistency Level** | **Compare-and-Swap (CAS) / Optimistic Linearizability** per record. No write can silently clobber an intervening committed version. |
+
+---
+
+## 10. Failure Modes & Edge Cases
+
+1. **`412` Without Body:** By HTTP convention, some servers return `412 Precondition Failed` with an empty body. The client must fall back to `GET <resourcePath>` to fetch `latest` before rendering the conflict UI.
+2. **Record Deleted (`404` / `410`) While Editing:** If Alice *deleted* the ticket while Bob was editing, Bob's `PATCH` returns `404 Not Found` or `410 Gone`. Show *"This item was deleted by another user"* with an option to **Save as New Copy** or **Discard**.
+3. **Second Conflict on "Overwrite Anyway":** If Charlie saves `v7` while Bob is reading the `v6` conflict banner, Bob's "Overwrite Anyway" (`version: 6`) will receive another `409` (`latest: v7`). Because `overwriteAnyway()` calls `save()`, it naturally re-enters `CONFLICT` with `v7`.
+4. **ETag Quoting:** HTTP `ETag` values are quoted strings (e.g., `"v6"` or `W/"v6"`). Always echo the exact `ETag` header string in `If-Match` without stripping quotes.
+
+---
+
+## 11. Security & Privacy Notes
+
+- **Authorization Before Version Check:** The backend must verify the user has write permission *before* returning `409` with `latest`; otherwise an unauthorized user could probe for the latest record contents via forced `409` responses.
+- **PII in Conflict Attribution:** Only display `"updatedBy": "Alice Smith"` if the current user is authorized to see colleague identities in that workspace.
+- **No Client-Side Version Forgery:** Even if a malicious client increments `version` manually, the server only checks `WHERE version = $client_version` against the real DB row; it cannot bypass authorization or validation.
+
+---
+
+## 12. Datastore Variants
+
+| Layer / Store | Implementation Detail |
+| :--- | :--- |
+| **Client Form State** | Store `baseRecord` (immutable snapshot from server) separately from `draft` (controlled inputs) so 3-way diffing is always available. |
+| **PostgreSQL** | `UPDATE items SET ..., version = version + 1 WHERE id = $1 AND version = $2 RETURNING *`. On 0 rows, `SELECT * FROM items WHERE id = $1` to return `404` vs `409 { latest }`. |
+| **MySQL** | Same conditional `UPDATE`; inspect `affectedRows === 0` inside a transaction to return `409` with the latest row. |
+| **SQLite** | Same conditional `UPDATE`; use `changes()` to detect stale version. |
+| **Redis** | Store JSON with `version` field; Lua script checks `tonumber(current.version) == expected` and returns current JSON on mismatch. |
+| **MongoDB / DynamoDB** | MongoDB `findOneAndUpdate({ _id, version }, ...)` returns `null` on mismatch; DynamoDB `ConditionExpression: "version = :v"` throws `ConditionalCheckFailedException` (with `ReturnValuesOnConditionCheckFailure: "ALL_OLD"` to get `latest` in 1 round trip!). |
+
+---
+
+## 13. Test Checklist
+
+- [ ] **Normal Save:** `PATCH` includes `version` / `If-Match`; `200` updates `baseRecord` and clears dirty state.
+- [ ] **`409` With `latest` Body:** Mock `409 { latest }`; verify UI enters `CONFLICT` without losing `draft` and computes accurate 3-way diff.
+- [ ] **`412` Without Body:** Mock `412` empty body; verify fallback `GET` fetches `latest` and renders conflict UI.
+- [ ] **Reload Latest:** Click "Reload Latest"; verify `draft` and `baseRecord` match `serverRecord` and `status === "IDLE"`.
+- [ ] **Overwrite Anyway:** Click "Overwrite Anyway"; verify second `PATCH` sends `serverRecord.version` (not the old stale version).
+- [ ] **Chained Conflict:** Mock `409` on "Overwrite Anyway"; verify UI updates `serverRecord` to `v7` and stays in `CONFLICT`.
+
+---
+
+## 14. When NOT to Use It
+
+- **Real-Time Multi-Cursor Text Editing:** For Google Docs-style simultaneous character editing, `409` banners are unusable; use CRDTs (Yjs/Automerge) or Operational Transformation over WebSockets.
+- **Append-Only Logs / Comments:** Adding a comment (`POST /tickets/42/comments`) does not overwrite another user's comment and needs no `409` merge UI.
+- **Single-User Settings:** If only one user can ever own/edit a preference record and multi-tab overwrites are acceptable, last-write-wins may be simpler.
+
+---
+
+## 15. Related Patterns
+
+- [CRUD with Conflict Semantics](../../api-patterns/01-resources/00-crud-with-conflict-semantics.md)
+- [ETags and Conditional Requests](../../api-patterns/01-resources/08-etags-and-conditional-requests.md)
+- [Optimistic Update and Rollback](./00-optimistic-update-and-rollback.md)
+- [Autosave and Batched Saves](./05-autosave-and-batched-saves.md)
+- [Optimistic vs Pessimistic Decision Guide](../../consistency-and-concurrency/02-locking/00-optimistic-vs-pessimistic-decision-guide.md)
+
+---
+
+## 16. Interview Questions
+
+1. **What is the difference between `409 Conflict` and `412 Precondition Failed` in REST APIs?**
+   <details>
+   <summary>Answer</summary>
+   `412 Precondition Failed` is specifically defined by HTTP (RFC 9110) for failed conditional request headers like `If-Match: "<etag>"` or `If-Unmodified-Since`. `409 Conflict` is used when the request conflicts with the current state of the resource—such as a stale `version` field in a JSON body or a domain state-machine violation. Frontend editors should handle both identically when resolving stale-version conflicts.
+   </details>
+
+2. **Why does "Overwrite Anyway" have to send `serverRecord.version` instead of `baseRecord.version`?**
+   <details>
+   <summary>Answer</summary>
+   `baseRecord.version` is the stale version that the server just rejected. Re-sending it would trigger another `409`/`412` infinitely. "Overwrite Anyway" means the user has seen the newer server state (`v6`) and explicitly chooses to overwrite it, so the client must send `version: 6` to pass the server's CAS check.
+   </details>
+
+3. **Why keep `baseRecord` separate from `draft` in client state?**
+   <details>
+   <summary>Answer</summary>
+   Without `baseRecord`, the client only has `draft` and `serverRecord`, making it impossible to tell whether a difference between them was caused by the local user editing the field or the remote user editing the field. `baseRecord` enables a true three-way diff.
+   </details>
+
+---
+
+## 17. Exercises
+
+1. **Auto-Merge Non-Conflicting Fields:** Write a helper `tryAutoMerge(base, draft, server, fields)` that automatically merges changes when `localChanged` and `serverChanged` touch *disjoint* fields, and only opens the conflict UI when `hasTrueCollision === true`.
+2. **`410 Gone` Handling:** Extend `createConflictAwareEditor` to handle `404`/`410` during `save()` by entering a `DELETED_ON_SERVER` state with a `saveAsNew()` action (`POST` instead of `PATCH`).
+
+---
+
+## 18. Summary
+
+Never silently overwrite concurrent edits or trap users with a generic *"Refresh the page"* error on `409`/`412`. Track `baseRecord` alongside `draft`, send `If-Match` / `version` on every save, and on conflict present a clear three-way diff with **Reload Latest**, **Overwrite Anyway** (re-sending with the new `version`), and optional **Field Merge**.
+
+---
+
+## 19. Further Reading
+
+- [RFC 9110 — `412 Precondition Failed` & `If-Match`](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.13)
+- [RFC 9457 — Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
+- [DynamoDB Conditional Writes & `ReturnValuesOnConditionCheckFailure`](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html#WorkingWithItems.ConditionalUpdate)
+
+---
+
+**Navigation:** [Previous: Double-Submit Prevention with Idempotency Keys](./01-double-submit-prevention-with-idempotency-keys.md) | [Section Index](./README.md) | [Next: Offline Queue and Sync](./03-offline-queue-and-sync.md)

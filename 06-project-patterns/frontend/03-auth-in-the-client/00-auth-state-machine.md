@@ -1,14 +1,14 @@
 # Auth State Machine in the Client
 
-> **Intent:** ```mermaid
+> **Intent:** Model client authentication as an explicit finite state machine (`BOOTSTRAPPING`, `AUTHENTICATED`, `REFRESHING`, `UNAUTHENTICATED`) so protected routes never flash before `/me` settles and concurrent transitions never corrupt session state.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
 | **Area** | Frontend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Session Basics](../../auth/04-sessions/00-session-basics.md), [Trusting Client State](../../anti-patterns-and-decisions/05-trusting-client-state.md) |
+| **Datastores** | Client State (In-Memory Store), Backend `/me` & `/auth/refresh` |
+| **Estimated Time** | 25–35 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,336 @@
 ---
 
 ## 1. Problem
-In production systems, **Auth State Machine in the Client** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+When a Single Page Application (SPA) loads in a fresh browser tab, JavaScript starts with zero in-memory user context, even if the browser holds an `HttpOnly` session or refresh cookie. During the 80–300 ms window while `GET /me` is in flight:
+
+- If the app assumes the user is logged out (`user === null`), a signed-in user visiting `/dashboard` gets prematurely redirected to `/login?returnTo=/dashboard`, creating a jarring redirect loop or flash of login screen.
+- If the app assumes the user is logged in based on a stale `localStorage` flag, a signed-out user briefly sees the protected `/dashboard` shell (and fires a burst of `401` API calls) before being kicked back to `/login`.
+- Later, when an access token expires mid-session, multiple components may simultaneously dispatch `LOGOUT`, `REFRESH_START`, and `LOGIN_SUCCESS` actions, leaving `isAuthenticated: true` alongside `user: null` (an impossible boolean combination).
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive boolean flags allow impossible state combinations
+const authState = {
+  isLoading: true,
+  isAuthenticated: false,
+  isRefreshing: false,
+  user: null,
+};
+
+async function initAuth() {
+  // Bug 1: Router renders before initAuth settles; isAuthenticated is false -> redirects to /login
+  const res = await fetch("/api/me");
+  if (res.ok) {
+    authState.user = await res.json();
+    authState.isAuthenticated = true;
+  }
+  authState.isLoading = false;
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why it fails:**
+1. **Boolean explosion & impossible states:** Three booleans (`isLoading`, `isAuthenticated`, `isRefreshing`) produce $2^3 = 8$ combinations, half of which are invalid (e.g., `isAuthenticated: true` while `user: null`, or `isLoading: true` and `isRefreshing: true`).
+2. **Flash of unauthenticated/protected content:** Route guards that check `!authState.isAuthenticated` without first checking `isLoading` redirect valid users to `/login` on every hard reload.
+3. **Uncontrolled transitions:** A background `401` handler can set `isAuthenticated = false` right after a user completes login in a modal, overwriting the newer `AUTHENTICATED` state.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Zero-flash startup:** Never render protected routes or redirect to `/login` while in `BOOTSTRAPPING`—show a neutral application shell or spinner until `/me` settles.
+- **Total transition table:** Every `(currentState, event)` pair must either have an explicit, valid next state or be a deterministic no-op.
+- **Single source of truth:** User profile, permissions, and session status live in one immutable state object rather than scattered booleans.
+- **Network resilience:** Transient `5xx` or offline errors during `/me` should not silently destroy a valid session if the user can retry.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Replace loose boolean flags with an explicit **Finite State Machine (FSM)** with four mutually exclusive states:
+
+- `BOOTSTRAPPING`: Initial state on app boot. Only a neutral shell/spinner renders.
+- `AUTHENTICATED`: `/me` or `/login` succeeded; `user` is guaranteed non-null.
+- `REFRESHING`: Access token expired (`401`); a single-flight refresh is in progress while preserving `user` context so UI does not unmount.
+- `UNAUTHENTICATED`: Confirmed no active session; `user` is `null` and route guards may redirect to `/login`.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+stateDiagram-v2
+    [*] --> BOOTSTRAPPING
+    BOOTSTRAPPING --> AUTHENTICATED: /me -> 200
+    BOOTSTRAPPING --> UNAUTHENTICATED: /me -> 401
+    AUTHENTICATED --> REFRESHING: Access token 401
+    REFRESHING --> AUTHENTICATED: Refresh 200
+    REFRESHING --> UNAUTHENTICATED: Refresh 401
+    AUTHENTICATED --> UNAUTHENTICATED: Explicit logout / Cross-tab logout
+    UNAUTHENTICATED --> AUTHENTICATED: Login / OAuth callback 200
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+ENUM AuthStatus { BOOTSTRAPPING, AUTHENTICATED, REFRESHING, UNAUTHENTICATED }
+
+TRANSITIONS = {
+    BOOTSTRAPPING:   { BOOTSTRAP_OK -> AUTHENTICATED, BOOTSTRAP_FAIL -> UNAUTHENTICATED },
+    AUTHENTICATED:   { TOKEN_EXPIRED -> REFRESHING, LOGOUT -> UNAUTHENTICATED },
+    REFRESHING:      { REFRESH_OK -> AUTHENTICATED, REFRESH_FAIL -> UNAUTHENTICATED, LOGOUT -> UNAUTHENTICATED },
+    UNAUTHENTICATED: { LOGIN_OK -> AUTHENTICATED }
+}
+
+FUNCTION transition(state, event)
+    nextStatus = TRANSITIONS[state.status][event.type]
+    IF nextStatus IS NULL
+        RETURN state   // Ignore invalid or stale event for current state
+    END IF
+    RETURN buildNextState(nextStatus, event.payload, state)
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
+
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+// Dependency-free Auth Finite State Machine (ES2024+)
+export const AuthStatus = Object.freeze({
+  BOOTSTRAPPING: "BOOTSTRAPPING",
+  AUTHENTICATED: "AUTHENTICATED",
+  REFRESHING: "REFRESHING",
+  UNAUTHENTICATED: "UNAUTHENTICATED",
+});
+
+const TRANSITIONS = Object.freeze({
+  [AuthStatus.BOOTSTRAPPING]: {
+    BOOTSTRAP_OK: (event) => ({ status: AuthStatus.AUTHENTICATED, user: event.user, error: null }),
+    BOOTSTRAP_FAIL: (event) => ({ status: AuthStatus.UNAUTHENTICATED, user: null, error: event.error ?? null }),
+  },
+  [AuthStatus.AUTHENTICATED]: {
+    TOKEN_EXPIRED: (_event, prev) => ({ status: AuthStatus.REFRESHING, user: prev.user, error: null }),
+    LOGOUT: () => ({ status: AuthStatus.UNAUTHENTICATED, user: null, error: null }),
+  },
+  [AuthStatus.REFRESHING]: {
+    REFRESH_OK: (event, prev) => ({ status: AuthStatus.AUTHENTICATED, user: event.user ?? prev.user, error: null }),
+    REFRESH_FAIL: (event) => ({ status: AuthStatus.UNAUTHENTICATED, user: null, error: event.error ?? "session_expired" }),
+    LOGOUT: () => ({ status: AuthStatus.UNAUTHENTICATED, user: null, error: null }),
+  },
+  [AuthStatus.UNAUTHENTICATED]: {
+    LOGIN_OK: (event) => ({ status: AuthStatus.AUTHENTICATED, user: event.user, error: null }),
+  },
+});
+
+export function createAuthMachine(initialState = { status: AuthStatus.BOOTSTRAPPING, user: null, error: null }) {
+  let state = Object.freeze({ ...initialState });
+  const listeners = new Set();
+
+  function dispatch(event) {
+    const handler = TRANSITIONS[state.status]?.[event.type];
+    if (!handler) {
+      return state; // Deterministic no-op for invalid transitions
+    }
+    const nextState = Object.freeze(handler(event, state));
+    if (nextState.status === AuthStatus.AUTHENTICATED && !nextState.user) {
+      throw new Error("Invariant violation: AUTHENTICATED state requires a non-null user");
+    }
+    state = nextState;
+    for (const listener of listeners) listener(state);
+    return state;
+  }
+
+  async function bootstrap(fetchMe) {
+    if (state.status !== AuthStatus.BOOTSTRAPPING) return state;
+    try {
+      const res = await fetchMe();
+      if (res.ok) {
+        return dispatch({ type: "BOOTSTRAP_OK", user: res.user });
+      }
+      return dispatch({ type: "BOOTSTRAP_FAIL", error: res.status === 401 ? null : "bootstrap_error" });
+    } catch {
+      return dispatch({ type: "BOOTSTRAP_FAIL", error: "network_error" });
+    }
+  }
 
   return {
     getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
+    dispatch,
+    bootstrap,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
   };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+
+1. **`AuthStatus` enum:** Defines the four mutually exclusive states as frozen string constants, eliminating boolean flag combinations.
+2. **`TRANSITIONS` lookup table:** Encodes every legal `(currentState, event.type)` transition. Any event that does not belong in the current state (e.g., `TOKEN_EXPIRED` arriving while already `UNAUTHENTICATED`) is safely ignored instead of corrupting state.
+3. **Invariant enforcement:** Inside `dispatch`, transitioning to `AUTHENTICATED` without a `user` object throws immediately during development/testing, catching broken callers early.
+4. **`REFRESHING` preserves `prev.user`:** While a token refresh is in flight, the UI keeps rendering the current user's shell rather than unmounting forms or flashing a spinner over the entire page.
+5. **`bootstrap(fetchMe)`:** Accepts an injected `fetchMe` adapter so the FSM stays framework-agnostic and unit-testable without a DOM or network.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant Browser as Browser Tab
+    participant Router as Route Guard
+    participant FSM as Auth State Machine
+    participant API as Backend (/me, /refresh)
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    Browser->>FSM: Initialize (status = BOOTSTRAPPING)
+    FSM->>Router: Render neutral shell/spinner
+    FSM->>API: GET /api/me (with HttpOnly cookie)
+    alt Active session exists
+        API-->>FSM: 200 OK { user, permissions }
+        FSM->>FSM: dispatch(BOOTSTRAP_OK) -> AUTHENTICATED
+        FSM->>Router: Notify -> Render protected route
+    else No active session
+        API-->>FSM: 401 Unauthorized
+        FSM->>FSM: dispatch(BOOTSTRAP_FAIL) -> UNAUTHENTICATED
+        FSM->>Router: Notify -> Redirect to /login?returnTo=...
     end
-    A-->>C: Authoritative HTTP Status & Payload
 ```
 
 ## 7. Data Model & Constraints Required
-```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+
+Client auth state is held in memory with strict structural invariants enforced per state:
+
+```text
+AuthState =
+  | { status: "BOOTSTRAPPING",   user: null, error: null }
+  | { status: "AUTHENTICATED",   user: UserProfile, error: null }
+  | { status: "REFRESHING",      user: UserProfile, error: null }
+  | { status: "UNAUTHENTICATED", user: null, error: string | null }
+
+UserProfile = {
+  id: string,
+  email: string,
+  tenantId: string,
+  roles: string[],
+  permissions: string[]
+}
 ```
 
-## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
+Backend `/me` endpoint contract supporting `BOOTSTRAPPING`:
+- Returns `200 OK` with `Cache-Control: no-store` so browser/CDN caches never serve a stale user profile across logouts.
+- Returns `401 Unauthorized` when no valid session/cookie exists.
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+## 8. Trace Tables (Naive vs Fixed)
+
+**Naive (Boolean Flags):**
+
+| Step | Event | `isLoading` | `isAuthenticated` | `user` | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | App boots on `/invoices` | `true` | `false` | `null` | Guard checks `!isAuthenticated` -> redirects to `/login` |
+| 2 | `GET /me` returns `200` | `false` | `true` | `{ id: 42 }` | User is already on `/login`; awkward bounce back or stuck |
+| 3 | `401` fires after modal login | `false` | `false` | `{ id: 42 }` | Impossible state: `isAuthenticated=false` with non-null `user` |
+
+**Fixed (Finite State Machine):**
+
+| Step | Event | Current State | Next State | `user` | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | App boots on `/invoices` | `BOOTSTRAPPING` | `BOOTSTRAPPING` | `null` | Guard renders neutral spinner; no redirect |
+| 2 | `GET /me` returns `200` | `BOOTSTRAPPING` | `AUTHENTICATED` | `{ id: 42 }` | Guard renders `/invoices` cleanly |
+| 3 | Stale `401` fires after login | `AUTHENTICATED` | `REFRESHING` | `{ id: 42 }` | Preserves `user`; single-flight refresh resolves cleanly |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Startup round trips:** 1 (`GET /api/me`) before resolving `BOOTSTRAPPING`.
+- **In-memory synchronization:** JavaScript's single-threaded event loop makes synchronous `dispatch()` transitions atomic; no locks are needed for state transitions, though network refresh calls require [Single-Flight Token Refresh](./02-single-flight-token-refresh.md).
+- **Consistency:** Eventual with respect to server revocation (detected on next API call `401` or cross-tab broadcast).
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **`GET /me` returns `500` or times out** | Naive code treats `500` as `UNAUTHENTICATED` and wipes session | Distinguish `401` (unauthenticated) from `5xx`/network error; offer a "Retry" button on a neutral error shell |
+| **Stale `BOOTSTRAP_FAIL` arrives after manual login** | Could log user out right after they logged in | `TRANSITIONS[AUTHENTICATED]` has no `BOOTSTRAP_FAIL` handler, so stale bootstrap results are ignored |
+| **Protected route mounts during `BOOTSTRAPPING`** | Fires premature API calls that all return `401` | Gate the entire protected router subtree on `status === AUTHENTICATED || status === REFRESHING` |
+| **User logs out while `/refresh` is in flight** | Refresh `200` arrives after logout and re-authenticates user | Include `LOGOUT` transition from `REFRESHING` -> `UNAUTHENTICATED`; `TRANSITIONS[UNAUTHENTICATED]` ignores `REFRESH_OK` |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Never trust `BOOTSTRAPPING` defaults:** Defaulting to `AUTHENTICATED` leaks protected UI layout and triggers unauthorized API calls.
+- **No sensitive PII in `localStorage`:** Keep `UserProfile` in memory only; fetch fresh from `/me` on reload so revoked roles/permissions take effect immediately.
+- **Cache-Control:** Ensure `/me` responds with `Cache-Control: no-store, private` so shared proxies or browser back-forward cache (`bfcache`) never leak a previous user's profile.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
+
+| Store / Environment | Pattern / Implementation | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **Client State (Vanilla JS / Redux / Zustand)** | Discriminated union state + pure reducer `TRANSITIONS` table | Avoid spreading partial flags; always replace state object wholesale |
+| **XState / Robot** | Declarative statechart with `invoke` service for `/me` | Great for complex MFA/step-up sub-states, adds bundle size |
+| **React Query / TanStack Query** | `useQuery(['me'])` drives `BOOTSTRAPPING` via `isPending` | Must disable `retry` on `401` so `BOOTSTRAPPING` does not stall for 6 seconds |
+| **SSR + Hydration (Next.js / Remix)** | Server resolves `/me` and hydrates `AUTHENTICATED` or `UNAUTHENTICATED` | Eliminates `BOOTSTRAPPING` spinner on initial load, but still needs `REFRESHING` on client |
+| **PostgreSQL / Redis (Backend `/me`)** | Session lookup by `HttpOnly` cookie hash or JWT `sub` | Must return `roles`/`permissions` freshly queried or short-TTL cached |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Initial boot with valid cookie | Start in `BOOTSTRAPPING`, mock `/me` -> `200` | Transitions to `AUTHENTICATED`; `user` populated; no `/login` flash |
+| Initial boot with expired/missing cookie | Start in `BOOTSTRAPPING`, mock `/me` -> `401` | Transitions to `UNAUTHENTICATED`; `user === null` |
+| Logout during in-flight refresh | State `REFRESHING`, dispatch `LOGOUT`, then `REFRESH_OK` | `LOGOUT` moves to `UNAUTHENTICATED`; late `REFRESH_OK` is ignored |
+| Invalid transition guard | State `UNAUTHENTICATED`, dispatch `TOKEN_EXPIRED` | Remains `UNAUTHENTICATED` (no-op) |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely static or public marketing sites:** No protected routes or authenticated user state exist.
+- **Server-rendered multi-page apps (MPAs) with full-page reloads:** The server evaluates session cookies before rendering HTML on every navigation, so there is no client `BOOTSTRAPPING` phase.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Token Storage Options & Trade-Offs](./01-token-storage-options-and-trade-offs.md)
+- [Single-Flight Token Refresh](./02-single-flight-token-refresh.md)
+- [Route Guards & Permission-Based UI](./03-route-guards-and-permission-based-ui.md)
+- [Multi-Tab Sync & Logout Everywhere](./04-multi-tab-sync-and-logout-everywhere.md)
+- [Session Basics](../../auth/04-sessions/00-session-basics.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why should a SPA never render protected routes or redirect to `/login` while in `BOOTSTRAPPING`?</summary>
+
+During `BOOTSTRAPPING`, the client does not yet know whether an `HttpOnly` session cookie is valid. Redirecting immediately flashes `/login` for authenticated users and breaks deep links (`returnTo`), while rendering protected routes flashes private layout and fires a burst of `401` API requests for unauthenticated users. Showing a neutral shell until `/me` settles prevents both failure modes.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. Why should `REFRESHING` preserve the `user` object instead of clearing it?</summary>
+
+Clearing `user` during a background token refresh unmounts the user's active view (including unsaved form inputs, scroll position, and modal state) and flashes a full-page loader. Keeping `user` intact during `REFRESHING` makes silent token rotation invisible to the user unless the refresh actually fails.
+</details>
+
+<details>
+<summary>3. How does a state machine prevent a race condition between `LOGOUT` and an in-flight `REFRESH_OK`?</summary>
+
+Because transitions are keyed by `(currentState, eventType)`. Once `LOGOUT` moves the machine from `REFRESHING` to `UNAUTHENTICATED`, the `UNAUTHENTICATED` state has no transition for `REFRESH_OK`. When the stale refresh response resolves later, the machine ignores it instead of flipping the user back to `AUTHENTICATED`.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Auth State Machine in the Client</summary>
+<summary>Exercise 1: Extend the FSM to support an `MFA_REQUIRED` state</summary>
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Auth State Machine in the Client
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+// Add MFA_REQUIRED state between UNAUTHENTICATED/BOOTSTRAPPING and AUTHENTICATED
+TRANSITIONS[UNAUTHENTICATED].LOGIN_MFA_REQUIRED = MFA_REQUIRED
+TRANSITIONS[MFA_REQUIRED].MFA_VERIFY_OK = AUTHENTICATED
+TRANSITIONS[MFA_REQUIRED].LOGOUT = UNAUTHENTICATED
+// Ensure MFA_REQUIRED stores a short-lived challengeToken, not full user permissions
 ```
 </details>
 
 ## 18. Summary
-- **Auth State Machine in the Client:** ```mermaid
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Model client auth as four mutually exclusive states: `BOOTSTRAPPING`, `AUTHENTICATED`, `REFRESHING`, and `UNAUTHENTICATED`.
+- Never render protected routes or redirect to `/login` during `BOOTSTRAPPING`; render a neutral shell until `/me` settles.
+- Use a strict transition table so stale async events (`REFRESH_OK` after `LOGOUT`, `BOOTSTRAP_FAIL` after `LOGIN_OK`) are safely ignored.
+- Preserve `user` during `REFRESHING` so silent token rotation does not unmount active UI.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: Finite State Machines in UI](https://developer.mozilla.org/en-US/docs/Glossary/State_machine)
+- [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-token-storage-options-and-trade-offs](./01-token-storage-options-and-trade-offs.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: Token Storage Options & Trade-Offs](./01-token-storage-options-and-trade-offs.md)

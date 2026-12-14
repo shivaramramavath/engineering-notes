@@ -1,14 +1,14 @@
 # Server State vs Client State vs URL State
 
-> **Intent:** **Rule:** Never copy server state into local client state and let them drift; keep URL state in the URL so refresh & back-button work.
+> **Intent:** Partition frontend state by ownership and lifecycle—Server State (remote cache), Client UI State (ephemeral session memory), and URL State (router query/path)—so cached data never drifts from the database and shareable views survive refreshes.
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Frontend |
-| **Prerequisites** | [Module Overview](./README.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | None (Foundations) |
+| **Datastores** | Client State (In-Memory Query Cache, Component/Store Memory, URL / History API) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,236 +37,326 @@
 ---
 
 ## 1. Problem
-In production systems, **Server State vs Client State vs URL State** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A product catalog page displays a user's shopping cart badge, a filterable list of shoes (`?page=2&sort=price&q=shoes`), and a "Filter Drawer Open" toggle. In many codebases, all three are dumped into a single global Redux/Zustand store or copied into component state on mount.
+
+Within weeks, three distinct bugs appear:
+1. **Stale Server Copies:** Another tab (or a background webhook) updates an order or user profile on the backend, but the client's copied `state.user` remains frozen until a hard reload.
+2. **Broken Shareability & Back Button:** A user filters to `page=2`, `sort=price`, `q=shoes`, copies the URL to Slack, and their teammate lands on page 1 with empty filters because the filter state lived only in React/store memory.
+3. **Bloated Cache Coupling:** Toggling a modal (`isFilterDrawerOpen`) triggers unnecessary re-renders or gets persisted into `localStorage` alongside server records, causing hydration mismatches.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: copying server data and URL filters into one undifferentiated global store
+const appStore = {
+  user: null,          // Server State copied into local store
+  orders: [],          // Server State copied into local store
+  page: 1,             // URL State trapped in memory
+  sort: "relevance",   // URL State trapped in memory
+  query: "",           // URL State trapped in memory
+  isModalOpen: false,  // Client UI State
+};
+
+async function mountCatalogPage() {
+  const res = await fetch(`/api/products?page=${appStore.page}&sort=${appStore.sort}&q=${appStore.query}`);
+  appStore.orders = await res.json(); // No TTL, no invalidation, no URL sync
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **No ownership boundary:** `appStore.user` has no `fetchedAt` timestamp, no `staleTime`, and no invalidation hook when a mutation succeeds. Once copied, it immediately begins drifting from the backend database.
+- **Lost navigation history:** Pressing the browser Back button after changing `appStore.page` from `1` to `2` leaves the page on `2` or navigates away from the app entirely because `window.location.search` never changed.
+- **Unnecessary serialization:** Putting ephemeral UI state (`isModalOpen`) in the same bucket as server data encourages developers to persist everything or nothing, either leaking stale data across sessions or wiping UI state on background refetches.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Ownership:** Backend DB owns Server State; the client only holds a *time-bounded cache* of it. The Browser Router / History API owns URL State. Component or session memory owns Client UI State.
+- **Persistence & Shareability:** URL State must survive `F5` refresh and URL copy-paste. Client UI State usually resets on hard reload (unless explicitly persisted like `sidebarCollapsed`). Server State must be revalidated from the network.
+- **Concurrency:** Server State can change independently of the current browser tab (other users, other tabs, background jobs).
+- **Coupling:** Query parameters in URL State (`?page=2&sort=price&q=shoes`) act as the *input key* to Server State queries, but must not be duplicated in a separate store that can go out of sync with `location.search`.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Classify every piece of frontend state into one of three buckets before writing any code:
+
+| State Kind | Owner | Examples | Storage |
+| :--- | :--- | :--- | :--- |
+| **Server State** | Backend DB (cached on client) | User profile, orders, feed | Query cache (TTL + invalidation) |
+| **Client UI State** | Browser session | Modal open, sidebar collapsed, draft input | Component / store memory |
+| **URL State** | Router / Shareable URL | `?page=2&sort=price&q=shoes` | Query params / path |
+
+**Core Rule:** Never copy server state into local client state and let them drift; keep URL state in the URL so refresh & back-button work.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    URL["URL State (Router / Query Params)<br/>?page=2&sort=price&q=shoes"] -->|"Derives Query Key"| Cache["Server State Cache<br/>(TTL + ETag + Invalidation)"]
+    Cache -->|"Stale / Missing"| API["Backend API & DB<br/>(Source of Truth)"]
+    API -->|"200 / 304 Response"| Cache
+    UI["Client UI State<br/>(Modal open, draft text)"] -->|"Local Events Only"| View["Rendered UI"]
+    Cache -->|"Read-only Snapshot"| View
+    URL -->|"Active Filters / Route"| View
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+INTERFACE UrlRouter
+    FUNCTION getQueryParams() -> Map<String, String>
+    FUNCTION pushQueryParams(params: Map<String, String>) -> Void
+    FUNCTION onPopState(callback: Function) -> Unsubscribe
+END INTERFACE
+
+INTERFACE ServerCache
+    FUNCTION getOrFetch(key: String, fetcher: Function, staleTimeMs: Integer) -> Result
+    FUNCTION invalidate(prefix: String) -> Void
+END INTERFACE
+
+FUNCTION CatalogController(router: UrlRouter, cache: ServerCache, uiState: Map)
+    FUNCTION loadFromUrl()
+        params = router.getQueryParams()
+        page = PARSE_INT(params.get("page") OR "1")
+        sort = params.get("sort") OR "price"
+        q = params.get("q") OR ""
+        key = "products:" + page + ":" + sort + ":" + q
+        RETURN cache.getOrFetch(key, () -> FETCH("/api/products", params), 30000)
+    END FUNCTION
+
+    FUNCTION onFilterChange(newFilters)
+        router.pushQueryParams(newFilters)   // URL is the single source of truth
+        // Listener on URL change triggers loadFromUrl()
+    END FUNCTION
+
+    FUNCTION toggleDrawer()
+        uiState.set("drawerOpen", NOT uiState.get("drawerOpen")) // Pure client UI state
+    END FUNCTION
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+// Dependency-free state coordinator separating URL State, Server Cache, and Client UI State
+
+export function createCatalogCoordinator({ router, serverCache, fetcher }) {
+  // 1. Client UI State: ephemeral, never stored in URL or Server Cache
+  const uiState = {
+    isFilterDrawerOpen: false,
+    draftSearchInput: "",
+  };
+
+  function readUrlState() {
+    const params = new URLSearchParams(router.getSearch());
+    return {
+      page: Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1),
+      sort: params.get("sort") ?? "price",
+      q: params.get("q") ?? "",
+    };
+  }
+
+  function buildCacheKey(urlState) {
+    return `products:page=${urlState.page}&sort=${urlState.sort}&q=${encodeURIComponent(urlState.q)}`;
+  }
+
+  // 2. Server State: derived from URL State, never copied into mutable local state
+  async function loadProducts({ signal } = {}) {
+    const urlState = readUrlState();
+    const key = buildCacheKey(urlState);
+
+    return serverCache.getOrFetch(
+      key,
+      async () => {
+        const qs = new URLSearchParams({
+          page: String(urlState.page),
+          sort: urlState.sort,
+          q: urlState.q,
+        });
+        return fetcher(`/api/products?${qs.toString()}`, { signal });
+      },
+      { staleTimeMs: 30_000 }
+    );
+  }
+
+  // 3. URL State mutation: updates URL first; navigation listener triggers reload
+  function setFilters(patch) {
+    const current = readUrlState();
+    const next = { ...current, ...patch };
+    const qs = new URLSearchParams();
+    if (next.page > 1) qs.set("page", String(next.page));
+    if (next.sort) qs.set("sort", next.sort);
+    if (next.q) qs.set("q", next.q);
+    router.pushSearch(qs.toString());
+  }
+
+  function toggleFilterDrawer() {
+    uiState.isFilterDrawerOpen = !uiState.isFilterDrawerOpen;
+    return uiState.isFilterDrawerOpen;
+  }
+
+  function setDraftSearchInput(text) {
+    uiState.draftSearchInput = text;
+  }
 
   return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
+    readUrlState,
+    loadProducts,
+    setFilters,
+    toggleFilterDrawer,
+    setDraftSearchInput,
+    getUiState: () => ({ ...uiState }),
   };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+1. **`uiState` isolation:** `isFilterDrawerOpen` and `draftSearchInput` live in local session memory. Toggling the drawer never touches the URL or invalidates the server cache.
+2. **`readUrlState()` as the single source of truth for filters:** Rather than storing `page`, `sort`, and `q` in a JS variable, we parse `router.getSearch()` on demand. Refreshing the page or clicking Back/Forward automatically produces the right values.
+3. **Cache key derivation (`buildCacheKey`):** Server State is keyed by the serialized URL parameters. Changing `sort` from `price` to `rating` creates a distinct cache entry instead of overwriting the previous list.
+4. **`serverCache.getOrFetch(...)`:** Server data stays inside the query cache with a `staleTimeMs` (`30_000` ms). Components read snapshots from the cache rather than cloning arrays into mutable local state.
+5. **`setFilters(patch)` writes to the URL, not a local store:** Updating a filter pushes a new query string to the router; the router's `popstate` / navigation subscription then calls `loadProducts()`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant U as User
+    participant UI as Client UI State
+    participant R as URL Router
+    participant C as Server Cache
+    participant API as Backend API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
+    U->>UI: Click "Open Filters"
+    UI-->>U: isFilterDrawerOpen = true (0 network calls)
+
+    U->>R: Select sort="price", page=2
+    R->>R: pushState(?page=2&sort=price&q=shoes)
+    R->>C: loadProducts(key="products:page=2&sort=price&q=shoes")
+    alt Cache Hit & Fresh (< 30s)
+        C-->>U: Return cached products immediately
+    else Cache Miss or Stale
+        C->>API: GET /api/products?page=2&sort=price&q=shoes
+        API-->>C: 200 OK { items, total }
+        C-->>U: Store with fetchedAt & render
     end
-    A-->>C: Authoritative HTTP Status & Payload
+
+    U->>R: Press Browser Back Button
+    R->>C: popstate -> loadProducts(key="products:page=1...")
+    C-->>U: Instant cache hit for page 1
 ```
 
 ## 7. Data Model & Constraints Required
+
+Client-side state shape and cache record structure:
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Conceptual client-side state & cache schema (mirrors backend ownership)
+-- 1. Server Cache Entry (In-memory Map<cacheKey, CacheRecord>)
+--    cacheKey: TEXT PRIMARY KEY  (e.g. 'products:page=2&sort=price&q=shoes')
+--    data: JSONB                 (immutable snapshot from server)
+--    fetchedAt: BIGINT           (epoch ms)
+--    staleTimeMs: INTEGER        (e.g. 30000)
+--    etag: TEXT                  (optional conditional request validator)
+
+-- 2. URL State (Browser History / Location)
+--    pathname: '/catalog'
+--    search: '?page=2&sort=price&q=shoes'
+--    Constraint: Every parameter has a deterministic default & parser.
+
+-- 3. Client UI State (Component / Store Memory)
+--    isFilterDrawerOpen: BOOLEAN
+--    draftSearchInput: TEXT      (uncommitted keystrokes before submit/debounce)
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (All state in one global store):**
+| Step | User Action | Global Store | URL (`location.search`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | Opens catalog | `page: 1, orders: [...]` | `""` | Renders page 1 |
+| 2 | Selects `page=2, q=shoes` | `page: 2, q: "shoes"` | `""` (not updated) | Fetches page 2 |
+| 3 | Copies URL & shares link | — | `""` | Teammate lands on page 1 (broken shareability) |
+| 4 | Presses Browser Back | `page: 2` (unchanged) | Leaves site | Back button exits app instead of returning to page 1 |
+
+**Fixed (Separated Server, Client UI, URL State):**
+| Step | User Action | Client UI State | URL State | Server Cache | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Opens catalog | `drawerOpen: false` | `""` | `products:page=1...` | Renders page 1 |
+| 2 | Selects `page=2, q=shoes` | `drawerOpen: false` | `?page=2&q=shoes` | `products:page=2&q=shoes` | Fetches page 2; URL updated |
+| 3 | Copies URL & shares link | — | `?page=2&q=shoes` | Cold cache on teammate | Teammate fetches exact same view |
+| 4 | Presses Browser Back | `drawerOpen: false` | `""` | Cache hit for `page=1` | Instant back navigation to page 1 |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Client UI State:** 0 network round trips; synchronous in-memory read/write; strict local consistency.
+- **URL State:** 0 network round trips for `history.pushState`; synchronous URL update; triggers Server Cache lookup only if the derived cache key is missing or stale.
+- **Server State:** 0 round trips when fresh (`now - fetchedAt < staleTimeMs`); 1 round trip (`GET`) when stale or invalidated; eventual consistency with backend DB (bounded by `staleTimeMs` and mutation invalidation).
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Form initialized from Server State** | User edits `user.name` in an input; background refetch overwrites their typing | Separate `draftName` (Client UI State) initialized once from Server State when the form opens, or track `isDirty`. |
+| **Malformed URL params** | User tampers with `?page=-99` or `?page=abc` | Clamp and validate in `readUrlState()` (`Math.max(1, parseInt(...) \|\| 1)`); fall back to safe defaults. |
+| **Sensitive data in URL** | Putting `token`, `email`, or `ssn` in query params leaks them to browser history & `Referer` headers | Never store PII or secrets in URL State; keep them in Server State or `HttpOnly` cookies. |
+| **High-frequency keystrokes in URL** | Calling `pushState` on every keystroke pollutes browser Back history | Keep `draftSearchInput` in Client UI State; commit to URL with `replaceState` (debounced) or `pushState` on submit. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **URL State is public by default:** Query parameters appear in browser history, server access logs, proxy logs, and `Referer` headers. Never put passwords, session tokens, or PII in URL State.
+- **Server Cache isolation on logout:** When a user logs out or switches tenants, you MUST clear the entire Server State cache (`serverCache.clear()`) so the next user on a shared browser cannot read cached responses from the previous session.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+- **Client State (TanStack Query / SWR):** Stores Server State in an in-memory `Map` with `staleTime`, `gcTime`, and tag/prefix invalidation.
+- **Client State (Zustand / Redux / Context):** Best reserved for Client UI State (theme, modal stack, active wizard step) rather than duplicating REST/GraphQL payloads.
+- **URL State (Browser History API / React Router / Next.js Router):** Stores route params, pagination cursors, sort order, and active filters in `URLSearchParams`.
+- **Browser Storage (`localStorage` / `sessionStorage`):** Optional persistence layer for non-sensitive Client UI State (e.g., `sidebarCollapsed: true`), never as an authoritative store for Server State.
+- **PostgreSQL / MySQL / SQLite / Redis (Backend):** The true owners of Server State; expose `ETag` / `Last-Modified` or version numbers so the client's Server State cache can revalidate cheaply.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+- [ ] Navigating to `?page=2&sort=price&q=shoes` on a cold browser renders page 2 with `price` sort and `shoes` query.
+- [ ] Pressing the browser Back button after changing filters restores the previous URL params and renders the matching cached/fetched data.
+- [ ] Toggling a modal or sidebar (`Client UI State`) does not mutate the URL or trigger a network request.
+- [ ] Mutating a server resource invalidates the matching Server State cache keys without wiping unrelated Client UI State.
+- [ ] Logging out clears all Server State cache entries.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely static or single-screen widgets** (e.g., an embedded calculator) that have no backend API and no shareable navigation state—Client UI State alone suffices.
+- **Ephemeral wizard steps or sensitive multi-step checkout inputs** where putting intermediate state in the URL would break if a user shares the link mid-checkout.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [UI State Machines](./01-ui-state-machines.md)
+- [Where Validation Lives](./02-where-validation-lives.md)
+- [Stale-While-Revalidate](../01-data-fetching/01-stale-while-revalidate.md)
+- [Pagination and Infinite Scroll](../01-data-fetching/03-pagination-and-infinite-scroll.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **Why shouldn't you copy fetched API data into a Redux/Zustand store and manage it manually?**
+   <details><summary>Answer</summary>Once you copy server data into local client state, it loses its freshness metadata (`fetchedAt`, `staleTime`), deduplication, and invalidation lifecycle. You end up re-implementing a worse query cache by hand while risking stale UI after mutations or background updates.</details>
+2. **Which state belongs in the URL vs Client UI State?**
+   <details><summary>Answer</summary>State that defines *what* resource/view the user is looking at and should survive a page refresh or link share (pagination, search query, sort order, active tab) belongs in URL State. Ephemeral interaction state (modal open/closed, hover state, uncommitted draft text) belongs in Client UI State.</details>
+3. **How do you handle a form that edits Server State without background refetches overwriting user input?**
+   <details><summary>Answer</summary>Initialize a local Client UI State draft when the form opens (e.g., `draft = structuredClone(serverRecord)`), mark it dirty on edit, and only re-sync from Server State when the form is clean or explicitly reset.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Server State vs Client State vs URL State</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for Server State vs Client State vs URL State
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. Audit an existing frontend feature and label every state variable as **Server**, **Client UI**, or **URL** state; identify any server state that was accidentally copied into component state.
+2. Refactor a search page so `q`, `sort`, and `page` are read directly from `URLSearchParams`, using `history.replaceState` for debounced search typing and `history.pushState` for page changes.
 
 ## 18. Summary
-- **Server State vs Client State vs URL State:** **Rule:** Never copy server state into local client state and let them drift; keep URL state in the URL so refresh & back-button work.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- **Server State** is owned by the backend database; the frontend only holds a cached snapshot managed with TTL and invalidation.
+- **Client UI State** is owned by the browser session (modals, sidebars, uncommitted form drafts).
+- **URL State** is owned by the router (`?page=2&sort=price&q=shoes`) so refresh, link sharing, and browser Back/Forward work reliably.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: History API (`pushState` / `replaceState` / `popstate`)](https://developer.mozilla.org/en-US/docs/Web/API/History_API)
+- [TanStack Query: Does TanStack Query replace Redux/MobX?](https://tanstack.com/query/latest/docs/framework/react/guides/does-this-replace-client-state)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| — | [Module README](./README.md) | [01-ui-state-machines](./01-ui-state-machines.md) |
+**Navigation:** [Previous: —](—) | [Section Index](./README.md) | [Next: UI State Machines](./01-ui-state-machines.md)

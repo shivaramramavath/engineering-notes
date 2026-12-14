@@ -4,11 +4,11 @@
 
 | Attribute | Value |
 | :--- | :--- |
-| **Level** | Intermediate |
+| **Level** | Beginner |
 | **Area** | Frontend |
-| **Prerequisites** | [00-server-state-vs-client-state-vs-url-state](./00-server-state-vs-client-state-vs-url-state.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
-| **Estimated Time** | 20–30 min |
+| **Prerequisites** | [Server State vs Client State vs URL State](./00-server-state-vs-client-state-vs-url-state.md) |
+| **Datastores** | Client State (Tagged Union / State Machine) |
+| **Estimated Time** | 20–25 min |
 | **Status** | Complete |
 
 ---
@@ -37,46 +37,66 @@
 ---
 
 ## 1. Problem
-In production systems, **UI State Machines (Idle, Loading, Success, Error)** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+Async UI components commonly track request progress with three or four independent booleans: `isLoading`, `isError`, `isSuccess`, plus `data` and `error`. With 3 booleans and 2 nullable fields, there are $2^5 = 32$ possible combinations—most of which are nonsensical (e.g., `isLoading: true` AND `isError: true` AND `data: [...]`).
+
+In production, forgetting to reset `isError = false` before a retry causes the UI to render a spinner *above* a stale error banner, or renders an empty-state screen while the request is still in flight.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: boolean flag soup
+const state = {
+  isLoading: false,
+  isError: false,
+  data: null,
+  errorMessage: null,
+};
+
+async function fetchOrders() {
+  state.isLoading = true;
+  // BUG 1: Forgot to reset state.isError = false and state.errorMessage = null!
+  try {
+    const res = await fetch("/api/orders");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.data = await res.json();
+    // BUG 2: What if a second fetch fails? state.data still has old orders while isError = true!
+  } catch (err) {
+    state.isError = true;
+    state.errorMessage = err.message;
+  } finally {
+    state.isLoading = false;
+  }
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **Impossible states are representable:** Nothing in the data structure prevents `isLoading && isError` or `isError && data !== null` from existing simultaneously.
+- **Forgotten flag resets:** Every new event handler (`retry`, `reset`, `revalidate`) must remember to manually clear every other flag. Miss one, and the UI gets stuck in a hybrid state.
+- **Implicit transitions:** Any function can mutate `state.isLoading = false` even when the machine wasn't in a loading state.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Mutual Exclusivity:** At any instant, the UI must be in *exactly one* primary state (`IDLE`, `LOADING`, `SUCCESS`, or `ERROR`).
+- **Explicit Transitions:** Only valid `(currentState, event) -> nextState` transitions should be allowed; invalid events (like `RESOLVE` while `IDLE`) must be ignored or rejected.
+- **Payload Scoping:** `data` only exists in `SUCCESS` (or optionally during background `REVALIDATING`); `status` and `message` only exist in `ERROR`.
+- **Revalidation UX:** When refreshing already-loaded data (`SUCCESS -> LOADING` or `REVALIDATING`), you often want to keep displaying the previous `data` while showing a subtle indicator rather than wiping the screen with a full skeleton.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+Model the async UI lifecycle as a **tagged union (discriminated union)** controlled by a pure `transition(state, event)` reducer.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> LOADING: SUBMIT / FETCH
+    LOADING --> SUCCESS: 2xx Response
+    LOADING --> ERROR: 4xx / 5xx / Timeout
+    ERROR --> LOADING: RETRY
+    SUCCESS --> LOADING: REVALIDATE
 ```
+
+Because `state.kind` is a single string discriminant, the UI switches on `state.kind` exhaustively and cannot accidentally render `ERROR` and `LOADING` simultaneously.
 
 ## 5. Pseudocode & JavaScript Implementation
 
@@ -87,182 +107,257 @@ STATE = { kind: "IDLE" }
       | { kind: "LOADING" }
       | { kind: "SUCCESS", data: Payload }
       | { kind: "ERROR", status: Integer, message: String }
+
+FUNCTION transition(state: STATE, event: EVENT) -> STATE
+    MATCH (state.kind, event.type)
+        CASE ("IDLE", "FETCH"):
+            RETURN { kind: "LOADING" }
+        CASE ("ERROR", "RETRY"):
+            RETURN { kind: "LOADING" }
+        CASE ("SUCCESS", "REVALIDATE"):
+            RETURN { kind: "LOADING" }
+        CASE ("LOADING", "RESOLVE"):
+            RETURN { kind: "SUCCESS", data: event.data }
+        CASE ("LOADING", "REJECT"):
+            RETURN { kind: "ERROR", status: event.status, message: event.message }
+        CASE (_, "RESET"):
+            RETURN { kind: "IDLE" }
+        DEFAULT:
+            RETURN state   // Ignore invalid transitions
+    END MATCH
+END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
+### Clean JavaScript Implementation
 ```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+// Pure finite state machine for async UI lifecycles (zero dependencies)
+
+export const initialState = Object.freeze({ kind: "IDLE" });
+
+export function transition(state, event) {
+  switch (state.kind) {
+    case "IDLE": {
+      if (event.type === "FETCH" || event.type === "SUBMIT") {
+        return { kind: "LOADING" };
+      }
+      return state;
+    }
+
+    case "LOADING": {
+      if (event.type === "RESOLVE") {
+        return { kind: "SUCCESS", data: event.data };
+      }
+      if (event.type === "REJECT") {
+        return {
+          kind: "ERROR",
+          status: event.status ?? 0,
+          message: event.message ?? "Unexpected error",
+        };
+      }
+      if (event.type === "RESET") {
+        return initialState;
+      }
+      return state;
+    }
+
+    case "SUCCESS": {
+      if (event.type === "REVALIDATE") {
+        return { kind: "LOADING" };
+      }
+      if (event.type === "RESET") {
+        return initialState;
+      }
+      return state;
+    }
+
+    case "ERROR": {
+      if (event.type === "RETRY") {
+        return { kind: "LOADING" };
+      }
+      if (event.type === "RESET") {
+        return initialState;
+      }
+      return state;
+    }
+
+    default:
+      return state;
+  }
+}
+
+export function createAsyncController(fetcher, onStateChange) {
+  let state = initialState;
+
+  function dispatch(event) {
+    const next = transition(state, event);
+    if (next !== state) {
+      state = next;
+      onStateChange(state);
+    }
+    return state;
+  }
+
+  async function run(input) {
+    const startEvent = state.kind === "ERROR"
+      ? { type: "RETRY" }
+      : state.kind === "SUCCESS"
+        ? { type: "REVALIDATE" }
+        : { type: "FETCH" };
+
+    dispatch(startEvent);
+    try {
+      const data = await fetcher(input);
+      dispatch({ type: "RESOLVE", data });
+    } catch (err) {
+      dispatch({
+        type: "REJECT",
+        status: err.status ?? 0,
+        message: err.message ?? "Request failed",
+      });
+    }
+  }
 
   return {
     getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
+    run,
+    reset: () => dispatch({ type: "RESET" }),
   };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+1. **Tagged union (`state.kind`):** Each state object carries only the fields valid for that state. `IDLE` and `LOADING` have no `data` or `error`; `SUCCESS` has `data`; `ERROR` has `status` and `message`.
+2. **Pure `transition(state, event)`:** Given the current state and an event, it returns the next state without side effects. Invalid transitions (such as `RESOLVE` arriving while `IDLE` after a `RESET`) are safely ignored by `return state`.
+3. **Automatic cleanup:** Transitioning from `ERROR` to `LOADING` on `RETRY` returns a fresh `{ kind: "LOADING" }` object, guaranteeing `status` and `message` are wiped automatically.
+4. **`createAsyncController`:** Wraps `dispatch` and `fetcher`, notifying subscribers only when `next !== state`.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant U as User
+    participant C as AsyncController
+    participant M as State Machine
+    participant API as Backend API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    U->>C: Click "Load Orders"
+    C->>M: dispatch(FETCH) from IDLE
+    M-->>U: state = { kind: "LOADING" } (render spinner)
+    C->>API: GET /api/orders
+    API-->>C: 503 Service Unavailable
+    C->>M: dispatch(REJECT, status=503) from LOADING
+    M-->>U: state = { kind: "ERROR", status: 503, message } (render Retry)
+
+    U->>C: Click "Retry"
+    C->>M: dispatch(RETRY) from ERROR
+    M-->>U: state = { kind: "LOADING" } (error automatically cleared)
+    C->>API: GET /api/orders
+    API-->>C: 200 OK [orders]
+    C->>M: dispatch(RESOLVE, data) from LOADING
+    M-->>U: state = { kind: "SUCCESS", data } (render list)
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- Client-side tagged union contract (enforced via state.kind discriminant)
+-- State 1: { kind: "IDLE" }
+-- State 2: { kind: "LOADING" }
+-- State 3: { kind: "SUCCESS", data: JSONB }
+-- State 4: { kind: "ERROR", status: INTEGER, message: TEXT }
+--
+-- Invariant:
+--   CHECK (kind IN ('IDLE', 'LOADING', 'SUCCESS', 'ERROR'))
+--   CHECK (kind = 'SUCCESS' IMPLIES data IS NOT NULL)
+--   CHECK (kind = 'ERROR'   IMPLIES message IS NOT NULL)
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+**Naive (Boolean Flag Soup):**
+| Step | Action | `isLoading` | `isError` | `data` | Rendered UI |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Initial | `false` | `false` | `null` | Empty |
+| 2 | Fetch fails (503) | `false` | `true` | `null` | Error banner |
+| 3 | User clicks Retry (forgot `isError = false`) | `true` | `true` | `null` | **Bug:** Spinner + Error banner together! |
+| 4 | Retry succeeds | `false` | `true` | `[...]` | **Bug:** Data + Error banner together! |
+
+**Fixed (Finite State Machine):**
+| Step | Action | Event | `state.kind` | Payload | Rendered UI |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Initial | — | `IDLE` | — | Idle CTA |
+| 2 | Fetch starts | `FETCH` | `LOADING` | — | Spinner |
+| 3 | Fetch fails (503) | `REJECT` | `ERROR` | `status: 503` | Error banner + Retry |
+| 4 | User clicks Retry | `RETRY` | `LOADING` | — | Spinner only (error wiped) |
+| 5 | Retry succeeds | `RESOLVE` | `SUCCESS` | `data: [...]` | Data list only |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Network Round Trips:** Unchanged by the state machine itself (1 per fetch/retry), but prevents accidental double-submission if `SUBMIT` is ignored while `state.kind === "LOADING"`.
+- **Concurrency:** Synchronous single-threaded state transitions in JS; pair with [Latest-Wins & Cancellation](../01-data-fetching/02-latest-wins-and-cancellation.md) if multiple `FETCH` calls can overlap.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Double-click on Submit** | Second click fires `SUBMIT` while `LOADING` | `transition` ignores `SUBMIT` when `state.kind === "LOADING"`, blocking duplicate requests at the UI layer. |
+| **Late response after `RESET`** | Component resets to `IDLE`, then old promise resolves | `IDLE` ignores `RESOLVE` because `RESOLVE` is only valid from `LOADING`. |
+| **Blank screen during `REVALIDATE`** | `SUCCESS -> LOADING` hides existing list | Add a `REVALIDATING` state (or `isRefreshing` sub-flag inside `SUCCESS`) that keeps `data` visible while showing a subtle top progress bar. |
+| **Empty array `[]` in `SUCCESS`** | `SUCCESS` with `data: []` looks like a bug if no empty state exists | Treat `data.length === 0` as a view branch inside `SUCCESS` ("No orders yet"), not as `IDLE` or `ERROR`. |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Error message sanitization:** In `REJECT`, never render raw stack traces, SQL errors, or internal hostnames from `500` responses; map `5xx` to a generic user-safe message while logging the correlation `requestId` for support.
 
 ## 12. Datastore Variants
-| Datastore | Pattern / Syntax | Key Caveat |
-| :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+
+- **Client State (Vanilla JS / React `useReducer`):** Implement `transition(state, event)` directly as a reducer function.
+- **Client State (XState / Robot):** Use formal statecharts when you also need hierarchical states, parallel regions, or invoked actors with automatic `AbortController` cleanup.
+- **Client State (TanStack Query):** Exposes `status: "pending" | "error" | "success"` plus `fetchStatus: "fetching" | "paused" | "idle"`—an orthogonal two-machine model that separates cached data availability from active network activity.
 
 ## 13. Test Checklist
-| Scenario | Setup | Expected Outcome |
-| :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+
+- [ ] `transition(IDLE, FETCH)` returns `{ kind: "LOADING" }`.
+- [ ] `transition(LOADING, SUBMIT)` is a no-op (prevents double-submit).
+- [ ] `transition(ERROR, RETRY)` clears `status` and `message` and returns `{ kind: "LOADING" }`.
+- [ ] `transition(IDLE, RESOLVE)` is ignored (late response after `RESET` cannot corrupt `IDLE`).
+- [ ] UI renders distinct, non-overlapping views for `IDLE`, `LOADING`, `SUCCESS` (including empty `[]`), and `ERROR`.
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Purely synchronous toggles** (like a single checkbox or accordion `open: boolean`) where there are only 2 valid states and no async transitions.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Server State vs Client State vs URL State](./00-server-state-vs-client-state-vs-url-state.md)
+- [Latest-Wins and Cancellation](../01-data-fetching/02-latest-wins-and-cancellation.md)
+- [Retry and Backoff UI](../01-data-fetching/06-retry-and-backoff-ui.md)
+- [Auth State Machine](../03-auth-in-the-client/00-auth-state-machine.md)
 
 ## 16. Interview Questions
-<details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
-</details>
 
-<details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
-</details>
+1. **How many states can 4 independent booleans represent vs a 4-state tagged union?**
+   <details><summary>Answer</summary>4 booleans create $2^4 = 16$ combinations (12 of which are invalid or ambiguous). A 4-variant tagged union has exactly 4 valid states, making impossible states unrepresentable.</details>
+2. **How do you support "stale-while-revalidate" without losing the previous data when transitioning from `SUCCESS`?**
+   <details><summary>Answer</summary>Either add a 5th state `{ kind: "REVALIDATING", data }` entered via `SUCCESS + REVALIDATE`, or keep `state.kind === "SUCCESS"` with a nested `isRefreshing: true` field so the UI continues rendering `data` while showing a subtle spinner.</details>
+3. **Why does `transition(IDLE, RESOLVE)` return `IDLE` instead of throwing?**
+   <details><summary>Answer</summary>In async UIs, late network responses or cancelled timers can arrive after a user resets or navigates away. Ignoring invalid transitions makes the machine resilient to out-of-order events without crashing the UI.</details>
 
 ## 17. Exercises
-<details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for UI State Machines (Idle, Loading, Success, Error)</summary>
-```pseudo
-// 1. Define the narrowest interface port needed for UI State Machines (Idle, Loading, Success, Error)
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
-```
-</details>
+
+1. Extend the `transition` function to support a `REVALIDATING` state that preserves `data` when `SUCCESS` receives `REVALIDATE`.
+2. Write unit tests asserting every invalid `(state, event)` pair is a pure no-op.
 
 ## 18. Summary
-- **UI State Machines (Idle, Loading, Success, Error):** Replace boolean flag soup (`isLoading && !isError && data != null`) with an explicit finite state machine so impossible states cannot render.
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Replace boolean flag soup (`isLoading`, `isError`, `isSuccess`) with a tagged union (`IDLE | LOADING | SUCCESS | ERROR`).
+- Drive all state changes through a pure `transition(state, event)` function.
+- Impossible states become unrepresentable, and retries/resets automatically clean up stale fields.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [XState: Finite State Machines & Statecharts](https://stately.ai/docs/state-machines-and-statecharts)
+- [Kent C. Dodds: Stop using `isLoading` booleans](https://kentcdodds.com/blog/stop-using-isloading-booleans)
 
 ---
-
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [00-server-state-vs-client-state-vs-url-state](./00-server-state-vs-client-state-vs-url-state.md) | [Module README](./README.md) | [02-where-validation-lives](./02-where-validation-lives.md) |
+**Navigation:** [Previous: Server State vs Client State vs URL State](./00-server-state-vs-client-state-vs-url-state.md) | [Section Index](./README.md) | [Next: Where Validation Lives](./02-where-validation-lives.md)

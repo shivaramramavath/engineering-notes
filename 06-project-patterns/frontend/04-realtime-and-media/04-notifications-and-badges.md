@@ -1,13 +1,13 @@
 # Notifications and Badges
 
-> **Intent:** - Maintain `unreadCount` + paginated notification list; mark read optimistically and send `POST /notifications/mark-read` (`upToSeq`).
+> **Intent:** Maintain an accurate `unreadCount` and paginated notification feed with optimistic mark-read (`upToSeq`), cross-tab `BroadcastChannel` synchronization, and `visibilitychange` re-sync.
 
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Area** | Frontend |
-| **Prerequisites** | [03-upload-progress-and-resumable-uploads](./03-upload-progress-and-resumable-uploads.md) |
-| **Datastores** | Client Query Cache + Backend HTTP Contract (`401`, `403`, `409`, `412`, `Idempotency-Key`) |
+| **Area** | Both |
+| **Prerequisites** | [Multi-Tab Sync and Logout Everywhere](../03-auth-in-the-client/04-multi-tab-sync-and-logout-everywhere.md), [Consuming SSE](./01-consuming-sse.md) |
+| **Datastores** | Client State (`BroadcastChannel`), SQL (`notifications` + `notification_cursors`), Redis |
 | **Estimated Time** | 20–30 min |
 | **Status** | Complete |
 
@@ -37,236 +37,373 @@
 ---
 
 ## 1. Problem
-In production systems, **Notifications and Badges** addresses a common failure mode where concurrent requests, retries, or uncoordinated layers create race conditions, duplicate side effects, extra database round trips, or security leaks.
 
-### Key Domain Context
-- [1. Problem](#1-problem)
-- [2. The Naive Approach (and Why It Fails)](#2-the-naive-approach-and-why-it-fails)
-- [3. Forces and Constraints](#3-forces-and-constraints)
-- [4. The Pattern](#4-the-pattern)
-- [5. Pseudocode & JavaScript Implementation](#5-pseudocode--javascript-implementation)
-- [6. Sequence Diagram](#6-sequence-diagram)
+A notification bell badge (`3`) looks deceptively simple, yet it is notorious for annoying UX bugs:
+- A user opens the notification drawer in Tab A and clicks **"Mark all as read"**, but Tab B still shows a red `(3)` badge for hours.
+- A user wakes their laptop from sleep after 4 hours, and the badge still says `0` because the WebSocket/SSE stream missed events while suspended.
+- Marking 500 notifications read one-by-one (`POST /notifications/:id/read`) triggers 500 database updates and race conditions.
 
 ## 2. The Naive Approach (and Why It Fails)
+
 ```js
-// ❌ NAIVE: Uncoordinated boolean flags + no cancellation + no Idempotency-Key
-let isLoading = false;
-export async function submitOrFetchNaive(http, payload) {
-  isLoading = true;
-  const res = await http.post('/api/action', payload); // Double click or stale tab response races!
-  isLoading = false;
-  return res;
+// Naive: local counter only, no cross-tab sync, no watermark, no visibility re-sync
+async function markAllReadNaive(state, api) {
+  for (const n of state.notifications) {
+    if (!n.read) {
+      await api.post(`/notifications/${n.id}/read`); // N+1 requests!
+      n.read = true;
+    }
+  }
+  state.unreadCount = 0; // Other open tabs still show old badge!
 }
 ```
-**Why the naive approach breaks:**
-- **Check-then-act / Read-modify-write race:** Under concurrent requests (even inside `READ COMMITTED`), two callers observe the same pre-condition before either writes.
-- **Extra round trips & lock hold time:** Splitting validation and mutation across multiple network calls increases tail latency and pool pressure.
-- **Unsafe retries:** Without idempotency or conditional guards, transient network retries duplicate effects.
+
+**Why this fails:**
+- **N+1 mutations:** Marking 50 unread items individually creates 50 HTTP round trips.
+- **Race with new arrivals:** If notification #51 arrives *while* "Mark all as read" is in flight, blindly setting `unreadCount = 0` hides #51 as read when the user never saw it.
+- **Tab drift:** Other open tabs keep their stale `unreadCount` until a full page reload.
+- **Stale background tabs:** Returning to a backgrounded tab after sleep leaves missed notifications invisible.
 
 ## 3. Forces and Constraints
-- **Atomicity & Invariants:** State checks and mutations must execute indivisibly at the datastore boundary.
-- **Latency Budget:** Minimize synchronous primary-DB round trips; offload non-urgent updates (analytics, `last_seen`, fan-out) to Redis or a background queue.
-- **Portability:** Domain services depend on clean port interfaces so storage/transport adapters can be swapped or tested cleanly.
+
+- **Instant Badge Feedback:** Clicking "Mark all as read" must clear the badge immediately (optimistic update) and roll back or re-sync if the server call fails.
+- **Watermark Semantics (`upToSeq`):** Instead of "mark *everything* read", sending `upToSeq: highestVisibleSeq` ensures a notification arriving 10ms later (`seq = highestVisibleSeq + 1`) stays unread.
+- **Cross-Tab Consistency:** `BroadcastChannel` propagates `{ unreadCount, readUpToSeq }` across same-origin tabs in < 1ms without extra network calls.
+- **Background Recovery:** Listening to `document.visibilitychange` (with a small cooldown, e.g., 15s) re-fetches `unreadCount` when a tab returns to the foreground.
 
 ## 4. The Pattern
-Push the invariant into the datastore constraint or single-statement condition (`ON CONFLICT`, `WHERE version = :v`, `DELETE ... RETURNING`, or atomic Redis/client state-machine guard), and wrap external dependencies behind explicit interfaces.
+
+1. **Cursor-Based Read Watermark (`upToSeq`):** Store a per-user `read_up_to_seq` watermark on the server alongside paginated notifications (`seq`).
+2. **Optimistic Mark-Read:** When the user opens/clears notifications up to `seq`, optimistically update `readUpToSeq = Math.max(readUpToSeq, seq)`, recompute `unreadCount`, broadcast `{ type: 'READ_UP_TO', upToSeq, unreadCount }` over `BroadcastChannel`, and send `POST /notifications/mark-read` with `{ upToSeq }`.
+3. **Live Updates:** Incoming SSE/WebSocket notifications increment `unreadCount` only if `notif.seq > readUpToSeq` (and deduplicate by `seq`).
+4. **Visibility Re-Sync:** On `visibilitychange` when `document.visibilityState === 'visible'`, fetch `GET /notifications/summary` if the last sync was > 15s ago.
 
 ```mermaid
-flowchart LR
-    Client["Client / Caller"] --> API["Validated Boundary / Service"]
-    API -->|"1 Atomic Hit"| Store["Primary Store (Constraints / CAS)"]
-    API -.->|"Non-Urgent / Async"| Queue["Redis / Outbox Queue"]
+flowchart TD
+    A[User clicks Mark Read upToSeq] --> B[Optimistically update readUpToSeq & unreadCount]
+    B --> C[BroadcastChannel.postMessage to other tabs]
+    B --> D[POST /notifications/mark-read upToSeq]
+    D -->|Success| E[Keep state + update title badge]
+    D -->|Error| F[Re-fetch GET /notifications/summary to reconcile]
+    G[visibilitychange -> visible] --> F
 ```
 
 ## 5. Pseudocode & JavaScript Implementation
 
 ### Language-Neutral Pseudocode
+
 ```pseudo
-FUNCTION clientActionWithContract(httpClient, cache, idGen, payload)
-    // Explicit state machine + AbortController / Idempotency-Key
-    key = CALL idGen.uuid()
-    snapshot = CALL cache.snapshot()
-    res = CALL httpClient.post("/api/action", payload, { headers: { "Idempotency-Key": key } })
-    IF res.status == 409 OR res.status == 412 -> RETURN { state: "CONFLICT", latest: res.body }
-    IF res.status >= 400 -> CALL cache.restore(snapshot); RETURN { state: "ERROR", error: res.body }
-    RETURN { state: "SUCCESS", data: res.body }
+STATE:
+    unreadCount = 0
+    readUpToSeq = 0
+    items = []
+
+FUNCTION markReadUpTo(seq)
+    IF seq <= readUpToSeq THEN RETURN
+    prevReadUpTo = readUpToSeq
+    prevUnread = unreadCount
+
+    readUpToSeq = seq
+    unreadCount = COUNT(items WHERE item.seq > readUpToSeq)
+    broadcastChannel.post({ type: "SYNC_READ", readUpToSeq, unreadCount })
+
+    TRY
+        res = api.post("/notifications/mark-read", { upToSeq: seq })
+        unreadCount = res.unreadCount
+    CATCH err
+        // Rollback or re-sync authoritative count
+        readUpToSeq = prevReadUpTo
+        unreadCount = prevUnread
+    END TRY
 END FUNCTION
 ```
 
-### JavaScript Implementation & Explanation
-```js
-// ✅ FIXED: Explicit UI state machine + AbortController cancellation + Idempotency-Key contract
-export function createAsyncController(httpClient, cache) {
-  let activeAbort = null;
-  let state = { kind: 'IDLE' };
+### Clean JavaScript Implementation
 
-  return {
-    getState: () => state,
-    async fetchLatest(url) {
-      if (activeAbort) activeAbort.abort(); // Cancel stale in-flight request
-      activeAbort = new AbortController();
-      state = { kind: 'LOADING' };
-      try {
-        const res = await httpClient.get(url, { signal: activeAbort.signal });
-        state = { kind: 'SUCCESS', data: res.data };
-        return state;
-      } catch (err) {
-        if (err.name === 'AbortError') return state; // Ignore cancelled request
-        state = { kind: 'ERROR', message: err.message };
-        return state;
-      }
-    },
-    async mutateSafe(url, payload, expectedVersion) {
-      const idempotencyKey = crypto.randomUUID();
-      const snapshot = cache.snapshot();
-      state = { kind: 'LOADING' };
-      const res = await httpClient.post(url, { ...payload, version: expectedVersion }, {
-        headers: { 'Idempotency-Key': idempotencyKey },
-      });
-      if (res.status === 409 || res.status === 412) {
-        cache.restore(snapshot);
-        state = { kind: 'CONFLICT', serverRecord: res.data };
-        return state;
-      }
-      if (res.status >= 400) {
-        cache.restore(snapshot);
-        state = { kind: 'ERROR', message: res.data?.detail ?? 'Request failed' };
-        return state;
-      }
-      state = { kind: 'SUCCESS', data: res.data };
-      return state;
-    },
+```js
+// Dependency-free notification badge & feed controller with
+// optimistic upToSeq mark-read, BroadcastChannel sync, and visibilitychange re-sync.
+export function createNotificationStore({
+  api,
+  channelName = 'app-notifications',
+  resyncCooldownMs = 15000,
+}) {
+  let state = {
+    unreadCount: 0,
+    readUpToSeq: 0,
+    items: [],
   };
+  let lastSyncAt = 0;
+  const listeners = new Set();
+
+  const channel =
+    typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(channelName) : null;
+
+  function notify() {
+    const snapshot = { ...state, items: state.items.slice() };
+    for (const fn of listeners) fn(snapshot);
+  }
+
+  async function syncSummary({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && now - lastSyncAt < resyncCooldownMs) return;
+    lastSyncAt = now;
+
+    const summary = await api.getSummary(); // { unreadCount, readUpToSeq, items }
+    state = {
+      unreadCount: summary.unreadCount,
+      readUpToSeq: Math.max(state.readUpToSeq, summary.readUpToSeq),
+      items: summary.items,
+    };
+    notify();
+  }
+
+  function applyIncoming(notification) {
+    if (state.items.some((n) => n.seq === notification.seq)) return;
+    state.items = [notification, ...state.items];
+    if (notification.seq > state.readUpToSeq) {
+      state.unreadCount += 1;
+    }
+    notify();
+    channel?.postMessage({ type: 'NEW_NOTIFICATION', notification });
+  }
+
+  async function markReadUpTo(upToSeq) {
+    if (upToSeq <= state.readUpToSeq) return;
+    const prev = { unreadCount: state.unreadCount, readUpToSeq: state.readUpToSeq };
+
+    // Optimistic update: items > upToSeq remain unread
+    state.readUpToSeq = upToSeq;
+    const newlyRead = state.items.filter(
+      (n) => n.seq > prev.readUpToSeq && n.seq <= upToSeq
+    ).length;
+    state.unreadCount = Math.max(0, state.unreadCount - newlyRead);
+    notify();
+
+    channel?.postMessage({
+      type: 'READ_UP_TO',
+      readUpToSeq: state.readUpToSeq,
+      unreadCount: state.unreadCount,
+    });
+
+    try {
+      const serverRes = await api.markRead(upToSeq);
+      state.unreadCount = serverRes.unreadCount;
+      notify();
+    } catch {
+      state.readUpToSeq = prev.readUpToSeq;
+      state.unreadCount = prev.unreadCount;
+      notify();
+    }
+  }
+
+  if (channel) {
+    channel.onmessage = ({ data }) => {
+      if (data.type === 'READ_UP_TO' && data.readUpToSeq > state.readUpToSeq) {
+        state.readUpToSeq = data.readUpToSeq;
+        state.unreadCount = data.unreadCount;
+        notify();
+      } else if (data.type === 'NEW_NOTIFICATION') {
+        if (!state.items.some((n) => n.seq === data.notification.seq)) {
+          state.items = [data.notification, ...state.items];
+          if (data.notification.seq > state.readUpToSeq) state.unreadCount += 1;
+          notify();
+        }
+      }
+    };
+  }
+
+  function onVisibilityChange() {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      syncSummary();
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  function subscribe(fn) {
+    listeners.add(fn);
+    fn({ ...state, items: state.items.slice() });
+    return () => listeners.delete(fn);
+  }
+
+  function destroy() {
+    channel?.close();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+  }
+
+  return { syncSummary, applyIncoming, markReadUpTo, subscribe, destroy };
 }
 ```
 
-**Explanation:**
-1. **Tagged Union State Machine:** Replaces ambiguous `isLoading && !isError` booleans with `IDLE | LOADING | SUCCESS | CONFLICT | ERROR`.
-2. **Latest-Wins (`AbortController`):** Cancels superseded requests so slow responses never overwrite newer UI state.
-3. **Backend Contract:** Sends `Idempotency-Key` on mutations and handles `409`/`412` conflicts explicitly instead of silently overwriting.
+### Step-by-Step Explanation
+
+1. **Watermark `readUpToSeq`:** `markReadUpTo(upToSeq)` only marks notifications with `seq <= upToSeq` as read. Any notification arriving concurrently with `seq = upToSeq + 1` stays counted in `unreadCount`.
+2. **Optimistic Badge Update + Rollback:** The badge decrements immediately on click; if `api.markRead(upToSeq)` fails, `prev.readUpToSeq` and `prev.unreadCount` are restored.
+3. **Cross-Tab Sync (`BroadcastChannel`):** `READ_UP_TO` and `NEW_NOTIFICATION` messages keep all open tabs synchronized without each tab polling the server.
+4. **Cooldown-Gated `visibilitychange`:** Returning to a background tab triggers `syncSummary()` only if `resyncCooldownMs` (15s) has elapsed, preventing bursts when rapidly switching tabs.
 
 ## 6. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API / Service
-    participant S as Primary Store
-    participant Q as Redis / Queue
+    participant A as Tab A
+    participant BC as BroadcastChannel
+    participant B as Tab B
+    participant API as Notifications API
 
-    C->>A: Request (with Idempotency-Key / version if mutating)
-    A->>S: Single atomic check + mutation (RETURNING)
-    S-->>A: Row / Conflict (0 rows)
-    opt Async side effects or non-urgent writes
-        A->>Q: Enqueue / Buffer delta
-    end
-    A-->>C: Authoritative HTTP Status & Payload
+    A->>A: markReadUpTo(seq=40) [Optimistic: unread=0]
+    A->>BC: postMessage({ type: "READ_UP_TO", readUpToSeq: 40, unreadCount: 0 })
+    BC-->>B: Update Tab B badge -> 0
+    A->>API: POST /notifications/mark-read { upToSeq: 40 }
+    API-->>A: 200 OK { unreadCount: 0 }
+    Note over B: Tab B wakes from sleep later
+    B->>API: GET /notifications/summary (on visibilitychange)
+    API-->>B: { unreadCount: 2, readUpToSeq: 40, items: [...] }
 ```
 
 ## 7. Data Model & Constraints Required
+
 ```sql
--- Backend contract paired with this UI pattern:
--- POST /api/action with Idempotency-Key header + version column check
+-- PostgreSQL: notifications + monotonic watermark cursor per user
+CREATE TABLE notifications (
+    user_id     UUID NOT NULL,
+    seq         BIGINT NOT NULL,
+    type        TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, seq)
+);
+
+CREATE TABLE notification_cursors (
+    user_id         UUID PRIMARY KEY,
+    read_up_to_seq  BIGINT NOT NULL DEFAULT 0,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Monotonic watermark update (never moves backwards!)
+UPDATE notification_cursors
+SET read_up_to_seq = GREATEST(read_up_to_seq, $2),
+    updated_at = NOW()
+WHERE user_id = $1
+RETURNING read_up_to_seq;
 ```
 
 ## 8. Trace Tables (Naive vs Fixed)
-**Naive (Race / Extra Round Trips):**
-| Step | Request A | Request B | Store State | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | Reads initial state | — | `initial` | A passes check |
-| 2 | — | Reads initial state | `initial` | B also passes stale check |
-| 3 | Writes update/insert | Writes update/insert | `corrupted / duplicate` | **Race condition or lost update!** |
 
-**Fixed (Atomic / One-Hit):**
-| Step | Request A | Request B | Store State | Outcome |
+**Naive (`unreadCount = 0`, no `upToSeq`, no `BroadcastChannel`):**
+| Step | Tab A | Tab B | Server | Outcome |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Executes atomic statement | — | `updated (lock/index)` | A succeeds (1 row returned) |
-| 2 | — | Executes atomic statement | `updated` | B sees post-A state (0 rows / `409` / replay) |
+| 1 | `seq=41` arrives right before click | Shows `(3)` | `seq=41` is unread | Tab A misses `seq=41` |
+| 2 | User clicks Mark Read (`unread=0`) | Still shows `(3)` | `unread` set to `0` | `seq=41` lost; Tab B stale |
+
+**Fixed (`upToSeq=40` + `GREATEST()` + `BroadcastChannel`):**
+| Step | Tab A | Tab B | Server | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | User clicks Mark Read (`upToSeq=40`) | Receives `READ_UP_TO(40)` | `GREATEST(read_up_to_seq, 40)` | Both tabs agree on `40` |
+| 2 | `seq=41` arrives | Receives `NEW_NOTIFICATION(41)` | `unreadCount = 1` | Both tabs show `(1)` |
 
 ## 9. Round Trips, Locks & Consistency Level
-- **Round trips & locking:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Verification note:** 1 HTTP round trip per user intent (deduplicated / single-flight where applicable).
-- **Isolation level:** Safe under PostgreSQL default `READ COMMITTED` because mutual exclusion is enforced by unique indexes, row locks, or conditional `WHERE` predicates.
+
+- **Naive round trips:** `N` `POST` calls (one per notification) + stale polling in every tab.
+- **Fixed round trips:** 1 `POST /notifications/mark-read` regardless of whether 1 or 5,000 notifications were unread.
+- **Locking / Isolation:** Single-row `UPDATE` on `notification_cursors` using `GREATEST(read_up_to_seq, $2)` makes out-of-order requests commutative.
+- **Consistency:** Eventual cross-tab consistency in < 1ms via `BroadcastChannel`; authoritative server sync on `visibilitychange`.
 
 ## 10. Failure Modes & Edge Cases
+
 | Failure / Edge Case | What Happens | Mitigation |
 | :--- | :--- | :--- |
-| **Client retry / duplicate** | Same request arrives twice after dropped `200 OK` | Use `Idempotency-Key` / `inbox` table / natural unique key |
-| **Network timeout** | Client unsure if mutation committed | Retry only idempotent/keyed operations with exponential backoff + jitter |
-| **Partial failure** | Primary DB commits, downstream notification fails | Persist outbound event in `outbox` table in the same ACID transaction |
-| **Clock skew** | Wall-clock `now()` differs across nodes | Use monotonic counters/versions (`version + 1`, `fencing_token`) for ordering |
-| **Replica lag** | Immediate read after write hits stale replica | Return `RETURNING *` directly or pin recent writers to primary briefly |
+| **Out-of-order `mark-read` requests** | `upToSeq=35` arrives after `upToSeq=40` | Server uses `GREATEST(read_up_to_seq, $2)` so cursor never regresses |
+| **Safari Private Mode / old browsers** | `BroadcastChannel` may be unavailable or restricted | Guard with `typeof BroadcastChannel !== 'undefined'` and rely on `visibilitychange` sync |
+| **User switches account in Tab A** | Old user's notifications stay in Tab B | Broadcast `{ type: 'LOGOUT' }` or namespace `channelName` per `userId` |
+| **Large unread count (`99+`)** | Server counts `WHERE seq > read_up_to_seq` | Cap count query with `LIMIT 100` (`SELECT COUNT(*) FROM (SELECT 1 FROM notifications WHERE user_id=$1 AND seq > $2 LIMIT 100) t`) |
 
 ## 11. Security & Privacy Notes
-- Derive `userId` and `tenantId` strictly from verified session/token context, never from unverified client payloads.
-- Never log raw passwords, tokens, API keys, or unredacted PII; return RFC 9457 Problem Details without internal SQL stack traces.
-- Use constant-time comparisons and uniform error responses on public auth endpoints to prevent enumeration.
+
+- **Scope `BroadcastChannel` by origin & user:** `BroadcastChannel` is same-origin only, but if a user logs out and another logs in on the same browser, clear notification state immediately.
+- **Avoid PII in `document.title` or OS notifications** on shared machines unless user opts in—keep badge counts numeric (`(3) App`).
 
 ## 12. Datastore Variants
+
 | Datastore | Pattern / Syntax | Key Caveat |
 | :--- | :--- | :--- |
-| **PostgreSQL** | `ON CONFLICT ... DO NOTHING / DO UPDATE RETURNING *`; `SKIP LOCKED` | `DO NOTHING` returns 0 rows on conflict (PG 19+ adds `DO SELECT RETURNING`) |
-| **MySQL** | `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`; `SKIP LOCKED` (8.0+) | `ON DUPLICATE KEY` reports `ROW_COUNT()` `1` (insert) vs `2` (update) and burns auto-inc IDs |
-| **SQLite** | `ON CONFLICT` (3.24+) + `RETURNING` (3.35+) | Single-writer lock; use `BEGIN IMMEDIATE` for multi-statement write TXs; no `SKIP LOCKED` |
-| **MongoDB** | `findOneAndUpdate(..., { upsert: true })` | Enforce unique index and catch `E11000` in a bounded retry loop |
-| **DynamoDB** | `ConditionExpression` / `TransactWriteItems` | Throws `ConditionalCheckFailedException` on mismatch |
-| **Redis** | `SET NX PX`, `GETDEL` (6.2+), atomic Lua / Functions | In-memory; pair locks with fencing tokens for strict storage correctness |
+| **PostgreSQL** | `UPDATE ... SET read_up_to_seq = GREATEST(read_up_to_seq, $2)` | Single-row update; pair with `COUNT(*)` bounded at `LIMIT 100` |
+| **Redis** | `HSET notif:cursor:{userId} read_up_to_seq <seq>` (via Lua `max`) | Fast read path for badge count; persist to SQL asynchronously or as source of truth |
+| **MongoDB** | `updateOne({ userId }, { $max: { readUpToSeq: seq } }, { upsert: true })` | `$max` operator natively prevents cursor regression |
+| **DynamoDB** | `UpdateItem` with `ConditionExpression: "readUpToSeq < :seq"` | Catch `ConditionalCheckFailedException` as a safe no-op |
+| **Client State** | `BroadcastChannel` + `visibilitychange` | Always call `channel.close()` and remove event listener on `destroy()` |
 
 ## 13. Test Checklist
+
 | Scenario | Setup | Expected Outcome |
 | :--- | :--- | :--- |
-| **Happy path** | Valid input and constraints satisfied | Succeeds in minimal round trips with expected state |
-| **Concurrent duplicate** | 2+ parallel requests with identical key/target | Exactly 1 mutates; others see `0 rows` / `409` / cached replay |
-| **Timeout & retry** | Simulate dropped response and client retry | Final state identical to single execution; zero duplicate side effects |
+| Optimistic mark-read | 3 unread items (`seq 1,2,3`), call `markReadUpTo(3)` | `unreadCount` becomes `0` immediately; `api.markRead(3)` called once |
+| Concurrent arrival | Call `markReadUpTo(3)`, then `applyIncoming({ seq: 4 })` | `unreadCount` is `1` (`seq 4` not swallowed) |
+| API failure rollback | Reject `api.markRead(3)` | `readUpToSeq` and `unreadCount` revert to previous values |
+| Visibility re-sync | Simulate `visibilityState = 'visible'` after cooldown | `api.getSummary()` called and state updated |
 
 ## 14. When NOT to Use It
-- Avoid adding distributed locks, Sagas, or complex caching when a single indexed SQL statement or simple `WHERE` guard solves the problem cleanly.
-- Do not defer financial, inventory, or security-critical writes to Redis write-behind.
+
+- **Per-item independent read/unread toggles** (like Gmail's "Mark single email unread"): A single `readUpToSeq` watermark assumes reading is monotonic; per-item toggles require individual `read_at` timestamps or a separate `unread_ids` set.
 
 ## 15. Related Patterns
-- [Data Access: One-DB-Hit Patterns](../../data-access/README.md)
-- [Consistency & Concurrency](../../consistency-and-concurrency/README.md)
-- [SOLID & Design Principles](../../../08-solid-design-patterns/README.md)
+
+- [Multi-Tab Sync and Logout Everywhere](../03-auth-in-the-client/04-multi-tab-sync-and-logout-everywhere.md)
+- [Consuming Server-Sent Events (SSE)](./01-consuming-sse.md)
+- [Pagination Contract](../../api-patterns/01-resources/01-pagination-contract.md)
 
 ## 16. Interview Questions
+
 <details>
-<summary>1. Why does the naive check-then-act approach fail even inside a default PostgreSQL transaction?</summary>
-Under PostgreSQL's default `READ COMMITTED` isolation level, each statement gets a fresh snapshot, so two concurrent transactions can both `SELECT` empty state before either commits an `INSERT` or `UPDATE`. A unique index, row lock, or single-statement conditional write is required.
+<summary>1. Why is `mark-read` with `{ upToSeq }` better than a parameterless `mark-all-read`?</summary>
+A parameterless `mark-all-read` suffers from a race condition: if a new notification arrives on the server 5ms before the user's request hits the database, the server marks that unseen notification as read too. Passing `upToSeq` (the highest sequence number the user actually saw) guarantees newer notifications remain unread.
 </details>
 
 <details>
-<summary>2. How do you balance low endpoint latency with durable downstream side effects?</summary>
-Keep only core invariant checks and primary writes (plus an `outbox` row) inside the synchronous ACID transaction; defer emails, webhooks, and non-urgent `last_seen`/counter updates to Redis or background workers.
+<summary>2. How do you keep the notification badge synchronized across multiple open browser tabs without polling?</summary>
+Use the browser's `BroadcastChannel` API to broadcast `{ type: 'READ_UP_TO', readUpToSeq, unreadCount }` and `NEW_NOTIFICATION` events across same-origin tabs in memory, paired with a `visibilitychange` re-sync when a backgrounded tab becomes active.
+</details>
+
+<details>
+<summary>3. How do you prevent out-of-order `mark-read` requests from moving the read cursor backwards?</summary>
+On the server, use a monotonic update such as PostgreSQL's `GREATEST(read_up_to_seq, $2)` or MongoDB's `$max`, and on the client only apply updates where `newSeq > state.readUpToSeq`.
 </details>
 
 ## 17. Exercises
+
 <details>
-<summary>Exercise 1: Trace and Implement Concurrent Safety for Notifications and Badges</summary>
+<summary>Exercise 1: Sync `document.title` badge safely</summary>
+Write a subscriber that updates `document.title` with `(N)` when `unreadCount > 0`, capping display at `99+`.
+
 ```pseudo
-// 1. Define the narrowest interface port needed for Notifications and Badges
-// 2. Replace any SELECT-then-write with a single atomic statement or CAS
-// 3. Verify what happens when Request A and Request B execute concurrently
-```
-```js
-// Practice starter: wrap the repository call with an explicit conflict/idempotency check
-export async function exerciseSolution(port, input) {
-  return port.executeAtomically(input);
-}
+FUNCTION updateDocumentTitle(baseTitle, unreadCount)
+    IF unreadCount <= 0 THEN
+        document.title = baseTitle
+    ELSE IF unreadCount > 99 THEN
+        document.title = "(99+) " + baseTitle
+    ELSE
+        document.title = "(" + unreadCount + ") " + baseTitle
+    END IF
+END FUNCTION
 ```
 </details>
 
 ## 18. Summary
-- **Notifications and Badges:** - Maintain `unreadCount` + paginated notification list; mark read optimistically and send `POST /notifications/mark-read` (`upToSeq`).
-- Prefer **one-database-hit** atomic operations backed by real constraints over multi-round-trip application checks.
-- Separate synchronous invariants from asynchronous side effects, and pair frontend retries/optimistic UI with explicit server contracts.
+
+- Replace N+1 per-item read calls with a single **monotonic `upToSeq` watermark** (`GREATEST(read_up_to_seq, $2)`).
+- Update `unreadCount` **optimistically** on click, rolling back on API failure.
+- Sync across tabs with **`BroadcastChannel`** and recover from laptop sleep via **`visibilitychange`**.
 
 ## 19. Further Reading
-- [PostgreSQL Documentation — INSERT & Concurrency](https://www.postgresql.org/docs/current/sql-insert.html)
-- [SQLite UPSERT & RETURNING](https://www.sqlite.org/lang_UPSERT.html)
-- [RFC 9110 — HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
+
+- [MDN: Broadcast Channel API](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API)
+- [MDN: Page Visibility API](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API)
 
 ---
 
-| Previous | Section Index | Next |
-| :--- | :--- | :--- |
-| [03-upload-progress-and-resumable-uploads](./03-upload-progress-and-resumable-uploads.md) | [Module README](./README.md) | — |
+**Navigation:** [Previous: Upload Progress and Resumable Uploads](./03-upload-progress-and-resumable-uploads.md) | [Section Index](./README.md) | [Next: —](—)
