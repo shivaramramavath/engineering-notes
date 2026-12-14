@@ -7,5 +7,5 @@
 - [x] **Batch 2:** `00-setup/` (7 notes + `README.md`)
 - [x] **Batch 3:** `01-core/` (16 notes + `README.md`)
 - [x] **Batch 4:** `02-retrieval/`, `03-agents-and-tools/`, `04-memory/`
-- [ ] **Batch 5:** `05-production/`, `06-integrations-guide/`, `07-recipes/`
+- [x] **Batch 5:** `05-production/`, `06-integrations-guide/`, `07-recipes/`
 - [ ] **Batch 6:** `08-interview/`, `09-cheatsheets/`, Root Docs, Lint, `tree.txt`, `LC_FINAL_REPORT.md`
