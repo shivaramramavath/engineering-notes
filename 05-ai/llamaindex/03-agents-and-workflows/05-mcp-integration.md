@@ -57,7 +57,7 @@ sequenceDiagram
 ---
 
 ## 3. Python Implementation
-> **Setup:** Uses `llama-index-tools-mcp` (`pip install llama-index-tools-mcp`) and the shared LLM provider from [`00-setup/05-provider-interface-and-fake-llm-and-embedder.md`](../00-setup/05-provider-interface-and-fake-llm-and-embedder.md).
+> **Setup:** Uses `llama-index-tools-mcp` (see `00-setup/03-setup-python.md`) and the shared LLM provider from [`00-setup/05-provider-interface-and-fake-llm-and-embedder.md`](../00-setup/05-provider-interface-and-fake-llm-and-embedder.md).
 
 ```python
 import asyncio

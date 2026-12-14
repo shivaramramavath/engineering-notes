@@ -8,10 +8,10 @@
 
 | Track | Folder | Languages | Status | Focus |
 | :--- | :--- | :--- | :---: | :--- |
-| **Machine Learning** | [`machine-learning/`](./machine-learning/README.md) | Python | Not started | Reusable ML toolkit (preprocessing, registry, tuning, eval, SHAP, saving) + concise algorithm instruction cards |
-| **LangChain** | [`langchain/`](./langchain/README.md) | Python & TypeScript | Not started | LCEL/runnables, models, structured outputs, tools, retrieval, middleware, callbacks |
-| **LangGraph** | [`langgraph/`](./langgraph/README.md) | Python & TypeScript | Not started | Stateful agent graphs, persistence/checkpointing, human-in-the-loop, multi-agent patterns |
-| **LlamaIndex** | [`llamaindex/`](./llamaindex/README.md) | Python & TypeScript | Not started | Document ingestion, indexing, query engines, agents, workflows, and Python/TS parity |
+| **Machine Learning** | [`machine-learning/`](./machine-learning/README.md) | Python | Complete | Reusable ML toolkit (preprocessing, registry, tuning, eval, SHAP, saving) + concise algorithm instruction cards |
+| **LangChain** | [`langchain/`](./langchain/README.md) | Python & TypeScript | Complete | LCEL/runnables, models, structured outputs, tools, retrieval, middleware, callbacks |
+| **LangGraph** | [`langgraph/`](./langgraph/README.md) | Python & TypeScript | Complete | Stateful agent graphs, persistence/checkpointing, human-in-the-loop, multi-agent patterns |
+| **LlamaIndex** | [`llamaindex/`](./llamaindex/README.md) | Python & TypeScript | Complete | Document ingestion, indexing, query engines, agents, workflows, and Python/TS parity |
 
 > **Note on Removed/Planned Tracks:** Dedicated standalone folders such as `rag/`, `deep-learning/`, `nlp/`, `computer-vision/`, `llm-fundamentals/`, `ai-agents/`, `fine-tuning/`, `multimodal/`, `llmops/`, and `ai-safety/` are not part of this rebuilt core. Conceptual ML theory lives in [`07-cs-fundamentals/machine-learning-core/`](../07-cs-fundamentals/machine-learning-core/README.md), and backend model serving lives in [`03-backend/fastapi/16-ai-and-ml-serving/`](../03-backend/fastapi/16-ai-and-ml-serving/README.md).
 

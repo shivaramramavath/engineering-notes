@@ -17,9 +17,9 @@ Before starting this module, complete [`../00-setup/README.md`](../00-setup/READ
 | `02` | [Index Types Compared](./02-index-types-compared.md) | `VectorStoreIndex`, `SummaryIndex`, `KeywordTableIndex`, `TreeIndex` | Partial (`TreeIndex` missing; `KeywordTableIndex` & `SummaryIndex` supported) |
 | `03` | [Storage Contexts & Persistence](./03-storage-contexts-and-persistence.md) | `StorageContext`, `SimpleDocumentStore`, `SimpleVectorStore`, `persist()`, `load_index_from_storage()` | Partial (auto-persisted via `persistDir`, no explicit `.persist()` method) |
 | `04` | [Response Synthesizers & Modes](./04-response-synthesizers-and-modes.md) | `get_response_synthesizer`, `compact`, `refine`, `tree_summarize`, `accumulate` | Partial |
-| `05` | [Query Engines & Chat Engines](./05-query-engines-and-chat-engines.md) | `as_query_engine()`, `as_chat_engine()`, `RetrieverQueryEngine`, chat memory | Partial |
-| `06` | [Retrievers & Postprocessors](./06-retrievers-and-postprocessors.md) | `VectorIndexRetriever`, `SimilarityPostprocessor`, custom retrievers | Partial |
-| `07` | [Streaming & Async Execution](./07-streaming-and-async-execution.md) | `streaming=True`, `aquery()`, `async_response_gen()`, `for await...of` | Partial |
+| `05` | [Query Engines vs Chat Engines](./05-query-engines-vs-chat-engines.md) | `as_query_engine()`, `as_chat_engine()`, `condense_question`, `context`, `condense_plus_context` | Partial (`condense_plus_context` missing in TS) |
+| `06` | [Memory](./06-memory.md) | `ChatMemoryBuffer`, `Memory.from_defaults`, `SimpleChatStore`, `SessionStorePort` | Partial |
+| `07` | [Callbacks & Instrumentation](./07-callbacks-and-instrumentation.md) | `llama_index.core.instrumentation` spans/events, TS `Settings.callbackManager` | Partial |
 
 ---
 

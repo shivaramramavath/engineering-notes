@@ -74,7 +74,7 @@ Loaded 2 docs | files=['guide.md', 'notes.txt']
 
 **LlamaParse (Cloud PDF/Table Parsing — `unverified (needs LLAMA_CLOUD_API_KEY)`):**
 ```python
-# Requires: pip install llama-parse and LLAMA_CLOUD_API_KEY in .env
+# Requires: llama-parse package and LLAMA_CLOUD_API_KEY in .env
 from llama_parse import LlamaParse
 
 parser = LlamaParse(result_type="markdown")

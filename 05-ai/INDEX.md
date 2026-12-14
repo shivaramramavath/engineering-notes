@@ -36,10 +36,10 @@
 
 | Track | Entry Point | Languages | Status |
 | :--- | :--- | :--- | :---: |
-| **Machine Learning** | [`machine-learning/README.md`](./machine-learning/README.md) | Python | Not started |
-| **LangChain** | [`langchain/README.md`](./langchain/README.md) | Python & TypeScript | Not started |
-| **LangGraph** | [`langgraph/README.md`](./langgraph/README.md) | Python & TypeScript | Not started |
-| **LlamaIndex** | [`llamaindex/README.md`](./llamaindex/README.md) | Python & TypeScript | Not started |
+| **Machine Learning** | [`machine-learning/README.md`](./machine-learning/README.md) | Python | Complete |
+| **LangChain** | [`langchain/README.md`](./langchain/README.md) | Python & TypeScript | Complete |
+| **LangGraph** | [`langgraph/README.md`](./langgraph/README.md) | Python & TypeScript | Complete |
+| **LlamaIndex** | [`llamaindex/README.md`](./llamaindex/README.md) | Python & TypeScript | Complete |
 
 ---
 

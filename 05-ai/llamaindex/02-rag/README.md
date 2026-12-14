@@ -18,14 +18,14 @@ Before starting this module, complete [`../01-core/README.md`](../01-core/README
 | `03` | [Retrievers & Postprocessors](./03-retrievers-and-postprocessors.md) | `VectorIndexRetriever`, `SimilarityPostprocessor`, `RerankerPort` | Partial (`VectorIndexRetriever` & `SimilarityPostprocessor` supported; cross-encoder rerankers need adapter/API) |
 | `04` | [BM25 & Hybrid Search](./04-bm25-and-hybrid-search.md) | `BM25Retriever`, `LexicalRetriever` `interface`, Reciprocal Rank Fusion (RRF) | Missing native `BM25Retriever` (`LexicalRetriever` TS `interface` verified offline) |
 | `05` | [Query Fusion & Multi-Query Retrieval](./05-query-fusion.md) | `QueryFusionRetriever`, query rewriting, RRF & distribution-based fusion | Missing native `QueryFusionRetriever` (TS `interface` / FastAPI adapter) |
-| `06` | [Metadata Filtering & Auto-Retrieval](./06-metadata-filtering-and-auto-retrieval.md) | `MetadataFilters`, `FilterOperator`, `VectorIndexAutoRetriever` | Partial |
-| `07` | [Sub-Question & Router Query Engines](./07-sub-question-and-router-query-engines.md) | `SubQuestionQueryEngine`, `RouterQueryEngine`, `QueryEngineTool` | Missing `SubQuestionQueryEngine` |
-| `08` | [Hierarchical & Sentence-Window Retrieval](./08-hierarchical-and-sentence-window-retrieval.md) | `AutoMergingRetriever`, `SentenceWindowNodeParser`, `MetadataReplacementPostProcessor` | Missing (`interface`-backed TS pattern) |
-| `09` | [Structured Outputs & Pydantic Programs](./09-structured-outputs-and-pydantic-programs.md) | `as_structured_llm`, `LLMTextCompletionProgram`, Pydantic v2 / Zod | Partial (Zod schema validation) |
-| `10` | [Property Graph Index & GraphRAG](./10-property-graph-index.md) | `PropertyGraphIndex`, entity/relation extractors | Missing (FastAPI Python service recommended) |
-| `11` | [Multimodal RAG](./11-multimodal-rag.md) | Multimodal nodes, image-to-text & VLM retrieval | Partial |
-| `12` | [RAG Evaluation](./12-rag-evaluation.md) | `FaithfulnessEvaluator`, `RelevancyEvaluator`, `CorrectnessEvaluator`, `RetrieverEvaluator` | Missing advanced eval suites |
-| `13` | [Production RAG Architecture](./13-production-rag-architecture.md) | End-to-end hybrid RAG, Redis caching/queues, FastAPI + TS edge | Hybrid (TS edge + Python RAG service) |
+| `06` | [Query Transforms & Routing](./06-query-transforms-and-routing.md) | `HyDEQueryTransform`, `RouterQueryEngine`, `PydanticSingleSelector` | Partial (Zod-validated `QueryRouterPort` in TS) |
+| `07` | [Metadata Filtering & Auto-Retrieval](./07-metadata-filtering-and-auto-retrieval.md) | `MetadataFilters`, `ExactMatchFilter`, `FilterCondition.AND`, `VectorIndexAutoRetriever` | Partial (`MetadataRetrieverPort` + Zod filter parser in TS) |
+| `08` | [Sub-Question & Multi-Document Agents](./08-sub-question-and-multi-document-agents.md) | `SubQuestionQueryEngine`, `LLMQuestionGenerator` | Missing native (`SubQuestionPort` / FastAPI bridge in TS) |
+| `09` | [Structured Retrieval & Text-to-SQL](./09-structured-retrieval-and-text-to-sql.md) | `NLSQLTableQueryEngine`, `SQLDatabase`, read-only `SELECT` validation | Partial (`node:sqlite` `PRAGMA query_only` in TS) |
+| `10` | [Evaluation Modules](./10-evaluation-modules.md) | `FaithfulnessEvaluator`, `RelevancyEvaluator`, `CorrectnessEvaluator`, `RetrieverEvaluator` | Partial (`RetrieverEvaluator` missing in TS) |
+| `11` | [Graph & Property Graph Indexes](./11-graph-and-property-graph-indexes.md) | `PropertyGraphIndex`, `SchemaLLMPathExtractor`, Neo4j | Missing (FastAPI Python service bridge in TS) |
+| `12` | [Multimodal Indexes Overview](./12-multimodal-indexes-overview.md) | `MultiModalVectorStoreIndex`, `ImageNode`, `TextNode` | Partial (`ImageNode` supported; `MultiModalVectorStoreIndex` missing) |
+| `13` | [Caching & Incremental Indexing](./13-caching-and-incremental-indexing.md) | `IngestionPipeline`, `IngestionCache`, `DocstoreStrategy.UPSERTS`, `CachePort` (Redis) | Partial (`DocStoreStrategy` casing differs) |
 
 ---
 

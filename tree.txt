@@ -5924,8 +5924,99 @@ E:.
 |   |           README.md
 |   |           
 |   +---llamaindex
-|   |       README.md
-|   |       
+|   |   |   CONTRIBUTING.md
+|   |   |   GLOSSARY.md
+|   |   |   INDEX.md
+|   |   |   LICENSE
+|   |   |   LI_BLOCKERS.md
+|   |   |   LI_CONVENTIONS.md
+|   |   |   LI_DECISIONS.md
+|   |   |   LI_FACTS.md
+|   |   |   LI_FINAL_REPORT.md
+|   |   |   LI_PLAN.md
+|   |   |   LI_PROGRESS.md
+|   |   |   LI_SCORES.md
+|   |   |   README.md
+|   |   |   ROADMAP.md
+|   |   |   
+|   |   +---00-setup
+|   |   |       00-llamaindex-overview-and-how-it-differs-from-langchain.md
+|   |   |       01-python-vs-typescript-feature-parity-table.md
+|   |   |       02-versions-and-migration-guide.md
+|   |   |       03-setup-python.md
+|   |   |       04-setup-typescript.md
+|   |   |       05-provider-interface-and-fake-llm-and-embedder.md
+|   |   |       06-settings-and-global-configuration.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-core
+|   |   |       00-documents-nodes-and-metadata.md
+|   |   |       01-node-parsers-and-chunking.md
+|   |   |       02-index-types-compared.md
+|   |   |       03-storage-contexts-and-persistence.md
+|   |   |       04-response-synthesizers-and-modes.md
+|   |   |       05-query-engines-vs-chat-engines.md
+|   |   |       06-memory.md
+|   |   |       07-callbacks-and-instrumentation.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-rag
+|   |   |       00-readers-and-parsing.md
+|   |   |       01-ingestion-pipelines.md
+|   |   |       02-vector-store-integrations-behind-an-interface.md
+|   |   |       03-retrievers-and-postprocessors.md
+|   |   |       04-bm25-and-hybrid-search.md
+|   |   |       05-query-fusion.md
+|   |   |       06-query-transforms-and-routing.md
+|   |   |       07-metadata-filtering-and-auto-retrieval.md
+|   |   |       08-sub-question-and-multi-document-agents.md
+|   |   |       09-structured-retrieval-and-text-to-sql.md
+|   |   |       10-evaluation-modules.md
+|   |   |       11-graph-and-property-graph-indexes.md
+|   |   |       12-multimodal-indexes-overview.md
+|   |   |       13-caching-and-incremental-indexing.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-agents-and-workflows
+|   |   |       00-tools-and-function-tools.md
+|   |   |       01-query-engine-tools.md
+|   |   |       02-workflows-events-and-steps.md
+|   |   |       03-agent-workflows-and-multi-agent-handoff.md
+|   |   |       04-human-in-the-loop-workflows.md
+|   |   |       05-mcp-integration.md
+|   |   |       06-agent-memory-and-state.md
+|   |   |       07-error-handling-and-retries.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-production
+|   |   |       00-tracing-and-observability.md
+|   |   |       01-testing-with-mock-llms.md
+|   |   |       02-evaluation-in-ci.md
+|   |   |       03-cost-latency-and-caching-with-redis.md
+|   |   |       04-security.md
+|   |   |       05-serving.md
+|   |   |       06-ingestion-workers-with-redis-queues.md
+|   |   |       07-deployment-options.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-recipes
+|   |   |       00-chat-with-your-docs.md
+|   |   |       01-multi-document-qa-agent.md
+|   |   |       02-sql-and-docs-hybrid-assistant.md
+|   |   |       03-ingestion-pipeline-service.md
+|   |   |       04-workflow-based-support-agent.md
+|   |   |       05-citation-first-research-assistant.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-interview
+|   |   |       00-llamaindex-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---07-cheatsheets
+|   |           00-llamaindex-api-cheatsheet.md
+|   |           01-parity-choosers-and-recipes.md
+|   |           README.md
+|   |           
 |   +---machine-learning
 |   |   |   CONTRIBUTING.md
 |   |   |   GLOSSARY.md

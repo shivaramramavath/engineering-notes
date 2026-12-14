@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Framework** | LlamaIndex |
 | **Level** | Intermediate |
-| **Prerequisites** | [00-setup/03-setup-python.md](../00-setup/03-setup-python.md), [00-setup/04-setup-typescript.md](../00-setup/04-setup-typescript.md), [00-setup/05-provider-interface-and-fake-llm-and-embedder.md](../00-setup/05-provider-interface-and-embedder.md) |
+| **Prerequisites** | [00-setup/03-setup-python.md](../00-setup/03-setup-python.md), [00-setup/04-setup-typescript.md](../00-setup/04-setup-typescript.md), [00-setup/05-provider-interface-and-fake-llm-and-embedder.md](../00-setup/05-provider-interface-and-fake-llm-and-embedder.md) |
 | **Time to Read** | 20–25 minutes |
 | **Status** | Complete (verified offline in `E:\Learning\LI-scratch\`) |
 | **Python Baseline** | `llama-index-workflows >= 2.26.1`, `llama-index-core >= 0.14.26`, Python 3.12+ |
@@ -31,7 +31,7 @@
 ## 1. Concept & Mental Model
 - **What It Is:** Event-driven pause-and-resume inside a stateful workflow. Instead of calling `input()` inside a step (which blocks the event loop and breaks HTTP/WebSocket APIs), a step emits a typed prompt event (`InputRequiredEvent`) and suspends until a matching response event (`HumanResponseEvent`) arrives on the workflow's `Context`.
 - **Why It Exists:** Production agents frequently need a human gate before high-stakes side effects (deployments, refunds, SQL writes, external emails) or when tool parameters are ambiguous. Decoupling the prompt from the reply lets a CLI, Slack bot, or React UI collect input asynchronously.
-- **Setup Reference:** Provider interfaces, `MockLLM` / fake embedders, and `.env` (`MODEL_NAME`) setup live once in [`00-setup/05-provider-interface-and-fake-llm-and-embedder.md`](../00-setup/05-provider-interface-and-embedder.md).
+- **Setup Reference:** Provider interfaces, `MockLLM` / fake embedders, and `.env` (`MODEL_NAME`) setup live once in [`00-setup/05-provider-interface-and-fake-llm-and-embedder.md`](../00-setup/05-provider-interface-and-fake-llm-and-embedder.md).
 
 ---
 
