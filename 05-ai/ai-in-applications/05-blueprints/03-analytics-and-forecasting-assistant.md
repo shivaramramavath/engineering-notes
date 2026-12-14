@@ -7,7 +7,7 @@
 | **Pattern Type** | End-to-End Blueprint |
 | **Level** | Advanced |
 | **Stack** | FastAPI + NestJS / Next.js + `ml_toolkit` (Python Forecasting) + LangChain + Postgres (read-only replica) + Redis + OTel |
-| **Prerequisites** | [`../00-foundations/04-shared-interfaces-in-python-and-typescript.md`](../00-foundations/04-shared-interfaces-in-python-and-typescript.md), [`../02-combination-patterns/08-forecasting-plus-llm-report-generation.md`](../02-combination-patterns/08-forecasting-plus-llm-report-generation.md), [`../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md`](../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md), [`../04-language-bridging/00-calling-python-ml-service-from-typescript-backend.md`](../04-language-bridging/00-calling-python-ml-service-from-typescript-backend.md) |
+| **Prerequisites** | [`../00-foundations/04-shared-interfaces-in-python-and-typescript.md`](../00-foundations/04-shared-interfaces-in-python-and-typescript.md), [`../02-combination-patterns/08-forecasting-plus-llm-report-generation.md`](../02-combination-patterns/08-forecasting-plus-llm-report-generation.md), [`../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md`](../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md), [`../04-language-bridging/00-python-ml-service-called-from-a-typescript-backend.md`](../04-language-bridging/00-python-ml-service-called-from-a-typescript-backend.md) |
 | **Time to Read** | 30–40 minutes |
 | **Status** | Complete (offline wiring verified with `Fake*` adapters; live SQL replica/Redis/OTLP unverified — requires external service) |
 
@@ -242,7 +242,7 @@ export class AnalyticsForecastService {
 ## 13. Further Reading
 - [`../02-combination-patterns/08-forecasting-plus-llm-report-generation.md`](../02-combination-patterns/08-forecasting-plus-llm-report-generation.md)
 - [`../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md`](../02-combination-patterns/10-text-to-sql-analytics-assistant-with-ml-tools.md)
-- [`../04-language-bridging/00-calling-python-ml-service-from-typescript-backend.md`](../04-language-bridging/00-calling-python-ml-service-from-typescript-backend.md)
+- [`../04-language-bridging/00-python-ml-service-called-from-a-typescript-backend.md`](../04-language-bridging/00-python-ml-service-called-from-a-typescript-backend.md)
 
 ---
 

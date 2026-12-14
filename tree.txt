@@ -32,6 +32,7 @@ E:.
 |   |   
 |   \---0.17.7
 |           2316173571803078708
+|           8734998710121731823
 |           
 +---01-languages
 |   +---c
@@ -5703,6 +5704,114 @@ E:.
 |   |   README.md
 |   |   ROADMAP.md
 |   |   
+|   +---ai-in-applications
+|   |   |   AIA_BLOCKERS.md
+|   |   |   AIA_CONVENTIONS.md
+|   |   |   AIA_DECISIONS.md
+|   |   |   AIA_FACTS.md
+|   |   |   AIA_FINAL_REPORT.md
+|   |   |   AIA_PLAN.md
+|   |   |   AIA_PROGRESS.md
+|   |   |   AIA_SCORES.md
+|   |   |   CONTRIBUTING.md
+|   |   |   GLOSSARY.md
+|   |   |   INDEX.md
+|   |   |   LICENSE
+|   |   |   README.md
+|   |   |   ROADMAP.md
+|   |   |   
+|   |   +---00-foundations
+|   |   |       00-what-each-tool-is-for.md
+|   |   |       01-overlap-map-and-how-to-choose.md
+|   |   |       02-ml-vs-llm-vs-rag-vs-agent-decision-guide.md
+|   |   |       03-reference-architecture-ports-and-adapters.md
+|   |   |       04-shared-interfaces-in-python-and-typescript.md
+|   |   |       05-fake-adapters-and-contract-tests.md
+|   |   |       06-project-layout-fastapi.md
+|   |   |       07-project-layout-nestjs-and-nextjs.md
+|   |   |       08-configuration-secrets-and-versioning.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-single-tool-patterns
+|   |   |       00-ml-model-as-a-prediction-api.md
+|   |   |       01-ml-batch-scoring-and-scheduled-jobs.md
+|   |   |       02-ml-in-a-queue-worker-with-redis.md
+|   |   |       03-langchain-structured-extraction-endpoint.md
+|   |   |       04-langchain-chat-endpoint-with-streaming.md
+|   |   |       05-langchain-tool-calling-service.md
+|   |   |       06-llamaindex-document-qa-service.md
+|   |   |       07-llamaindex-ingestion-pipeline-as-a-service.md
+|   |   |       08-langgraph-stateful-agent-api.md
+|   |   |       09-langgraph-long-running-agents-with-queues.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-combination-patterns
+|   |   |       00-llamaindex-retrieval-plus-langchain-generation.md
+|   |   |       01-langgraph-orchestrating-langchain-tools-and-llamaindex-query-engines.md
+|   |   |       02-ml-model-as-a-node-in-a-langgraph-workflow.md
+|   |   |       03-ml-classifier-as-router-and-guardrail-in-front-of-an-llm.md
+|   |   |       04-llm-as-feature-extractor-for-ml.md
+|   |   |       05-embeddings-plus-ml-clustering-classification-and-anomaly-detection.md
+|   |   |       06-explaining-ml-predictions-with-an-llm.md
+|   |   |       07-anomaly-detection-plus-llm-triage-agent-with-approval.md
+|   |   |       08-forecasting-plus-llm-report-generation.md
+|   |   |       09-recommender-plus-llm-reranking-and-explanations.md
+|   |   |       10-text-to-sql-analytics-assistant-with-ml-tools.md
+|   |   |       11-document-intelligence-pipeline.md
+|   |   |       12-conversational-app-with-memory.md
+|   |   |       13-multi-tenant-ai-backend.md
+|   |   |       14-human-feedback-loops-and-ml-retraining.md
+|   |   |       15-evaluation-across-components.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-integration-concerns
+|   |   |       00-sync-vs-async-vs-streaming-vs-batch.md
+|   |   |       01-queue-architecture-with-redis.md
+|   |   |       02-caching-layers.md
+|   |   |       03-idempotency-retries-and-timeouts.md
+|   |   |       04-rate-limiting-quotas-and-cost-control.md
+|   |   |       05-observability.md
+|   |   |       06-testing-strategy.md
+|   |   |       07-versioning-models-prompts-indices-and-schemas.md
+|   |   |       08-deployment-topologies.md
+|   |   |       09-security.md
+|   |   |       10-scaling-and-capacity.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-language-bridging
+|   |   |       00-python-ml-service-called-from-a-typescript-backend.md
+|   |   |       01-onnx-runtime-in-node-when-and-how.md
+|   |   |       02-streaming-agents-to-web-and-mobile-clients.md
+|   |   |       03-shared-schemas-pydantic-and-zod.md
+|   |   |       04-monorepo-and-docker-compose-layout.md
+|   |   |       05-when-to-stay-in-one-language.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-blueprints
+|   |   |       00-support-copilot.md
+|   |   |       01-internal-knowledge-assistant.md
+|   |   |       02-document-intelligence-service.md
+|   |   |       03-analytics-and-forecasting-assistant.md
+|   |   |       04-anomaly-triage-agent.md
+|   |   |       05-recommendation-assistant.md
+|   |   |       06-multi-tenant-ai-saas-backend.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-decision-records-and-anti-patterns
+|   |   |       00-architecture-decision-record-template-with-three-worked-examples.md
+|   |   |       01-anti-patterns.md
+|   |   |       02-migration-paths.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-interview
+|   |   |       00-aia-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---08-cheatsheets
+|   |           00-tool-selection-and-interfaces-cheatsheet.md
+|   |           01-queues-caches-and-deployment-checklists.md
+|   |           README.md
+|   |           
 |   +---langchain
 |   |   |   CONTRIBUTING.md
 |   |   |   GLOSSARY.md
@@ -6235,9 +6344,11 @@ E:.
 |   |           README.md
 |   |           
 |   \---_templates
+|           blueprint-template.md
 |           concept-template.md
 |           framework-note-template.md
 |           model-card-template.md
+|           pattern-note-template.md
 |           recipe-template.md
 |           
 +---06-project-patterns

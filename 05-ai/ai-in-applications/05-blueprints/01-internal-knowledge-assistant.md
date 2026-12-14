@@ -258,7 +258,7 @@ export class KnowledgeAssistantService {
 
 ## 13. Further Reading
 - [`../02-combination-patterns/00-llamaindex-retrieval-plus-langchain-generation.md`](../02-combination-patterns/00-llamaindex-retrieval-plus-langchain-generation.md)
-- [`../01-single-tool-patterns/07-llamaindex-ingestion-pipeline.md`](../01-single-tool-patterns/07-llamaindex-ingestion-pipeline.md)
+- [`../01-single-tool-patterns/07-llamaindex-ingestion-pipeline-as-a-service.md`](../01-single-tool-patterns/07-llamaindex-ingestion-pipeline-as-a-service.md)
 - [`../03-integration-concerns/02-caching-layers.md`](../03-integration-concerns/02-caching-layers.md)
 
 ---

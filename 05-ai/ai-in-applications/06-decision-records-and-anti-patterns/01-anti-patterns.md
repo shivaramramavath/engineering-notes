@@ -321,8 +321,8 @@ export function extractFeaturesCanonical(amountCents: number, daysActive: number
 ---
 
 ## 13. Further Reading
-- [Integration Concerns: Multi-Tenant Isolation](../03-integration-concerns/13-multi-tenant-isolation-and-access-control.md)
-- [Integration Concerns: Evaluation Gate in CI/CD](../03-integration-concerns/15-evaluation-gate-in-ci-cd.md)
+- [Integration Concerns: Multi-Tenant Isolation](../02-combination-patterns/13-multi-tenant-ai-backend.md)
+- [Integration Concerns: Evaluation Gate in CI/CD](../02-combination-patterns/15-evaluation-across-components.md)
 - [OWASP Top 10 for LLM Applications (`LLM01:2026`, `LLM03:2026`)](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
 
 ---

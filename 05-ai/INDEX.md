@@ -40,6 +40,7 @@
 | **LangChain** | [`langchain/README.md`](./langchain/README.md) | Python & TypeScript | Complete |
 | **LangGraph** | [`langgraph/README.md`](./langgraph/README.md) | Python & TypeScript | Complete |
 | **LlamaIndex** | [`llamaindex/README.md`](./llamaindex/README.md) | Python & TypeScript | Complete |
+| **AI in Applications** | [`ai-in-applications/README.md`](./ai-in-applications/README.md) | Python & TypeScript | Complete |
 
 ---
 

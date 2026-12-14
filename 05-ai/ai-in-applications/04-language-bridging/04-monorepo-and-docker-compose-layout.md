@@ -294,7 +294,7 @@ export function createWebBff(mlClient: MlClient, mlServiceUrl: string) {
 
 - **Concise Answer:** Isolate lockfiles and Dockerfiles per service (`apps/web-ts/`, `services/ml-py/`, `workers/`) and use path-filtered CI triggers plus BuildKit layer caching.
 - **Go Deeper:** Only changes to `contracts/` or `services/ml-py/` trigger the Python Docker build and `pytest` suite; changes to `apps/web-ts/` only rebuild Node and run `vitest` + contract parity checks against the committed `contracts/` snapshot.
-- **Common Trap:** Putting a single root `Dockerfile` or copying the entire monorepo root (`COPY . .`) before `pip install` / `npm ci`, which busts Docker layer caches on every commit.
+- **Common Trap:** Putting a single root `Dockerfile` or copying the entire monorepo root (`COPY . .`) before dependency installation (`uv sync` / `npm ci`), which busts Docker layer caches on every commit.
 </details>
 
 ---
