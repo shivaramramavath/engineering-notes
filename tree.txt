@@ -5656,6 +5656,42 @@ E:.
 |           concept-template.md
 |           project-template.md
 |           
++---05-ai
+|   |   AI_AUDIT.md
+|   |   AI_BLOCKERS.md
+|   |   AI_CHANGELOG.md
+|   |   AI_CONVENTIONS.md
+|   |   AI_DECISIONS.md
+|   |   AI_FACTS.md
+|   |   AI_FINAL_REPORT.md
+|   |   AI_PLAN.md
+|   |   AI_PROGRESS.md
+|   |   AI_SCORES.md
+|   |   CONTRIBUTING.md
+|   |   GLOSSARY.md
+|   |   INDEX.md
+|   |   LICENSE
+|   |   README.md
+|   |   ROADMAP.md
+|   |   
+|   +---langchain
+|   |       README.md
+|   |       
+|   +---langgraph
+|   |       README.md
+|   |       
+|   +---llamaindex
+|   |       README.md
+|   |       
+|   +---machine-learning
+|   |       README.md
+|   |       
+|   \---_templates
+|           concept-template.md
+|           framework-note-template.md
+|           model-card-template.md
+|           recipe-template.md
+|           
 +---06-project-patterns
 |   |   CONTRIBUTING.md
 |   |   GLOSSARY.md

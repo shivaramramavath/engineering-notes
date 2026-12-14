@@ -66,7 +66,7 @@ Execution is sequenced in batches of ~5 notes, prioritizing the modules required
   3. `09-files-and-io` (8h): pathlib, CSV/JSON/Parquet, memory-mapped files.
   4. `21-data-and-scientific-basics` (16h): NumPy vectorization, pandas data wrangling, Polars, memory layouts.
   5. `17-performance` (10h): profiling with cProfile/py-spy, Cython, Numba, vectorization wins.
-  6. Cross-Link: [`05-ai/machine-learning/`](../05-ai/machine-learning/) and [`05-ai/rag/`](../05-ai/rag/).
+  6. Cross-Link: [`05-ai/machine-learning/`](../../05-ai/machine-learning/README.md) and `05-ai/rag/` (planned).
 
 ### Track D: System Design, Architecture & Senior Engineering
 - **Target Audience**: Staff, Principal, and Lead Software Engineers.
