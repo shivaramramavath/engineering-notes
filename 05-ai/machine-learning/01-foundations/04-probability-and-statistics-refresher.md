@@ -62,7 +62,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md)
 - **Applied Modules:** Naive Bayes & Logistic Regression (`05-classification-models/`), Calibration (`13-postprocessing-toolkit/`), KS Drift Test (`17-saving-serving-and-monitoring/`).
 
 ---
@@ -165,7 +165,7 @@ Even with a 90%-accurate detector, **84.6% of alerts are false positives** becau
 ---
 
 ## 13. Further Reading
-- [CS Fundamentals: Probability & A/B Testing](../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
+- [CS Fundamentals: Probability & A/B Testing](../../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
 - [Seeing Theory: Visual Intro to Probability & Statistics](https://seeing-theory.brown.edu/)
 
 ---

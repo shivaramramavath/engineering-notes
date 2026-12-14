@@ -198,4 +198,4 @@ Suppose Cluster $A = \{0, 1\}$ and Cluster $B = \{5, 6\}$ in 1D. Compute the Sil
 
 ---
 
-**Navigation:** [Prev: 04 — Spectral Clustering](./04-spectral-clustering.md) | [Module Index](./README.md) | [Next: 07 — Dimensionality Reduction](../07-dimensionality-reduction/README.md)
+**Navigation:** [Prev: 04 — Spectral Clustering](./04-spectral-clustering.md) | [Module Index](./README.md) | [Next: 07 — Dimensionality Reduction](../07-dimensionality-reduction-models/README.md)

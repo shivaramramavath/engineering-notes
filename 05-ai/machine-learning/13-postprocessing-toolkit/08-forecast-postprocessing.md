@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01-inverse-transforms](./01-inverse-transforms.md), [05-confidence-and-prediction-intervals](./05-confidence-and-prediction-intervals.md), [12-anomaly-and-time-series](../12-anomaly-and-time-series/README.md) |
+| **Prerequisites** | [01-inverse-transforms](./01-inverse-transforms.md), [05-confidence-and-prediction-intervals](./05-confidence-and-prediction-intervals.md), [12-anomaly-and-time-series](../08-anomaly-detection-models/README.md) |
 | **Time to Read** | 14 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, NumPy `2.4.6`, pandas `3.0.3` |

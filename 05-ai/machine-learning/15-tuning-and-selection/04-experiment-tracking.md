@@ -232,4 +232,4 @@ payload = {
 
 ---
 
-**Navigation:** [Prev: Tuning Priorities per Model Family](./03-tuning-priorities-per-model-family.md) | [Module Index](./README.md) | [Next: Explainability Toolkit](../16-explainability-toolkit/README.md)
+**Navigation:** [Prev: Tuning Priorities per Model Family](./03-tuning-priorities-per-model-family.md) | [Module Index](./README.md) | [Next: Explainability Toolkit](../16-explainability-and-fairness/README.md)

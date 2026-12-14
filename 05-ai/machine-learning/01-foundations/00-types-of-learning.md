@@ -63,7 +63,7 @@ flowchart TD
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md)
 - **Track Mapping:** Supervised (`04-regression-models/`, `05-classification-models/`), Unsupervised (`06-clustering-models/`, `07-dimensionality-reduction-models/`, `08-anomaly-detection-models/`), RL (`12-reinforcement-learning-models/`).
 
 ---
@@ -169,7 +169,7 @@ Consider 4 customer accounts described by `(monthly_spend, support_tickets)`:
 ---
 
 ## 13. Further Reading
-- [CS Fundamentals: Foundations of ML](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+- [CS Fundamentals: Foundations of ML](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 - [scikit-learn User Guide](https://scikit-learn.org/stable/user_guide.html)
 
 ---

@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Track** | `05-ai/machine-learning/` |
 | **Toolkit Module** | `ml_toolkit/postprocess.py` |
-| **Prerequisites** | [03-preprocessing-toolkit](../03-preprocessing-toolkit/README.md), [14-evaluation-and-validation](../14-evaluation-and-validation/README.md) |
+| **Prerequisites** | [03-preprocessing-toolkit](../02-preprocessing-toolkit/README.md), [14-evaluation-and-validation](../14-evaluation-toolkit/README.md) |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6`, pandas `3.0.3` |
 
@@ -54,4 +54,4 @@ All reusable postprocessing helpers live once in [`ml_toolkit/postprocess.py`](.
 
 ---
 
-**Navigation:** [Prev: 12-anomaly-and-time-series](../12-anomaly-and-time-series/README.md) | [ML Index](../README.md) | [Next: 00-predictions-to-outputs](./00-predictions-to-outputs.md)
+**Navigation:** [Prev: 12-anomaly-and-time-series](../08-anomaly-detection-models/README.md) | [ML Index](../README.md) | [Next: 00-predictions-to-outputs](./00-predictions-to-outputs.md)

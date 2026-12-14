@@ -212,4 +212,4 @@ N/A (documentation artifact template; quantitative fields populated from CI eval
 
 ---
 
-**Navigation:** [Prev: 03 Fairness Metrics and Checks](./03-fairness-metrics-and-checks.md) | [Module Index](./README.md) | [Next: Module 17 Persistence & Monitoring](../17-persistence-and-monitoring/README.md)
+**Navigation:** [Prev: 03 Fairness Metrics and Checks](./03-fairness-metrics-and-checks.md) | [Module Index](./README.md) | [Next: Module 17 Persistence & Monitoring](../17-saving-serving-and-monitoring/README.md)

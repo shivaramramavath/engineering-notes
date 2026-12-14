@@ -69,7 +69,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md`](../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md`](../../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
 - **Applied Toolkit:** [`../14-evaluation-toolkit/README.md`](../14-evaluation-toolkit/README.md) and [`../13-postprocessing-toolkit/README.md`](../13-postprocessing-toolkit/README.md) (`select_threshold_for_f1`, `calibrate_classifier`).
 
 ---
@@ -173,7 +173,7 @@ Compare with a **useless all-zero dummy model**: Accuracy = `950 / 1000 = 0.950`
 ---
 
 ## 13. Further Reading
-- [CS Fundamentals: Evaluation Metrics](../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
+- [CS Fundamentals: Evaluation Metrics](../../../07-cs-fundamentals/machine-learning-core/04-evaluation/README.md)
 - [scikit-learn: Metrics and Scoring](https://scikit-learn.org/stable/modules/model_evaluation.html)
 
 ---

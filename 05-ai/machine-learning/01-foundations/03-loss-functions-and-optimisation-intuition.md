@@ -68,7 +68,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md`](../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md`](../../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
 - **Applied Usage:** `loss=` / `solver=` parameters in `04-regression-models/` (`HuberRegressor`, `SGDRegressor`) and `05-classification-models/` (`LogisticRegression`, `SGDClassifier`).
 
 ---
@@ -168,7 +168,7 @@ flowchart LR
 ---
 
 ## 13. Further Reading
-- [CS Fundamentals: Loss Functions & Optimisation](../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
+- [CS Fundamentals: Loss Functions & Optimisation](../../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
 - [Boyd & Vandenberghe — Convex Optimization](https://web.stanford.edu/~boyd/cvxbook/)
 
 ---

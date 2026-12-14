@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [02-probability-calibration](./02-probability-calibration.md), [14-evaluation-and-validation](../14-evaluation-and-validation/README.md) |
+| **Prerequisites** | [02-probability-calibration](./02-probability-calibration.md), [14-evaluation-and-validation](../14-evaluation-toolkit/README.md) |
 | **Time to Read** | 15 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6` |

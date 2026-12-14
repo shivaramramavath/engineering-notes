@@ -5684,8 +5684,222 @@ E:.
 |   |       README.md
 |   |       
 |   +---machine-learning
-|   |       README.md
-|   |       
+|   |   |   CONTRIBUTING.md
+|   |   |   GLOSSARY.md
+|   |   |   INDEX.md
+|   |   |   LICENSE
+|   |   |   ML_BLOCKERS.md
+|   |   |   ML_CONVENTIONS.md
+|   |   |   ML_DECISIONS.md
+|   |   |   ML_FACTS.md
+|   |   |   ML_FINAL_REPORT.md
+|   |   |   ML_PLAN.md
+|   |   |   ML_PROGRESS.md
+|   |   |   ML_SCORES.md
+|   |   |   README.md
+|   |   |   ROADMAP.md
+|   |   |   
+|   |   +---00-setup
+|   |   |       00-what-is-ml-and-the-landscape.md
+|   |   |       01-workflow-and-problem-framing.md
+|   |   |       02-environment-and-project-layout.md
+|   |   |       03-how-to-read-a-model-card.md
+|   |   |       04-toolkit-installation-and-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---01-foundations
+|   |   |       00-types-of-learning.md
+|   |   |       01-bias-variance-tradeoff.md
+|   |   |       02-overfitting-underfitting-regularisation.md
+|   |   |       03-loss-functions-and-optimisation-intuition.md
+|   |   |       04-probability-and-statistics-refresher.md
+|   |   |       05-linear-algebra-and-calculus-refresher.md
+|   |   |       06-evaluation-concepts.md
+|   |   |       07-data-leakage.md
+|   |   |       08-no-free-lunch-and-model-selection.md
+|   |   |       README.md
+|   |   |       
+|   |   +---02-preprocessing-toolkit
+|   |   |       00-config-and-project-conventions.md
+|   |   |       01-loading-and-validating-data.md
+|   |   |       02-splitting-strategies.md
+|   |   |       03-missing-values.md
+|   |   |       04-outliers.md
+|   |   |       05-scaling-and-transforms.md
+|   |   |       06-encoding-categoricals.md
+|   |   |       07-feature-engineering.md
+|   |   |       08-feature-selection.md
+|   |   |       09-imbalanced-data.md
+|   |   |       10-text-preprocessing.md
+|   |   |       11-image-preprocessing.md
+|   |   |       12-time-series-preprocessing.md
+|   |   |       13-building-pipelines-with-columntransformer.md
+|   |   |       14-which-model-needs-which-preprocessing.md
+|   |   |       15-common-preprocessing-mistakes.md
+|   |   |       README.md
+|   |   |       
+|   |   +---03-model-registry
+|   |   |       00-the-model-zoo-registry-and-defaults.md
+|   |   |       01-adding-a-model-to-the-registry.md
+|   |   |       02-model-selection-guide-and-algorithm-chooser.md
+|   |   |       README.md
+|   |   |       
+|   |   +---04-regression-models
+|   |   |       00-linear-regression.md
+|   |   |       01-ridge-lasso-elasticnet.md
+|   |   |       02-polynomial-regression.md
+|   |   |       03-knn-regressor.md
+|   |   |       04-decision-tree-regressor.md
+|   |   |       05-random-forest-regressor.md
+|   |   |       06-gradient-boosting-regressors.md
+|   |   |       07-svr.md
+|   |   |       08-generalised-linear-models.md
+|   |   |       09-quantile-regression.md
+|   |   |       10-gaussian-process-regression-overview.md
+|   |   |       README.md
+|   |   |       
+|   |   +---05-classification-models
+|   |   |       00-logistic-regression.md
+|   |   |       01-knn-classifier.md
+|   |   |       02-naive-bayes.md
+|   |   |       03-svm-classifier.md
+|   |   |       04-decision-tree-classifier.md
+|   |   |       05-random-forest-classifier.md
+|   |   |       06-gradient-boosting-classifiers.md
+|   |   |       07-adaboost.md
+|   |   |       08-voting-and-stacking.md
+|   |   |       09-lda-and-qda.md
+|   |   |       10-mlp-classifier.md
+|   |   |       11-multiclass-and-multilabel-strategies.md
+|   |   |       README.md
+|   |   |       
+|   |   +---06-clustering-models
+|   |   |       00-k-means-and-minibatch.md
+|   |   |       01-hierarchical-clustering.md
+|   |   |       02-dbscan-and-hdbscan.md
+|   |   |       03-gaussian-mixture-models.md
+|   |   |       04-spectral-clustering.md
+|   |   |       05-choosing-the-number-of-clusters.md
+|   |   |       README.md
+|   |   |       
+|   |   +---07-dimensionality-reduction-models
+|   |   |       00-pca.md
+|   |   |       01-kernel-pca-and-svd.md
+|   |   |       02-t-sne.md
+|   |   |       03-umap.md
+|   |   |       04-lda-as-reduction.md
+|   |   |       05-autoencoder-pointer.md
+|   |   |       README.md
+|   |   |       
+|   |   +---08-anomaly-detection-models
+|   |   |       00-isolation-forest.md
+|   |   |       01-local-outlier-factor.md
+|   |   |       02-one-class-svm.md
+|   |   |       03-elliptic-envelope.md
+|   |   |       04-statistical-and-reconstruction-methods.md
+|   |   |       README.md
+|   |   |       
+|   |   +---09-recommenders-and-association
+|   |   |       00-item-and-user-based-collaborative-filtering.md
+|   |   |       01-matrix-factorisation-and-als.md
+|   |   |       02-content-based-filtering.md
+|   |   |       03-association-rules-apriori-fp-growth.md
+|   |   |       README.md
+|   |   |       
+|   |   +---10-time-series-models
+|   |   |       00-naive-and-seasonal-baselines.md
+|   |   |       01-exponential-smoothing.md
+|   |   |       02-arima-and-sarima.md
+|   |   |       03-regression-with-lag-features-and-gradient-boosting.md
+|   |   |       04-forecast-evaluation-and-backtesting.md
+|   |   |       README.md
+|   |   |       
+|   |   +---11-neural-network-models
+|   |   |       00-training-loop-toolkit.md
+|   |   |       01-mlp-for-tabular-data.md
+|   |   |       02-cnn-for-images.md
+|   |   |       03-rnn-lstm-gru-for-sequences.md
+|   |   |       04-transformer-text-classifier-overview.md
+|   |   |       05-transfer-learning-instructions.md
+|   |   |       README.md
+|   |   |       
+|   |   +---12-reinforcement-learning-models
+|   |   |       00-environments-and-gymnasium.md
+|   |   |       01-q-learning.md
+|   |   |       02-dqn.md
+|   |   |       03-policy-gradient-and-ppo.md
+|   |   |       04-evaluating-and-saving-policies.md
+|   |   |       README.md
+|   |   |       
+|   |   +---13-postprocessing-toolkit
+|   |   |       00-predictions-to-outputs.md
+|   |   |       01-inverse-transforms.md
+|   |   |       02-probability-calibration.md
+|   |   |       03-threshold-selection.md
+|   |   |       04-top-k-and-ranking-outputs.md
+|   |   |       05-confidence-and-prediction-intervals.md
+|   |   |       06-cluster-profiling.md
+|   |   |       07-anomaly-score-to-alert.md
+|   |   |       08-forecast-postprocessing.md
+|   |   |       09-output-schemas-for-apis.md
+|   |   |       10-error-analysis.md
+|   |   |       README.md
+|   |   |       
+|   |   +---14-evaluation-toolkit
+|   |   |       00-metrics-by-task.md
+|   |   |       01-baselines-and-sanity-checks.md
+|   |   |       02-cross-validation-recipes.md
+|   |   |       03-learning-and-validation-curves.md
+|   |   |       04-statistical-comparison-of-models.md
+|   |   |       05-evaluation-pitfalls.md
+|   |   |       README.md
+|   |   |       
+|   |   +---15-tuning-and-selection
+|   |   |       00-grid-random-and-optuna-search.md
+|   |   |       01-nested-cross-validation.md
+|   |   |       02-early-stopping.md
+|   |   |       03-tuning-priorities-per-model-family.md
+|   |   |       04-experiment-tracking.md
+|   |   |       README.md
+|   |   |       
+|   |   +---16-explainability-and-fairness
+|   |   |       00-permutation-importance.md
+|   |   |       01-shap.md
+|   |   |       02-pdp-and-ice.md
+|   |   |       03-fairness-metrics-and-checks.md
+|   |   |       04-model-cards-and-documentation.md
+|   |   |       README.md
+|   |   |       
+|   |   +---17-saving-serving-and-monitoring
+|   |   |       00-saving-and-loading-safely.md
+|   |   |       01-onnx-export.md
+|   |   |       02-serving-with-fastapi-pointer.md
+|   |   |       03-batch-scoring.md
+|   |   |       04-drift-monitoring.md
+|   |   |       05-retraining-triggers.md
+|   |   |       README.md
+|   |   |       
+|   |   +---18-workflows
+|   |   |       00-tabular-classification.md
+|   |   |       01-tabular-regression.md
+|   |   |       02-customer-segmentation.md
+|   |   |       03-anomaly-detection.md
+|   |   |       04-demand-forecasting.md
+|   |   |       05-simple-recommender.md
+|   |   |       README.md
+|   |   |       
+|   |   +---19-interview
+|   |   |       00-ml-interview-bank.md
+|   |   |       README.md
+|   |   |       
+|   |   \---20-cheatsheets
+|   |           00-algorithm-chooser-flowchart.md
+|   |           01-data-requirements-matrix.md
+|   |           02-metric-formulas-quick-reference.md
+|   |           03-hyperparameter-quick-tables.md
+|   |           04-common-errors-and-fixes.md
+|   |           README.md
+|   |           
 |   \---_templates
 |           concept-template.md
 |           framework-note-template.md

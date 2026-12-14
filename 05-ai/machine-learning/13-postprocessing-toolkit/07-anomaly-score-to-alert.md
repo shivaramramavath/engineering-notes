@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [12-anomaly-and-time-series](../12-anomaly-and-time-series/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [12-anomaly-and-time-series](../08-anomaly-detection-models/README.md) |
 | **Time to Read** | 14 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6` |

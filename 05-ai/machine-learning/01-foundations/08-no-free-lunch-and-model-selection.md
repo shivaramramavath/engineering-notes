@@ -67,7 +67,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md`](../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md`](../../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md)
 - **Applied Toolkit:** [`../03-model-registry/README.md`](../03-model-registry/README.md) (`get_model`), [`../15-tuning-and-selection/README.md`](../15-tuning-and-selection/README.md) (`grid_tune`, `nested_cv_score`), and [`../20-cheatsheets/README.md`](../20-cheatsheets/README.md) (algorithm chooser).
 
 ---
@@ -169,7 +169,7 @@ flowchart LR
 ---
 
 ## 13. Further Reading
-- [CS Fundamentals: Algorithm Chooser & Supervised Overview](../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md)
+- [CS Fundamentals: Algorithm Chooser & Supervised Overview](../../../07-cs-fundamentals/machine-learning-core/02-supervised-algorithms/README.md)
 - [scikit-learn: Nested vs. Non-Nested Cross-Validation](https://scikit-learn.org/stable/auto_examples/model_selection/plot_nested_cross_validation_iris.html)
 
 ---

@@ -59,7 +59,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md)
 - **Applied Diagnostics:** [`../14-evaluation-toolkit/README.md`](../14-evaluation-toolkit/README.md) (train vs. validation learning curves).
 
 ---
@@ -162,7 +162,7 @@ Notice how the **Balanced** model accepts a tiny `0.11` Bias² to crush Variance
 
 ## 13. Further Reading
 - [Hastie, Tibshirani, Friedman — Elements of Statistical Learning (Ch. 7)](https://hastie.su.domains/ElemStatLearn/)
-- [CS Fundamentals: Bias-Variance](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+- [CS Fundamentals: Bias-Variance](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 
 ---
 

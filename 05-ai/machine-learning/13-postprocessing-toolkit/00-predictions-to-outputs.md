@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [Module Index](./README.md), [03-preprocessing-toolkit](../03-preprocessing-toolkit/README.md) |
+| **Prerequisites** | [Module Index](./README.md), [03-preprocessing-toolkit](../02-preprocessing-toolkit/README.md) |
 | **Time to Read** | 15 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6`, pandas `3.0.3` |

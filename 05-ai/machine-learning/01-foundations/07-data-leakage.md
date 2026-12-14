@@ -61,7 +61,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md`](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md`](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 - **Leak-Free Toolkit Implementation:** [`../02-preprocessing-toolkit/README.md`](../02-preprocessing-toolkit/README.md) (`splits.py`, `preprocess.py`) and [`../03-model-registry/README.md`](../03-model-registry/README.md) (`pipeline.py`).
 
 ---
@@ -158,7 +158,7 @@ Suppose `Train = [10, 20, 30]` (true mean `20`, std `8.16`) and `Test = [100, Na
 
 ## 13. Further Reading
 - [scikit-learn: Common Pitfalls — Data Leakage](https://scikit-learn.org/stable/common_pitfalls.html#data-leakage)
-- [CS Fundamentals: Data Leakage](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+- [CS Fundamentals: Data Leakage](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 
 ---
 

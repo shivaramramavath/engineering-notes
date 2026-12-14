@@ -67,7 +67,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- All baseline estimators and verified defaults are accessed through `get_model(name, **overrides)` in [`ml_toolkit/model_zoo.py`](../03-model-registry/00-registry-and-zoo.md).
+- All baseline estimators and verified defaults are accessed through `get_model(name, **overrides)` in [`ml_toolkit/model_zoo.py`](../03-model-registry/00-the-model-zoo-registry-and-defaults.md).
 - Tune them through `grid_tune` or `random_tune` in [`ml_toolkit/tune.py`](./00-grid-random-and-optuna-search.md) wrapped inside a `Pipeline`.
 
 ---

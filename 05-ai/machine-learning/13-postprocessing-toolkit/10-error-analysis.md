@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [14-evaluation-and-validation](../14-evaluation-and-validation/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [14-evaluation-and-validation](../14-evaluation-toolkit/README.md) |
 | **Time to Read** | 15 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, pandas `3.0.3`, scikit-learn `1.9.1` |
@@ -61,7 +61,7 @@ flowchart LR
 
 ## 4. Interfaces & Abstractions
 - **Toolkit Helpers:** Uses [`top_k_indices`](./04-top-k-and-ranking-outputs.md) and [`profile_clusters`](./06-cluster-profiling.md) (or `pd.DataFrame.groupby`) from [`ml_toolkit/postprocess.py`](./00-predictions-to-outputs.md#2-verified-toolkit-implementation) to rank worst errors and summarize error cohorts.
-- **Evaluation & Explainability Links:** Pairs with [14-evaluation-and-validation](../14-evaluation-and-validation/README.md) and [16-explainability-and-interpretation](../16-explainability-and-interpretation/README.md) (SHAP on worst-$k$ rows).
+- **Evaluation & Explainability Links:** Pairs with [14-evaluation-and-validation](../14-evaluation-toolkit/README.md) and [16-explainability-and-interpretation](../16-explainability-and-fairness/README.md) (SHAP on worst-$k$ rows).
 
 ---
 
@@ -181,8 +181,8 @@ Tackle the 45 missing zip_code errors first (45% of all errors) via better imput
 
 ## 13. Further Reading
 - [Andrew Ng: Machine Learning Yearning (Error Analysis chapters)](https://info.deeplearning.ai/machine-learning-yearning-book)
-- [14-evaluation-and-validation](../14-evaluation-and-validation/README.md)
+- [14-evaluation-and-validation](../14-evaluation-toolkit/README.md)
 
 ---
 
-**Navigation:** [Prev: 09-output-schemas-for-apis](./09-output-schemas-for-apis.md) | [Module Index](./README.md) | [Next: 14-evaluation-and-validation](../14-evaluation-and-validation/README.md)
+**Navigation:** [Prev: 09-output-schemas-for-apis](./09-output-schemas-for-apis.md) | [Module Index](./README.md) | [Next: 14-evaluation-and-validation](../14-evaluation-toolkit/README.md)

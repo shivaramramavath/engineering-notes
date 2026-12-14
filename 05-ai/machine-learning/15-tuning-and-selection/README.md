@@ -34,4 +34,4 @@ After completing this module, you will be able to:
 
 ---
 
-**Navigation:** [Prev: Evaluation Toolkit](../14-evaluation-toolkit/README.md) | [ML Track Index](../README.md) | [Next: Explainability Toolkit](../16-explainability-toolkit/README.md)
+**Navigation:** [Prev: Evaluation Toolkit](../14-evaluation-toolkit/README.md) | [ML Track Index](../README.md) | [Next: Explainability Toolkit](../16-explainability-and-fairness/README.md)

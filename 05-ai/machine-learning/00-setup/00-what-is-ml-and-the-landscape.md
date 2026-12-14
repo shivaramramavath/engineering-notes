@@ -67,7 +67,7 @@ flowchart LR
 ## 4. Interfaces & Abstractions
 - In this track, every model family shares a single scikit-learn-compatible estimator contract (`fit(X, y)`, `predict(X)`, `predict_proba(X)` or `transform(X)`), wrapped once in `ml_toolkit`:
   - Toolkit overview: [04 Toolkit Installation and Overview](./04-toolkit-installation-and-overview.md)
-  - Core theory companion: [`../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md`](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+  - Core theory companion: [`../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md`](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 
 ---
 
@@ -178,7 +178,7 @@ Decision Checklist for a New Problem:
 
 ## 13. Further Reading
 - [scikit-learn: Choosing the Right Estimator](https://scikit-learn.org/stable/machine_learning_map.html)
-- [CS Fundamentals: Machine Learning Core](../../07-cs-fundamentals/machine-learning-core/README.md)
+- [CS Fundamentals: Machine Learning Core](../../../07-cs-fundamentals/machine-learning-core/README.md)
 
 ---
 

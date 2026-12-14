@@ -66,7 +66,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md`](../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md`](../../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md)
 - **Applied Modules:** `Ridge` (`04-regression-models/`), `PCA` / `TruncatedSVD` (`07-dimensionality-reduction-models/`), `MLP` (`11-neural-network-models/`).
 
 ---
@@ -166,7 +166,7 @@ flowchart LR
 
 ## 13. Further Reading
 - [3Blue1Brown: Essence of Linear Algebra](https://www.3blue1brown.com/topics/linear-algebra)
-- [CS Fundamentals: Cheatsheets & Math Refreshers](../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md)
+- [CS Fundamentals: Cheatsheets & Math Refreshers](../../../07-cs-fundamentals/machine-learning-core/11-cheatsheets/README.md)
 
 ---
 

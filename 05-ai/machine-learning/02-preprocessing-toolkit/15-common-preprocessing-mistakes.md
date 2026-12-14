@@ -180,4 +180,4 @@ Fix: Split first with split_train_val_test(), then wrap build_preprocessor("cate
 
 ---
 
-**Navigation:** [Prev: 14 — Which Model Needs Which Preprocessing](./14-which-model-needs-which-preprocessing.md) | [Module Index](./README.md) | [Next: Module 03 — Modeling Toolkit](../03-modeling-toolkit/README.md)
+**Navigation:** [Prev: 14 — Which Model Needs Which Preprocessing](./14-which-model-needs-which-preprocessing.md) | [Module Index](./README.md) | [Next: Module 03 — Modeling Toolkit](../03-model-registry/README.md)

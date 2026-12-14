@@ -90,7 +90,6 @@ flowchart LR
 ```python
 from sklearn.datasets import load_iris
 from ml_toolkit import get_model
-
 X, _ = load_iris(return_X_y=True)
 pca = get_model("pca", n_components=2).fit(X)
 print(pca.explained_variance_ratio_.round(4))

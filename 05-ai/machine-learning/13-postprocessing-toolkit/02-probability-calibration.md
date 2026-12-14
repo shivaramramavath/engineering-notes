@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [06-classification-models](../06-classification-models/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [06-classification-models](../05-classification-models/README.md) |
 | **Time to Read** | 18 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6` |

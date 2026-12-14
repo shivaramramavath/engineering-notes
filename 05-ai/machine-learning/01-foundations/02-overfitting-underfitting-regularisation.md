@@ -64,7 +64,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- **Theory Companion:** [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md)
+- **Theory Companion:** [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md)
 - **Model Cards & Preprocessing:** [`../04-regression-models/README.md`](../04-regression-models/README.md) (`Ridge`, `Lasso`, `ElasticNet`) and [`../02-preprocessing-toolkit/README.md`](../02-preprocessing-toolkit/README.md) (`StandardScaler`).
 
 ---
@@ -169,7 +169,7 @@ Suppose a linear model has two candidate weight vectors achieving nearly identic
 
 ## 13. Further Reading
 - [scikit-learn: Linear Models & Regularisation](https://scikit-learn.org/stable/modules/linear_model.html)
-- [CS Fundamentals: L1/L2 Regularisation](../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
+- [CS Fundamentals: L1/L2 Regularisation](../../../07-cs-fundamentals/machine-learning-core/05-optimisation/README.md)
 
 ---
 

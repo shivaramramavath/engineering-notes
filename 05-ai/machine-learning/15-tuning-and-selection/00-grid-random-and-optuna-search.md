@@ -69,7 +69,7 @@ flowchart LR
 ---
 
 ## 4. Interfaces & Abstractions
-- Canonical tuning helpers live in `ml_toolkit/tune.py` (paired with [`ml_toolkit/model_zoo.py`](../03-model-registry/00-registry-and-zoo.md) and [`ml_toolkit/splits.py`](../14-evaluation-toolkit/02-cross-validation-recipes.md)).
+- Canonical tuning helpers live in `ml_toolkit/tune.py` (paired with [`ml_toolkit/model_zoo.py`](../03-model-registry/00-the-model-zoo-registry-and-defaults.md) and [`ml_toolkit/splits.py`](../14-evaluation-toolkit/02-cross-validation-recipes.md)).
 
 ```python
 # ml_toolkit/tune.py

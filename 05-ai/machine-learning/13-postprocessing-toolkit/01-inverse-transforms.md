@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [03-preprocessing-toolkit](../03-preprocessing-toolkit/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [03-preprocessing-toolkit](../02-preprocessing-toolkit/README.md) |
 | **Time to Read** | 12 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, scikit-learn `1.9.1`, NumPy `2.4.6` |

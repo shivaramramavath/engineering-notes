@@ -22,7 +22,7 @@
 
 ## Prerequisites & Theory Companion
 - [`../00-setup/README.md`](../00-setup/README.md)
-- Deep interview-oriented theory companion: [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md)
+- Deep interview-oriented theory companion: [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md)
 
 ---
 

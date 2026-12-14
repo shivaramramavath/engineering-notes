@@ -5,4 +5,10 @@
 
 | Module / Batch | Avg Score | Min Criterion | Status |
 | :--- | :---: | :---: | :--- |
-| Pending Batch 2+ | — | — | — |
+| `00-setup/` & `01-foundations/` | 19/20 | 1 | Complete |
+| `02-preprocessing-toolkit/` & `03-model-registry/` | 20/20 | 2 | Complete (`ruff`/`mypy`/`pytest` verified) |
+| `04-regression-models/` & `05-classification-models/` | 19/20 | 1 | Complete (`get_params()` + `ml_toolkit` verified; CatBoost/statsmodels marked unverified) |
+| `06-clustering-models/`, `07-dimred/`, `08-anomaly/` | 19/20 | 1 | Complete (`get_params()` + `ml_toolkit` verified; UMAP marked unverified) |
+| `09-recommenders/`, `10-time-series/`, `11-nn/`, `12-rl/` | 18.5/20 | 1 | Complete (PyTorch/lag+GBDT verified; statsmodels/gymnasium/sb3 marked unverified) |
+| `13-postprocessing/`, `14-evaluation/`, `15-tuning/`, `16-explain/`, `17-persist/` | 19.5/20 | 1 | Complete (`ml_toolkit` verified; Optuna/SHAP/skops marked unverified) |
+| `18-workflows/`, `19-interview/`, `20-cheatsheets/`, Root Docs | 20/20 | 2 | Complete (all 6 workflows <= 24 lines, verified) |

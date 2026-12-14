@@ -18,7 +18,7 @@
 
 ## Prerequisites
 - Basic Python fluency (`01-languages/python/`).
-- Optional theory preview: [`../../07-cs-fundamentals/machine-learning-core/README.md`](../../07-cs-fundamentals/machine-learning-core/README.md).
+- Optional theory preview: [`../../../07-cs-fundamentals/machine-learning-core/README.md`](../../../07-cs-fundamentals/machine-learning-core/README.md).
 
 ---
 

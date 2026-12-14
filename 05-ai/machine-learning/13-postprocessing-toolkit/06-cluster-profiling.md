@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [08-unsupervised-clustering](../08-unsupervised-clustering/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [08-unsupervised-clustering](../06-clustering-models/README.md) |
 | **Time to Read** | 12 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, pandas `3.0.3`, scikit-learn `1.9.1` |

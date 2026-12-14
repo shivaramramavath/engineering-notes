@@ -6,7 +6,7 @@
 
 ## Module Overview
 
-Every model card in this module follows [`../_templates/model-card-template.md`](../_templates/model-card-template.md) and [`../ML_CONVENTIONS.md`](../ML_CONVENTIONS.md). All preprocessing pipelines and evaluation helpers live in `ml_toolkit` ([`02-preprocessing-toolkit`](../02-preprocessing-toolkit/README.md), [`03-model-registry`](../03-model-registry/README.md), [`13-postprocessing-toolkit`](../13-postprocessing-toolkit/README.md), [`14-evaluation-toolkit`](../14-evaluation-toolkit/README.md)) so each card focuses on **inductive bias, data requirements, verified defaults, hand-worked math, diagnostics, and failure modes**.
+Every model card in this module follows [`../../_templates/model-card-template.md`](../../_templates/model-card-template.md) and [`../ML_CONVENTIONS.md`](../ML_CONVENTIONS.md). All preprocessing pipelines and evaluation helpers live in `ml_toolkit` ([`02-preprocessing-toolkit`](../02-preprocessing-toolkit/README.md), [`03-model-registry`](../03-model-registry/README.md), [`13-postprocessing-toolkit`](../13-postprocessing-toolkit/README.md), [`14-evaluation-toolkit`](../14-evaluation-toolkit/README.md)) so each card focuses on **inductive bias, data requirements, verified defaults, hand-worked math, diagnostics, and failure modes**.
 
 ### Scratch Baseline Benchmark (`load_diabetes`, `scikit-learn 1.9.1`)
 

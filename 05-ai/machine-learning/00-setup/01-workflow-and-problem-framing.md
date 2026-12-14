@@ -176,7 +176,7 @@ Baseline:          LogisticRegression on 5 summary usage features.
 
 ## 13. Further Reading
 - [Google ML Rules of Thumb](https://developers.google.com/machine-learning/guides/rules-of-ml)
-- [CS Fundamentals: ML Workflow](../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
+- [CS Fundamentals: ML Workflow](../../../07-cs-fundamentals/machine-learning-core/00-foundations/README.md)
 
 ---
 

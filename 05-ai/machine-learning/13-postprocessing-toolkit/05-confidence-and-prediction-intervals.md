@@ -5,7 +5,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [05-regression-models](../05-regression-models/README.md) |
+| **Prerequisites** | [00-predictions-to-outputs](./00-predictions-to-outputs.md), [05-regression-models](../04-regression-models/README.md) |
 | **Time to Read** | 16 minutes |
 | **Status** | Complete |
 | **Version Baseline** | Python `3.14.0`, NumPy `2.4.6`, scikit-learn `1.9.1` |
