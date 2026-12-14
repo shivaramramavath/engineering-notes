@@ -1,0 +1,7 @@
+# AI in Applications Decisions (`AIA_DECISIONS.md`)
+
+| ID | Decision | Rationale | Alternative Considered |
+| :--- | :--- | :--- | :--- |
+| AIA-ADR-001 | Define all 13 shared ports (`LLMClient`, `Embedder`, `VectorStore`, `Retriever`, `Reranker`, `Predictor`, `FeatureExtractor`, `Tool`, `AgentRunner`, `Cache`, `Queue`, `Tracer`, `DocumentStore`) once in `00-foundations/04-shared-interfaces-in-python-and-typescript.md`, reusing `ml_toolkit` and tool-track interfaces. | Eliminates duplicated boilerplate across 50+ pattern and blueprint notes. | Redefining interfaces inside each module. |
+| AIA-ADR-002 | Verify FastAPI (`httpx`), Express (`supertest`), `onnxruntime-node`, `scikit-learn` `Predictor`, and contract tests live in `E:\Learning\AIA-scratch\`, while marking Docker Postgres/pgvector, live Redis/BullMQ/arq, gRPC live servers, and paid LLM APIs `"unverified (requires external service / API key)"`. | Proves HTTP wiring, SSE streams, ONNX inference, and port contracts offline without external containers or paid keys. | Requiring Docker Compose + paid API keys. |
+| AIA-ADR-003 | Cross-link existing sibling tracks (`03-backend/fastapi`, `nestjs`, `nodejs`, `02-frontend/nextjs`, `04-devops/docker`, `06-project-patterns`, `07-cs-fundamentals/system-design-fundamentals`) instead of duplicating web/infra docs. | Keeps `05-ai/ai-in-applications/` focused on AI integration & architecture. | Repeating FastAPI/NestJS/Docker tutorials. |
