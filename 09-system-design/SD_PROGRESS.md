@@ -5,7 +5,7 @@
 - [x] **Phase 1 & 2:** `SD_CONVENTIONS.md`, `SD_FACTS.md`, `SD_DECISIONS.md`, `SD_BLOCKERS.md`, `SD_PLAN.md`, `SD_PROGRESS.md`, `SD_SCORES.md`
 - [x] **Batch 1:** `09-system-design/_templates/*` + `E:\Learning\SD-scratch\` verification suite + `00-foundations/` (11 notes)
 - [x] **Batch 2:** `07-reliability-and-unexpected-traffic/` (24 notes) + YouTube flagship (`09-case-studies-famous-applications/00`–`11`)
-- [ ] **Batch 3:** `01-networking-and-edge/`, `02-data-storage/`, `03-caching/`
+- [x] **Batch 3:** `01-networking-and-edge/`, `02-data-storage/`, `03-caching/`
 - [ ] **Batch 4:** `04-distributed-systems-theory/`, `05-messaging-and-streaming/`, `06-scalability-and-patterns/`, `08-security-and-operations/`
 - [ ] **Batch 5:** `09-case-studies-famous-applications/` (remaining 28 famous apps)
 - [ ] **Batch 6:** `10-classic-design-problems/` (30 classic problems)
