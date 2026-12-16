@@ -6,3 +6,7 @@
 | Batch / Notes | Avg Score | Notes |
 | :--- | :---: | :--- |
 | Phase 1 & 2 | — | Audit, verified facts, cross-track notes, plan |
+| Batch 1 (`07`–`10`) | 19.5 / 20 | Canonical 8-mode taxonomy, Node.js `v24.11.1` stampede/penetration/avalanche demos |
+| Batch 2 (`00`–`04`) | 19.5 / 20 | Hit-ratio math, read/write patterns, write-behind crash demo, TTL jitter, invalidation |
+| Batch 3 (`05`, `06`, `11`, `12`) | 19.5 / 20 | Redis 8 / Valkey 9.2 eviction, Zipf/scan LRU vs LFU, L1+L2+L3, `CLIENT TRACKING`, vnodes |
+| Batch 4 (`13`–`18`, `README`) | 19.5 / 20 | Consistency, RFC 9111/5861, ops, pitfalls, `MultiLevelCache` sketch, 26 Q&As |
