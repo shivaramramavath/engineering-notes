@@ -7,7 +7,7 @@
 - [x] **Batch 2:** `02-java-collections/` (18 notes)
 - [x] **Batch 3:** `04-arrays-and-strings/` (9 notes), `05-hashing/` (7 notes)
 - [x] **Batch 4:** `06-two-pointers-and-sliding-window/` (8 notes), `07-prefix-sums-and-sorting/` (7 notes), `08-binary-search/` (7 notes)
-- [ ] **Batch 5:** `09-linked-lists/` (8 notes), `10-stacks-and-queues/` (8 notes), `11-heaps-and-priority-queues/` (7 notes)
+- [x] **Batch 5:** `09-linked-lists/` (8 notes), `10-stacks-and-queues/` (8 notes), `11-heaps-and-priority-queues/` (7 notes)
 - [ ] **Batch 6:** `12-trees/` (12 notes), `13-tries-and-string-structures/` (8 notes)
 - [ ] **Batch 7:** `14-graphs/` (15 notes), `15-recursion-and-backtracking/` (7 notes)
 - [ ] **Batch 8:** `16-dynamic-programming/` (19 notes)

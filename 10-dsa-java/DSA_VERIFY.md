@@ -9,3 +9,4 @@
 | Batch 2 (`02-java-collections`) | `CollectionsPart1Test`, `Part2VerificationTest`, `CollectionsPart3SnippetsTest`, `CustomCollectionsTest` | All passed (`-Xlint:all`) | 2,000 cases/structure (`seed=42,99`) | `LinkedHashMapLRU` 100k ~13ms; `CircularIntDeque` 200k ~11ms |
 | Batch 3 (`04`, `05`) | `Arrays00Test`–`04Test`, `Note05`–`08Verify`, `Hashing00Test`–`06Test` (81 problems) | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.01–122.72 ms` across max constraints |
 | Batch 4 (`06`, `07`, `08`) | `twopointers/Note00–07Test`, `Verify00–06`, `binarysearch/Note00–06Test` (110 problems) | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.01–69.58 ms` (sorting/intervals up to `469 ms`) |
+| Batch 5 (`09`, `10`, `11`) | Linked Lists (40), Stacks & Queues (40), Heaps & PQ (35) — 115 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.01–259.1 ms` across max constraints |
