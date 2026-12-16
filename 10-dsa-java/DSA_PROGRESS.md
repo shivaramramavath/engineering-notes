@@ -11,6 +11,6 @@
 - [x] **Batch 6:** `12-trees/` (12 notes), `13-tries-and-string-structures/` (8 notes)
 - [x] **Batch 7:** `14-graphs/` (15 notes), `15-recursion-and-backtracking/` (7 notes)
 - [x] **Batch 8:** `16-dynamic-programming/` (19 notes)
-- [ ] **Batch 9:** `17-greedy-and-divide-and-conquer/` (7 notes), `18-bit-manipulation-and-math/` (12 notes)
+- [x] **Batch 9:** `17-greedy-and-divide-and-conquer/` (7 notes), `18-bit-manipulation-and-math/` (12 notes)
 - [ ] **Batch 10:** `19-advanced-data-structures/` (10 notes), `20-design-problems/` (12 notes)
 - [ ] **Batch 11:** `21-java-interview-questions-on-collections-and-dsa/` (5), `22-mock-interviews-and-problem-sets/` (7), `23-quick-revise/` (12), `24-extras/` (7), Root Docs, Lint, `tree.txt`, `DSA_FINAL_REPORT.md`

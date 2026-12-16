@@ -14,3 +14,4 @@
 | Batch 6 (`12`, `13`) | 20 notes | 19.5 / 20 | 100 verified problems (unit + 2,000 stress + timing) |
 | Batch 7 (`14`, `15`) | 22 notes | 19.5 / 20 | 110 verified problems (unit + 2,000 stress + timing) |
 | Batch 8 (`16-dynamic-programming`) | 19 notes | 19.5 / 20 | 95 verified problems (unit + 2,000 stress + timing) |
+| Batch 9 (`17`, `18`) | 19 notes | 19.5 / 20 | 95 verified problems (unit + 2,000 stress + timing) |

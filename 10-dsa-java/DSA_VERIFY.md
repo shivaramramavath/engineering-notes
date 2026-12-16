@@ -13,3 +13,4 @@
 | Batch 6 (`12`, `13`) | Trees (60), Tries & String Structures (40) — 100 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | Verified up to $N=100{,}000$ |
 | Batch 7 (`14`, `15`) | Graphs (75), Recursion & Backtracking (35) — 110 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `1.48–60 ms` across max constraints |
 | Batch 8 (`16-dynamic-programming`) | Dynamic Programming (19 notes, 95 problems) | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.00–112.76 ms` across max constraints |
+| Batch 9 (`17`, `18`) | Greedy & D&C (35), Bit Manipulation & Math (60) — 95 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.00–181.40 ms` across max constraints |
