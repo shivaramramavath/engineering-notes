@@ -8,3 +8,5 @@
 | Phase 1 & 2 | Templates & Harness | — | Compiled `Toolbox.java` on JDK `25.0.1` |
 | Batch 1 (`00`, `01`, `03`) | 21 notes | 19.5 / 20 | Zero warnings, verified benchmarks & 6 complexity problems |
 | Batch 2 (`02-java-collections`) | 18 notes | 19.5 / 20 | `collection-template.md` + custom collections + Java 21+ tags |
+| Batch 3 (`04`, `05`) | 16 notes | 19.5 / 20 | 81 verified problems (unit + 2,000 stress + timing) |
+| Batch 4 (`06`, `07`, `08`) | 22 notes | 19.5 / 20 | 110 verified problems (unit + 2,000 stress + timing) |
