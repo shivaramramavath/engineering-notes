@@ -11,3 +11,4 @@
 | Batch 3 (`04`, `05`) | 16 notes | 19.5 / 20 | 81 verified problems (unit + 2,000 stress + timing) |
 | Batch 4 (`06`, `07`, `08`) | 22 notes | 19.5 / 20 | 110 verified problems (unit + 2,000 stress + timing) |
 | Batch 5 (`09`, `10`, `11`) | 23 notes | 19.5 / 20 | 115 verified problems (unit + 2,000 stress + timing) |
+| Batch 6 (`12`, `13`) | 20 notes | 19.5 / 20 | 100 verified problems (unit + 2,000 stress + timing) |
