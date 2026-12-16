@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [WebSockets & Fanout](../03-building-blocks/README.md), [Wide-Column Stores (ScyllaDB/Cassandra)](../03-building-blocks/README.md), [Kafka & Pub/Sub](../02-distributed-systems/README.md) |
+| **Prerequisites** | [WebSockets & Fanout](../05-messaging-and-streaming/README.md), [Wide-Column Stores (ScyllaDB/Cassandra)](../05-messaging-and-streaming/README.md), [Kafka & Pub/Sub](../04-distributed-systems-theory/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

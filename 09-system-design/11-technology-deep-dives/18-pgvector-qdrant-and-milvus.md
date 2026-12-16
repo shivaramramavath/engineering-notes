@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Data Storage / Vector Search |
 | **Level** | Intermediate |
-| **Prerequisites** | [Data Storage](../02-data-storage/README.md), [PostgreSQL Internals](./05-postgresql-internals.md) |
+| **Prerequisites** | [Data Storage](../02-data-storage/README.md), [PostgreSQL Internals](./04-postgresql-internals-and-scaling.md) |
 | **Time to Read** | 25–35 minutes |
 | **Status** | Complete |
 

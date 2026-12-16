@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Messaging & Streaming |
 | **Level** | Intermediate |
-| **Prerequisites** | [01. Message Queues vs. Event Logs](./01-message-queues-vs-event-logs.md), [02. Apache Kafka Architecture](./02-kafka-architecture-and-internals.md) |
+| **Prerequisites** | [01. Message Queues vs. Event Logs](./01-message-queues-vs-event-logs.md), [02. Apache Kafka Architecture](./04-kafka-internals-partitions-offsets-consumer-groups.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

@@ -107,4 +107,4 @@ Confusing **VOD/Live media plane** (CDN/Origin Shield/LL-HLS) with the **control
 
 ---
 
-**Navigation:** [Prev: Cost and Efficiency](./10-youtube-cost-and-efficiency.md) | [Module Index](./README.md) | [Next: Netflix](./12-netflix.md)
+**Navigation:** [Prev: Cost and Efficiency](./10-youtube-cost-and-efficiency.md) | [Module Index](./README.md) | [Next: Netflix](./12-netflix-streaming-and-open-connect.md)

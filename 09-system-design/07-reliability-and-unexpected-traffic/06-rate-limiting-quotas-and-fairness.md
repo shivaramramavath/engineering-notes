@@ -74,7 +74,7 @@ Choose and configure the right algorithm for the traffic shape:
 ---
 
 ## 5. Worked Simulation / Numbers & Behaviour Under Traffic Spikes
-Exact simulation output from [`E:\Learning\SD-scratch\sim_results.json`](file:///E:/Learning/SD-scratch/sim_results.json) (`burst_t0`, `simulation, illustrative` — steady refill rate `10 req/s`, bucket capacity `50`, sudden burst of `50` requests arriving simultaneously at `t=0`):
+Exact simulation output from `E:\Learning\SD-scratch\sim_results.json` (`burst_t0`, `simulation, illustrative` — steady refill rate `10 req/s`, bucket capacity `50`, sudden burst of `50` requests arriving simultaneously at `t=0`):
 
 | Algorithm | Requests Accepted / Drained at `t=0` | Behaviour |
 | :--- | :---: | :--- |

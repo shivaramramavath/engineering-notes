@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Classic Design Problem |
 | **Level** | Intermediate / Advanced |
-| **Prerequisites** | [Caching & Hot Keys](../06-scalability-and-patterns/README.md), [Kafka & Fan-Out](../03-messaging-and-streaming/README.md), [Unique ID Generator (Snowflake)](./02-unique-id-generator-snowflake-uuidv7.md) |
+| **Prerequisites** | [Caching & Hot Keys](../06-scalability-and-patterns/README.md), [Kafka & Fan-Out](../05-messaging-and-streaming/README.md), [Unique ID Generator (Snowflake)](./02-unique-id-generator-snowflake-uuidv7.md) |
 | **Time to Read** | 30–35 minutes |
 | **Status** | Complete |
 

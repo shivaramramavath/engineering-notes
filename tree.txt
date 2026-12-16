@@ -7899,6 +7899,335 @@ E:.
 |           pattern-template.md
 |           principle-template.md
 |           
++---09-system-design
+|   |   CONTRIBUTING.md
+|   |   GLOSSARY.md
+|   |   INDEX.md
+|   |   LICENSE
+|   |   README.md
+|   |   ROADMAP.md
+|   |   SD_BLOCKERS.md
+|   |   SD_CONVENTIONS.md
+|   |   SD_DECISIONS.md
+|   |   SD_FACTS.md
+|   |   SD_FINAL_REPORT.md
+|   |   SD_PLAN.md
+|   |   SD_PROGRESS.md
+|   |   SD_SCORES.md
+|   |   
+|   +---00-foundations
+|   |       00-what-is-system-design-and-the-three-layers.md
+|   |       01-the-answering-framework.md
+|   |       02-functional-vs-non-functional-requirements.md
+|   |       03-back-of-the-envelope-estimation.md
+|   |       04-numbers-every-engineer-should-know.md
+|   |       05-latency-throughput-bandwidth-and-littles-law.md
+|   |       06-availability-reliability-durability-and-nines.md
+|   |       07-slo-sli-sla-and-error-budgets.md
+|   |       08-monolith-vs-modular-monolith-vs-microservices.md
+|   |       09-client-server-and-n-tier-architecture.md
+|   |       10-how-to-read-and-draw-architecture-diagrams.md
+|   |       README.md
+|   |       
+|   +---01-networking-and-edge
+|   |       00-the-request-lifecycle-end-to-end.md
+|   |       01-dns-and-geo-routing.md
+|   |       02-tcp-tls-http1-http2-http3-quic.md
+|   |       03-cdn-in-depth.md
+|   |       04-anycast-and-global-load-balancing.md
+|   |       05-load-balancers.md
+|   |       06-reverse-proxies-and-api-gateways.md
+|   |       07-service-mesh-and-sidecars.md
+|   |       08-websockets-sse-and-long-polling.md
+|   |       09-rpc-rest-graphql-and-grpc.md
+|   |       10-api-design-pagination-versioning-idempotency.md
+|   |       README.md
+|   |       
+|   +---02-data-storage
+|   |       00-relational-databases-and-when-they-win.md
+|   |       01-document-databases.md
+|   |       02-key-value-stores.md
+|   |       03-wide-column-stores.md
+|   |       04-graph-databases.md
+|   |       05-time-series-databases.md
+|   |       06-search-engines-and-inverted-indexes.md
+|   |       07-vector-databases.md
+|   |       08-olap-and-columnar-stores.md
+|   |       09-object-storage-and-blobs.md
+|   |       10-file-and-block-storage.md
+|   |       11-choosing-a-database.md
+|   |       12-data-modeling-for-scale.md
+|   |       13-indexing-strategies.md
+|   |       14-transactions-and-isolation.md
+|   |       15-database-internals.md
+|   |       README.md
+|   |       
+|   +---03-caching
+|   |       00-why-and-where-to-cache.md
+|   |       01-cache-patterns.md
+|   |       02-eviction-policies.md
+|   |       03-invalidation-strategies.md
+|   |       04-cache-stampede-and-thundering-herd.md
+|   |       05-hot-keys-and-hot-partitions.md
+|   |       06-cache-consistency-and-versioned-keys.md
+|   |       07-distributed-caches-and-consistent-hashing.md
+|   |       08-caching-pitfalls.md
+|   |       README.md
+|   |       
+|   +---04-distributed-systems-theory
+|   |       00-fallacies-of-distributed-computing.md
+|   |       01-time-clocks-and-ordering.md
+|   |       02-cap-and-pacelc-theorems.md
+|   |       03-consistency-models.md
+|   |       04-consensus-and-replication.md
+|   |       05-leader-election-and-split-brain.md
+|   |       06-distributed-locking-and-leases.md
+|   |       07-distributed-transactions-2pc-3pc.md
+|   |       08-saga-pattern-and-compensating-actions.md
+|   |       09-idempotency-and-exactly-once-myth.md
+|   |       10-outbox-and-cdc-patterns.md
+|   |       11-eventual-consistency-and-crdts.md
+|   |       12-gossip-protocols-and-failure-detectors.md
+|   |       13-consistent-hashing-and-rendezvous-hashing.md
+|   |       14-merkle-trees-and-anti-entropy.md
+|   |       15-quorums-sloppy-quorums-and-read-repair.md
+|   |       16-byzantine-fault-tolerance-overview.md
+|   |       README.md
+|   |       
+|   +---05-messaging-and-streaming
+|   |       00-async-messaging-and-decoupling.md
+|   |       01-message-queues-vs-event-logs.md
+|   |       02-pub-sub-and-fanout-patterns.md
+|   |       03-delivery-guarantees-and-deduplication.md
+|   |       04-kafka-internals-partitions-offsets-consumer-groups.md
+|   |       05-backpressure-and-consumer-lag.md
+|   |       06-dead-letter-queues-and-poison-pills.md
+|   |       07-ordering-guarantees-and-partition-keys.md
+|   |       08-stream-processing-windows-watermarks.md
+|   |       09-event-sourcing-and-cqrs.md
+|   |       10-change-data-capture-debezium.md
+|   |       11-batch-vs-microbatch-vs-streaming.md
+|   |       12-long-running-workflows-temporal.md
+|   |       13-priority-queues-and-delayed-jobs.md
+|   |       README.md
+|   |       
+|   +---06-scalability-and-patterns
+|   |       00-vertical-vs-horizontal-scaling.md
+|   |       01-stateless-vs-stateful-services.md
+|   |       02-auto-scaling-hpa-vpa-keda-and-cold-starts.md
+|   |       03-read-write-splitting-and-cqrs.md
+|   |       04-sharding-and-partitioning-patterns.md
+|   |       05-scatter-gather-and-fanout.md
+|   |       06-strangler-fig-and-legacy-migration.md
+|   |       07-sidecar-ambassador-adapter.md
+|   |       08-bff-backend-for-frontend.md
+|   |       09-api-composition-and-aggregation.md
+|   |       10-multi-tenancy-and-noisy-neighbor-isolation.md
+|   |       11-cell-based-architecture-and-shuffle-sharding.md
+|   |       12-multi-region-active-active-vs-active-passive.md
+|   |       13-geo-routing-and-data-residency.md
+|   |       14-edge-compute-and-serverless-at-scale.md
+|   |       15-feature-flags-canary-and-blue-green.md
+|   |       16-zero-downtime-schema-migrations.md
+|   |       17-cost-aware-architecture-and-finops.md
+|   |       README.md
+|   |       
+|   +---07-reliability-and-unexpected-traffic
+|   |       00-anatomy-of-a-traffic-spike.md
+|   |       01-detecting-spikes-early.md
+|   |       02-layers-that-absorb-traffic.md
+|   |       03-request-coalescing-and-single-flight.md
+|   |       04-load-shedding-and-admission-control.md
+|   |       05-priority-and-criticality-based-shedding.md
+|   |       06-rate-limiting-quotas-and-fairness.md
+|   |       07-virtual-waiting-rooms-and-queueing-users.md
+|   |       08-backpressure-end-to-end.md
+|   |       09-queue-based-load-leveling.md
+|   |       10-autoscaling.md
+|   |       11-capacity-planning-and-headroom.md
+|   |       12-graceful-degradation.md
+|   |       13-circuit-breakers-bulkheads-and-timeouts.md
+|   |       14-retries-backoff-jitter-and-retry-budgets.md
+|   |       15-cascading-failures-and-how-they-start.md
+|   |       16-protecting-databases-under-load.md
+|   |       17-ddos-mitigation-layers.md
+|   |       18-multi-region-failover-and-traffic-shifting.md
+|   |       19-chaos-engineering-and-resilience-testing.md
+|   |       20-incident-response-and-postmortems.md
+|   |       21-cost-of-handling-peaks.md
+|   |       22-a-checklist-for-spike-readiness.md
+|   |       23-spike-playbooks.md
+|   |       README.md
+|   |       
+|   +---08-security-and-operations
+|   |       00-authentication-and-authorization-at-scale.md
+|   |       01-zero-trust-and-mtls.md
+|   |       02-secrets-management-and-key-rotation.md
+|   |       03-encryption-at-rest-and-in-transit.md
+|   |       04-audit-logging-and-compliance.md
+|   |       05-observability-metrics-logs-traces.md
+|   |       06-distributed-tracing-and-context-propagation.md
+|   |       07-slis-slos-slas-and-error-budgets.md
+|   |       08-alerting-runbooks-and-incident-management.md
+|   |       09-deployment-strategies-and-rollbacks.md
+|   |       README.md
+|   |       
+|   +---09-case-studies-famous-applications
+|   |       00-youtube-requirements-and-estimation.md
+|   |       01-youtube-upload-and-resumable-ingestion.md
+|   |       02-youtube-transcoding-pipeline.md
+|   |       03-youtube-storage-tiering-and-metadata.md
+|   |       04-youtube-delivery-with-cdn-and-adaptive-bitrate.md
+|   |       05-youtube-view-counts-likes-and-comments-at-scale.md
+|   |       06-youtube-search-and-recommendations-architecture.md
+|   |       07-youtube-live-streaming-and-premieres.md
+|   |       08-youtube-handling-viral-videos-and-unexpected-traffic.md
+|   |       09-youtube-reliability-and-global-routing.md
+|   |       10-youtube-cost-and-efficiency.md
+|   |       11-youtube-what-we-can-and-cannot-know.md
+|   |       12-netflix-streaming-and-open-connect.md
+|   |       13-instagram-and-facebook-feed.md
+|   |       14-twitter-x-timeline-and-celebrity-fanout.md
+|   |       15-whatsapp-and-telegram-messaging.md
+|   |       16-uber-and-ola-dispatch-and-geospatial.md
+|   |       17-airbnb-and-booking-inventory-search.md
+|   |       18-amazon-and-prime-day-flash-traffic.md
+|   |       19-google-search-crawling-indexing-ranking.md
+|   |       20-google-docs-and-notion-collaboration.md
+|   |       21-dropbox-and-google-drive-sync.md
+|   |       22-spotify-audio-streaming-and-playlists.md
+|   |       23-zoom-and-google-meet-webrtc-sfu.md
+|   |       24-slack-and-discord-real-time-channels.md
+|   |       25-stripe-and-payment-ledgers.md
+|   |       26-ticketmaster-bookmyshow-irctc-waiting-rooms.md
+|   |       27-hotstar-live-cricket-millions-concurrent.md
+|   |       28-flipkart-big-billion-days-flash-sale.md
+|   |       29-tiktok-short-video-feed-and-ranking.md
+|   |       30-twitch-live-ingest-chat-and-drops.md
+|   |       31-google-maps-routing-and-live-traffic.md
+|   |       32-gmail-and-large-scale-email.md
+|   |       33-reddit-trees-votes-and-caching.md
+|   |       34-linkedin-feed-graph-and-kafka.md
+|   |       35-pinterest-visual-discovery-and-sharding.md
+|   |       36-tinder-swipe-matching-and-geo-shards.md
+|   |       37-doordash-swiggy-zomato-delivery-logistics.md
+|   |       38-chatgpt-llm-serving-and-rag-at-scale.md
+|   |       39-cloudflare-anycast-edge-and-ddos-mitigation.md
+|   |       README.md
+|   |       
+|   +---10-classic-design-problems
+|   |       00-url-shortener-and-link-analytics.md
+|   |       01-rate-limiter-distributed.md
+|   |       02-unique-id-generator-snowflake-uuidv7.md
+|   |       03-key-value-store-distributed.md
+|   |       04-notification-system-multi-channel.md
+|   |       05-news-feed-and-timeline.md
+|   |       06-chat-and-presence-system.md
+|   |       07-web-crawler-and-politeness.md
+|   |       08-search-autocomplete-and-typeahead.md
+|   |       09-distributed-job-scheduler-and-cron.md
+|   |       10-metrics-monitoring-and-alerting-tsdb.md
+|   |       11-distributed-log-aggregation-system.md
+|   |       12-file-storage-sync-and-deduplication.md
+|   |       13-video-streaming-and-transcoding-platform.md
+|   |       14-live-streaming-and-low-latency-chat.md
+|   |       15-ride-hailing-dispatch-and-eta.md
+|   |       16-food-delivery-and-courier-matching.md
+|   |       17-hotel-and-flight-booking-inventory.md
+|   |       18-ticket-booking-flash-sale-waiting-room.md
+|   |       19-ecommerce-cart-checkout-and-inventory.md
+|   |       20-payment-gateway-and-double-entry-ledger.md
+|   |       21-collaborative-document-editor.md
+|   |       22-leaderboard-and-real-time-gaming-rank.md
+|   |       23-top-k-heavy-hitters-trending-topics.md
+|   |       24-proximity-service-and-geofencing.md
+|   |       25-ad-click-aggregation-and-fraud-detection.md
+|   |       26-feature-flag-and-experimentation-platform.md
+|   |       27-webhook-delivery-and-retry-system.md
+|   |       28-distributed-cache-service.md
+|   |       29-multi-tenant-rag-and-llm-gateway.md
+|   |       README.md
+|   |       
+|   +---11-technology-deep-dives
+|   |       00-nginx-and-envoy.md
+|   |       01-haproxy-and-l4-load-balancing.md
+|   |       02-redis-and-valkey.md
+|   |       03-memcached.md
+|   |       04-postgresql-internals-and-scaling.md
+|   |       05-mysql-innodb-and-vitess.md
+|   |       06-apache-kafka.md
+|   |       07-rabbitmq-and-nats.md
+|   |       08-apache-cassandra-and-scylladb.md
+|   |       09-elasticsearch-and-opensearch.md
+|   |       10-clickhouse.md
+|   |       11-s3-and-minio-object-storage.md
+|   |       12-etcd-and-zookeeper.md
+|   |       13-apache-flink.md
+|   |       14-temporal-workflow-engine.md
+|   |       15-prometheus-and-opentelemetry.md
+|   |       16-kubernetes-scheduling-and-autoscaling.md
+|   |       17-cloudflare-workers-and-edge-kv.md
+|   |       18-pgvector-qdrant-and-milvus.md
+|   |       19-vllm-and-triton-inference-serving.md
+|   |       README.md
+|   |       
+|   +---12-low-level-design
+|   |       00-lld-methodology-and-solid-review.md
+|   |       01-parking-lot-system.md
+|   |       02-elevator-control-system.md
+|   |       03-vending-machine-state-pattern.md
+|   |       04-rate-limiter-in-process.md
+|   |       05-lru-and-lfu-cache-implementation.md
+|   |       06-splitwise-expense-sharing.md
+|   |       07-chess-or-tic-tac-toe-game-engine.md
+|   |       08-movie-ticket-booking-concurrency.md
+|   |       09-pub-sub-message-broker-in-memory.md
+|   |       10-task-scheduler-and-thread-pool.md
+|   |       11-logger-and-log-appender-framework.md
+|   |       12-library-management-system.md
+|   |       13-hotel-management-and-room-booking.md
+|   |       14-car-rental-system.md
+|   |       15-ride-sharing-lld-matching-and-trips.md
+|   |       16-food-delivery-lld-orders-and-couriers.md
+|   |       17-snake-and-ladder-or-monopoly.md
+|   |       18-unix-file-search-specification-pattern.md
+|   |       19-circuit-breaker-and-retry-policy-lld.md
+|   |       README.md
+|   |       
+|   +---13-interview
+|   |       00-how-system-design-interviews-are-evaluated.md
+|   |       01-the-45-minute-framework.md
+|   |       02-requirements-clarification-checklist.md
+|   |       03-back-of-the-envelope-estimation-drills.md
+|   |       04-common-follow-up-curveballs-bank.md
+|   |       05-unexpected-traffic-interview-questions.md
+|   |       06-senior-vs-staff-tradeoff-signals.md
+|   |       07-mock-interview-walkthrough-1-url-shortener-and-spike.md
+|   |       08-mock-interview-walkthrough-2-live-video-and-chat.md
+|   |       09-anti-patterns-that-fail-interviews.md
+|   |       README.md
+|   |       
+|   +---14-cheatsheets
+|   |       00-numbers-every-engineer-should-know.md
+|   |       01-capacity-estimation-formulas.md
+|   |       02-database-selection-decision-tree.md
+|   |       03-caching-and-invalidation-cheatsheet.md
+|   |       04-distributed-systems-and-consistency-cheatsheet.md
+|   |       05-messaging-and-streaming-cheatsheet.md
+|   |       06-rate-limiting-and-resilience-cheatsheet.md
+|   |       07-unexpected-traffic-and-incident-cheatsheet.md
+|   |       08-networking-and-protocols-cheatsheet.md
+|   |       09-lld-patterns-and-concurrency-cheatsheet.md
+|   |       README.md
+|   |       
+|   \---_templates
+|           case-study-template.md
+|           component-template.md
+|           concept-template.md
+|           lld-template.md
+|           pattern-template.md
+|           problem-template.md
+|           
 \---prompts
         learning-repository-optimization-prompt.txt
         markdown-learning-reference-note-prompt.txt

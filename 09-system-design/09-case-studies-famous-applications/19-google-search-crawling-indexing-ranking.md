@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Distributed Indexing & MapReduce](../02-distributed-systems/README.md), [Caching & Load Shedding](../03-building-blocks/README.md) |
+| **Prerequisites** | [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Distributed Indexing & MapReduce](../04-distributed-systems-theory/README.md), [Caching & Load Shedding](../02-data-storage/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

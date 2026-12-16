@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [WebSockets & Real-Time](../03-building-blocks/README.md), [Consistency Models](../02-distributed-systems/README.md), [Idempotency](../../06-project-patterns/README.md) |
+| **Prerequisites** | [WebSockets & Real-Time](../02-data-storage/README.md), [Consistency Models](../04-distributed-systems-theory/README.md), [Idempotency](../../06-project-patterns/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

@@ -75,7 +75,7 @@ sequenceDiagram
 ---
 
 ## 5. Worked Simulation / Numbers & Behaviour Under Traffic Spikes
-Exact simulation output from [`E:\Learning\SD-scratch\sim_results.json`](file:///E:/Learning/SD-scratch/sim_results.json) (`thundering_herd`, `simulation, illustrative` — `1,000` concurrent requests arriving when a hot key expires, `50 ms` DB CPU cost per call):
+Exact simulation output from `E:\Learning\SD-scratch\sim_results.json` (`thundering_herd`, `simulation, illustrative` — `1,000` concurrent requests arriving when a hot key expires, `50 ms` DB CPU cost per call):
 
 | Strategy | Origin DB Calls | Total Origin CPU Cost | Speedup / Reduction |
 | :--- | :---: | :---: | :---: |

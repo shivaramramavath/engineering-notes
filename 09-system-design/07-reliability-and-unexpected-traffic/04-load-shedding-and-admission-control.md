@@ -75,7 +75,7 @@ flowchart LR
 ---
 
 ## 5. Worked Simulation / Numbers & Behaviour Under Traffic Spikes
-Exact simulation output from [`E:\Learning\SD-scratch\sim_results.json`](file:///E:/Learning/SD-scratch/sim_results.json) (`queue_spike`, `simulation, illustrative` — server capacity `100 req/s`, `5x` spike of `500 req/s` for `10 s` followed by `50 req/s` for `5 s`, bounded `max_queue = 200`):
+Exact simulation output from `E:\Learning\SD-scratch\sim_results.json` (`queue_spike`, `simulation, illustrative` — server capacity `100 req/s`, `5x` spike of `500 req/s` for `10 s` followed by `50 req/s` for `5 s`, bounded `max_queue = 200`):
 
 | Metric (over 15s window) | Unbounded Queue (No Shedding) | Bounded Queue + Load Shedding (`max_q=200`) |
 | :--- | :---: | :---: |

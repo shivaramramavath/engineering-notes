@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [Idempotency & Outbox Pattern](../../06-project-patterns/README.md), [ACID Transactions & Sharding](../02-distributed-systems/README.md), [Rate Limiting & Circuit Breakers](../03-building-blocks/README.md) |
+| **Prerequisites** | [Idempotency & Outbox Pattern](../../06-project-patterns/README.md), [ACID Transactions & Sharding](../04-distributed-systems-theory/README.md), [Rate Limiting & Circuit Breakers](../02-data-storage/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [WebRTC, UDP & SFU/MCU](../03-building-blocks/README.md), [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Backpressure & Load Shedding](../03-building-blocks/README.md) |
+| **Prerequisites** | [WebRTC, UDP & SFU/MCU](../01-networking-and-edge/README.md), [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Backpressure & Load Shedding](../01-networking-and-edge/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

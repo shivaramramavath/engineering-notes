@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Compute / AI & ML Inference |
 | **Level** | Advanced |
-| **Prerequisites** | [Load Balancing & Gateways](../01-networking-and-protocols/README.md), [Kubernetes Scheduling & Autoscaling](./16-kubernetes-scheduling-and-autoscaling.md) |
+| **Prerequisites** | [Load Balancing & Gateways](../01-networking-and-edge/README.md), [Kubernetes Scheduling & Autoscaling](./16-kubernetes-scheduling-and-autoscaling.md) |
 | **Time to Read** | 25–35 minutes |
 | **Status** | Complete |
 

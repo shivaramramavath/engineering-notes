@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Networking |
 | **Level** | Intermediate |
-| **Prerequisites** | [Load Balancing & Proxies](../01-networking-and-edge/02-load-balancing-and-proxies.md), [DNS, Anycast & Geo-Routing](../01-networking-and-edge/01-dns-anycast-and-geo-routing.md) |
+| **Prerequisites** | [Load Balancing & Proxies](../01-networking-and-edge/05-load-balancers.md), [DNS, Anycast & Geo-Routing](../01-networking-and-edge/04-anycast-and-global-load-balancing.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

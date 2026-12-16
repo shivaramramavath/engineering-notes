@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Edge Compute / Distributed Storage |
 | **Level** | Intermediate |
-| **Prerequisites** | [Networking & Protocols](../01-networking-and-protocols/README.md), [Caching & CDNs](../03-caching-and-cdns/README.md) |
+| **Prerequisites** | [Networking & Protocols](../01-networking-and-edge/README.md), [Caching & CDNs](../03-caching/README.md) |
 | **Time to Read** | 25–35 minutes |
 | **Status** | Complete |
 

@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [CDNs & Edge Caching](../03-building-blocks/README.md), [HTTP Range Requests & BBR](../01-foundations/README.md), [NoSQL & Caching](../03-building-blocks/README.md) |
+| **Prerequisites** | [CDNs & Edge Caching](../03-caching/README.md), [HTTP Range Requests & BBR](../00-foundations/README.md), [NoSQL & Caching](../03-caching/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 

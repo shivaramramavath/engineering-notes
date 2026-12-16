@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Classic Design Problem |
 | **Level** | Advanced |
-| **Prerequisites** | [Real-Time & WebSockets](../05-networking-and-edge/README.md), [Kafka & Messaging](../03-messaging-and-streaming/README.md), [Unique ID Generator](./02-unique-id-generator-snowflake-uuidv7.md) |
+| **Prerequisites** | [Real-Time & WebSockets](../01-networking-and-edge/README.md), [Kafka & Messaging](../05-messaging-and-streaming/README.md), [Unique ID Generator](./02-unique-id-generator-snowflake-uuidv7.md) |
 | **Time to Read** | 30–35 minutes |
 | **Status** | Complete |
 

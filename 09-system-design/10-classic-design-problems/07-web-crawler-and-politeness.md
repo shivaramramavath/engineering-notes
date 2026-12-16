@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Classic Design Problem |
 | **Level** | Intermediate / Advanced |
-| **Prerequisites** | [Bloom Filters & Hashing](../06-scalability-and-patterns/README.md), [Distributed Queues](../03-messaging-and-streaming/README.md), [DNS & Networking](../05-networking-and-edge/README.md) |
+| **Prerequisites** | [Bloom Filters & Hashing](../06-scalability-and-patterns/README.md), [Distributed Queues](../05-messaging-and-streaming/README.md), [DNS & Networking](../01-networking-and-edge/README.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

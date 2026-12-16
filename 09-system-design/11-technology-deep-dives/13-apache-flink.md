@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Stream Processing / Compute |
 | **Level** | Advanced |
-| **Prerequisites** | [Distributed Systems Theory](../04-distributed-systems-theory/README.md), [Kafka & Event Streaming](./04-kafka-and-event-streaming.md) |
+| **Prerequisites** | [Distributed Systems Theory](../04-distributed-systems-theory/README.md), [Kafka & Event Streaming](./06-apache-kafka.md) |
 | **Time to Read** | 25–35 minutes |
 | **Status** | Complete |
 

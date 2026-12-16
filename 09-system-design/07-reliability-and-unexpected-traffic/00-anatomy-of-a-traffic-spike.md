@@ -95,7 +95,7 @@ The nine canonical spike archetypes behave differently across the request lifecy
 ---
 
 ## 5. Worked Simulation / Numbers & Behaviour Under Traffic Spikes
-Using the baseline capacity math from [`E:\Learning\SD-scratch\sim_results.json`](file:///E:/Learning/SD-scratch/sim_results.json) (`10M` DAU, `20` requests/user/day):
+Using the baseline capacity math from `E:\Learning\SD-scratch\sim_results.json` (`10M` DAU, `20` requests/user/day):
 - **Steady-State Average:** `(10,000,000 * 20) / 86,400 s = 2,314.8 QPS`
 - **Normal Diurnal Peak (`3x`):** `6,944.4 QPS`
 - **Unexpected Spike (`10x`):** `23,148.1 QPS`

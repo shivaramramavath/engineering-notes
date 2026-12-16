@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Networking |
 | **Level** | Intermediate |
-| **Prerequisites** | [Load Balancing & Proxies](../01-networking-and-edge/02-load-balancing-and-proxies.md), [HTTP/2, HTTP/3 & gRPC](../01-networking-and-edge/03-http2-http3-grpc.md) |
+| **Prerequisites** | [Load Balancing & Proxies](../01-networking-and-edge/05-load-balancers.md), [HTTP/2, HTTP/3 & gRPC](../01-networking-and-edge/02-tcp-tls-http1-http2-http3-quic.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

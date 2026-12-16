@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Classic Design Problem |
 | **Level** | Intermediate / Advanced |
-| **Prerequisites** | [Message Queues & Kafka](../03-messaging-and-streaming/README.md), [Rate Limiting & Circuit Breakers](../06-scalability-and-patterns/README.md), [Idempotency & Retries](../../06-project-patterns/README.md) |
+| **Prerequisites** | [Message Queues & Kafka](../05-messaging-and-streaming/README.md), [Rate Limiting & Circuit Breakers](../06-scalability-and-patterns/README.md), [Idempotency & Retries](../../06-project-patterns/README.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

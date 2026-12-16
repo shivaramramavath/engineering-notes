@@ -1,0 +1,370 @@
+# System Design Track Index (`INDEX.md`)
+
+> Complete catalog of all **15 modules (`00`–`14`)**, **256 notes**, **6 authoring templates**, and root guides in `09-system-design/`.
+
+---
+
+## Root Guides & Templates
+
+- **Root Documentation:** [Track Home (`README.md`)](./README.md) · [Learning Roadmap (`ROADMAP.md`)](./ROADMAP.md) · [Glossary (`GLOSSARY.md`)](./GLOSSARY.md) · [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
+- **Authoring Templates (`_templates/`):** [Concept](./_templates/concept-template.md) · [Component](./_templates/component-template.md) · [Pattern](./_templates/pattern-template.md) · [Problem](./_templates/problem-template.md) · [Case Study](./_templates/case-study-template.md) · [LLD](./_templates/lld-template.md)
+
+**Module Quick Jump:**
+[`00` Foundations](#00-foundations-11-notes) · [`01` Networking & Edge](#01-networking--edge-11-notes) · [`02` Data Storage](#02-data-storage-16-notes) · [`03` Caching](#03-caching-9-notes) · [`04` Distributed Systems](#04-distributed-systems-theory-17-notes) · [`05` Messaging & Streaming](#05-messaging--streaming-14-notes) · [`06` Scalability & Patterns](#06-scalability--patterns-18-notes) · [`07` Reliability & Unexpected Traffic](#07-reliability--unexpected-traffic-24-notes) · [`08` Security & Operations](#08-security--operations-10-notes) · [`09` Case Studies](#09-case-studies-famous-applications-40-notes) · [`10` Classic Problems](#10-classic-design-problems-30-notes) · [`11` Technology Deep Dives](#11-technology-deep-dives-20-notes) · [`12` Low-Level Design](#12-low-level-design-20-notes) · [`13` Interview Prep](#13-interview-preparation-10-notes) · [`14` Cheatsheets](#14-cheatsheets-10-notes)
+
+---
+
+## `00` Foundations (11 Notes)
+> Module guide: [`00-foundations/README.md`](./00-foundations/README.md)
+
+- `00` [What Is System Design & the Three Layers](./00-foundations/00-what-is-system-design-and-the-three-layers.md)
+- `01` [The Answering Framework](./00-foundations/01-the-answering-framework.md)
+- `02` [Functional vs. Non-Functional Requirements](./00-foundations/02-functional-vs-non-functional-requirements.md)
+- `03` [Back-of-the-Envelope Estimation](./00-foundations/03-back-of-the-envelope-estimation.md)
+- `04` [Numbers Every Engineer Should Know](./00-foundations/04-numbers-every-engineer-should-know.md)
+- `05` [Latency, Throughput, Bandwidth & Little's Law](./00-foundations/05-latency-throughput-bandwidth-and-littles-law.md)
+- `06` [Availability, Reliability, Durability & Nines](./00-foundations/06-availability-reliability-durability-and-nines.md)
+- `07` [SLO, SLI, SLA & Error Budgets](./00-foundations/07-slo-sli-sla-and-error-budgets.md)
+- `08` [Monolith vs. Modular Monolith vs. Microservices](./00-foundations/08-monolith-vs-modular-monolith-vs-microservices.md)
+- `09` [Client-Server & N-Tier Architecture](./00-foundations/09-client-server-and-n-tier-architecture.md)
+- `10` [How to Read & Draw Architecture Diagrams](./00-foundations/10-how-to-read-and-draw-architecture-diagrams.md)
+
+---
+
+## `01` Networking & Edge (11 Notes)
+> Module guide: [`01-networking-and-edge/README.md`](./01-networking-and-edge/README.md)
+
+- `00` [The Request Lifecycle End-to-End](./01-networking-and-edge/00-the-request-lifecycle-end-to-end.md)
+- `01` [DNS & Geo-Routing](./01-networking-and-edge/01-dns-and-geo-routing.md)
+- `02` [TCP, TLS, HTTP/1, HTTP/2, HTTP/3 & QUIC](./01-networking-and-edge/02-tcp-tls-http1-http2-http3-quic.md)
+- `03` [CDN in Depth](./01-networking-and-edge/03-cdn-in-depth.md)
+- `04` [Anycast & Global Load Balancing](./01-networking-and-edge/04-anycast-and-global-load-balancing.md)
+- `05` [Load Balancers](./01-networking-and-edge/05-load-balancers.md)
+- `06` [Reverse Proxies & API Gateways](./01-networking-and-edge/06-reverse-proxies-and-api-gateways.md)
+- `07` [Service Mesh & Sidecars](./01-networking-and-edge/07-service-mesh-and-sidecars.md)
+- `08` [WebSockets, SSE & Long Polling](./01-networking-and-edge/08-websockets-sse-and-long-polling.md)
+- `09` [RPC, REST, GraphQL & gRPC](./01-networking-and-edge/09-rpc-rest-graphql-and-grpc.md)
+- `10` [API Design: Pagination, Versioning & Idempotency](./01-networking-and-edge/10-api-design-pagination-versioning-idempotency.md)
+
+---
+
+## `02` Data Storage (16 Notes)
+> Module guide: [`02-data-storage/README.md`](./02-data-storage/README.md)
+
+- `00` [Relational Databases & When They Win](./02-data-storage/00-relational-databases-and-when-they-win.md)
+- `01` [Document Databases](./02-data-storage/01-document-databases.md)
+- `02` [Key-Value Stores](./02-data-storage/02-key-value-stores.md)
+- `03` [Wide-Column Stores](./02-data-storage/03-wide-column-stores.md)
+- `04` [Graph Databases](./02-data-storage/04-graph-databases.md)
+- `05` [Time-Series Databases](./02-data-storage/05-time-series-databases.md)
+- `06` [Search Engines & Inverted Indexes](./02-data-storage/06-search-engines-and-inverted-indexes.md)
+- `07` [Vector Databases](./02-data-storage/07-vector-databases.md)
+- `08` [OLAP & Columnar Stores](./02-data-storage/08-olap-and-columnar-stores.md)
+- `09` [Object Storage & Blobs](./02-data-storage/09-object-storage-and-blobs.md)
+- `10` [File & Block Storage](./02-data-storage/10-file-and-block-storage.md)
+- `11` [Choosing a Database](./02-data-storage/11-choosing-a-database.md)
+- `12` [Data Modeling for Scale](./02-data-storage/12-data-modeling-for-scale.md)
+- `13` [Indexing Strategies](./02-data-storage/13-indexing-strategies.md)
+- `14` [Transactions & Isolation](./02-data-storage/14-transactions-and-isolation.md)
+- `15` [Database Internals](./02-data-storage/15-database-internals.md)
+
+---
+
+## `03` Caching (9 Notes)
+> Module guide: [`03-caching/README.md`](./03-caching/README.md)
+
+- `00` [Why & Where to Cache](./03-caching/00-why-and-where-to-cache.md)
+- `01` [Cache Patterns](./03-caching/01-cache-patterns.md)
+- `02` [Eviction Policies](./03-caching/02-eviction-policies.md)
+- `03` [Invalidation Strategies](./03-caching/03-invalidation-strategies.md)
+- `04` [Cache Stampede & Thundering Herd](./03-caching/04-cache-stampede-and-thundering-herd.md)
+- `05` [Hot Keys & Hot Partitions](./03-caching/05-hot-keys-and-hot-partitions.md)
+- `06` [Cache Consistency & Versioned Keys](./03-caching/06-cache-consistency-and-versioned-keys.md)
+- `07` [Distributed Caches & Consistent Hashing](./03-caching/07-distributed-caches-and-consistent-hashing.md)
+- `08` [Caching Pitfalls](./03-caching/08-caching-pitfalls.md)
+
+---
+
+## `04` Distributed Systems Theory (17 Notes)
+> Module guide: [`04-distributed-systems-theory/README.md`](./04-distributed-systems-theory/README.md)
+
+- `00` [Fallacies of Distributed Computing](./04-distributed-systems-theory/00-fallacies-of-distributed-computing.md)
+- `01` [Time, Clocks & Ordering](./04-distributed-systems-theory/01-time-clocks-and-ordering.md)
+- `02` [CAP & PACELC Theorems](./04-distributed-systems-theory/02-cap-and-pacelc-theorems.md)
+- `03` [Consistency Models](./04-distributed-systems-theory/03-consistency-models.md)
+- `04` [Consensus & Replication](./04-distributed-systems-theory/04-consensus-and-replication.md)
+- `05` [Leader Election & Split-Brain](./04-distributed-systems-theory/05-leader-election-and-split-brain.md)
+- `06` [Distributed Locking & Leases](./04-distributed-systems-theory/06-distributed-locking-and-leases.md)
+- `07` [Distributed Transactions (2PC / 3PC)](./04-distributed-systems-theory/07-distributed-transactions-2pc-3pc.md)
+- `08` [Saga Pattern & Compensating Actions](./04-distributed-systems-theory/08-saga-pattern-and-compensating-actions.md)
+- `09` [Idempotency & the Exactly-Once Myth](./04-distributed-systems-theory/09-idempotency-and-exactly-once-myth.md)
+- `10` [Outbox & CDC Patterns](./04-distributed-systems-theory/10-outbox-and-cdc-patterns.md)
+- `11` [Eventual Consistency & CRDTs](./04-distributed-systems-theory/11-eventual-consistency-and-crdts.md)
+- `12` [Gossip Protocols & Failure Detectors](./04-distributed-systems-theory/12-gossip-protocols-and-failure-detectors.md)
+- `13` [Consistent Hashing & Rendezvous Hashing](./04-distributed-systems-theory/13-consistent-hashing-and-rendezvous-hashing.md)
+- `14` [Merkle Trees & Anti-Entropy](./04-distributed-systems-theory/14-merkle-trees-and-anti-entropy.md)
+- `15` [Quorums, Sloppy Quorums & Read Repair](./04-distributed-systems-theory/15-quorums-sloppy-quorums-and-read-repair.md)
+- `16` [Byzantine Fault Tolerance Overview](./04-distributed-systems-theory/16-byzantine-fault-tolerance-overview.md)
+
+---
+
+## `05` Messaging & Streaming (14 Notes)
+> Module guide: [`05-messaging-and-streaming/README.md`](./05-messaging-and-streaming/README.md)
+
+- `00` [Async Messaging & Decoupling](./05-messaging-and-streaming/00-async-messaging-and-decoupling.md)
+- `01` [Message Queues vs. Event Logs](./05-messaging-and-streaming/01-message-queues-vs-event-logs.md)
+- `02` [Pub/Sub & Fanout Patterns](./05-messaging-and-streaming/02-pub-sub-and-fanout-patterns.md)
+- `03` [Delivery Guarantees & Deduplication](./05-messaging-and-streaming/03-delivery-guarantees-and-deduplication.md)
+- `04` [Kafka Internals: Partitions, Offsets & Consumer Groups](./05-messaging-and-streaming/04-kafka-internals-partitions-offsets-consumer-groups.md)
+- `05` [Backpressure & Consumer Lag](./05-messaging-and-streaming/05-backpressure-and-consumer-lag.md)
+- `06` [Dead Letter Queues & Poison Pills](./05-messaging-and-streaming/06-dead-letter-queues-and-poison-pills.md)
+- `07` [Ordering Guarantees & Partition Keys](./05-messaging-and-streaming/07-ordering-guarantees-and-partition-keys.md)
+- `08` [Stream Processing: Windows & Watermarks](./05-messaging-and-streaming/08-stream-processing-windows-watermarks.md)
+- `09` [Event Sourcing & CQRS](./05-messaging-and-streaming/09-event-sourcing-and-cqrs.md)
+- `10` [Change Data Capture (Debezium)](./05-messaging-and-streaming/10-change-data-capture-debezium.md)
+- `11` [Batch vs. Microbatch vs. Streaming](./05-messaging-and-streaming/11-batch-vs-microbatch-vs-streaming.md)
+- `12` [Long-Running Workflows (Temporal)](./05-messaging-and-streaming/12-long-running-workflows-temporal.md)
+- `13` [Priority Queues & Delayed Jobs](./05-messaging-and-streaming/13-priority-queues-and-delayed-jobs.md)
+
+---
+
+## `06` Scalability & Patterns (18 Notes)
+> Module guide: [`06-scalability-and-patterns/README.md`](./06-scalability-and-patterns/README.md)
+
+- `00` [Vertical vs. Horizontal Scaling](./06-scalability-and-patterns/00-vertical-vs-horizontal-scaling.md)
+- `01` [Stateless vs. Stateful Services](./06-scalability-and-patterns/01-stateless-vs-stateful-services.md)
+- `02` [Auto-Scaling: HPA, VPA, KEDA & Cold Starts](./06-scalability-and-patterns/02-auto-scaling-hpa-vpa-keda-and-cold-starts.md)
+- `03` [Read-Write Splitting & CQRS](./06-scalability-and-patterns/03-read-write-splitting-and-cqrs.md)
+- `04` [Sharding & Partitioning Patterns](./06-scalability-and-patterns/04-sharding-and-partitioning-patterns.md)
+- `05` [Scatter-Gather & Fanout](./06-scalability-and-patterns/05-scatter-gather-and-fanout.md)
+- `06` [Strangler Fig & Legacy Migration](./06-scalability-and-patterns/06-strangler-fig-and-legacy-migration.md)
+- `07` [Sidecar, Ambassador & Adapter](./06-scalability-and-patterns/07-sidecar-ambassador-adapter.md)
+- `08` [BFF (Backend for Frontend)](./06-scalability-and-patterns/08-bff-backend-for-frontend.md)
+- `09` [API Composition & Aggregation](./06-scalability-and-patterns/09-api-composition-and-aggregation.md)
+- `10` [Multi-Tenancy & Noisy Neighbor Isolation](./06-scalability-and-patterns/10-multi-tenancy-and-noisy-neighbor-isolation.md)
+- `11` [Cell-Based Architecture & Shuffle Sharding](./06-scalability-and-patterns/11-cell-based-architecture-and-shuffle-sharding.md)
+- `12` [Multi-Region: Active-Active vs. Active-Passive](./06-scalability-and-patterns/12-multi-region-active-active-vs-active-passive.md)
+- `13` [Geo-Routing & Data Residency](./06-scalability-and-patterns/13-geo-routing-and-data-residency.md)
+- `14` [Edge Compute & Serverless at Scale](./06-scalability-and-patterns/14-edge-compute-and-serverless-at-scale.md)
+- `15` [Feature Flags, Canary & Blue-Green](./06-scalability-and-patterns/15-feature-flags-canary-and-blue-green.md)
+- `16` [Zero-Downtime Schema Migrations](./06-scalability-and-patterns/16-zero-downtime-schema-migrations.md)
+- `17` [Cost-Aware Architecture & FinOps](./06-scalability-and-patterns/17-cost-aware-architecture-and-finops.md)
+
+---
+
+## `07` Reliability & Unexpected Traffic (24 Notes)
+> Flagship spike & simulation module — guide: [`07-reliability-and-unexpected-traffic/README.md`](./07-reliability-and-unexpected-traffic/README.md)
+
+- `00` [Anatomy of a Traffic Spike](./07-reliability-and-unexpected-traffic/00-anatomy-of-a-traffic-spike.md)
+- `01` [Detecting Spikes Early](./07-reliability-and-unexpected-traffic/01-detecting-spikes-early.md)
+- `02` [Layers That Absorb Traffic](./07-reliability-and-unexpected-traffic/02-layers-that-absorb-traffic.md)
+- `03` [Request Coalescing & Single-Flight](./07-reliability-and-unexpected-traffic/03-request-coalescing-and-single-flight.md)
+- `04` [Load Shedding & Admission Control](./07-reliability-and-unexpected-traffic/04-load-shedding-and-admission-control.md)
+- `05` [Priority & Criticality-Based Shedding](./07-reliability-and-unexpected-traffic/05-priority-and-criticality-based-shedding.md)
+- `06` [Rate Limiting, Quotas & Fairness](./07-reliability-and-unexpected-traffic/06-rate-limiting-quotas-and-fairness.md)
+- `07` [Virtual Waiting Rooms & Queueing Users](./07-reliability-and-unexpected-traffic/07-virtual-waiting-rooms-and-queueing-users.md)
+- `08` [Backpressure End-to-End](./07-reliability-and-unexpected-traffic/08-backpressure-end-to-end.md)
+- `09` [Queue-Based Load Leveling](./07-reliability-and-unexpected-traffic/09-queue-based-load-leveling.md)
+- `10` [Autoscaling](./07-reliability-and-unexpected-traffic/10-autoscaling.md)
+- `11` [Capacity Planning & Headroom](./07-reliability-and-unexpected-traffic/11-capacity-planning-and-headroom.md)
+- `12` [Graceful Degradation](./07-reliability-and-unexpected-traffic/12-graceful-degradation.md)
+- `13` [Circuit Breakers, Bulkheads & Timeouts](./07-reliability-and-unexpected-traffic/13-circuit-breakers-bulkheads-and-timeouts.md)
+- `14` [Retries, Backoff, Jitter & Retry Budgets](./07-reliability-and-unexpected-traffic/14-retries-backoff-jitter-and-retry-budgets.md)
+- `15` [Cascading Failures & How They Start](./07-reliability-and-unexpected-traffic/15-cascading-failures-and-how-they-start.md)
+- `16` [Protecting Databases Under Load](./07-reliability-and-unexpected-traffic/16-protecting-databases-under-load.md)
+- `17` [DDoS Mitigation Layers](./07-reliability-and-unexpected-traffic/17-ddos-mitigation-layers.md)
+- `18` [Multi-Region Failover & Traffic Shifting](./07-reliability-and-unexpected-traffic/18-multi-region-failover-and-traffic-shifting.md)
+- `19` [Chaos Engineering & Resilience Testing](./07-reliability-and-unexpected-traffic/19-chaos-engineering-and-resilience-testing.md)
+- `20` [Incident Response & Postmortems](./07-reliability-and-unexpected-traffic/20-incident-response-and-postmortems.md)
+- `21` [Cost of Handling Peaks](./07-reliability-and-unexpected-traffic/21-cost-of-handling-peaks.md)
+- `22` [A Checklist for Spike Readiness](./07-reliability-and-unexpected-traffic/22-a-checklist-for-spike-readiness.md)
+- `23` [Spike Playbooks](./07-reliability-and-unexpected-traffic/23-spike-playbooks.md)
+
+---
+
+## `08` Security & Operations (10 Notes)
+> Module guide: [`08-security-and-operations/README.md`](./08-security-and-operations/README.md)
+
+- `00` [Authentication & Authorization at Scale](./08-security-and-operations/00-authentication-and-authorization-at-scale.md)
+- `01` [Zero Trust & mTLS](./08-security-and-operations/01-zero-trust-and-mtls.md)
+- `02` [Secrets Management & Key Rotation](./08-security-and-operations/02-secrets-management-and-key-rotation.md)
+- `03` [Encryption at Rest & in Transit](./08-security-and-operations/03-encryption-at-rest-and-in-transit.md)
+- `04` [Audit Logging & Compliance](./08-security-and-operations/04-audit-logging-and-compliance.md)
+- `05` [Observability: Metrics, Logs & Traces](./08-security-and-operations/05-observability-metrics-logs-traces.md)
+- `06` [Distributed Tracing & Context Propagation](./08-security-and-operations/06-distributed-tracing-and-context-propagation.md)
+- `07` [SLIs, SLOs, SLAs & Error Budgets](./08-security-and-operations/07-slis-slos-slas-and-error-budgets.md)
+- `08` [Alerting, Runbooks & Incident Management](./08-security-and-operations/08-alerting-runbooks-and-incident-management.md)
+- `09` [Deployment Strategies & Rollbacks](./08-security-and-operations/09-deployment-strategies-and-rollbacks.md)
+
+---
+
+## `09` Case Studies: Famous Applications (40 Notes)
+> Module guide: [`09-case-studies-famous-applications/README.md`](./09-case-studies-famous-applications/README.md)
+
+### YouTube Flagship (`00`–`11`)
+- `00` [YouTube: Requirements & Estimation](./09-case-studies-famous-applications/00-youtube-requirements-and-estimation.md)
+- `01` [YouTube: Upload & Resumable Ingestion](./09-case-studies-famous-applications/01-youtube-upload-and-resumable-ingestion.md)
+- `02` [YouTube: Transcoding Pipeline](./09-case-studies-famous-applications/02-youtube-transcoding-pipeline.md)
+- `03` [YouTube: Storage Tiering & Metadata](./09-case-studies-famous-applications/03-youtube-storage-tiering-and-metadata.md)
+- `04` [YouTube: Delivery with CDN & ABR](./09-case-studies-famous-applications/04-youtube-delivery-with-cdn-and-adaptive-bitrate.md)
+- `05` [YouTube: View Counts, Likes & Comments at Scale](./09-case-studies-famous-applications/05-youtube-view-counts-likes-and-comments-at-scale.md)
+- `06` [YouTube: Search & Recommendations Architecture](./09-case-studies-famous-applications/06-youtube-search-and-recommendations-architecture.md)
+- `07` [YouTube: Live Streaming & Premieres](./09-case-studies-famous-applications/07-youtube-live-streaming-and-premieres.md)
+- `08` [YouTube: Handling Viral Videos & Unexpected Traffic](./09-case-studies-famous-applications/08-youtube-handling-viral-videos-and-unexpected-traffic.md)
+- `09` [YouTube: Reliability & Global Routing](./09-case-studies-famous-applications/09-youtube-reliability-and-global-routing.md)
+- `10` [YouTube: Cost & Efficiency](./09-case-studies-famous-applications/10-youtube-cost-and-efficiency.md)
+- `11` [YouTube: What We Can and Cannot Know](./09-case-studies-famous-applications/11-youtube-what-we-can-and-cannot-know.md)
+
+### Global Applications (`12`–`39`)
+- `12` [Netflix: Streaming & Open Connect](./09-case-studies-famous-applications/12-netflix-streaming-and-open-connect.md)
+- `13` [Instagram & Facebook Feed](./09-case-studies-famous-applications/13-instagram-and-facebook-feed.md)
+- `14` [X (Twitter): Timeline & Celebrity Fanout](./09-case-studies-famous-applications/14-twitter-x-timeline-and-celebrity-fanout.md)
+- `15` [WhatsApp & Telegram Messaging](./09-case-studies-famous-applications/15-whatsapp-and-telegram-messaging.md)
+- `16` [Uber & Ola: Dispatch & Geospatial](./09-case-studies-famous-applications/16-uber-and-ola-dispatch-and-geospatial.md)
+- `17` [Airbnb & Booking: Inventory Search](./09-case-studies-famous-applications/17-airbnb-and-booking-inventory-search.md)
+- `18` [Amazon & Prime Day Flash Traffic](./09-case-studies-famous-applications/18-amazon-and-prime-day-flash-traffic.md)
+- `19` [Google Search: Crawling, Indexing & Ranking](./09-case-studies-famous-applications/19-google-search-crawling-indexing-ranking.md)
+- `20` [Google Docs & Notion Collaboration](./09-case-studies-famous-applications/20-google-docs-and-notion-collaboration.md)
+- `21` [Dropbox & Google Drive Sync](./09-case-studies-famous-applications/21-dropbox-and-google-drive-sync.md)
+- `22` [Spotify: Audio Streaming & Playlists](./09-case-studies-famous-applications/22-spotify-audio-streaming-and-playlists.md)
+- `23` [Zoom & Google Meet: WebRTC SFU](./09-case-studies-famous-applications/23-zoom-and-google-meet-webrtc-sfu.md)
+- `24` [Slack & Discord: Real-Time Channels](./09-case-studies-famous-applications/24-slack-and-discord-real-time-channels.md)
+- `25` [Stripe & Payment Ledgers](./09-case-studies-famous-applications/25-stripe-and-payment-ledgers.md)
+- `26` [Ticketmaster, BookMyShow & IRCTC Waiting Rooms](./09-case-studies-famous-applications/26-ticketmaster-bookmyshow-irctc-waiting-rooms.md)
+- `27` [Hotstar: Live Cricket for Millions Concurrent](./09-case-studies-famous-applications/27-hotstar-live-cricket-millions-concurrent.md)
+- `28` [Flipkart Big Billion Days Flash Sale](./09-case-studies-famous-applications/28-flipkart-big-billion-days-flash-sale.md)
+- `29` [TikTok: Short Video Feed & Ranking](./09-case-studies-famous-applications/29-tiktok-short-video-feed-and-ranking.md)
+- `30` [Twitch: Live Ingest, Chat & Drops](./09-case-studies-famous-applications/30-twitch-live-ingest-chat-and-drops.md)
+- `31` [Google Maps: Routing & Live Traffic](./09-case-studies-famous-applications/31-google-maps-routing-and-live-traffic.md)
+- `32` [Gmail & Large-Scale Email](./09-case-studies-famous-applications/32-gmail-and-large-scale-email.md)
+- `33` [Reddit: Trees, Votes & Caching](./09-case-studies-famous-applications/33-reddit-trees-votes-and-caching.md)
+- `34` [LinkedIn: Feed, Graph & Kafka](./09-case-studies-famous-applications/34-linkedin-feed-graph-and-kafka.md)
+- `35` [Pinterest: Visual Discovery & Sharding](./09-case-studies-famous-applications/35-pinterest-visual-discovery-and-sharding.md)
+- `36` [Tinder: Swipe Matching & Geo Shards](./09-case-studies-famous-applications/36-tinder-swipe-matching-and-geo-shards.md)
+- `37` [DoorDash, Swiggy & Zomato: Delivery Logistics](./09-case-studies-famous-applications/37-doordash-swiggy-zomato-delivery-logistics.md)
+- `38` [ChatGPT: LLM Serving & RAG at Scale](./09-case-studies-famous-applications/38-chatgpt-llm-serving-and-rag-at-scale.md)
+- `39` [Cloudflare: Anycast Edge & DDoS Mitigation](./09-case-studies-famous-applications/39-cloudflare-anycast-edge-and-ddos-mitigation.md)
+
+---
+
+## `10` Classic Design Problems (30 Notes)
+> Module guide: [`10-classic-design-problems/README.md`](./10-classic-design-problems/README.md)
+
+- `00` [URL Shortener & Link Analytics](./10-classic-design-problems/00-url-shortener-and-link-analytics.md)
+- `01` [Distributed Rate Limiter](./10-classic-design-problems/01-rate-limiter-distributed.md)
+- `02` [Unique ID Generator (Snowflake / UUIDv7)](./10-classic-design-problems/02-unique-id-generator-snowflake-uuidv7.md)
+- `03` [Distributed Key-Value Store](./10-classic-design-problems/03-key-value-store-distributed.md)
+- `04` [Multi-Channel Notification System](./10-classic-design-problems/04-notification-system-multi-channel.md)
+- `05` [News Feed & Timeline](./10-classic-design-problems/05-news-feed-and-timeline.md)
+- `06` [Chat & Presence System](./10-classic-design-problems/06-chat-and-presence-system.md)
+- `07` [Web Crawler & Politeness](./10-classic-design-problems/07-web-crawler-and-politeness.md)
+- `08` [Search Autocomplete & Typeahead](./10-classic-design-problems/08-search-autocomplete-and-typeahead.md)
+- `09` [Distributed Job Scheduler & Cron](./10-classic-design-problems/09-distributed-job-scheduler-and-cron.md)
+- `10` [Metrics, Monitoring & Alerting TSDB](./10-classic-design-problems/10-metrics-monitoring-and-alerting-tsdb.md)
+- `11` [Distributed Log Aggregation System](./10-classic-design-problems/11-distributed-log-aggregation-system.md)
+- `12` [File Storage, Sync & Deduplication](./10-classic-design-problems/12-file-storage-sync-and-deduplication.md)
+- `13` [Video Streaming & Transcoding Platform](./10-classic-design-problems/13-video-streaming-and-transcoding-platform.md)
+- `14` [Live Streaming & Low-Latency Chat](./10-classic-design-problems/14-live-streaming-and-low-latency-chat.md)
+- `15` [Ride-Hailing Dispatch & ETA](./10-classic-design-problems/15-ride-hailing-dispatch-and-eta.md)
+- `16` [Food Delivery & Courier Matching](./10-classic-design-problems/16-food-delivery-and-courier-matching.md)
+- `17` [Hotel & Flight Booking Inventory](./10-classic-design-problems/17-hotel-and-flight-booking-inventory.md)
+- `18` [Ticket Booking Flash Sale & Waiting Room](./10-classic-design-problems/18-ticket-booking-flash-sale-waiting-room.md)
+- `19` [E-Commerce Cart, Checkout & Inventory](./10-classic-design-problems/19-ecommerce-cart-checkout-and-inventory.md)
+- `20` [Payment Gateway & Double-Entry Ledger](./10-classic-design-problems/20-payment-gateway-and-double-entry-ledger.md)
+- `21` [Collaborative Document Editor](./10-classic-design-problems/21-collaborative-document-editor.md)
+- `22` [Leaderboard & Real-Time Gaming Rank](./10-classic-design-problems/22-leaderboard-and-real-time-gaming-rank.md)
+- `23` [Top-K Heavy Hitters & Trending Topics](./10-classic-design-problems/23-top-k-heavy-hitters-trending-topics.md)
+- `24` [Proximity Service & Geofencing](./10-classic-design-problems/24-proximity-service-and-geofencing.md)
+- `25` [Ad Click Aggregation & Fraud Detection](./10-classic-design-problems/25-ad-click-aggregation-and-fraud-detection.md)
+- `26` [Feature Flag & Experimentation Platform](./10-classic-design-problems/26-feature-flag-and-experimentation-platform.md)
+- `27` [Webhook Delivery & Retry System](./10-classic-design-problems/27-webhook-delivery-and-retry-system.md)
+- `28` [Distributed Cache Service](./10-classic-design-problems/28-distributed-cache-service.md)
+- `29` [Multi-Tenant RAG & LLM Gateway](./10-classic-design-problems/29-multi-tenant-rag-and-llm-gateway.md)
+
+---
+
+## `11` Technology Deep Dives (20 Notes)
+> Module guide: [`11-technology-deep-dives/README.md`](./11-technology-deep-dives/README.md)
+
+- `00` [Nginx & Envoy](./11-technology-deep-dives/00-nginx-and-envoy.md)
+- `01` [HAProxy & L4 Load Balancing](./11-technology-deep-dives/01-haproxy-and-l4-load-balancing.md)
+- `02` [Redis & Valkey](./11-technology-deep-dives/02-redis-and-valkey.md)
+- `03` [Memcached](./11-technology-deep-dives/03-memcached.md)
+- `04` [PostgreSQL Internals & Scaling](./11-technology-deep-dives/04-postgresql-internals-and-scaling.md)
+- `05` [MySQL InnoDB & Vitess](./11-technology-deep-dives/05-mysql-innodb-and-vitess.md)
+- `06` [Apache Kafka](./11-technology-deep-dives/06-apache-kafka.md)
+- `07` [RabbitMQ & NATS](./11-technology-deep-dives/07-rabbitmq-and-nats.md)
+- `08` [Apache Cassandra & ScyllaDB](./11-technology-deep-dives/08-apache-cassandra-and-scylladb.md)
+- `09` [Elasticsearch & OpenSearch](./11-technology-deep-dives/09-elasticsearch-and-opensearch.md)
+- `10` [ClickHouse](./11-technology-deep-dives/10-clickhouse.md)
+- `11` [S3 & MinIO Object Storage](./11-technology-deep-dives/11-s3-and-minio-object-storage.md)
+- `12` [etcd & ZooKeeper](./11-technology-deep-dives/12-etcd-and-zookeeper.md)
+- `13` [Apache Flink](./11-technology-deep-dives/13-apache-flink.md)
+- `14` [Temporal Workflow Engine](./11-technology-deep-dives/14-temporal-workflow-engine.md)
+- `15` [Prometheus & OpenTelemetry](./11-technology-deep-dives/15-prometheus-and-opentelemetry.md)
+- `16` [Kubernetes Scheduling & Autoscaling](./11-technology-deep-dives/16-kubernetes-scheduling-and-autoscaling.md)
+- `17` [Cloudflare Workers & Edge KV](./11-technology-deep-dives/17-cloudflare-workers-and-edge-kv.md)
+- `18` [pgvector, Qdrant & Milvus](./11-technology-deep-dives/18-pgvector-qdrant-and-milvus.md)
+- `19` [vLLM & Triton Inference Serving](./11-technology-deep-dives/19-vllm-and-triton-inference-serving.md)
+
+---
+
+## `12` Low-Level Design (20 Notes)
+> Module guide: [`12-low-level-design/README.md`](./12-low-level-design/README.md)
+
+- `00` [LLD Methodology & SOLID Review](./12-low-level-design/00-lld-methodology-and-solid-review.md)
+- `01` [Parking Lot System](./12-low-level-design/01-parking-lot-system.md)
+- `02` [Elevator Control System](./12-low-level-design/02-elevator-control-system.md)
+- `03` [Vending Machine (State Pattern)](./12-low-level-design/03-vending-machine-state-pattern.md)
+- `04` [In-Process Rate Limiter](./12-low-level-design/04-rate-limiter-in-process.md)
+- `05` [LRU & LFU Cache Implementation](./12-low-level-design/05-lru-and-lfu-cache-implementation.md)
+- `06` [Splitwise Expense Sharing](./12-low-level-design/06-splitwise-expense-sharing.md)
+- `07` [Chess or Tic-Tac-Toe Game Engine](./12-low-level-design/07-chess-or-tic-tac-toe-game-engine.md)
+- `08` [Movie Ticket Booking Concurrency](./12-low-level-design/08-movie-ticket-booking-concurrency.md)
+- `09` [In-Memory Pub/Sub Message Broker](./12-low-level-design/09-pub-sub-message-broker-in-memory.md)
+- `10` [Task Scheduler & Thread Pool](./12-low-level-design/10-task-scheduler-and-thread-pool.md)
+- `11` [Logger & Log Appender Framework](./12-low-level-design/11-logger-and-log-appender-framework.md)
+- `12` [Library Management System](./12-low-level-design/12-library-management-system.md)
+- `13` [Hotel Management & Room Booking](./12-low-level-design/13-hotel-management-and-room-booking.md)
+- `14` [Car Rental System](./12-low-level-design/14-car-rental-system.md)
+- `15` [Ride-Sharing LLD: Matching & Trips](./12-low-level-design/15-ride-sharing-lld-matching-and-trips.md)
+- `16` [Food Delivery LLD: Orders & Couriers](./12-low-level-design/16-food-delivery-lld-orders-and-couriers.md)
+- `17` [Snake & Ladder or Monopoly](./12-low-level-design/17-snake-and-ladder-or-monopoly.md)
+- `18` [Unix File Search (Specification Pattern)](./12-low-level-design/18-unix-file-search-specification-pattern.md)
+- `19` [Circuit Breaker & Retry Policy LLD](./12-low-level-design/19-circuit-breaker-and-retry-policy-lld.md)
+
+---
+
+## `13` Interview Preparation (10 Notes)
+> Module guide: [`13-interview/README.md`](./13-interview/README.md)
+
+- `00` [How System Design Interviews Are Evaluated](./13-interview/00-how-system-design-interviews-are-evaluated.md)
+- `01` [The 45-Minute Framework](./13-interview/01-the-45-minute-framework.md)
+- `02` [Requirements Clarification Checklist](./13-interview/02-requirements-clarification-checklist.md)
+- `03` [Back-of-the-Envelope Estimation Drills](./13-interview/03-back-of-the-envelope-estimation-drills.md)
+- `04` [Common Follow-Up Curveballs Bank](./13-interview/04-common-follow-up-curveballs-bank.md)
+- `05` [Unexpected Traffic Interview Questions](./13-interview/05-unexpected-traffic-interview-questions.md)
+- `06` [Senior vs. Staff Trade-off Signals](./13-interview/06-senior-vs-staff-tradeoff-signals.md)
+- `07` [Mock Interview Walkthrough 1: URL Shortener & Spike](./13-interview/07-mock-interview-walkthrough-1-url-shortener-and-spike.md)
+- `08` [Mock Interview Walkthrough 2: Live Video & Chat](./13-interview/08-mock-interview-walkthrough-2-live-video-and-chat.md)
+- `09` [Anti-Patterns That Fail Interviews](./13-interview/09-anti-patterns-that-fail-interviews.md)
+
+---
+
+## `14` Cheatsheets (10 Notes)
+> Module guide: [`14-cheatsheets/README.md`](./14-cheatsheets/README.md)
+
+- `00` [Numbers Every Engineer Should Know](./14-cheatsheets/00-numbers-every-engineer-should-know.md)
+- `01` [Capacity Estimation Formulas](./14-cheatsheets/01-capacity-estimation-formulas.md)
+- `02` [Database Selection Decision Tree](./14-cheatsheets/02-database-selection-decision-tree.md)
+- `03` [Caching & Invalidation Cheatsheet](./14-cheatsheets/03-caching-and-invalidation-cheatsheet.md)
+- `04` [Distributed Systems & Consistency Cheatsheet](./14-cheatsheets/04-distributed-systems-and-consistency-cheatsheet.md)
+- `05` [Messaging & Streaming Cheatsheet](./14-cheatsheets/05-messaging-and-streaming-cheatsheet.md)
+- `06` [Rate Limiting & Resilience Cheatsheet](./14-cheatsheets/06-rate-limiting-and-resilience-cheatsheet.md)
+- `07` [Unexpected Traffic & Incident Cheatsheet](./14-cheatsheets/07-unexpected-traffic-and-incident-cheatsheet.md)
+- `08` [Networking & Protocols Cheatsheet](./14-cheatsheets/08-networking-and-protocols-cheatsheet.md)
+- `09` [LLD Patterns & Concurrency Cheatsheet](./14-cheatsheets/09-lld-patterns-and-concurrency-cheatsheet.md)
+
+---
+
+**Navigation:** [Track Home](./README.md) | [Roadmap](./ROADMAP.md) | [Glossary](./GLOSSARY.md) | [Contributing](./CONTRIBUTING.md)

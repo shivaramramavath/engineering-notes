@@ -78,7 +78,7 @@ flowchart LR
 ---
 
 ## 5. Worked Simulation / Numbers & Behaviour Under Traffic Spikes
-Suppose an unshielded origin DB can sustain **1,000 QPS** max. Consider a **100x spike = 231,481 QPS** (from our `10M` DAU baseline `2,314.8` avg QPS in [`sim_results.json`](file:///E:/Learning/SD-scratch/sim_results.json)):
+Suppose an unshielded origin DB can sustain **1,000 QPS** max. Consider a **100x spike = 231,481 QPS** (from our `10M` DAU baseline `2,314.8` avg QPS in `E:\Learning\SD-scratch\sim_results.json`):
 
 | Layer | Input QPS | Absorption Mechanism | Output QPS to Next Layer |
 | :--- | :---: | :--- | :---: |

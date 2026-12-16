@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Type** | Real-World Case Study |
 | **Level** | Advanced |
-| **Prerequisites** | [Blob Storage & Chunking](../03-building-blocks/README.md), [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Long Polling / Notifications](../03-building-blocks/README.md) |
+| **Prerequisites** | [Blob Storage & Chunking](../02-data-storage/README.md), [Consistent Hashing](../../07-cs-fundamentals/system-design-fundamentals/README.md), [Long Polling / Notifications](../02-data-storage/README.md) |
 | **Time to Read** | 35–45 minutes |
 | **Status** | Complete |
 
