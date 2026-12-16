@@ -1,5 +1,8 @@
 # Module 27: Data Structures & Algorithms (Java)
 
+> [!NOTE]
+> **Superseded by `10-dsa-java/`:** This module is preserved for reference, and has been superseded by the dedicated, comprehensive **[DSA with Java (`10-dsa-java/`)](../../../10-dsa-java/README.md)** track — featuring in-depth Java Collections internals, every problem-solving pattern, verified brute-force stress tests, and a complete Quick-Revise system.
+
 > Comprehensive, production-grade Data Structures and Algorithms curriculum written in modern Java (Java 21–25 LTS). Every note features theoretical foundations, JVM memory layouts, hot-path benchmarks, 5+ LeetCode implementations, pitfall tables, interview Q&A with hidden solutions, and further reading.
 
 ---
