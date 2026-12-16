@@ -9,7 +9,7 @@
 - [x] **Batch 4:** `06-two-pointers-and-sliding-window/` (8 notes), `07-prefix-sums-and-sorting/` (7 notes), `08-binary-search/` (7 notes)
 - [x] **Batch 5:** `09-linked-lists/` (8 notes), `10-stacks-and-queues/` (8 notes), `11-heaps-and-priority-queues/` (7 notes)
 - [x] **Batch 6:** `12-trees/` (12 notes), `13-tries-and-string-structures/` (8 notes)
-- [ ] **Batch 7:** `14-graphs/` (15 notes), `15-recursion-and-backtracking/` (7 notes)
+- [x] **Batch 7:** `14-graphs/` (15 notes), `15-recursion-and-backtracking/` (7 notes)
 - [ ] **Batch 8:** `16-dynamic-programming/` (19 notes)
 - [ ] **Batch 9:** `17-greedy-and-divide-and-conquer/` (7 notes), `18-bit-manipulation-and-math/` (12 notes)
 - [ ] **Batch 10:** `19-advanced-data-structures/` (10 notes), `20-design-problems/` (12 notes)
