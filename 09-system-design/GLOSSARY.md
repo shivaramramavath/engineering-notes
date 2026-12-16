@@ -2,7 +2,7 @@
 
 > Concise definitions of core system design, distributed systems, and reliability terms, linked to their canonical notes.
 
-**Jump to:** [A](#a) · [B](#b) · [C](#c) · [D](#d) · [E](#e) · [F](#f) · [G](#g) · [H](#h) · [I](#i) · [J](#j) · [K](#k) · [L](#l) · [M](#m) · [N](#n) · [O](#o) · [P](#p) · [Q](#q) · [R](#r) · [S](#s) · [T](#t) · [U](#u) · [V](#v) · [W](#w) · [Z](#z)
+**Jump to:** [A](#a) · [B](#b) · [C](#c) · [D](#d) · [E](#e) · [F](#f) · [G](#g) · [H](#h) · [I](#i) · [J](#j) · [K](#k) · [L](#l) · [M](#m) · [N](#n) · [O](#o) · [P](#p) · [Q](#q) · [R](#r) · [S](#s) · [T](#t) · [U](#u) · [V](#v) · [W](#w) · [X](#x) · [Z](#z)
 
 ---
 
@@ -27,14 +27,18 @@
 
 ## C
 
-- **Cache-Aside (Lazy Loading):** Application checks cache first; on miss, reads from the DB, populates the cache, and returns the result. → [Cache Patterns](./03-caching/01-cache-patterns.md)
-- **Cache Stampede (Thundering Herd):** Simultaneous expiration or cold-start of a hot cache key causing thousands of concurrent requests to hammer the origin DB. → [Cache Stampede & Thundering Herd](./03-caching/04-cache-stampede-and-thundering-herd.md)
+- **Cache-Aside (Lazy Loading):** Application checks cache first; on miss, reads from the DB, populates the cache, and returns the result. → [Cache Read Patterns](./03-caching/01-read-patterns.md)
+- **Cache Avalanche:** Massive simultaneous expiration of many cache keys or total cache-tier failure that sends a sudden flood of misses to the origin database. → [Cache Failure Modes Taxonomy](./03-caching/07-cache-failure-modes-taxonomy.md) · [Penetration & Avalanche Defences](./03-caching/09-penetration-and-avalanche-defences.md)
+- **Cache Breakdown:** Expiry or eviction of a single ultra-hot key under high concurrency, triggering a burst of origin rebuilds for that key. → [Cache Failure Modes Taxonomy](./03-caching/07-cache-failure-modes-taxonomy.md) · [Stampede & Breakdown Protection](./03-caching/08-stampede-and-breakdown-protection.md)
+- **Cache Penetration:** Queries for non-existent keys that bypass the cache on every request (never populated) and hit the origin database repeatedly; defended via Bloom filters and negative caching. → [Cache Failure Modes Taxonomy](./03-caching/07-cache-failure-modes-taxonomy.md) · [Penetration & Avalanche Defences](./03-caching/09-penetration-and-avalanche-defences.md)
+- **Cache Stampede (Thundering Herd):** Simultaneous expiration or cold-start of a hot cache key causing thousands of concurrent requests to hammer the origin DB. → [Cache Failure Modes Taxonomy](./03-caching/07-cache-failure-modes-taxonomy.md) · [Stampede & Breakdown Protection](./03-caching/08-stampede-and-breakdown-protection.md)
 - **CAP / PACELC Theorems:** CAP states a partitioned distributed store must choose between Consistency and Availability; PACELC extends this to Latency vs. Consistency during normal operation. → [CAP & PACELC Theorems](./04-distributed-systems-theory/02-cap-and-pacelc-theorems.md)
 - **Cascading Failure:** Positive-feedback meltdown where overload on one tier causes retries, timeouts, and thread exhaustion across upstream and downstream tiers. → [Cascading Failures](./07-reliability-and-unexpected-traffic/15-cascading-failures-and-how-they-start.md)
 - **CDN (Content Delivery Network):** Geographically distributed edge caches serving static and cacheable dynamic content close to users. → [CDN in Depth](./01-networking-and-edge/03-cdn-in-depth.md)
 - **Cell-Based Architecture:** Partitioning infrastructure into independent, bounded "cells" (e.g., per-tenant shard groups) to cap failure blast radius. → [Cell-Based Architecture & Shuffle Sharding](./06-scalability-and-patterns/11-cell-based-architecture-and-shuffle-sharding.md)
 - **Change Data Capture (CDC):** Streaming committed database row changes from the write-ahead log (e.g., via Debezium) into event buses. → [Change Data Capture (Debezium)](./05-messaging-and-streaming/10-change-data-capture-debezium.md)
 - **Circuit Breaker:** State machine (`Closed` → `Open` → `Half-Open`) that fails fast when a downstream dependency crosses an error/latency threshold. → [Circuit Breakers, Bulkheads & Timeouts](./07-reliability-and-unexpected-traffic/13-circuit-breakers-bulkheads-and-timeouts.md)
+- **CLIENT TRACKING (Redis):** Server-assisted client-side caching invalidation protocol in Redis 6+ where the server tracks keys read by L1 clients and pushes invalidation messages on mutation. → [Local, Distributed & Multi-Level Caches](./03-caching/11-local-distributed-and-multi-level-caches.md)
 - **Consistent Hashing:** Hashing keys and nodes onto a ring (with virtual nodes) so adding/removing a node remaps only $O(K/N)$ keys. → [Consistent Hashing & Rendezvous Hashing](./04-distributed-systems-theory/13-consistent-hashing-and-rendezvous-hashing.md)
 - **CQRS (Command Query Responsibility Segregation):** Separating write models (commands) from read-optimized projections (queries), often backed by event streams. → [Event Sourcing & CQRS](./05-messaging-and-streaming/09-event-sourcing-and-cqrs.md)
 - **CRDT (Conflict-Free Replicated Data Type):** Data structure whose concurrent updates across replicas merge deterministically without coordination. → [Eventual Consistency & CRDTs](./04-distributed-systems-theory/11-eventual-consistency-and-crdts.md)
@@ -67,7 +71,7 @@
 ## H
 
 - **Headroom:** Spare capacity reserved above normal peak load to absorb sudden spikes, node failures, or regional failovers. → [Capacity Planning & Headroom](./07-reliability-and-unexpected-traffic/11-capacity-planning-and-headroom.md)
-- **Hot Key / Hot Partition:** Skewed access pattern where a single key or shard receives disproportionate traffic, saturating one node. → [Hot Keys & Hot Partitions](./03-caching/05-hot-keys-and-hot-partitions.md)
+- **Hot Key / Hot Partition:** Skewed access pattern where a single key or shard receives disproportionate traffic, saturating one node. → [Hot Keys & Big Keys](./03-caching/10-hot-keys-and-big-keys.md)
 - **Hybrid Logical Clock (HLC):** Clock combining physical wall time with logical counters to capture causality while staying bounded close to physical time. → [Time, Clocks & Ordering](./04-distributed-systems-theory/01-time-clocks-and-ordering.md)
 
 ## I
@@ -151,7 +155,12 @@
 
 - **Watermark (Streaming):** Heuristic timestamp asserting that no older event-time records are expected, triggering windowed aggregations to emit. → [Stream Processing: Windows & Watermarks](./05-messaging-and-streaming/08-stream-processing-windows-watermarks.md)
 - **Write-Ahead Log (WAL):** Append-only sequential log recording mutations before modifying in-memory pages, guaranteeing crash recovery and replication. → [Database Internals](./02-data-storage/15-database-internals.md)
-- **Write-Through / Write-Behind:** Synchronous cache+DB writes (Write-Through) vs. immediate cache write with asynchronous batched DB flush (Write-Behind). → [Cache Patterns](./03-caching/01-cache-patterns.md)
+- **Write-Through / Write-Behind:** Synchronous cache+DB writes (Write-Through) vs. immediate cache write with asynchronous batched DB flush (Write-Behind). → [Cache Write Patterns](./03-caching/02-write-patterns.md)
+- **W-TinyLFU:** Modern cache admission and eviction policy (used in Caffeine) combining a small LRU admission window with a Count-Min Sketch frequency filter to achieve high hit ratios and scan resistance. → [LRU, LFU & Modern Admission Policies](./03-caching/06-lru-lfu-and-modern-admission-policies.md)
+
+## X
+
+- **XFetch (Probabilistic Early Expiration):** Lock-free stampede-prevention algorithm where a single request probabilistically recomputes a cache entry shortly before its TTL expires based on remaining TTL and recomputation cost. → [Stampede & Breakdown Protection](./03-caching/08-stampede-and-breakdown-protection.md)
 
 ## Z
 

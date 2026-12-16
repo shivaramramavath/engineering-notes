@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Caching |
 | **Level** | Intermediate |
-| **Prerequisites** | [01 — Cache Fundamentals](./01-cache-fundamentals.md), [04 — Invalidation Strategies](./04-invalidation-strategies.md) |
+| **Prerequisites** | [01 — Cache Fundamentals](./00-why-where-and-what-to-cache.md), [04 — Invalidation Strategies](./04-invalidation-strategies.md) |
 | **Time to Read** | 20–25 minutes |
 | **Status** | Complete |
 

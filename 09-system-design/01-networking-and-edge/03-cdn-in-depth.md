@@ -67,7 +67,7 @@ flowchart LR
 
 ### Core CDN Mechanisms
 1. **Cache Keys & Normalization:** By default, a cache key is `(scheme, host, path, query_string)`. Unnormalized query params (`?utm_source=twitter`, `?fbclid=...`) or `Vary: User-Agent` destroy hit rates. **Fix:** Strip marketing query params at the edge and normalize `Vary` headers (e.g., `Accept-Encoding` only).
-2. **Cache-Control Directives:**
+2. **Cache-Control Directives** (see [HTTP and CDN Caching Essentials](../03-caching/14-http-and-cdn-caching-essentials.md) for RFC 9111 / RFC 5861 details):
    - `s-maxage=3600` (CDN TTL) vs `max-age=60` (browser TTL).
    - `stale-while-revalidate=300`: Serve stale immediately while refreshing asynchronously in the background—eliminating tail-latency spikes on expiry.
    - `stale-if-error=86400`: Serve stale if origin returns `5xx` or times out—turning origin outages into invisible blips for read traffic.
@@ -174,6 +174,7 @@ Suppose a viral video manifest or breaking-news JSON (`100,000 RPS` globally acr
 ---
 
 ## 10. Further Reading
+- [HTTP and CDN Caching Essentials (RFC 9111 / RFC 5861)](../03-caching/14-http-and-cdn-caching-essentials.md)
 - [RFC 9111 — HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111)
 - [RFC 5861 — HTTP Cache-Control Extensions for Stale Content](https://www.rfc-editor.org/rfc/rfc5861)
 - [Cloudflare — Origin Shield & Tiered Caching Concepts](https://developers.cloudflare.com/cache/how-to/tiered-cache/)

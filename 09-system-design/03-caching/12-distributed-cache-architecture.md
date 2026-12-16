@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Caching |
 | **Level** | Advanced |
-| **Prerequisites** | [01 — Cache Fundamentals](./01-cache-fundamentals.md), [11 — Local, Distributed & Multi-Level Caches](./11-local-distributed-and-multi-level-caches.md) |
+| **Prerequisites** | [01 — Cache Fundamentals](./00-why-where-and-what-to-cache.md), [11 — Local, Distributed & Multi-Level Caches](./11-local-distributed-and-multi-level-caches.md) |
 | **Time to Read** | 25–30 minutes |
 | **Status** | Complete |
 

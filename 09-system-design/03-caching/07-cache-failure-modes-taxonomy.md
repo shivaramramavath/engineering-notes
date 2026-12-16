@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Category** | Caching / Reliability |
 | **Level** | Intermediate |
-| **Prerequisites** | [Cache Fundamentals](./00-caching-fundamentals.md), [LRU, LFU & Modern Admission Policies](./06-lru-lfu-and-modern-admission-policies.md) |
+| **Prerequisites** | [Cache Fundamentals](./00-why-where-and-what-to-cache.md), [LRU, LFU & Modern Admission Policies](./06-lru-lfu-and-modern-admission-policies.md) |
 | **Time to Read** | 20–25 minutes |
 | **Status** | Complete |
 

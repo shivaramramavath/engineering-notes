@@ -1,6 +1,6 @@
 # System Design Track Index (`INDEX.md`)
 
-> Complete catalog of all **15 modules (`00`–`14`)**, **256 notes**, **6 authoring templates**, and root guides in `09-system-design/`.
+> Complete catalog of all **15 modules (`00`–`14`)**, **270 notes**, **6 authoring templates**, and root guides in `09-system-design/`.
 
 ---
 
@@ -10,7 +10,7 @@
 - **Authoring Templates (`_templates/`):** [Concept](./_templates/concept-template.md) · [Component](./_templates/component-template.md) · [Pattern](./_templates/pattern-template.md) · [Problem](./_templates/problem-template.md) · [Case Study](./_templates/case-study-template.md) · [LLD](./_templates/lld-template.md)
 
 **Module Quick Jump:**
-[`00` Foundations](#00-foundations-11-notes) · [`01` Networking & Edge](#01-networking--edge-11-notes) · [`02` Data Storage](#02-data-storage-16-notes) · [`03` Caching](#03-caching-9-notes) · [`04` Distributed Systems](#04-distributed-systems-theory-17-notes) · [`05` Messaging & Streaming](#05-messaging--streaming-14-notes) · [`06` Scalability & Patterns](#06-scalability--patterns-18-notes) · [`07` Reliability & Unexpected Traffic](#07-reliability--unexpected-traffic-24-notes) · [`08` Security & Operations](#08-security--operations-10-notes) · [`09` Case Studies](#09-case-studies-famous-applications-40-notes) · [`10` Classic Problems](#10-classic-design-problems-30-notes) · [`11` Technology Deep Dives](#11-technology-deep-dives-20-notes) · [`12` Low-Level Design](#12-low-level-design-20-notes) · [`13` Interview Prep](#13-interview-preparation-10-notes) · [`14` Cheatsheets](#14-cheatsheets-10-notes)
+[`00` Foundations](#00-foundations-11-notes) · [`01` Networking & Edge](#01-networking--edge-11-notes) · [`02` Data Storage](#02-data-storage-16-notes) · [`03` Caching](#03-caching-19-notes) · [`04` Distributed Systems](#04-distributed-systems-theory-17-notes) · [`05` Messaging & Streaming](#05-messaging--streaming-14-notes) · [`06` Scalability & Patterns](#06-scalability--patterns-18-notes) · [`07` Reliability & Unexpected Traffic](#07-reliability--unexpected-traffic-24-notes) · [`08` Security & Operations](#08-security--operations-10-notes) · [`09` Case Studies](#09-case-studies-famous-applications-40-notes) · [`10` Classic Problems](#10-classic-design-problems-30-notes) · [`11` Technology Deep Dives](#11-technology-deep-dives-20-notes) · [`12` Low-Level Design](#12-low-level-design-20-notes) · [`13` Interview Prep](#13-interview-preparation-10-notes) · [`14` Cheatsheets](#14-cheatsheets-10-notes)
 
 ---
 
@@ -70,18 +70,28 @@
 
 ---
 
-## `03` Caching (9 Notes)
+## `03` Caching (19 Notes)
 > Module guide: [`03-caching/README.md`](./03-caching/README.md)
 
-- `00` [Why & Where to Cache](./03-caching/00-why-and-where-to-cache.md)
-- `01` [Cache Patterns](./03-caching/01-cache-patterns.md)
-- `02` [Eviction Policies](./03-caching/02-eviction-policies.md)
-- `03` [Invalidation Strategies](./03-caching/03-invalidation-strategies.md)
-- `04` [Cache Stampede & Thundering Herd](./03-caching/04-cache-stampede-and-thundering-herd.md)
-- `05` [Hot Keys & Hot Partitions](./03-caching/05-hot-keys-and-hot-partitions.md)
-- `06` [Cache Consistency & Versioned Keys](./03-caching/06-cache-consistency-and-versioned-keys.md)
-- `07` [Distributed Caches & Consistent Hashing](./03-caching/07-distributed-caches-and-consistent-hashing.md)
-- `08` [Caching Pitfalls](./03-caching/08-caching-pitfalls.md)
+- `00` [Why, Where, and What to Cache](./03-caching/00-why-where-and-what-to-cache.md)
+- `01` [Cache Read Patterns](./03-caching/01-read-patterns.md)
+- `02` [Cache Write Patterns](./03-caching/02-write-patterns.md)
+- `03` [TTL, Expiry Mechanics, and Jitter](./03-caching/03-ttl-expiry-and-jitter.md)
+- `04` [Cache Invalidation Strategies](./03-caching/04-invalidation-strategies.md)
+- `05` [Eviction Policies](./03-caching/05-eviction-policies.md)
+- `06` [LRU, LFU & Modern Admission Policies](./03-caching/06-lru-lfu-and-modern-admission-policies.md)
+- `07` [Cache Failure Modes Taxonomy](./03-caching/07-cache-failure-modes-taxonomy.md)
+- `08` [Stampede & Breakdown Protection](./03-caching/08-stampede-and-breakdown-protection.md)
+- `09` [Penetration & Avalanche Defences](./03-caching/09-penetration-and-avalanche-defences.md)
+- `10` [Hot Keys & Big Keys](./03-caching/10-hot-keys-and-big-keys.md)
+- `11` [Local, Distributed & Multi-Level Caches](./03-caching/11-local-distributed-and-multi-level-caches.md)
+- `12` [Distributed Cache Architecture](./03-caching/12-distributed-cache-architecture.md)
+- `13` [Cache Consistency and Correctness](./03-caching/13-consistency-and-correctness.md)
+- `14` [HTTP and CDN Caching Essentials](./03-caching/14-http-and-cdn-caching-essentials.md)
+- `15` [Caching Operations and Observability](./03-caching/15-operations-and-observability.md)
+- `16` [Caching Pitfalls and Anti-Patterns](./03-caching/16-caching-pitfalls-and-anti-patterns.md)
+- `17` [Reference Design: Multi-Level Cache Module](./03-caching/17-reference-design-multi-level-cache-module.md)
+- `18` [Caching Interview and Practice](./03-caching/18-interview-and-practice.md)
 
 ---
 

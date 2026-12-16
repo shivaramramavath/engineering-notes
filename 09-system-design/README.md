@@ -41,14 +41,14 @@ A **12-note deep dive** dissecting global video infrastructure with strict `DOCU
 
 ## Curriculum Modules (`00`–`14`)
 
-**260 notes** across **15 modules** (plus 15 module `README.md` guides):
+**270 notes** across **15 modules** (plus 15 module `README.md` guides):
 
 | Module | Topic | Notes | Focus |
 | :---: | :--- | :---: | :--- |
 | `00` | [Foundations](./00-foundations/README.md) | 11 | Three layers, answering framework, FR/NFRs, estimation math, Little's Law, Nines, SLOs |
 | `01` | [Networking & Edge](./01-networking-and-edge/README.md) | 11 | Request lifecycle, DNS/Anycast, HTTP/1–3 & QUIC, CDN, L4/L7 LB, API gateways, gRPC/GraphQL |
 | `02` | [Data Storage](./02-data-storage/README.md) | 16 | RDBMS, Document, KV, Wide-Column, Graph, TSDB, Search, Vector, OLAP, Object storage, Internals |
-| `03` | [Caching](./03-caching/README.md) | 9 | Cache-aside/write-through/write-behind, eviction, invalidation, stampedes, hot keys, consistent hashing |
+| `03` | [Caching](./03-caching/README.md) | 19 | Read/write patterns, TTL/jitter, invalidation, W-TinyLFU, stampede/penetration/avalanche, hot keys, L1+L2, consistent hashing, HTTP/CDN |
 | `04` | [Distributed Systems Theory](./04-distributed-systems-theory/README.md) | 17 | Clocks, CAP/PACELC, consistency models, Raft/Paxos, leases, 2PC, Sagas, Outbox/CDC, CRDTs, Quorums |
 | `05` | [Messaging & Streaming](./05-messaging-and-streaming/README.md) | 14 | Queues vs logs, fanout, Kafka internals, backpressure, DLQs, stream windows, CQRS, Debezium, Temporal |
 | `06` | [Scalability & Patterns](./06-scalability-and-patterns/README.md) | 18 | Horizontal scaling, HPA/KEDA, sharding, scatter-gather, strangler fig, BFF, cell architecture, multi-region |

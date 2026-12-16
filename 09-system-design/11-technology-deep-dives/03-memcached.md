@@ -71,7 +71,7 @@ flowchart LR
 | **`-t` (Threads)** | Number of vCPUs (e.g., `8`–`32`) | Scales socket/hash-table throughput vertically across cores. |
 | **`-f` (Growth Factor)** | `1.25` (tune `1.08–1.25`) | Smaller factor reduces internal chunk waste; larger factor reduces slab count. |
 | **`-I` (Max Item Size)** | `1 MB` (configurable up to `128 MB`) | Large items (> 1 MB) waste slab pages and hurt network tail latency; compress or chunk instead. |
-| **`-o slab_automove`** | `1` (enabled, modern default) | Automatically rebalances 1 MB pages between slab classes to prevent **slab calcification**. |
+| **`-o slab_automove`** | `1` (enabled, modern default) | Automatically rebalances 1 MB pages between slab classes to prevent **slab calcification** (see [Eviction Policies](../03-caching/05-eviction-policies.md)). |
 
 ### Sizing & Capacity Math (Worked Example)
 Suppose a **64 GiB** Memcached node (`-m 57344`, i.e., **56 GiB** = `57,344` 1-MB slab pages) caches **100-byte items** (key + value + ~56 B item header = 156 B, fitting into the **192 B** or **128 B** slab class; let's assume **128 B** chunks for 70 B payloads):
@@ -97,7 +97,7 @@ Suppose a **64 GiB** Memcached node (`-m 57344`, i.e., **56 GiB** = `57,344` 1-M
 | :--- | :--- | :--- |
 | **Slab Calcification** | Payload sizes shift (e.g., 100 B $\rightarrow$ 400 B), leaving 1 MB pages stuck in the old 128 B slab class while the 512 B class thrash-evicts. | Enable `slab_automove=1` (enabled by default in modern Memcached) so idle pages migrate between slab classes. |
 | **Node Failure -> DB Meltdown** | A dead Memcached node causes consistent hashing to remap its keys—or worse, clients fall back directly to Postgres/MySQL. | Use a **Gutter Pool** (Facebook `mcrouter` pattern): route failed-node requests to a small reserve pool with short TTLs instead of hammering the DB. |
-| **Stale Set Race** | Client A reads stale DB value, pauses, and writes to cache *after* Client B updated DB and invalidated cache. | Use **Memcached Leases** (`lease-get` / `lease-set` in `mcrouter`) or versioned keys (`key:v2`) so stale writes are rejected. |
+| **Stale Set Race** | Client A reads stale DB value, pauses, and writes to cache *after* Client B updated DB and invalidated cache. | Use **Memcached Leases** (`lease-get` / `lease-set` in `mcrouter`) or versioned keys (`key:v2`) so stale writes are rejected (see [Consistency & Correctness](../03-caching/13-consistency-and-correctness.md)). |
 | **Large-Item Network Saturation** | Storing 500 KB–1 MB blobs saturates 10 Gbps NICs at just ~1,200–2,500 GETs/sec. | Compress values > 1 KB client-side (LZ4/Zstd) and keep cached objects small. |
 
 ---
@@ -184,6 +184,8 @@ When you have a **pure look-aside KV cache** workload running on high-core-count
 - [Memcached Official Wiki & Slab Allocator Docs](https://github.com/memcached/memcached/wiki)
 - [mcrouter GitHub & Architecture](https://github.com/facebook/mcrouter)
 - [Caching Fundamentals](../03-caching/README.md)
+- [Eviction Policies (Slab Allocator & Segmented LRU)](../03-caching/05-eviction-policies.md)
+- [Consistency and Correctness (Facebook Memcache Leases)](../03-caching/13-consistency-and-correctness.md)
 
 ---
 

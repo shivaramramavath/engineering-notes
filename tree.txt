@@ -7906,6 +7906,15 @@ E:.
 |   |   LICENSE
 |   |   README.md
 |   |   ROADMAP.md
+|   |   SDC_AUDIT.md
+|   |   SDC_BLOCKERS.md
+|   |   SDC_CROSSTRACK_NOTES.md
+|   |   SDC_DECISIONS.md
+|   |   SDC_FACTS.md
+|   |   SDC_FINAL_REPORT.md
+|   |   SDC_PLAN.md
+|   |   SDC_PROGRESS.md
+|   |   SDC_SCORES.md
 |   |   SD_BLOCKERS.md
 |   |   SD_CONVENTIONS.md
 |   |   SD_DECISIONS.md
@@ -7963,15 +7972,25 @@ E:.
 |   |       README.md
 |   |       
 |   +---03-caching
-|   |       00-why-and-where-to-cache.md
-|   |       01-cache-patterns.md
-|   |       02-eviction-policies.md
-|   |       03-invalidation-strategies.md
-|   |       04-cache-stampede-and-thundering-herd.md
-|   |       05-hot-keys-and-hot-partitions.md
-|   |       06-cache-consistency-and-versioned-keys.md
-|   |       07-distributed-caches-and-consistent-hashing.md
-|   |       08-caching-pitfalls.md
+|   |       00-why-where-and-what-to-cache.md
+|   |       01-read-patterns.md
+|   |       02-write-patterns.md
+|   |       03-ttl-expiry-and-jitter.md
+|   |       04-invalidation-strategies.md
+|   |       05-eviction-policies.md
+|   |       06-lru-lfu-and-modern-admission-policies.md
+|   |       07-cache-failure-modes-taxonomy.md
+|   |       08-stampede-and-breakdown-protection.md
+|   |       09-penetration-and-avalanche-defences.md
+|   |       10-hot-keys-and-big-keys.md
+|   |       11-local-distributed-and-multi-level-caches.md
+|   |       12-distributed-cache-architecture.md
+|   |       13-consistency-and-correctness.md
+|   |       14-http-and-cdn-caching-essentials.md
+|   |       15-operations-and-observability.md
+|   |       16-caching-pitfalls-and-anti-patterns.md
+|   |       17-reference-design-multi-level-cache-module.md
+|   |       18-interview-and-practice.md
 |   |       README.md
 |   |       
 |   +---04-distributed-systems-theory
@@ -8220,14 +8239,27 @@ E:.
 |   |       09-lld-patterns-and-concurrency-cheatsheet.md
 |   |       README.md
 |   |       
-|   \---_templates
-|           case-study-template.md
-|           component-template.md
-|           concept-template.md
-|           lld-template.md
-|           pattern-template.md
-|           problem-template.md
-|           
+|   +---_templates
+|   |       case-study-template.md
+|   |       component-template.md
+|   |       concept-template.md
+|   |       lld-template.md
+|   |       pattern-template.md
+|   |       problem-template.md
+|   |       
+|   \---_trash-review
+|       \---caching-originals
+|               00-why-and-where-to-cache.md
+|               01-cache-patterns.md
+|               02-eviction-policies.md
+|               03-invalidation-strategies.md
+|               04-cache-stampede-and-thundering-herd.md
+|               05-hot-keys-and-hot-partitions.md
+|               06-cache-consistency-and-versioned-keys.md
+|               07-distributed-caches-and-consistent-hashing.md
+|               08-caching-pitfalls.md
+|               README.md
+|               
 +---10-dsa-java
 |   |   CONTRIBUTING.md
 |   |   DSA_BLOCKERS.md

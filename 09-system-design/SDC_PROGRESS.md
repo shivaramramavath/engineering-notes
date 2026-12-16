@@ -7,4 +7,4 @@
 - [x] **Batch 2 (Foundations, Read/Write, TTL, Invalidation):** `00`, `01`, `02`, `03`, `04`
 - [x] **Batch 3 (Eviction, LRU/LFU, Multi-Level, Distributed):** `05`, `06`, `11`, `12`
 - [x] **Batch 4 (Consistency, HTTP/CDN, Ops, Pitfalls, Reference Design, Interview, `03-caching/README.md`):** `13`–`18`, `README.md`
-- [ ] **Batch 5 (Dependents, Link Repair, Root Docs, Lint, `tree.txt`, `SDC_FINAL_REPORT.md`)**
+- [x] **Batch 5 (Dependents, Link Repair, Root Docs, Lint, `tree.txt`, `SDC_FINAL_REPORT.md`)**

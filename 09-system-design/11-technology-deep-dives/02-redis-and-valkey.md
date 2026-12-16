@@ -34,7 +34,7 @@ Disk-backed OLTP databases (PostgreSQL, MySQL) hit I/O and lock-contention walls
 **Redis** and **Valkey** are in-memory, key-value **data-structure stores** that keep the entire working set in RAM and execute commands sequentially on a single main event-loop thread, achieving **sub-millisecond p99 latency** (`< 1 ms` same-DC) and **100k–1M+ ops/sec** per node.
 
 - **Redis 8 (2025/2026):** Tri-licensed under **AGPLv3** (OSI-approved), **SSPLv1**, and **RSALv2**; bundles JSON, Time Series, probabilistic structures, and vector sets directly into core.
-- **Valkey:** The **Linux Foundation BSD-3-Clause** open-source fork created after Redis's 2024 license change, maintaining wire-protocol (RESP2/RESP3) compatibility and adding multi-threaded I/O optimizations.
+- **Valkey:** The **Linux Foundation BSD-3-Clause** open-source fork created after Redis's 2024 license change, maintaining wire-protocol (RESP2/RESP3) compatibility, multi-threaded I/O optimizations, and native `HOTKEYS` tracking in Valkey 9.2+.
 
 ---
 
@@ -58,7 +58,7 @@ flowchart LR
 3. **Persistence (`RDB` + `AOF`):**
    - **RDB:** Point-in-time binary snapshot via `fork()`. Fast restarts, potential data loss between snapshots.
    - **AOF (Append-Only File):** Logs every write command (`appendfsync everysec` loses at most ~1s of writes; `always` kills throughput via `fsync` per command).
-4. **Cluster Sharding (16,384 Hash Slots):** Key space is partitioned via `CRC16(key) mod 16384`. Hash tags (`user:{123}:profile`) force related keys onto the same slot for multi-key operations (`MGET`, Lua).
+4. **Cluster Sharding (16,384 Hash Slots):** Key space is partitioned via `CRC16(key) mod 16384`. Hash tags (`user:{123}:profile`) force related keys onto the same slot for multi-key operations (`MGET`, Lua). See [Distributed Cache Architecture](../03-caching/12-distributed-cache-architecture.md) for vnode/slot rebalancing trade-offs.
 
 ---
 
@@ -66,7 +66,7 @@ flowchart LR
 
 | Parameter / Choice | Recommended Production Setting | Why It Matters |
 | :--- | :--- | :--- |
-| **`maxmemory-policy`** | `allkeys-lru` or `allkeys-lfu` (cache); `noeviction` (durable state) | Prevents OOM killer crashes when RAM fills; `lfu` protects hot keys better under scan pollution. |
+| **`maxmemory-policy`** | `allkeys-lru` or `allkeys-lfu` (cache); `noeviction` (durable queues/state) | Prevents OOM killer crashes when RAM fills; Redis 8 `allkeys-lfu` tunes 8-bit Morris counters via `lfu-log-factor` (default `10`) and `lfu-decay-time` (default `1` min) to protect hot keys from scan pollution. See [Eviction Policies](../03-caching/05-eviction-policies.md). |
 | **`io-threads`** | `4`–`8` (with `io-threads-do-reads yes`) | Parallelizes socket read/write parsing on multi-core NICs without locking data structures. |
 | **`appendfsync`** | `everysec` (or disabled on pure caches) | Balances durability (~1s window) against disk `fsync` stalls. |
 | **`client-output-buffer-limit`** | Explicit hard/soft caps on `pubsub` & `replica` | Prevents slow subscribers or lagging replicas from exhausting server RAM. |
@@ -109,7 +109,7 @@ Suppose we cache **100M user session objects** (average **200 B** payload + **~1
 - **100x Hot-Key / Viral Spike:**
   - **Symptom:** One primary shard hits 100% CPU on one core; p99 jumps from `0.5 ms` to `500 ms+`; clients time out and **retry**, creating a **retry storm** that knocks out the shard.
   - **Defense:**
-    1. **L1 In-Process Cache:** Cache the top 0.1% hot keys inside application memory for 1–5s (cuts Redis QPS by 100x for viral keys).
+    1. **L1 In-Process Cache:** Cache the top 0.1% hot keys inside application memory for 1–5s (cuts Redis QPS by 100x for viral keys), using `CLIENT TRACKING` (RESP3 server-assisted invalidation or `BCAST` prefix mode) or Pub/Sub to bound staleness.
     2. **Key Salting / Sharding:** Replicate hot keys as `hot:item#0` .. `hot:item#9` across 10 slots and read randomly.
     3. **Cache Stampede (Thundering Herd) Protection:** Use **singleflight** / distributed lock or **probabilistic early expiration** so only 1 request rebuilds an expired key against the DB.
 - **Connection Storm:** 10k Lambda/pod cold starts opening TCP+TLS connections simultaneously can exhaust `maxclients` (default 10,000) or burn CPU on TLS handshakes. Mitigate with connection pooling, `tcp-backlog`, and client-side jittered reconnects.
@@ -139,11 +139,12 @@ Suppose we cache **100M user session objects** (average **200 B** payload + **~1
 
 ## 9. Typical Technologies, Monitoring Signals & Cost Notes
 
-- **Ecosystem:** Redis 8, Valkey 8+, AWS ElastiCache (Redis/Valkey), GCP Memorystore, Upstash (serverless).
+- **Ecosystem:** Redis 8, Valkey 9.2+, AWS ElastiCache (Redis/Valkey), GCP Memorystore, Upstash (serverless).
 - **Golden Monitoring Signals:**
   - `used_memory / maxmemory` (alert `> 75%` if persistence/CoW enabled).
   - `instantaneous_ops_per_sec` & **command latency** (`latency-monitor-threshold 10`).
   - `evicted_keys` & `keyspace_hits / (hits + misses)` (cache hit ratio).
+  - **Hot-key detection:** Valkey 9.2+ native `HOTKEYS` / `HOTKEYS GET`, or Redis 8 `OBJECT FREQ` / `redis-cli --hotkeys` under LFU.
   - `connected_clients` & `blocked_clients` (watching for `BLPOP` or connection leaks).
   - `rdb_last_bgsave_status` and `latest_fork_usec` (fork pause duration).
 - **Cost Notes:** RAM is the dominant cost (~$5–$10/GB/month in managed cloud). Use `HASH` encoding (`listpack`) for small objects, set TTLs on every cache key, and compress large values (`> 1 KB`) client-side with LZ4/Zstd.
@@ -189,6 +190,8 @@ Both speak RESP2/RESP3 and share the core architecture. **Valkey** (Linux Founda
 - [Valkey Documentation](https://valkey.io/docs/)
 - [Redis Latency Problems & Diagnostics](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/)
 - [Caching Fundamentals](../03-caching/README.md)
+- [Eviction Policies (`maxmemory-policy`, LFU Tuning)](../03-caching/05-eviction-policies.md)
+- [Distributed Cache Architecture (Hash Slots & Sharding)](../03-caching/12-distributed-cache-architecture.md)
 
 ---
 

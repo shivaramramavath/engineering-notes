@@ -111,7 +111,8 @@ flowchart LR
 ## 7. Variants & Combining with Other Patterns
 
 - **Vitess Pattern (MySQL):** `VTGate` (stateless router) + `VTTablet` (sidecar per `mysqld`) provides built-in connection pooling, transaction timeouts, row-count caps, hot-row protection (serializing/throttling concurrent updates to the same primary key), and online resharding.
-- **Combine with Cache-Aside & Request Coalescing (Singleflight):** Prevent cache stampedes from turning a `100x` read spike into a `100x` DB query spike.
+- **Combine with Stampede & Breakdown Protection:** Use Cache-Aside with per-pod single-flight, token-owned distributed locks, XFetch, or Stale-While-Revalidate (SWR) so concurrent misses on a hot key trigger `1` DB query instead of `1,000` ([Stampede & Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)).
+- **Combine with Penetration & Avalanche Defences:** Add **TTL jitter** (`+/-10–20%`) to prevent synchronized expiry avalanches, **Bloom/Cuckoo filters** + **negative caching** (`NULL` sentinel with a short `15–45 s` jittered TTL) to stop non-existent key floods before they touch the DB, and **circuit breakers** (`5–20 ms` cache timeouts + `stale-if-error` / DB concurrency bulkheads) so cache failures don't trigger retry storms ([Penetration & Avalanche Defences](../03-caching/09-penetration-and-avalanche-defences.md)).
 - **Combine with Adaptive Load Shedding:** Shed low-priority queries (e.g., background exports, recommendations) at the proxy before checkout/auth queries see queue waits.
 
 ---
@@ -166,6 +167,8 @@ Use synchronous DB writes when the user needs immediate, durable confirmation of
 ---
 
 ## 10. Further Reading
+- [Stampede & Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)
+- [Penetration & Avalanche Defences](../03-caching/09-penetration-and-avalanche-defences.md)
 - [Vitess Documentation — Query Serving & Connection Pooling](https://vitess.io/docs/)
 - [Google SRE Book — Handling Overload (Ch. 21)](https://sre.google/sre-book/handling-overload/)
 - [PostgreSQL 18 Documentation — Server Configuration & Resource Consumption](https://www.postgresql.org/docs/)

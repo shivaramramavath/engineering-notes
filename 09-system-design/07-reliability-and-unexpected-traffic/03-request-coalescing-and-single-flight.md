@@ -27,7 +27,11 @@
 ---
 
 ## 1. The Problem
-Caches protect databases—until a **popular key expires** or is evicted. At that exact millisecond, hundreds or thousands of concurrent requests arrive, all see a cache miss, and all simultaneously stampede to the origin database to recompute the exact same value (**cache stampede / thundering herd**).
+Caches protect databases—until a **popular key expires** or is evicted. At that exact millisecond, hundreds or thousands of concurrent requests arrive, all see a cache miss, and all simultaneously query the origin database to recompute the exact same value:
+- **Cache Stampede (Dogpile):** Many concurrent requests miss on the **same key** (e.g., on cold start or expiry) and simultaneously hit the origin without request coalescing.
+- **Cache Breakdown:** The extreme case where a **single ultra-hot key** (e.g., a celebrity profile or flash-sale item) expires or is evicted under heavy traffic, causing immediate origin saturation from that one key.
+
+*(In contrast, **Cache Avalanche** occurs when many distinct keys expire simultaneously or an entire cache tier fails, and **Cache Penetration** occurs when requests target non-existent keys—see [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md).)*
 
 Because the origin is suddenly hit with `1,000x` duplicate work, DB query latency spikes from `50 ms` to `5,000 ms`, causing *more* requests to arrive while the cache is still empty—creating a self-reinforcing collapse.
 
@@ -70,7 +74,7 @@ sequenceDiagram
    - **If `key` is NOT in `in_flight`:** Create a new promise, insert `in_flight[key] = promise`, release map lock, and become the **leader**.
 3. **Leader Fetch (Detached Context):** Leader executes the origin query using a **detached/shared timeout** (so if Caller 1 disconnects at `5 ms`, Callers 2..1000 still get the result).
 4. **Populate & Broadcast:** On completion, leader writes the result to cache, removes `key` from `in_flight`, and resolves the promise—waking all waiting followers simultaneously.
-5. **Distributed Extension (Cache Leases):** When using Redis/Memcached across `N` app servers, the cache issues a short-lived **lease token** (e.g., `2s`) to the first miss and returns `"wait & retry in 20ms"` (or stale value) to other servers so only **1** server across the entire fleet hits the DB.
+5. **Distributed Extension (Token-Owned Locks & Cache Leases):** When using Redis 8 / Valkey 9.2 or Memcached across `N` app servers, issue a short-lived **token-owned distributed lock** (`SET lock:K token NX PX ttl` + atomic Lua compare-and-delete on release) or a Memcache **lease token** so only **1** server across the entire fleet hits the DB while followers perform a bounded wait with jitter or serve stale data ([Stampede & Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)).
 
 ---
 
@@ -98,9 +102,10 @@ Exact simulation output from `E:\Learning\SD-scratch\sim_results.json` (`thunder
 ---
 
 ## 7. Variants & Combining with Other Patterns
-- **Probabilistic Early Expiration (XFetch):** Instead of waiting for TTL=0, each request probabilistically refreshes the key *before* it expires (`t_now - delta * beta * ln(rand()) >= expiry`), eliminating the stampede entirely.
-- **Jittered TTLs:** Add `+/- 10–20%` random jitter to all cache TTLs so bulk-loaded keys don't expire in unison.
-- **Stale-While-Revalidate:** Serve the slightly stale value immediately to Callers 2..1000 while Caller 1 refreshes asynchronously in the background—giving `0 ms` wait time!
+- **Probabilistic Early Expiration (XFetch):** Instead of waiting for `TTL = 0`, each request probabilistically refreshes the key *before* it expires ($\text{remaining\_ttl} < -\Delta \cdot \beta \cdot \ln(\text{rand}())$), eliminating **breakdown** on warm hot keys entirely ([Stampede & Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)).
+- **Jittered TTLs:** Add `+/- 10–20%` random jitter to all cache TTLs so bulk-loaded keys don't expire in unison (**avalanche**).
+- **Stale-While-Revalidate (SWR):** Serve the slightly stale value immediately to Callers 2..1000 while Caller 1 refreshes asynchronously in the background—giving `0 ms` wait time!
+- **Taxonomy & Penetration:** See [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md) to separate **Stampede** and **Breakdown** from **Penetration** and **Avalanche**.
 
 ---
 
@@ -145,6 +150,8 @@ Because every random ID (`id=99999991`, `id=99999992`) is a *different* cache ke
 ---
 
 ## 10. Further Reading
+- [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md)
+- [Stampede & Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)
 - [Scaling Memcache at Facebook (NSDI 2013)](https://research.facebook.com/publications/scaling-memcache-at-facebook/)
 - [Prev: Layers That Absorb Traffic](./02-layers-that-absorb-traffic.md) | [Next: Load Shedding & Admission Control](./04-load-shedding-and-admission-control.md)
 

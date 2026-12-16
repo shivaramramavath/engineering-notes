@@ -17,6 +17,7 @@
 2. [Caching & Consistency Curveballs](#2-caching--consistency-curveballs)
 3. [Reliability & Distributed Systems Curveballs](#3-reliability--distributed-systems-curveballs)
 4. [Operations, Multi-Region & Compliance Curveballs](#4-operations-multi-region--compliance-curveballs)
+5. [Caching & Stampede Curveballs](#5-caching--stampede-curveballs)
 
 ---
 
@@ -128,6 +129,34 @@
 - **Concise Answer:** Enforce **per-tenant rate limiting**, **shuffle sharding** (or dedicated cells), and **fair-queuing / priority lanes**.
 - **Go Deeper:** Separate interactive vs batch queues; use token buckets per `tenant_id` at the API gateway; for large clusters, **shuffle sharding** assigns each tenant a random subset of `k` workers out of `N`, shrinking blast radius exponentially.
 - **Common Trap:** Global FIFO queues and global rate limits, which let one noisy tenant consume 100% of worker capacity.
+</details>
+
+---
+
+## 5. Caching & Stampede Curveballs
+
+<details>
+<summary>13. [Failure Modes] "Explain the difference between Cache Stampede, Breakdown, Penetration, and Avalanche—and why one fix doesn't solve all four."</summary>
+
+- **Concise Answer:** **Stampede** = concurrent misses on the *same* key; **Breakdown** = a *single ultra-hot key* expiring under heavy load; **Penetration** = queries for *non-existent* keys bypassing the cache; **Avalanche** = *many distinct keys* expiring together (or an entire cache tier dying).
+- **Go Deeper:** Each demands a different defence: **Stampede/Breakdown** need `singleflight` coalescing, distributed lease locks, `XFetch`, or `stale-while-revalidate`; **Penetration** needs a **Bloom/Cuckoo filter** + short-TTL negative caching (`NULL` sentinel); **Avalanche** needs **TTL jitter**, staggered warm-up, circuit breakers, and `stale-if-error`. (See [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md).)
+- **Common Trap:** Adding TTL jitter to fix a single-key Breakdown—jitter spreads *multiple* keys, not one hot key.
+</details>
+
+<details>
+<summary>14. [Multi-Level Cache] "You added an in-process L1 cache in front of Redis (L2) to survive a 100x hot-key spike. Now pods serve stale data after a DB write. How do you invalidate L1 across 200 pods?"</summary>
+
+- **Concise Answer:** Pair a **short L1 safety TTL (`1–5 s`)** with either **Redis `CLIENT TRACKING`** (RESP3 server-assisted invalidation, or `BCAST` prefix mode), **Redis Pub/Sub** (`cache:inv`), or **versioned keys**.
+- **Go Deeper:** Standard Pub/Sub is fire-and-forget—if a pod reconnects, it misses deletes until the short L1 TTL expires. `CLIENT TRACKING ON` tracks read keys per connection (or broadcasts prefixes in `BCAST` mode) and pushes invalidations directly from Redis/Valkey. Always bound L1 size (`LRU`/`W-TinyLFU`) to avoid pod OOM. (See [Local, Distributed & Multi-Level Caches](../03-caching/11-local-distributed-and-multi-level-caches.md).)
+- **Common Trap:** Using `CLIENT TRACKING` without bounding L1 memory or without a fallback TTL during network blips.
+</details>
+
+<details>
+<summary>15. [Eviction Policy] "We store both API cache entries and job queues/sessions in the same Redis instance. Suddenly background jobs are vanishing. Why?"</summary>
+
+- **Concise Answer:** Your `maxmemory-policy` is likely `allkeys-lru` or `allkeys-lfu`, so when cache entries fill RAM, Redis silently evicts queue/session keys.
+- **Go Deeper:** Never co-locate evictable caches with durable queues, locks, or sessions. Switching to `volatile-lru` is also dangerous: if cache keys lack TTLs (or all TTL keys are evicted), writes hit `OOM` errors. Run **dedicated Redis instances**: `allkeys-lfu` for the cache tier, and `noeviction` + `AOF` + 70% memory alerts for queues/sessions. (See [Eviction Policies](../03-caching/05-eviction-policies.md).)
+- **Common Trap:** Assuming Redis `volatile-*` protects queues forever without auditing that every cache key has an `EXPIRE` and headroom remains.
 </details>
 
 ---

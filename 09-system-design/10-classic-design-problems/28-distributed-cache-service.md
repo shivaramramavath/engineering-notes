@@ -114,13 +114,15 @@ flowchart LR
 
 ### 6.1 Sharding: Consistent Hashing vs. Fixed Hash Slots
 - **Consistent Hashing (with 200 vnodes):** Adding/removing a node only moves $1/N$ of keys. Great for stateless lookaside caches.
-- **Fixed Hash Slots (e.g., 16,384 slots):** Each node owns a range of slots; slot-to-node map is tiny (2 KB) and synced via gossip/Raft. Easier to rebalance deterministically and migrate slot-by-slot without recomputing ring intervals.
+- **Fixed Hash Slots (e.g., 16,384 slots):** Each node owns a range of slots; slot-to-node map is tiny (2 KB) and synced via gossip/Raft. Easier to rebalance deterministically and migrate slot-by-slot without recomputing ring intervals. (See [Distributed Cache Architecture](../03-caching/12-distributed-cache-architecture.md).)
 
-### 6.2 Cache Stampede (Thundering Herd) Protection
-When a hot key (`homepage_feed`) expires at 12:00:00, 50,000 concurrent requests miss the cache and slam the origin database simultaneously.
+### 6.2 Cache Stampede & Breakdown Protection
+Per [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md) and [Stampede and Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md):
+- **Stampede (Dogpile):** Many concurrent requests miss on the **same key** (after expiry or cold start) and query the origin simultaneously.
+- **Breakdown:** A **single ultra-hot key** (`homepage_feed`) hits TTL `0` or is evicted under heavy traffic, causing instantaneous origin saturation.
 - **Mitigation 1 — Request Coalescing (`singleflight`):** App servers (or cache proxy) coalesce concurrent in-flight misses for the same key into **1** origin DB query and fan out the result to all 50,000 waiters.
 - **Mitigation 2 — Probabilistic Early Expiration (XFetch):** Recompute the key *before* TTL expires with probability proportional to remaining TTL and recompute time.
-- **Mitigation 3 — Stale-While-Revalidate + Soft/Hard TTL:** Serve the slightly stale value immediately while 1 background worker refreshes it.
+- **Mitigation 3 — Stale-While-Revalidate + Logical/Soft TTL:** Serve the slightly stale value immediately while 1 background worker refreshes it (or use lease/token locks).
 
 ### 6.3 Hot-Key Mitigation (1 Key = 1M QPS)
 Consistent hashing spreads *different* keys evenly, but if **1 single key** (`celebrity_profile`) gets 1M QPS, it melts Shard 42's NIC/CPU.
@@ -147,7 +149,7 @@ Consistent hashing spreads *different* keys evenly, but if **1 single key** (`ce
 
 ## 9. Handling Unexpected Traffic (Spikes, Storms & Degradation)
 
-- **Cold-Start / Mass Eviction (100x DB Spike):** If a cache cluster restarts empty, 10M QPS hits the origin DB and causes a cascading outage.
+- **Cache Avalanche (Synchronized Expiry / Cold-Start / Cluster Outage):** When many distinct keys expire simultaneously (fixed TTLs) or a cache tier restarts empty, 10M QPS hits the origin DB and causes a cascading outage (see [Penetration and Avalanche Defences](../03-caching/09-penetration-and-avalanche-defences.md)).
   - **Defense:** Pre-warm new shards from a **replica snapshot** before shifting traffic; enforce **origin-DB circuit breakers + concurrency limits** on cache misses; use **jittered TTLs** (`base_ttl + random(0, 15%)`) so keys seeded together don't expire together.
 - **Retry Storms:** Clients must use **very short timeouts (`5–10 ms`)** and **0–1 retries** on cache `GET`—if the cache is slow, failing fast to fallback/degraded mode is better than piling up retries.
 
@@ -159,7 +161,7 @@ Consistent hashing spreads *different* keys evenly, but if **1 single key** (`ce
 | :--- | :--- | :--- | :--- |
 | **Primary Shard Crash** | 1/200 of keys (`0.5%`) | Coordinator heartbeat | Promote Replica to Primary in `< 2s`; clients refresh slot map; brief `0.5%` miss spike. |
 | **Network Partition (Split-Brain)** | Stale writes on minority side | Quorum / Raft lease | Minority primary steps down (refuses writes) once lease expires; majority continues. |
-| **Cache Penetration (Non-Existent Keys)** | 100% miss -> DB DDoS | High miss rate | Cache **negative results** (`NULL` sentinel with 30s TTL) + **Bloom Filter** in front of DB. |
+| **Cache Penetration (Non-Existent Keys)** | 100% miss -> DB DDoS | High miss rate | Cache **negative results** (`NULL` sentinel with 30s TTL) + **Bloom Filter** in front of DB ([Penetration & Avalanche Defences](../03-caching/09-penetration-and-avalanche-defences.md)). |
 
 ---
 
@@ -248,6 +250,10 @@ Sample 1% of requests into a lightweight **Space-Saving / Count-Min Sketch** ins
 
 ## 18. Further Reading
 - Nishtala et al., *Scaling Memcache at Facebook* (NSDI 2013).
+- [Cache Failure Modes Taxonomy](../03-caching/07-cache-failure-modes-taxonomy.md)
+- [Stampede and Breakdown Protection](../03-caching/08-stampede-and-breakdown-protection.md)
+- [Penetration and Avalanche Defences](../03-caching/09-penetration-and-avalanche-defences.md)
+- [Distributed Cache Architecture](../03-caching/12-distributed-cache-architecture.md)
 - [Google SRE Book — Handling Overload](https://sre.google/sre-book/handling-overload/)
 
 ---

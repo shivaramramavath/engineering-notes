@@ -27,7 +27,7 @@
   - [Module 02: Data Storage](./02-data-storage/README.md) (`00`–`03`, `09`, `11`–`14`: RDBMS, Document, KV, Object storage, choosing a database, indexing, transactions)
   - Companion: [SQL Track](../01-languages/sql/README.md) & [Node.js Backend Track](../03-backend/nodejs/README.md)
 - **Week 3 — Caching & Async Messaging (~10 hrs)**
-  - [Module 03: Caching](./03-caching/README.md) (`00`–`05`: cache-aside/write-through, eviction, invalidation, stampedes, hot keys)
+  - [Module 03: Caching](./03-caching/README.md) (`00`–`10`: read/write patterns, TTL/jitter, invalidation, eviction, stampedes, penetration/avalanche, hot keys)
   - [Module 05: Messaging & Streaming](./05-messaging-and-streaming/README.md) (`00`–`03`, `06`: async decoupling, queues vs logs, pub/sub, DLQs)
 - **Week 4 — Scalability & Spike Basics (~10 hrs)**
   - [Module 06: Scalability & Patterns](./06-scalability-and-patterns/README.md) (`00`–`04`, `08`: horizontal scaling, stateless services, read/write splitting, sharding, BFF)
