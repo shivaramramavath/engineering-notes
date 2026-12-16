@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [04 — LCA & Tree Paths](./04-lca-and-tree-paths.md), [08 — Bit Manipulation](../08-bit-manipulation/README.md) |
+| **Prerequisites** | [04 — LCA & Tree Paths](./04-lowest-common-ancestor.md), [08 — Bit Manipulation](../18-bit-manipulation-and-math/README.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -193,7 +193,7 @@ Node `4` has `depth = 2`, `up[4][0] = 1`, `up[4][1] = 0`:
 **Follow-Up Variations:**
 - *Functional graph (each node has out-degree 1, possibly with cycles):* Same `up[u][j]` table works for any `k <= 10^9` with `log = 30`.
 
-**Also Solve:** [04 — LCA & Tree Paths](./04-lca-and-tree-paths.md)
+**Also Solve:** [04 — LCA & Tree Paths](./04-lowest-common-ancestor.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000, Q = 100,000`: build `~103 ms`, queries `~1 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -387,7 +387,7 @@ public long maxEdgeOnPath(int u, int v) {
 **Follow-Up Variations:**
 - *Minimum Spanning Tree replacement check:* For each non-MST edge `(u, v, w)`, `w - maxEdgeOnPath(u, v)` gives the delta for the second-best spanning tree.
 
-**Also Solve:** [16 — Graphs & MST](../16-graphs/README.md)
+**Also Solve:** [16 — Graphs & MST](../14-graphs/README.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000, Q = 100,000`, queries `~29 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -452,7 +452,7 @@ Query `(3, 5, 3)`: `downSteps = 2`, `3 <= 4` -> `kthAncestor(5, 4 - 3) = kthAnce
 **Follow-Up Variations:**
 - *Find the midpoint(s) of a tree path:* Query `k = dist / 2`!
 
-**Also Solve:** [04 — LCA & Tree Paths](./04-lca-and-tree-paths.md)
+**Also Solve:** [04 — LCA & Tree Paths](./04-lowest-common-ancestor.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000, Q = 100,000`, queries `~26 ms`, indicative) passed on JDK `25.0.1`.
 

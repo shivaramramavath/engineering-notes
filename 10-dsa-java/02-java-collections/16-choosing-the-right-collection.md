@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner / Intermediate |
-| **Prerequisites** | [Collections Framework Overview](./01-collections-framework-overview.md) through [Concurrent Collections](./15-concurrent-collections-overview.md) |
+| **Prerequisites** | [Collections Framework Overview](./00-collections-framework-map.md) through [Concurrent Collections](./15-concurrent-collections-overview.md) |
 | **Estimated Time** | 20–30 min |
 | **Java Version** | Java 17+ (notes Java 21+ `SequencedCollection` APIs) |
 | **Status** | Complete |

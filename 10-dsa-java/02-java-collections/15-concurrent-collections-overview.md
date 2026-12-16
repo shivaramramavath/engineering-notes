@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate / Advanced |
-| **Prerequisites** | [Iterators & Fail-Fast](./12-iterators-fail-fast-and-concurrentmodification.md), [HashMap & LinkedHashMap](./05-hashmap-and-linkedhashmap.md) |
+| **Prerequisites** | [Iterators & Fail-Fast](./12-iterators-fail-fast-and-concurrentmodification.md), [HashMap & LinkedHashMap](./03-map-hashmap-internals.md) |
 | **Estimated Time** | 30–40 min |
 | **Java Version** | Java 17+ |
 | **Status** | Complete |

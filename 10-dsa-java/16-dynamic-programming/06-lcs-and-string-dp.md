@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [DP Thinking Framework](./00-dp-thinking-framework.md), [Strings Fundamentals](../05-strings/README.md) |
+| **Prerequisites** | [DP Thinking Framework](./00-dp-thinking-framework.md), [Strings Fundamentals](../13-tries-and-string-structures/README.md) |
 | **Estimated Time** | 55–70 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

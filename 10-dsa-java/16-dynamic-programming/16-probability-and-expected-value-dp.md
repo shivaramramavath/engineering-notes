@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate to Advanced |
-| **Prerequisites** | [01 — DP Foundations & Memoisation](./01-dp-foundations-and-memoisation.md), [12 — DP on DAGs](./12-dp-on-dags.md) |
+| **Prerequisites** | [01 — DP Foundations & Memoisation](./00-dp-thinking-framework.md), [12 — DP on DAGs](./13-dp-on-trees.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -448,7 +448,7 @@ For `N = 3, edges = [[0,1,2], [0,2,4], [1,2,3]]`:
 **Follow-Up Variations:**
 - *Non-uniform transition probabilities:* Replace `/ out.size()` with weighted sum `sum(p_uv * (w + dp[v]))`.
 
-**Also Solve:** [12 — DP on DAGs](./12-dp-on-dags.md)
+**Also Solve:** [12 — DP on DAGs](./13-dp-on-trees.md)
 
 **Verified:** Unit tests + randomized path-enumeration stress test (`2,000` cases, seed `42`) + max-constraint timing (`~0.70 ms`, indicative) passed on JDK `25.0.1`.
 

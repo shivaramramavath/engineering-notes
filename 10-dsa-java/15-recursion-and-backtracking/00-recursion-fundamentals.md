@@ -157,7 +157,7 @@ public static double fastPow(double x, long n) {
 **Follow-Up Variations:**
 - *Iterative version:* Loop while `n > 0`, multiplying `res *= cur` when `(n & 1) == 1` and squaring `cur *= cur` in $O(1)$ space.
 
-**Also Solve:** [Binary Search Templates](../08-binary-search/00-binary-search-templates.md)
+**Also Solve:** [Binary Search Templates](../08-binary-search/00-classic-binary-search-and-bounds.md)
 
 **Verified:** Unit tests (`3` cases) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`10,000` calls at `n = Integer.MAX_VALUE`, `~1.99 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -212,7 +212,7 @@ public static int josephus(int n, int k) {
 **Follow-Up Variations:**
 - *Iterative $O(1)$-space:* `int ans = 0; for (int i = 2; i <= n; i++) ans = (ans + k) % i; return ans + 1;`
 
-**Also Solve:** [Queue & Simulation Patterns](../10-stacks-and-queues/01-queue-and-deque-patterns.md)
+**Also Solve:** [Queue & Simulation Patterns](../10-stacks-and-queues/04-queue-and-deque-problems.md)
 
 **Verified:** Unit tests (`2` cases) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 10,000`, `~0.26 ms`, indicative) passed on JDK `25.0.1`.
 

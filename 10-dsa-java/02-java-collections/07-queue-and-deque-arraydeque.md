@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [01-arraylist-and-dynamic-arrays](./01-arraylist-and-dynamic-arrays.md), [02-linkedlist-and-list-comparison](./02-linkedlist-and-list-comparison.md) |
+| **Prerequisites** | [01-arraylist-and-dynamic-arrays](./01-list-arraylist-linkedlist-and-legacy.md), [02-linkedlist-and-list-comparison](./01-list-arraylist-linkedlist-and-legacy.md) |
 | **Estimated Time** | 30–40 min |
 | **Java Version** | Java 17+ (`Deque`); Java 21+ adds `SequencedCollection` (`reversed()`) |
 | **Status** | Complete |

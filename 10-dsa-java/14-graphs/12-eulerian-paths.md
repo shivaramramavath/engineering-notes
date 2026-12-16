@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
+| **Prerequisites** | [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
 | **Estimated Time** | 55–70 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -249,7 +249,7 @@ public List<String> reconstructItinerary(List<List<String>> tickets) {
 **Follow-Up Variations:**
 - *Check if valid itinerary exists:* Verify `route.size() == tickets.size() + 1` and degree balances.
 
-**Also Solve:** [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md)
+**Also Solve:** [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md)
 
 **Verified:** Unit tests (`1` case) + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` tickets: `~24.43 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -337,7 +337,7 @@ public int[][] arrangePairs(int[][] pairs) {
 **Follow-Up Variations:**
 - *String chaining (word chain where last char == first char):* Nodes are the 26 letters `'a'..'z'`, edges are words!
 
-**Also Solve:** [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md)
+**Also Solve:** [04-topological-sort-and-dag.md](./05-topological-sort.md)
 
 **Verified:** Unit tests (`1` case) + randomized chain stress test (`2,000` cases, seed `42`) + max-constraint timing (`100k` pairs: `~50.06 ms`, indicative) passed on JDK `25.0.1`.
 

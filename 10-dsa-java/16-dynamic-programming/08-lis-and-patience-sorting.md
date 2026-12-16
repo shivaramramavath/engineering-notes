@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [Binary Search](../06-binary-search/README.md), [1D DP & Fibonacci Style](./01-1d-dp-and-fibonacci-style.md) |
+| **Prerequisites** | [Binary Search](../08-binary-search/README.md), [1D DP & Fibonacci Style](./01-1d-dp-and-fibonacci-style.md) |
 | **Estimated Time** | 50–65 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

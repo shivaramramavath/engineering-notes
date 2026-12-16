@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [Collections Framework Overview](./01-collections-framework-overview.md), [Comparators & Sorting](./11-comparators-and-sorting.md) |
+| **Prerequisites** | [Collections Framework Overview](./00-collections-framework-map.md), [Comparators & Sorting](./11-comparators-and-sorting.md) |
 | **Estimated Time** | 25–35 min |
 | **Java Version** | Java 17+ (`Stream.toList()` Java 16+) |
 | **Status** | Complete |

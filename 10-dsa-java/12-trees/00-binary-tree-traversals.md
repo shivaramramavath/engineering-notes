@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner to Intermediate |
-| **Prerequisites** | [Shared Toolbox (`TreeNode`)](../01-java-toolbox/00-shared-classes.md), [Stacks & Queues (`ArrayDeque`)](../02-java-collections/README.md), [Recursion Basics](../10-recursion-and-backtracking/README.md) |
+| **Prerequisites** | [Shared Toolbox (`TreeNode`)](../01-java-toolbox/00-shared-classes.md), [Stacks & Queues (`ArrayDeque`)](../02-java-collections/README.md), [Recursion Basics](../15-recursion-and-backtracking/README.md) |
 | **Estimated Time** | 45–60 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

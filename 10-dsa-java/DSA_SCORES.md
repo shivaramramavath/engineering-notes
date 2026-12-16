@@ -15,3 +15,5 @@
 | Batch 7 (`14`, `15`) | 22 notes | 19.5 / 20 | 110 verified problems (unit + 2,000 stress + timing) |
 | Batch 8 (`16-dynamic-programming`) | 19 notes | 19.5 / 20 | 95 verified problems (unit + 2,000 stress + timing) |
 | Batch 9 (`17`, `18`) | 19 notes | 19.5 / 20 | 95 verified problems (unit + 2,000 stress + timing) |
+| Batch 10 (`19`, `20`) | 22 notes | 19.5 / 20 | 110 verified problems (unit + 2,000 stress + timing) |
+| Batch 11 (`21`–`24` + Root) | 36 files | 19.5 / 20 | Verified snippets, mock sets, quick-revise, 0 broken links |

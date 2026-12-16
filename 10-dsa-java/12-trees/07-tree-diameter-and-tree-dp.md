@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate -> Advanced |
-| **Prerequisites** | [02 — Tree Traversals & DFS](./02-tree-traversals-and-dfs.md), [15 — Dynamic Programming](../15-dynamic-programming/README.md) |
+| **Prerequisites** | [02 — Tree Traversals & DFS](./00-binary-tree-traversals.md), [15 — Dynamic Programming](../16-dynamic-programming/README.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -222,7 +222,7 @@ For `[3, 2, 3, null, 3, null, 1]`:
 **Follow-Up Variations:**
 - *Negative node weights allowed:* Initialize `include = node.val` and `max(0, ...)` or allow empty subset `0`.
 
-**Also Solve:** [15 — Dynamic Programming](../15-dynamic-programming/README.md)
+**Also Solve:** [15 — Dynamic Programming](../16-dynamic-programming/README.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~2 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -290,7 +290,7 @@ For `[-10, 9, 20, null, null, 15, 7]`:
 **Follow-Up Variations:**
 - *Path must start at root and end at a leaf:* Remove `best` and return `node.val + max(left, right)` without clamping to `0`.
 
-**Also Solve:** [02 — Tree Traversals & DFS](./02-tree-traversals-and-dfs.md)
+**Also Solve:** [02 — Tree Traversals & DFS](./00-binary-tree-traversals.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~2 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -364,7 +364,7 @@ For `[0, 0, null, 0, 0]`:
 **Follow-Up Variations:**
 - *Weighted nodes (cost per camera):* Replace greedy states with full 3-state DP `{dp_uncovered, dp_covered_no_cam, dp_has_cam}`.
 
-**Also Solve:** [14 — Greedy Algorithms](../14-greedy-algorithms/README.md)
+**Also Solve:** [14 — Greedy Algorithms](../17-greedy-and-divide-and-conquer/README.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~2 ms`, indicative) passed on JDK `25.0.1`.
 

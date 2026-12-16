@@ -104,4 +104,4 @@
 
 ---
 
-**Navigation:** [<- Previous Module](../13-tries-and-string-structures/README.md) | [00: Graph Representations in Java ->](./00-graph-representations-in-java.md) | [Next Module ->](../15-dynamic-programming/README.md)
+**Navigation:** [<- Previous Module](../13-tries-and-string-structures/README.md) | [00: Graph Representations in Java ->](./00-graph-representations-in-java.md) | [Next Module ->](../16-dynamic-programming/README.md)

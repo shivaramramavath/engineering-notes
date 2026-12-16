@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
+| **Prerequisites** | [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
 | **Estimated Time** | 50–65 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -167,7 +167,7 @@ public boolean isBipartite(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *Return the two teams:* Collect indices with `color[i] == 1` and `color[i] == -1`.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`2` cases) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `100k` edges: `~26.11 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -380,7 +380,7 @@ $K_4$: `u=0` -> `1`; `u=1` sees `{1}` -> `2`; `u=2` sees `{1,2}` -> `3`; `u=3` s
 **Follow-Up Variations:**
 - *3-coloring general graphs:* NP-complete in general; requires backtracking with pruning.
 
-**Also Solve:** [01-graph-representation.md](./01-graph-representation.md)
+**Also Solve:** [01-graph-representation.md](./00-graph-representations-in-java.md)
 
 **Verified:** Unit tests (`1` case) + randomized valid-coloring stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `75k` edges: `~14.30 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -479,7 +479,7 @@ Component `{0,1,2,3,4}`: BFS from `0` gives layers `{0} (1)`, `{1,3,4} (2)`, `{2
 **Follow-Up Variations:**
 - *If the graph is guaranteed to be a forest:* Tree diameter can be found in $O(V)$ using 2 BFSs instead of $V$ BFSs.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`2` cases) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`n=500, m=1000`: `~0.16 ms`, indicative) passed on JDK `25.0.1`.
 

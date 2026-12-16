@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Module** | `12-trees` |
 | **Level** | Beginner to Advanced |
-| **Prerequisites** | [Module 09: Linked Lists](../09-linked-lists/README.md), [Module 10: Recursion & Backtracking](../10-recursion-and-backtracking/README.md), [Module 11: Heaps & Priority Queues](../11-heaps-and-priority-queues/README.md) |
+| **Prerequisites** | [Module 09: Linked Lists](../09-linked-lists/README.md), [Module 10: Recursion & Backtracking](../15-recursion-and-backtracking/README.md), [Module 11: Heaps & Priority Queues](../11-heaps-and-priority-queues/README.md) |
 | **Notes** | 12 core notes (`00`–`11`) + 60 verified practice problems |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Part 1 (`00`–`05`) Complete; Part 2 (`06`–`11`) Indexed |
@@ -88,4 +88,4 @@
 
 ---
 
-**Navigation:** [<- Previous Module](../11-heaps-and-priority-queues/README.md) | [00: Binary Tree Traversals ->](./00-binary-tree-traversals.md) | [Next Module ->](../13-graphs/README.md)
+**Navigation:** [<- Previous Module](../11-heaps-and-priority-queues/README.md) | [00: Binary Tree Traversals ->](./00-binary-tree-traversals.md) | [Next Module ->](../14-graphs/README.md)

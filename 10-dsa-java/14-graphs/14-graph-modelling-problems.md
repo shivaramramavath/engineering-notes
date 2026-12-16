@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate -> Advanced |
-| **Prerequisites** | [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md), [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md), [05-dijkstra-and-weighted-shortest-paths.md](./05-dijkstra-and-weighted-shortest-paths.md) |
+| **Prerequisites** | [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md), [04-topological-sort-and-dag.md](./05-topological-sort.md), [05-dijkstra-and-weighted-shortest-paths.md](./06-shortest-paths.md) |
 | **Estimated Time** | 70–90 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -173,7 +173,7 @@ public int minKeystrokes(int start, int target, int limit) {
 **Follow-Up Variations:**
 - *Unbounded upper limit ($10^9$):* Work backward from `target` to `start` greedily (divide by 2 if even, else add 1) in $O(\log \text{target})$!
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`2` cases) + randomized sanity test (`2,000` cases, seed `42`) + max-constraint timing (`limit=100k`: `~2.78 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -257,7 +257,7 @@ public int minWordSteps(String start, String target, List<String> dict) {
 **Follow-Up Variations:**
 - *Bidirectional BFS:* Expand from both `start` and `target` (always expanding the smaller frontier) for a huge constant-factor speedup.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`1` case) + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`5k` dict: `~22.59 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -338,7 +338,7 @@ public int minOverrideCost(char[][] grid) {
 **Follow-Up Variations:**
 - *Arbitrary non-negative cell override costs:* Switch to Dijkstra (`PriorityQueue`).
 
-**Also Solve:** [05-dijkstra-and-weighted-shortest-paths.md](./05-dijkstra-and-weighted-shortest-paths.md)
+**Also Solve:** [05-dijkstra-and-weighted-shortest-paths.md](./06-shortest-paths.md)
 
 **Verified:** Unit tests (`1` case) + randomized Dijkstra stress test (`2,000` cases, seed `42`) + max-constraint timing (`200x200` grid: `~4.33 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -428,7 +428,7 @@ private int[] topoOrder(int k, int[][] rules) {
 **Follow-Up Variations:**
 - *Lexicographically smallest row/col order:* Replace `ArrayDeque` with `PriorityQueue<Integer>` in Kahn's algorithm.
 
-**Also Solve:** [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md)
+**Also Solve:** [04-topological-sort-and-dag.md](./05-topological-sort.md)
 
 **Verified:** Unit tests (`1` case) + randomized rule-satisfaction stress test (`2,000` cases, seed `42`) + max-constraint timing (`k=400, 10k` rules: `~4.18 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -520,7 +520,7 @@ public int minStepsAllKeys(String[] grid) {
 **Follow-Up Variations:**
 - *Keys `a..f` with $K > 10$:* Bitmask state space explodes; compress graph to key-to-key shortest distances and run TSP DP.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`2` cases) + max-constraint timing (`30x30 / 6` keys: `~0.09 ms`, indicative) passed on JDK `25.0.1`.
 

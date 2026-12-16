@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
+| **Prerequisites** | [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md), [08-union-find-dsu-patterns.md](./08-union-find-dsu-patterns.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -189,7 +189,7 @@ public List<int[]> criticalLinks(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *Count only bridges:* Increment a counter instead of allocating a list.
 
-**Also Solve:** [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md)
+**Also Solve:** [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`100k` path: `~58.28 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -292,7 +292,7 @@ Star `0-1, 0-2, 0-3`: `start = 0` has `rootChildren[0] = 3 > 1` -> `isAp[0] = tr
 **Follow-Up Variations:**
 - *Biconnected Components (BCCs):* Push edges onto an edge stack during DFS and pop until `(p, u)` whenever `low[u] >= tin[p]`.
 
-**Also Solve:** [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md)
+**Also Solve:** [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`100k` path: `~50.00 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -469,7 +469,7 @@ public long maxSeveredPairs(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *Sum of severed pairs over all bridges:* Sum `(long) sub[u] * (n - sub[u])` instead of taking `Math.max`.
 
-**Also Solve:** [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md)
+**Also Solve:** [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`100k` path: `~40.91 ms`, indicative) passed on JDK `25.0.1`.
 

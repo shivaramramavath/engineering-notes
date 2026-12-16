@@ -80,4 +80,4 @@
 
 ---
 
-**Navigation:** [<- Previous Module](../03-complexity-and-analysis/README.md) | [00: Array Fundamentals ->](./00-array-fundamentals-and-in-place-techniques.md) | [Next Module ->](../05-two-pointers-and-sliding-window/README.md)
+**Navigation:** [<- Previous Module](../03-complexity-and-analysis/README.md) | [00: Array Fundamentals ->](./00-array-fundamentals-and-in-place-techniques.md) | [Next Module ->](../06-two-pointers-and-sliding-window/README.md)

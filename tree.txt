@@ -8228,6 +8228,337 @@ E:.
 |           pattern-template.md
 |           problem-template.md
 |           
++---10-dsa-java
+|   |   CONTRIBUTING.md
+|   |   DSA_BLOCKERS.md
+|   |   DSA_CONVENTIONS.md
+|   |   DSA_DECISIONS.md
+|   |   DSA_FACTS.md
+|   |   DSA_FINAL_REPORT.md
+|   |   DSA_PLAN.md
+|   |   DSA_PROGRESS.md
+|   |   DSA_SCORES.md
+|   |   DSA_VERIFY.md
+|   |   GLOSSARY.md
+|   |   INDEX.md
+|   |   LICENSE
+|   |   README.md
+|   |   ROADMAP.md
+|   |   
+|   +---00-start-here
+|   |       00-how-to-use-this-track.md
+|   |       01-problem-solving-framework.md
+|   |       02-pattern-recognition-guide.md
+|   |       03-input-size-to-complexity-cheat.md
+|   |       04-how-to-practise-and-track-progress.md
+|   |       05-testing-your-own-solutions.md
+|   |       06-fast-io-and-contest-template-in-java.md
+|   |       07-interview-communication-tips.md
+|   |       README.md
+|   |       
+|   +---01-java-toolbox
+|   |       00-shared-classes.md
+|   |       01-numbers-overflow-and-math-utilities.md
+|   |       02-strings-chars-and-stringbuilder.md
+|   |       03-arrays-and-the-Arrays-class.md
+|   |       04-primitive-arrays-vs-boxed-collections-performance.md
+|   |       05-recursion-depth-and-converting-to-iterative.md
+|   |       06-equals-hashcode-and-keys.md
+|   |       07-java-pitfalls-in-dsa.md
+|   |       README.md
+|   |       
+|   +---02-java-collections
+|   |       00-collections-framework-map.md
+|   |       01-list-arraylist-linkedlist-and-legacy.md
+|   |       02-set-hashset-linkedhashset-treeset.md
+|   |       03-map-hashmap-internals.md
+|   |       04-linkedhashmap-and-lru.md
+|   |       05-treemap-and-navigable-operations.md
+|   |       06-enummap-identitymap-weakhashmap.md
+|   |       07-queue-and-deque-arraydeque.md
+|   |       08-priorityqueue-internals-and-comparators.md
+|   |       09-bitset.md
+|   |       10-collections-and-arrays-utilities.md
+|   |       11-comparators-and-sorting.md
+|   |       12-iterators-fail-fast-and-concurrentmodification.md
+|   |       13-immutable-and-unmodifiable-collections.md
+|   |       14-streams-for-dsa-when-not-to.md
+|   |       15-concurrent-collections-overview.md
+|   |       16-choosing-the-right-collection.md
+|   |       17-building-your-own-collections.md
+|   |       README.md
+|   |       
+|   +---03-complexity-and-analysis
+|   |       00-big-o-theta-omega.md
+|   |       01-amortised-analysis.md
+|   |       02-recurrences-and-master-theorem.md
+|   |       03-space-and-recursion-stack.md
+|   |       04-practical-performance-in-java.md
+|   |       README.md
+|   |       
+|   +---04-arrays-and-strings
+|   |       00-array-fundamentals-and-in-place-techniques.md
+|   |       01-string-manipulation.md
+|   |       02-matrix-and-grid-basics.md
+|   |       03-kadane-and-subarray-problems.md
+|   |       04-cyclic-sort-and-index-as-hash.md
+|   |       05-boyer-moore-voting-and-majority.md
+|   |       06-dutch-national-flag-and-partitioning.md
+|   |       07-intervals.md
+|   |       08-sweep-line.md
+|   |       README.md
+|   |       
+|   +---05-hashing
+|   |       00-frequency-maps-and-counting.md
+|   |       01-two-sum-family.md
+|   |       02-anagrams-and-grouping.md
+|   |       03-subarray-sum-with-hashmap.md
+|   |       04-hashing-with-sets-and-deduplication.md
+|   |       05-rolling-hash-and-rabin-karp.md
+|   |       06-designing-hash-based-structures.md
+|   |       README.md
+|   |       
+|   +---06-two-pointers-and-sliding-window
+|   |       00-opposite-direction-two-pointers.md
+|   |       01-same-direction-and-partitioning.md
+|   |       02-fast-and-slow-pointers.md
+|   |       03-fixed-size-window.md
+|   |       04-variable-size-window.md
+|   |       05-window-with-hashmap-and-counts.md
+|   |       06-monotonic-deque-window-maximum.md
+|   |       07-two-pointer-on-sorted-and-three-sum-family.md
+|   |       README.md
+|   |       
+|   +---07-prefix-sums-and-sorting
+|   |       00-prefix-sums-1d-and-2d.md
+|   |       01-difference-arrays.md
+|   |       02-sorting-algorithms.md
+|   |       03-custom-comparators-and-sorting-problems.md
+|   |       04-merge-sort-applications-counting-inversions.md
+|   |       05-quickselect-and-kth-element.md
+|   |       06-coordinate-compression.md
+|   |       README.md
+|   |       
+|   +---08-binary-search
+|   |       00-classic-binary-search-and-bounds.md
+|   |       01-search-on-rotated-and-special-arrays.md
+|   |       02-binary-search-on-the-answer.md
+|   |       03-binary-search-in-matrices.md
+|   |       04-binary-search-with-floating-point.md
+|   |       05-ternary-search.md
+|   |       06-bisect-style-with-treemap.md
+|   |       README.md
+|   |       
+|   +---09-linked-lists
+|   |       00-linked-list-basics-and-dummy-nodes.md
+|   |       01-reversal-patterns.md
+|   |       02-cycle-detection-and-floyd.md
+|   |       03-merge-and-sort-lists.md
+|   |       04-two-pointer-techniques-on-lists.md
+|   |       05-doubly-and-circular-lists.md
+|   |       06-copy-list-with-random-pointer-and-clones.md
+|   |       07-lru-and-lfu-with-linked-structures.md
+|   |       README.md
+|   |       
+|   +---10-stacks-and-queues
+|   |       00-stack-basics-and-parentheses.md
+|   |       01-monotonic-stack.md
+|   |       02-expression-evaluation-and-parsing.md
+|   |       03-next-greater-and-histogram-problems.md
+|   |       04-queue-and-deque-problems.md
+|   |       05-stacks-and-queues-from-each-other.md
+|   |       06-design-stack-and-queue-variants.md
+|   |       07-bfs-queue-patterns-preview.md
+|   |       README.md
+|   |       
+|   +---11-heaps-and-priority-queues
+|   |       00-heap-fundamentals-and-heapify.md
+|   |       01-top-k-patterns.md
+|   |       02-k-way-merge.md
+|   |       03-two-heaps-and-running-median.md
+|   |       04-scheduling-and-greedy-with-heaps.md
+|   |       05-heap-with-lazy-deletion.md
+|   |       06-indexed-heaps-and-decrease-key-workarounds.md
+|   |       README.md
+|   |       
+|   +---12-trees
+|   |       00-binary-tree-traversals.md
+|   |       01-level-order-and-bfs-on-trees.md
+|   |       02-dfs-path-problems.md
+|   |       03-tree-construction-and-serialisation.md
+|   |       04-lowest-common-ancestor.md
+|   |       05-bst-operations-and-validation.md
+|   |       06-bst-iterators-and-augmentation.md
+|   |       07-tree-diameter-and-tree-dp.md
+|   |       08-balanced-trees-avl-and-red-black-concepts.md
+|   |       09-binary-lifting-and-tree-ancestors.md
+|   |       10-n-ary-trees.md
+|   |       11-euler-tour-and-tree-flattening.md
+|   |       README.md
+|   |       
+|   +---13-tries-and-string-structures
+|   |       00-trie-implementation-and-variations.md
+|   |       01-word-search-and-prefix-problems.md
+|   |       02-xor-trie.md
+|   |       03-suffix-structures-overview.md
+|   |       04-kmp-and-z-algorithm.md
+|   |       05-manacher-and-palindromes.md
+|   |       06-string-hashing-and-matching.md
+|   |       07-advanced-string-problems.md
+|   |       README.md
+|   |       
+|   +---14-graphs
+|   |       00-graph-representations-in-java.md
+|   |       01-bfs-and-dfs-patterns.md
+|   |       02-connected-components-and-flood-fill-on-grids.md
+|   |       03-multi-source-bfs-and-level-bfs.md
+|   |       04-cycle-detection-directed-and-undirected.md
+|   |       05-topological-sort.md
+|   |       06-shortest-paths.md
+|   |       07-minimum-spanning-tree.md
+|   |       08-union-find-dsu-patterns.md
+|   |       09-bipartite-and-coloring.md
+|   |       10-bridges-and-articulation-points.md
+|   |       11-strongly-connected-components.md
+|   |       12-eulerian-paths.md
+|   |       13-network-flow-and-matching-overview.md
+|   |       14-graph-modelling-problems.md
+|   |       README.md
+|   |       
+|   +---15-recursion-and-backtracking
+|   |       00-recursion-fundamentals.md
+|   |       01-subsets-permutations-and-combinations.md
+|   |       02-backtracking-with-pruning.md
+|   |       03-constraint-problems.md
+|   |       04-grid-and-word-search-backtracking.md
+|   |       05-partition-and-generation-problems.md
+|   |       06-memoisation-bridge-to-dp.md
+|   |       README.md
+|   |       
+|   +---16-dynamic-programming
+|   |       00-dp-thinking-framework.md
+|   |       01-1d-dp-and-fibonacci-style.md
+|   |       02-climbing-and-house-robber-style.md
+|   |       03-knapsack-0-1.md
+|   |       04-unbounded-knapsack-and-coin-change.md
+|   |       05-subset-sum-and-partition.md
+|   |       06-lcs-and-string-dp.md
+|   |       07-edit-distance-and-alignment.md
+|   |       08-lis-and-patience-sorting.md
+|   |       09-grid-and-path-dp.md
+|   |       10-matrix-chain-and-interval-dp.md
+|   |       11-palindromic-dp.md
+|   |       12-stock-and-state-machine-dp.md
+|   |       13-dp-on-trees.md
+|   |       14-bitmask-dp.md
+|   |       15-digit-dp.md
+|   |       16-probability-and-expected-value-dp.md
+|   |       17-dp-optimisation-overview.md
+|   |       18-top-down-vs-bottom-up-and-memoisation-in-java.md
+|   |       README.md
+|   |       
+|   +---17-greedy-and-divide-and-conquer
+|   |       00-greedy-proofs-and-exchange-argument.md
+|   |       01-interval-scheduling-and-activity-selection.md
+|   |       02-jump-game-and-gas-station-style.md
+|   |       03-huffman-and-priority-greedy.md
+|   |       04-greedy-on-strings-and-arrays.md
+|   |       05-divide-and-conquer-patterns.md
+|   |       06-closest-pair-and-classic-d-and-c.md
+|   |       README.md
+|   |       
+|   +---18-bit-manipulation-and-math
+|   |       00-bit-tricks-and-java-bit-methods.md
+|   |       01-xor-patterns-and-single-number.md
+|   |       02-subsets-with-bitmask.md
+|   |       03-counting-bits-and-masks.md
+|   |       04-gcd-lcm-and-modular-arithmetic.md
+|   |       05-sieve-and-prime-factorisation.md
+|   |       06-fast-exponentiation-and-matrix-power.md
+|   |       07-combinatorics-and-ncr-mod-p.md
+|   |       08-number-theory-problems.md
+|   |       09-geometry-basics.md
+|   |       10-randomisation-and-reservoir-sampling.md
+|   |       11-game-theory-basics.md
+|   |       README.md
+|   |       
+|   +---19-advanced-data-structures
+|   |       00-segment-tree.md
+|   |       01-fenwick-tree-bit.md
+|   |       02-sparse-table-and-rmq.md
+|   |       03-sqrt-decomposition-and-mo.md
+|   |       04-ordered-set-tricks-with-treemap.md
+|   |       05-skip-list-and-bloom-filter-concepts.md
+|   |       06-monotonic-queue-and-deque-optimisations.md
+|   |       07-persistent-and-immutable-structures-overview.md
+|   |       08-k-d-tree-and-spatial-structures-overview.md
+|   |       09-lfu-cache-and-complex-designs.md
+|   |       README.md
+|   |       
+|   +---20-design-problems
+|   |       00-lru-cache.md
+|   |       01-lfu-cache.md
+|   |       02-min-stack-and-max-stack.md
+|   |       03-iterator-design.md
+|   |       04-randomized-set-and-insert-delete-getrandom.md
+|   |       05-twitter-feed-and-news-feed-design.md
+|   |       06-hit-counter-and-rate-limiter-design.md
+|   |       07-time-based-key-value-store.md
+|   |       08-trie-and-autocomplete-design.md
+|   |       09-snapshot-and-undo-structures.md
+|   |       10-file-system-and-in-memory-database-design.md
+|   |       11-parking-lot-style-data-structure-problems.md
+|   |       README.md
+|   |       
+|   +---21-java-interview-questions-on-collections-and-dsa
+|   |       00-collections-interview-questions-with-answers.md
+|   |       01-hashmap-deep-dive-questions.md
+|   |       02-complexity-and-analysis-questions.md
+|   |       03-design-and-tradeoff-questions.md
+|   |       04-output-based-java-snippet-questions.md
+|   |       README.md
+|   |       
+|   +---22-mock-interviews-and-problem-sets
+|   |       00-easy-warmups.md
+|   |       01-medium-core-set.md
+|   |       02-hard-set.md
+|   |       03-pattern-mixed-sets.md
+|   |       04-150-must-do-problems-by-pattern.md
+|   |       05-weekly-revision-sets.md
+|   |       06-company-style-round-simulations.md
+|   |       README.md
+|   |       
+|   +---23-quick-revise
+|   |       00-one-page-card-per-pattern.md
+|   |       01-java-collections-cheat-sheet.md
+|   |       02-complexity-cheat-sheet.md
+|   |       03-big-o-of-java-collections-table.md
+|   |       04-pattern-chooser-flowchart.md
+|   |       05-common-mistakes-checklist.md
+|   |       06-bit-tricks-and-math-formula-sheet.md
+|   |       07-templates-on-one-page-per-topic.md
+|   |       08-flashcards-by-topic.md
+|   |       09-last-day-revision-plan.md
+|   |       10-7-day-crash-plan.md
+|   |       11-spaced-repetition-schedule.md
+|   |       README.md
+|   |       
+|   +---24-extras
+|   |       00-reading-code-and-debugging-techniques.md
+|   |       01-optimisation-checklist-for-java.md
+|   |       02-memory-limits-and-gc-considerations.md
+|   |       03-modern-java-for-dsa.md
+|   |       04-contest-style-tips.md
+|   |       05-from-leetcode-style-to-production-code.md
+|   |       06-links-to-system-design-and-low-level-design.md
+|   |       README.md
+|   |       
+|   \---_templates
+|           collection-template.md
+|           problem-template.md
+|           quick-revise-template.md
+|           topic-template.md
+|           
 \---prompts
         learning-repository-optimization-prompt.txt
         markdown-learning-reference-note-prompt.txt

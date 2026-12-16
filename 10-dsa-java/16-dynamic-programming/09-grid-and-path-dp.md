@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [1D DP & Fibonacci Style](./01-1d-dp-and-fibonacci-style.md), [2D Arrays & Matrices](../02-arrays/README.md) |
+| **Prerequisites** | [1D DP & Fibonacci Style](./01-1d-dp-and-fibonacci-style.md), [2D Arrays & Matrices](../04-arrays-and-strings/README.md) |
 | **Estimated Time** | 55–70 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

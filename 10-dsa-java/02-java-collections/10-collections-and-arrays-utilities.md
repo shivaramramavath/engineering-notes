@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [01-arraylist-and-dynamic-arrays](./01-arraylist-and-dynamic-arrays.md) |
+| **Prerequisites** | [01-arraylist-and-dynamic-arrays](./01-list-arraylist-linkedlist-and-legacy.md) |
 | **Estimated Time** | 30–40 min |
 | **Java Version** | Java 17+ (`List.of`, `Arrays.mismatch`); Java 21+ (`Collections.unmodifiableSequencedCollection`) |
 | **Status** | Complete |

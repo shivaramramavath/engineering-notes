@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [01 — DP Foundations & Memoisation](./01-dp-foundations-and-memoisation.md), [14 — Bitmask DP](./14-bitmask-dp.md) |
+| **Prerequisites** | [01 — DP Foundations & Memoisation](./00-dp-thinking-framework.md), [14 — Bitmask DP](./14-bitmask-dp.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

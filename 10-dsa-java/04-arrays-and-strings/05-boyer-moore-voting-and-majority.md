@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01. Two Pointers](./01-two-pointers.md), [01. Shared Java Toolbox](../01-java-toolbox/00-shared-classes.md) |
+| **Prerequisites** | [01. Two Pointers](../06-two-pointers-and-sliding-window/README.md), [01. Shared Java Toolbox](../01-java-toolbox/00-shared-classes.md) |
 | **Estimated Time** | 45–60 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -602,7 +602,7 @@ public class RangeMajorityChecker {
 **Follow-Up Variations:**
 - *Point updates (`update(idx, val)`):* Update the Segment Tree in $O(\log n)$ and replace `ArrayList` with a `TreeSet` of indices per value.
 
-**Also Solve:** [01. Two Pointers](./01-two-pointers.md)
+**Also Solve:** [01. Two Pointers](../06-two-pointers-and-sliding-window/README.md)
 
 **Verified:** Unit tests (`4` cases) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`~9.77 ms` for $n=20\text{k}$, $10\text{k}$ queries, indicative) passed on JDK `25.0.1`.
 

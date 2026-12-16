@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01 — DP Foundations & Memoisation](./01-dp-foundations-and-memoisation.md), [03 — Complexity & Analysis](../03-complexity-and-analysis/README.md) |
+| **Prerequisites** | [01 — DP Foundations & Memoisation](./00-dp-thinking-framework.md), [03 — Complexity & Analysis](../03-complexity-and-analysis/README.md) |
 | **Estimated Time** | 45–60 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -386,7 +386,7 @@ For `mat = [[9,9,4],[6,6,8],[2,1,1]]`:
 **Follow-Up Variations:**
 - *Avoid `StackOverflowError` on $300 \times 300$ snake paths:* Use Kahn's topological sort over out-degrees or sort cells by value in $O(RC \log(RC))$.
 
-**Also Solve:** [12 — DP on DAGs](./12-dp-on-dags.md)
+**Also Solve:** [12 — DP on DAGs](./13-dp-on-trees.md)
 
 **Verified:** Unit tests + randomized top-down vs sorted-bottom-up stress test (`2,000` cases, seed `42`) + max-constraint timing (`~3.05 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -457,7 +457,7 @@ For `stones = [3, 2, 4, 1]`, `pref = [0, 3, 5, 9, 10]`:
 **Follow-Up Variations:**
 - *Circular array of stones:* Duplicate `stones` to length `2N` and take `min_{0 <= i < N} dp[i][i + N - 1]`.
 
-**Also Solve:** [09 — Interval DP](./09-interval-dp.md)
+**Also Solve:** [09 — Interval DP](./10-matrix-chain-and-interval-dp.md)
 
 **Verified:** Unit tests + randomized top-down vs bottom-up stress test (`2,000` cases, seed `42`) + max-constraint timing (`~1.89 ms`, indicative) passed on JDK `25.0.1`.
 

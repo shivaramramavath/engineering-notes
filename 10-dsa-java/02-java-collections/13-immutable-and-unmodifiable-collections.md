@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner / Intermediate |
-| **Prerequisites** | [Collections Framework Overview](./01-collections-framework-overview.md), [Iterators & Fail-Fast](./12-iterators-fail-fast-and-concurrentmodification.md) |
+| **Prerequisites** | [Collections Framework Overview](./00-collections-framework-map.md), [Iterators & Fail-Fast](./12-iterators-fail-fast-and-concurrentmodification.md) |
 | **Estimated Time** | 25–35 min |
 | **Java Version** | Java 17+ (`List.of`/`copyOf` Java 9/10+, `Stream.toList()` Java 16+) |
 | **Status** | Complete |

@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [01 — DP Foundations & Memoisation](./01-dp-foundations-and-memoisation.md), [10 — Stacks & Queues](../10-stacks-and-queues/README.md) |
+| **Prerequisites** | [01 — DP Foundations & Memoisation](./00-dp-thinking-framework.md), [10 — Stacks & Queues](../10-stacks-and-queues/README.md) |
 | **Estimated Time** | 75–90 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

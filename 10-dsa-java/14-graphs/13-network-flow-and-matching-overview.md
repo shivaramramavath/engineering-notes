@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md), [09-bipartite-and-coloring.md](./09-bipartite-and-coloring.md) |
+| **Prerequisites** | [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md), [09-bipartite-and-coloring.md](./09-bipartite-and-coloring.md) |
 | **Estimated Time** | 70–90 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -200,7 +200,7 @@ In Example 1, BFS level graph first pushes `12` along `0->1->3->5` and `4` along
 **Follow-Up Variations:**
 - *Find the Min-Cut edges:* After `maxFlow(s, t)`, run one more `bfs(s, t)`; every original edge `(u, v)` with `level[u] != -1` and `level[v] == -1` is in the min-cut.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`1` case) + randomized Edmonds-Karp stress test (`2,000` cases, seed `42`) + max-constraint timing (`n=500, m=2000`: `~0.66 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -493,7 +493,7 @@ private void addMcmfEdge(List<List<int[]>> adj, int u, int v, int cap, int cost)
 **Follow-Up Variations:**
 - *Larger $n$ ($n \le 500$):* Use the **Hungarian Algorithm** ($O(n^3)$) or Dijkstra with Johnson potentials.
 
-**Also Solve:** [05-dijkstra-and-weighted-shortest-paths.md](./05-dijkstra-and-weighted-shortest-paths.md)
+**Also Solve:** [05-dijkstra-and-weighted-shortest-paths.md](./06-shortest-paths.md)
 
 **Verified:** Unit tests (`1` case) + randomized bitmask-DP stress test (`2,000` cases, seed `42`) + max-constraint timing (`50x50` assignment: `~1.88 ms`, indicative) passed on JDK `25.0.1`.
 

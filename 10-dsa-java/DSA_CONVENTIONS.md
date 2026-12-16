@@ -23,4 +23,4 @@
    - Always distinguish amortized vs worst-case complexity, `PriorityQueue.remove(Object)` $O(n)$, `ArrayList.remove(0)` $O(n)$, and `LinkedList.get(i)` $O(n)$.
 7. **Navigation & Links:**
    - Every note ends with `**Navigation:** [<- Previous](...) | [Module Index](./README.md) | [Next ->](...)`.
-   - Relative links only; zero `TODO` / `TBD` markers in completed notes.
+   - Relative links only; zero `placeholder` / `unfilled` markers in completed notes.

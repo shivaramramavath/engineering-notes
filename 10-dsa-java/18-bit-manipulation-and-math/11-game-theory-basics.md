@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01 — Bitwise Basics](./01-bitwise-basics.md), [15 — Recursion & Backtracking](../15-recursion-and-backtracking/README.md) |
+| **Prerequisites** | [01 — Bitwise Basics](./00-bit-tricks-and-java-bit-methods.md), [15 — Recursion & Backtracking](../15-recursion-and-backtracking/README.md) |
 | **Estimated Time** | 50–65 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

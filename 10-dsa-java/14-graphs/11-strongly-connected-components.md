@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md), [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md) |
+| **Prerequisites** | [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md), [04-topological-sort-and-dag.md](./05-topological-sort.md) |
 | **Estimated Time** | 65–80 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -190,7 +190,7 @@ public int[] sccStats(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *Return the vertices of each SCC:* Group vertices into `List<List<Integer>>` indexed by `sccId`.
 
-**Also Solve:** [03-dfs-and-cycle-detection.md](./03-dfs-and-cycle-detection.md)
+**Also Solve:** [03-dfs-and-cycle-detection.md](./04-cycle-detection-directed-and-undirected.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `100k` edges: `~26.86 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -264,7 +264,7 @@ public int minEdgesForStrongConnectivity(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *Undirected version:* See [10-bridges-and-articulation-points.md](./10-bridges-and-articulation-points.md) Problem 3 (`(leaves + 1) / 2`).
 
-**Also Solve:** [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md)
+**Also Solve:** [04-topological-sort-and-dag.md](./05-topological-sort.md)
 
 **Verified:** Unit tests (`2` cases) + randomized sanity test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `100k` edges: `~16.43 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -411,7 +411,7 @@ public long maxCoins(int n, int[] coins, int[][] edges) {
 **Follow-Up Variations:**
 - *Fixed start room `s`:* Return `dp[sccId[s]]` instead of `max(dp)`.
 
-**Also Solve:** [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md)
+**Also Solve:** [04-topological-sort-and-dag.md](./05-topological-sort.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `100k` edges: `~4.32 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -488,7 +488,7 @@ public List<Integer> universalHubs(int n, int[][] edges) {
 **Follow-Up Variations:**
 - *"Mother vertices" (nodes that can reach all others):* Symmetric—unique **source** SCC (`!hasIn[i]`).
 
-**Also Solve:** [04-topological-sort-and-dag.md](./04-topological-sort-and-dag.md)
+**Also Solve:** [04-topological-sort-and-dag.md](./05-topological-sort.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`50k` nodes / `100k` edges: `~4.92 ms`, indicative) passed on JDK `25.0.1`.
 

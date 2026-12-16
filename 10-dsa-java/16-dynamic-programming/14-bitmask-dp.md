@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [04 — Bit Manipulation](../04-bit-manipulation/README.md), [05 — Recursion & Backtracking](../05-recursion-backtracking/README.md) |
+| **Prerequisites** | [04 — Bit Manipulation](../18-bit-manipulation-and-math/README.md), [05 — Recursion & Backtracking](../15-recursion-and-backtracking/README.md) |
 | **Estimated Time** | 65–80 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate -> Advanced |
-| **Prerequisites** | [05 — BST Operations & Validation](./05-bst-operations-and-validation.md), [06 — Stacks & Queues](../06-stacks-and-queues/README.md) |
+| **Prerequisites** | [05 — BST Operations & Validation](./05-bst-operations-and-validation.md), [06 — Stacks & Queues](../10-stacks-and-queues/README.md) |
 | **Estimated Time** | 50–65 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -270,7 +270,7 @@ For `target = 10`:
 **Follow-Up Variations:**
 - *Allow duplicate values in BST:* Track node references (`lNode != rNode`) instead of `l < r` on values.
 
-**Also Solve:** [01 — Two Pointers on Sorted Arrays](../04-two-pointers/01-sorted-two-pointers.md)
+**Also Solve:** [01 — Two Pointers on Sorted Arrays](../06-two-pointers-and-sliding-window/07-two-pointer-on-sorted-and-three-sum-family.md)
 
 **Verified:** Unit tests (examples + single node + overflow bounds) + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~1 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -433,7 +433,7 @@ public List<Integer> mergeTwoBsts(TreeNode root1, TreeNode root2) {
 **Follow-Up Variations:**
 - *Merge $k$ BSTs:* Store `(currentVal, iterator)` in a min-heap (`PriorityQueue`) of size $k$ for $O(N \log k)$ time.
 
-**Also Solve:** [04 — Merge Sort & Inversions](../03-prefix-sums-and-sorting/04-merge-sort-and-inversions.md)
+**Also Solve:** [04 — Merge Sort & Inversions](../07-prefix-sums-and-sorting/04-merge-sort-applications-counting-inversions.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000 + 100,000`, `~7 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -558,7 +558,7 @@ public int countRangeSum(int[] nums, int lower, int upper) {
 **Follow-Up Variations:**
 - *Deterministic worst-case $O(n \log n)$:* Replace Treap with an AVL tree or offline coordinate-compressed Fenwick tree / merge sort.
 
-**Also Solve:** [04 — Merge Sort & Inversions](../03-prefix-sums-and-sorting/04-merge-sort-and-inversions.md)
+**Also Solve:** [04 — Merge Sort & Inversions](../07-prefix-sums-and-sorting/04-merge-sort-applications-counting-inversions.md)
 
 **Verified:** Unit tests (examples + `Integer.MAX_VALUE`/`MIN_VALUE`) + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~25 ms`, indicative) passed on JDK `25.0.1`.
 

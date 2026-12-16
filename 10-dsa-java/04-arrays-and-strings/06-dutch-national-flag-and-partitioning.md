@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01. Two Pointers](./01-two-pointers.md), [05. Boyer-Moore Voting & Majority](./05-boyer-moore-voting-and-majority.md) |
+| **Prerequisites** | [01. Two Pointers](../06-two-pointers-and-sliding-window/README.md), [05. Boyer-Moore Voting & Majority](./05-boyer-moore-voting-and-majority.md) |
 | **Estimated Time** | 50–65 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

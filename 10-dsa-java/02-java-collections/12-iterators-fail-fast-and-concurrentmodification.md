@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [Collections Framework Overview](./01-collections-framework-overview.md), [ArrayList](./02-arraylist-and-arrays-aslist.md) |
+| **Prerequisites** | [Collections Framework Overview](./00-collections-framework-map.md), [ArrayList](./01-list-arraylist-linkedlist-and-legacy.md) |
 | **Estimated Time** | 30–40 min |
 | **Java Version** | Java 17+ (notes `SequencedCollection` reversed iteration in Java 21+) |
 | **Status** | Complete |

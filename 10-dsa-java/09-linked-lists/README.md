@@ -6,7 +6,7 @@
 | :--- | :--- |
 | **Module** | `09-linked-lists` |
 | **Level** | Beginner to Advanced |
-| **Prerequisites** | [Module 01: Java Toolbox](../01-java-toolbox/README.md), [Module 03: Complexity Analysis](../03-complexity/README.md) |
+| **Prerequisites** | [Module 01: Java Toolbox](../01-java-toolbox/README.md), [Module 03: Complexity Analysis](../03-complexity-and-analysis/README.md) |
 | **Notes** | 8 core notes (`00`–`07`) + 40 verified practice problems |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -90,4 +90,4 @@
 
 ---
 
-**Navigation:** [<- Previous Module](../08-hashing/README.md) | [Course Index](../README.md) | [Next Module ->](../10-stacks-and-queues/README.md)
+**Navigation:** [<- Previous Module](../05-hashing/README.md) | [Course Index](../README.md) | [Next Module ->](../10-stacks-and-queues/README.md)

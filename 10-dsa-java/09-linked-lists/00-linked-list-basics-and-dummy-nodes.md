@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Beginner |
-| **Prerequisites** | [Shared Classes (`dsa.Toolbox`)](../01-java-toolbox/00-shared-classes.md), [Big-O & Recurrences](../02-complexity-and-math/00-big-o-and-recurrences.md) |
+| **Prerequisites** | [Shared Classes (`dsa.Toolbox`)](../01-java-toolbox/00-shared-classes.md), [Big-O & Recurrences](../03-complexity-and-analysis/00-big-o-theta-omega.md) |
 | **Estimated Time** | 45–60 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

@@ -248,7 +248,7 @@ For `[-10, -3, 0, 5, 9]`:
 **Follow-Up Variations:**
 - *Sorted singly linked list:* Advance a `head` pointer sequentially during an inorder recursion of size `n` in $O(n)$ time.
 
-**Also Solve:** [01 — Binary Search Fundamentals](../05-binary-search/README.md)
+**Also Solve:** [01 — Binary Search Fundamentals](../08-binary-search/README.md)
 
 **Verified:** Unit tests + randomized stress test (`2,000` cases, seed `42`) + max-constraint timing (`n = 100,000`, `~0.7 ms`, indicative) passed on JDK `25.0.1`.
 

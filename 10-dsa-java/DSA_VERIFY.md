@@ -14,3 +14,5 @@
 | Batch 7 (`14`, `15`) | Graphs (75), Recursion & Backtracking (35) — 110 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `1.48–60 ms` across max constraints |
 | Batch 8 (`16-dynamic-programming`) | Dynamic Programming (19 notes, 95 problems) | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.00–112.76 ms` across max constraints |
 | Batch 9 (`17`, `18`) | Greedy & D&C (35), Bit Manipulation & Math (60) — 95 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.00–181.40 ms` across max constraints |
+| Batch 10 (`19`, `20`) | Advanced Data Structures (50), Design Problems (60) — 110 problems | All passed (`-Xlint:all`) | 2,000 cases/problem (`seed=42`) | `0.5–122 ms` across max constraints |
+| Batch 11 (`21`–`24` + Root) | Snippet verifier (`S01`–`S22`), Mock Sets (14 problems), Extras (`03`–`06`), `lint_dsa.js` | All passed (`-Xlint:all`, 0 lint errors) | 2,000 cases/problem (`seed=42`) | `0.5–311 ms` total mock suite |

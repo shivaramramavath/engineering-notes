@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01. Two Pointers](./01-two-pointers.md), [01. Shared Java Toolbox](../01-java-toolbox/00-shared-classes.md) |
+| **Prerequisites** | [01. Two Pointers](../06-two-pointers-and-sliding-window/README.md), [01. Shared Java Toolbox](../01-java-toolbox/00-shared-classes.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

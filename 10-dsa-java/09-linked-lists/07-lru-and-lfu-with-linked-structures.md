@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Advanced |
-| **Prerequisites** | [05: Doubly & Circular Lists](./05-doubly-and-circular-lists.md), [Module 08: Hashing & Maps](../08-hashing/README.md) |
+| **Prerequisites** | [05: Doubly & Circular Lists](./05-doubly-and-circular-lists.md), [Module 08: Hashing & Maps](../05-hashing/README.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |

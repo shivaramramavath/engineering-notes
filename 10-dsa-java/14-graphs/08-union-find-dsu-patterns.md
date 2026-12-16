@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [01-graph-representation.md](./01-graph-representation.md), [07-minimum-spanning-tree.md](./07-minimum-spanning-tree.md) |
+| **Prerequisites** | [01-graph-representation.md](./00-graph-representations-in-java.md), [07-minimum-spanning-tree.md](./07-minimum-spanning-tree.md) |
 | **Estimated Time** | 60–75 min |
 | **Java Version** | Java 17+ (verified on JDK 25.0.1 LTS) |
 | **Status** | Complete |
@@ -277,7 +277,7 @@ Records `0: [Alice, a, b]`, `1: [Alice, b, c]`, `2: [Bob, x]`:
 **Follow-Up Variations:**
 - *Case-insensitive emails:* Normalize with `email.toLowerCase(Locale.ROOT)` before inserting into `emailToId`.
 
-**Also Solve:** [01-graph-representation.md](./01-graph-representation.md)
+**Also Solve:** [01-graph-representation.md](./00-graph-representations-in-java.md)
 
 **Verified:** Unit tests (`1` case) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`10k` records: `~12.86 ms`, indicative) passed on JDK `25.0.1`.
 
@@ -518,7 +518,7 @@ public int[] dynamicIslands(int m, int n, int[][] positions) {
 **Follow-Up Variations:**
 - *Sparse huge grid ($m, n \le 10^9, k \le 10^5$):* Initialize `DSU(k)` and map active `(r, c)` coordinates to indices `0..k-1` in a `HashMap<Long, Integer>`.
 
-**Also Solve:** [02-bfs-and-shortest-paths.md](./02-bfs-and-shortest-paths.md)
+**Also Solve:** [02-bfs-and-shortest-paths.md](./01-bfs-and-dfs-patterns.md)
 
 **Verified:** Unit tests (`1` case, 4 ops) + randomized brute-force stress test (`2,000` cases, seed `42`) + max-constraint timing (`500x500` grid / `50k` ops: `~8.24 ms`, indicative) passed on JDK `25.0.1`.
 

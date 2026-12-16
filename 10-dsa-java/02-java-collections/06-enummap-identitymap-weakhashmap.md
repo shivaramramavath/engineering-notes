@@ -5,7 +5,7 @@
 | Attribute | Value |
 | :--- | :--- |
 | **Level** | Intermediate |
-| **Prerequisites** | [03-hashmap-internals-and-contracts](./03-hashmap-internals-and-contracts.md), [04-hashset-and-linkedhashmap](./04-hashset-and-linkedhashmap.md) |
+| **Prerequisites** | [03-hashmap-internals-and-contracts](./03-map-hashmap-internals.md), [04-hashset-and-linkedhashmap](./04-linkedhashmap-and-lru.md) |
 | **Estimated Time** | 35–45 min |
 | **Java Version** | Java 17+ (`Map` hierarchy; no Java 21+ `SequencedMap` contract on these three) |
 | **Status** | Complete |
