@@ -15,3 +15,4 @@ Welcome to the **Production Tooling** module of the TypeScript engineering curri
 | [04-js-to-ts-migration.md](./04-js-to-ts-migration.md) | JS to TS Migration | allowJs, checkJs, JSDoc typing, and migration roadmap |
 | [05-ci-and-deployment.md](./05-ci-and-deployment.md) | CI and Deployment | GitHub Actions, tsbuildinfo caching, and Docker builds |
 | [06-logging-and-observability.md](./06-logging-and-observability.md) | Logging & Observability | Pino structured logging, OpenTelemetry, and AsyncLocalStorage |
+| [07-turborepo.md](./07-turborepo.md) | Turborepo | Monorepo task graphs, `turbo.json`, local/remote caching, `--affected`, and `turbo prune` |

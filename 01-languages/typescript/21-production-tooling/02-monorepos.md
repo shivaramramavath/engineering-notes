@@ -41,7 +41,7 @@ A **monorepo** unifies codebases in a single repository. However, large TypeScri
 The solution relies on three synergistic technologies:
 1. **pnpm / npm Workspaces**: Link local packages together using symlinks (`workspace:*`).
 2. **TypeScript Project References**: Divide the codebase into smaller, incremental compilation units (`composite: true`, `references: [...]`).
-3. **Turborepo**: Orchestrates task scheduling, topological dependency execution, and distributed remote build caching.
+3. **Turborepo**: Orchestrates task scheduling, topological dependency execution, and distributed remote build caching. (See the dedicated deep dive: [07-turborepo.md](./07-turborepo.md).)
 
 ---
 
