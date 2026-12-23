@@ -46,6 +46,7 @@ This track covers the entire engineering spectrum: from dependency injection mec
 | **[11-system-design](11-system-design/README.md)** | Staff | High-scale backend architectures: Scalable REST API, Social feed, Payment system with idempotency, Booking reservation, Real-time collaboration, Log analytics. |
 | **[12-interview-preparation](12-interview-preparation/README.md)** | Career | Comprehensive interview guides, output-prediction challenges, scenario questions, Nest 11 updates, DI scope traps, and timed live-coding challenges. |
 | **[13-quick-reference](13-quick-reference/README.md)** | Reference | 25 high-density syntax cheat sheets covering decorators, DI, testing, fastify, MikroORM, Drizzle, CQRS, BullMQ, and migrations. |
+| **[14-enterprise-architecture-blueprint](14-enterprise-architecture-blueprint/README.md)** | Architecture | Navigable folder-by-folder Clean/Hexagonal Modular Monolith blueprint (`bootstrap`, `config`, `modules/users` 4-layer split, `infrastructure` DB/cache/messaging/WS/observability, `shared`, `test`). |
 
 ---
 

@@ -15,3 +15,4 @@ Welcome to the **Architecture** submodule of NestJS engineering. This track equi
 | [05-cqrs-and-event-sourcing.md](./05-cqrs-and-event-sourcing.md) | **CQRS and Event Sourcing** | Command/Query separation, read projections, and event logs. |
 | [06-event-driven-architecture.md](./06-event-driven-architecture.md) | **Event-Driven Architecture** | Asynchronous events, choreography vs orchestration. |
 | [07-monolith-vs-microservices.md](./07-monolith-vs-microservices.md) | **Monolith vs Microservices** | Strategic decision framework and Strangler Fig migration. |
+| [Enterprise Folder Blueprint](../../14-enterprise-architecture-blueprint/README.md) | **Folder-by-Folder Blueprint** | Full Modular Monolith + Clean/Hexagonal directory tree explaining every layer (`domain`, `application`, `infrastructure`, `presentation`, `cache`, `messaging`, `shared`, `test`). |

@@ -3926,6 +3926,83 @@ E:.
 |   |   |       25-troubleshooting.md
 |   |   |       README.md
 |   |   |       
+|   |   +---14-enterprise-architecture-blueprint
+|   |   |   |   README.md
+|   |   |   |   
+|   |   |   \---apps
+|   |   |       \---api
+|   |   |           |   README.md
+|   |   |           |   
+|   |   |           +---src
+|   |   |           |   +---bootstrap
+|   |   |           |   |       README.md
+|   |   |           |   |       
+|   |   |           |   +---config
+|   |   |           |   |       README.md
+|   |   |           |   |       
+|   |   |           |   +---health
+|   |   |           |   |       README.md
+|   |   |           |   |       
+|   |   |           |   +---infrastructure
+|   |   |           |   |   |   README.md
+|   |   |           |   |   |   
+|   |   |           |   |   +---cache
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   +---database
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   +---email
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   +---messaging
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   +---observability
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   +---storage
+|   |   |           |   |   |       README.md
+|   |   |           |   |   |       
+|   |   |           |   |   \---websocket
+|   |   |           |   |           README.md
+|   |   |           |   |           
+|   |   |           |   +---modules
+|   |   |           |   |   |   README.md
+|   |   |           |   |   |   
+|   |   |           |   |   \---users
+|   |   |           |   |       |   README.md
+|   |   |           |   |       |   
+|   |   |           |   |       +---application
+|   |   |           |   |       |       README.md
+|   |   |           |   |       |       
+|   |   |           |   |       +---domain
+|   |   |           |   |       |       README.md
+|   |   |           |   |       |       
+|   |   |           |   |       +---infrastructure
+|   |   |           |   |       |       README.md
+|   |   |           |   |       |       
+|   |   |           |   |       \---presentation
+|   |   |           |   |               README.md
+|   |   |           |   |               
+|   |   |           |   \---shared
+|   |   |           |       |   README.md
+|   |   |           |       |   
+|   |   |           |       +---application
+|   |   |           |       |       README.md
+|   |   |           |       |       
+|   |   |           |       +---common
+|   |   |           |       |       README.md
+|   |   |           |       |       
+|   |   |           |       +---domain
+|   |   |           |       |       README.md
+|   |   |           |       |       
+|   |   |           |       \---kernel
+|   |   |           |               README.md
+|   |   |           |               
+|   |   |           \---test
+|   |   |                   README.md
+|   |   |                   
 |   |   \---_templates
 |   |           concept-template.md
 |   |           project-template.md
